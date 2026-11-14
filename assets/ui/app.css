@@ -2961,8 +2961,8 @@ h1 { overflow-wrap: anywhere; letter-spacing: 0; }
   background-size: auto, 16px 16px, 16px 16px;
   clip-path: polygon(0 0, calc(100% - 12px) 0, 100% 12px, 100% 100%, 12px 100%, 0 calc(100% - 12px));
 }
-.converge svg.cv-duel text { font-weight: 700; }
-.converge svg.cv-duel .cv-label { font-family: var(--mono); font-size: 13px; letter-spacing: .06em; }
+.converge svg.cv-duel text { font-family: var(--mono); font-weight: 700; }
+.converge svg.cv-duel .cv-label { font-size: 13px; letter-spacing: .06em; }
 .converge svg.cv-duel .cv-plate { font-size: 11px; letter-spacing: .14em; }
 
 /* Review precision scatter: inline SVG, log x. */
