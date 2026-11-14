@@ -1389,6 +1389,11 @@ It is still one binary. The interface is three files compiled in with
 `include_str!` — no JavaScript toolchain, no CDN, no remote font, nothing
 fetched at runtime. `cargo install magi-cli` gives you the phone UI too.
 
+Ordinary text, titles and controls use local system sans-serif fonts with
+Japanese Gothic fallbacks. Code, logs, technical identifiers and statistical
+numeric readouts use monospace; Mincho is reserved for the NERV brand,
+judgement stamps and MAGI seat labels. No fonts are downloaded.
+
 You can watch runs, read the full report, browse the queue, hold and release
 tasks, talk new work through in Chat, and delete a task or a finished run that
 is no longer wanted. Deletion is guarded rather than hidden: a task the
