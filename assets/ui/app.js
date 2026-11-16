@@ -759,6 +759,10 @@ const state = {
   /* The Backlog's id search box. Lives only in memory, same reasoning as
      runsFilter above: a reload starts from the unfiltered backlog. */
   queueSearch: "",
+  /* The Backlog toolbar's scope (section ± repo) and state chip. Memory only,
+     like the Runs equivalents above: a reload starts from "active". */
+  queueFilter: { section: null, repo: null },
+  queueStateFilter: "active",
   /* Full-text search, one slot per page. `text` is what the box holds; the
      rest describes the last request: `status` is idle | loading | ok | error,
      `forText` the query the stored `hits` answer, `seq` the newest request
@@ -1992,15 +1996,22 @@ function selectRunStateFilter(key) {
    there are only five of these, but a full rebuild on every SSE tick would
    still steal keyboard focus off whichever chip the operator just tapped. */
 function renderRunStateChips(runs) {
-  const bar = $("runs-state-chips");
+  syncStateChips($("runs-state-chips"), RUN_STATE_FILTERS, state.runsStateFilter, runs, selectRunStateFilter);
+}
+
+/* Shared by Runs and Backlog: the state segmented control. Built once and
+   then updated in place (count + aria-checked), so a live refresh never
+   steals focus off the chip the operator just tapped. Counts come from the
+   full, unfiltered `items` list. */
+function syncStateChips(bar, defs, selectedKey, items, onSelect) {
   if (!bar.childElementCount) {
-    for (const def of RUN_STATE_FILTERS) {
+    for (const def of defs) {
       bar.append(el("button", {
         class: "state-chip",
         type: "button",
         role: "radio",
         "data-key": def.key,
-        onclick: () => selectRunStateFilter(def.key),
+        onclick: () => onSelect(def.key),
       },
         el("span", { class: "state-chip-label", text: def.label }),
         el("span", { class: "state-chip-count" }),
@@ -2008,17 +2019,9 @@ function renderRunStateChips(runs) {
     }
   }
   for (const node of bar.children) {
-    const def = RUN_STATE_FILTERS.find((f) => f.key === node.dataset.key);
-    // Counted from the full, unfiltered /api/runs list, not from `heads` —
-    // a folded-away earlier attempt (see foldRuns) never gets its own card,
-    // but it is still a real done/waiting/in-flight run and belongs in the
-    // census this badge is reporting. Counting from `heads` instead would
-    // make a completed retry disappear from the "Done" badge entirely
-    // (0 where the fleet plainly has one), and it would still shift the
-    // moment the run in question got folded under a new attempt — the same
-    // unreadable-number failure mode this full-list count exists to avoid.
-    setText(node.querySelector(".state-chip-count"), String(runs.filter(def.match).length));
-    setAttr(node, "aria-checked", state.runsStateFilter === def.key ? "true" : "false");
+    const def = defs.find((f) => f.key === node.dataset.key);
+    setText(node.querySelector(".state-chip-count"), String(items.filter(def.match).length));
+    setAttr(node, "aria-checked", selectedKey === def.key ? "true" : "false");
   }
 }
 
@@ -2183,11 +2186,19 @@ function clearRunsFilter() {
    options change, so a live refresh never closes an open picker or moves
    focus; the selection is then derived from state.runsFilter every time. */
 function renderRunsScope(sections) {
-  const wrap = $("runs-scope-wrap");
-  const select = $("runs-scope");
+  syncScopeSelect($("runs-scope-wrap"), $("runs-scope"), sections, state.runsFilter);
+}
+
+/* Shared by Runs and Backlog. `sections` is [{ key, label, count, repos:
+   [{ repo, count }] }]; `current` is { section, repo }. Option values are
+   JSON [section, repo|null] (see parseScopeValue). The select is rebuilt only
+   when its options change (signature), so an open picker survives live
+   refreshes. */
+function syncScopeSelect(wrap, select, sections, current) {
   show(wrap, sections.length > 0);
   if (sections.length === 0) {
     clear(select);
+    delete select.dataset.signature;
     return;
   }
   const options = [["", "All sections and repositories"]];
@@ -2209,10 +2220,14 @@ function renderRunsScope(sections) {
         ...group.items.map(([value, text]) => el("option", { value, text }))));
     }
   }
-  const { section, repo } = state.runsFilter;
+  const { section, repo } = current;
   const want = section ? JSON.stringify([section, repo || null]) : "";
   if (select.value !== want) select.value = want;
   setAttr(select, "data-active", want ? "1" : null);
+}
+
+function parseScopeValue(value) {
+  return value ? JSON.parse(value) : [null, null];
 }
 
 function clearRunsScope() {
@@ -3478,13 +3493,138 @@ function queueSection(task) {
   return "done";
 }
 
-/* Section order preserved from QUEUE_SECTIONS; task order within a section
-   preserved from the order tasks arrived in, which is /api/queue's own
-   priority-then-recency order. */
+/* Sections follow QUEUE_SECTIONS; rows follow dispatch order, including
+   upgrade resumes ahead of ordinary priority-then-oldest ordering. */
 function groupQueueBySection(tasks) {
   const bySection = new Map(QUEUE_SECTIONS.map((s) => [s.key, []]));
   for (const task of [...tasks].sort(queueOrder)) bySection.get(queueSection(task)).push(task);
   return bySection;
+}
+
+/* ---- queue: toolbar filters --------------------------------------------- *
+ * Scope (section ± repo) and a state chip, ANDed, sharing syncScopeSelect /
+ * syncStateChips with Runs. In memory only, like Runs. */
+const QUEUE_STATE_FILTERS = [
+  { key: "active", label: "Active", match: (task) => queueSection(task) !== "done" },
+  { key: "all", label: "All", match: () => true },
+];
+
+/* Same derivation as the task card's repo label. */
+function queueRepoName(task) {
+  return String(task.repo || "").split(/[\\/]/).filter(Boolean).pop() || "(unknown)";
+}
+
+function matchesQueueState(task) {
+  const def = QUEUE_STATE_FILTERS.find((f) => f.key === state.queueStateFilter) || QUEUE_STATE_FILTERS[0];
+  return def.match(task);
+}
+
+function matchesQueueScope(task) {
+  const { section, repo } = state.queueFilter;
+  if (!section) return true;
+  if (queueSection(task) !== section) return false;
+  return !repo || queueRepoName(task) === repo;
+}
+
+function passesQueueFilters(task) {
+  return matchesQueueState(task) && matchesQueueScope(task);
+}
+
+function queueScopeCompatible(section, key) {
+  const def = QUEUE_STATE_FILTERS.find((f) => f.key === key);
+  return !def || section !== "done" || def.match({ status_str: "done" });
+}
+
+function buildQueueTree(tasks) {
+  const bySection = groupQueueBySection(tasks);
+  const sections = [];
+  for (const { key, label } of QUEUE_SECTIONS) {
+    const group = bySection.get(key);
+    if (group.length === 0) continue;
+    const byRepo = new Map();
+    for (const t of group) {
+      const name = queueRepoName(t);
+      byRepo.set(name, (byRepo.get(name) || 0) + 1);
+    }
+    const repos = [...byRepo.entries()]
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .map(([repo, count]) => ({ repo, count }));
+    sections.push({ key, label, count: group.length, repos });
+  }
+  return sections;
+}
+
+function selectQueueScope(value) {
+  const [section, repo] = parseScopeValue(value);
+  state.queueFilter = section ? { section, repo: repo || null } : { section: null, repo: null };
+  if (section && !queueScopeCompatible(section, state.queueStateFilter)) state.queueStateFilter = "all";
+  renderQueue();
+}
+
+function selectQueueStateFilter(key) {
+  if (state.queueStateFilter === key) return;
+  state.queueStateFilter = key;
+  if (state.queueFilter.section && !queueScopeCompatible(state.queueFilter.section, key)) {
+    state.queueFilter = { section: null, repo: null };
+  }
+  renderQueue();
+}
+
+function clearQueueFilters() {
+  state.queueFilter = { section: null, repo: null };
+  state.queueStateFilter = "all";
+  renderQueue();
+}
+
+function clearQueueSearchBox() {
+  state.queueSearch = "";
+  const input = $("queue-search-input");
+  if (input) input.value = "";
+  state.queueSearchJump = null;
+}
+
+/* Makes a task findable: drops a search and whatever filters hide it.
+   Returns true when something changed and the caller must re-render. */
+function revealQueueTask(id) {
+  let changed = false;
+  if (state.queueSearch.trim() !== "") {
+    clearQueueSearchBox();
+    changed = true;
+  }
+  const task = (state.queue || []).find((t) => t.id === id);
+  if (task && !passesQueueFilters(task)) {
+    if (!matchesQueueState(task)) state.queueStateFilter = "all";
+    if (!matchesQueueScope(task)) state.queueFilter = { section: null, repo: null };
+    changed = true;
+  }
+  return changed;
+}
+
+/* Same for a whole section (stats tile): search, scope and a chip that would
+   hide the section are all dropped. */
+function revealQueueSectionFilters(key) {
+  let changed = false;
+  if (state.queueSearch.trim() !== "") {
+    clearQueueSearchBox();
+    changed = true;
+  }
+  if (state.queueFilter.section || state.queueFilter.repo) {
+    state.queueFilter = { section: null, repo: null };
+    changed = true;
+  }
+  if (!queueScopeCompatible(key, state.queueStateFilter)) {
+    state.queueStateFilter = "all";
+    changed = true;
+  }
+  return changed;
+}
+
+function jumpToTaskRevealing(id) {
+  if (jumpToTask(id)) return;
+  if (revealQueueTask(id)) {
+    renderQueue();
+    jumpToTask(id);
+  }
 }
 
 function createQueueSection(def) {
@@ -3721,15 +3861,18 @@ function setRunsSearch(value) {
 /* Search results are a flat list rather than the sectioned view below: a
    section that starts collapsed (Held, Done) would otherwise hide the very
    card the operator typed an id to find. */
-function renderQueueSearch(tasks, query, allowSearchJump = false) {
+function renderQueueSearch(tasks, query, allowSearchJump = false, allTasks = tasks) {
   const results = $("queue-search-results");
   const matches = tasks.filter((t) => state.search.tasks.hits.has(t.id) || matchesTaskId(t.id, query));
+  const hiddenByFilters = allTasks.filter((t) => state.search.tasks.hits.has(t.id) || matchesTaskId(t.id, query)).length
+    - matches.length;
 
   /* "Nothing matches" is only said once the search has actually answered; a
      request still in flight or a failed one is its own sentence, never zero. */
   const kind = renderSearchStatus("tasks", $("queue-search-status"), "tasks", matches.length);
   show(results, matches.length > 0 && kind !== "error");
   show($("queue-search-empty"), false);
+  show($("queue-filter-empty"), kind === "ok" && matches.length === 0 && hiddenByFilters > 0);
   if (kind === "error") {
     syncList(results, [], (t) => t.id, createTaskCard, updateTaskCard);
     return;
@@ -4463,19 +4606,26 @@ function renderQueue(allowSearchJump = false) {
   setText($("queue-count"), tasks.length === 0 ? "Nothing waiting" : parts.join(", "));
 
   renderQueueFocusStatus(tasks);
+  show($("queue-toolbar"), tasks.length > 0);
   show($("queue-search"), tasks.length > 0);
+  syncScopeSelect($("queue-scope-wrap"), $("queue-scope"), buildQueueTree(tasks), state.queueFilter);
+  show($("queue-state-chips"), tasks.length > 0);
+  syncStateChips($("queue-state-chips"), QUEUE_STATE_FILTERS, state.queueStateFilter, tasks, selectQueueStateFilter);
   show($("queue-empty"), tasks.length === 0);
-const query = state.queueSearch.trim().toLowerCase();
+  const query = state.queueSearch.trim().toLowerCase();
   show($("queue-search-clear"), query !== "");
+  const visible = tasks.filter(passesQueueFilters);
   if (query === "") {
     show($("queue-search-results"), false);
     show($("queue-search-empty"), false);
     show($("queue-search-status"), false);
+    show($("queue-filter-empty"), tasks.length > 0 && visible.length === 0);
     show(sectionsRoot, true);
-    syncQueueSections(sectionsRoot, groupQueueBySection(tasks));
+    syncQueueSections(sectionsRoot, groupQueueBySection(visible));
   } else {
+    show($("queue-filter-empty"), false);
     show(sectionsRoot, false);
-    renderQueueSearch(tasks, query, allowSearchJump);
+    renderQueueSearch(visible, query, allowSearchJump, tasks);
   }
   /* The strip's wording depends on how many tasks are runnable, so it is
      re-rendered from the queue rather than only from health: "off, with two
@@ -4523,11 +4673,7 @@ function consumeQueueFocus() {
     state.queueFocus = null;
     return;
   }
-  if (state.queueSearch.trim() !== "") {
-    state.queueSearch = "";
-    const input = $("queue-search-input");
-    if (input) input.value = "";
-    state.queueSearchJump = null;
+  if (revealQueueTask(id)) {
     renderQueue();
     return;
   }
@@ -4564,11 +4710,7 @@ function renderQueueFocusStatus(tasks) {
 function consumeQueueSectionFocus() {
   const key = state.queueSectionFocus;
   if (!key || state.queue === null) return;
-  if (state.queueSearch.trim() !== "") {
-    state.queueSearch = "";
-    const input = $("queue-search-input");
-    if (input) input.value = "";
-    state.queueSearchJump = null;
+  if (revealQueueSectionFilters(key)) {
     renderQueue();
     return;
   }
@@ -14080,6 +14222,8 @@ function wire() {
   $("runs-filter-clear").addEventListener("click", clearRunsFilter);
 
   wireSearchBox("tasks", $("queue-search-input"), $("queue-search-clear"), setQueueSearch);
+  $("queue-scope").addEventListener("change", (event) => selectQueueScope(event.target.value));
+  $("queue-filter-clear").addEventListener("click", clearQueueFilters);
   wireSearchBox("runs", $("runs-search-input"), $("runs-search-clear"), setRunsSearch);
   wireSearchBox("chats", $("talks-search-input"), $("talks-search-clear"), setTalksSearch);
 
@@ -14128,7 +14272,7 @@ function wire() {
   wireRunPanels();
   wireRunTabs();
   $("runs-scope").addEventListener("change", (event) => {
-    const [section, repo] = event.target.value ? JSON.parse(event.target.value) : [null, null];
+    const [section, repo] = parseScopeValue(event.target.value);
     if (!section) clearRunsScope();
     else selectRunsFilter(section, repo, true);
   });

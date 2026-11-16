@@ -395,10 +395,19 @@
          the short form a report actually prints. A match narrows the cards
          below instead of opening a second list, so one hit and a pile of
          candidates both read the same way. -->
-    <div class="queue-search" id="queue-search" hidden>
-      <label class="sr-only" for="queue-search-input">Search tasks</label>
-      <input type="search" id="queue-search-input" placeholder="Search tasks… (id, instruction, reasons; all words must match)" autocomplete="off" spellcheck="false" enterkeyhint="search">
-      <button class="btn btn-quiet" type="button" id="queue-search-clear" hidden>Clear</button>
+    <div class="runs-toolbar" id="queue-toolbar" hidden>
+      <div class="runs-toolbar-row">
+        <div class="queue-search" id="queue-search" hidden>
+          <label class="sr-only" for="queue-search-input">Search tasks</label>
+          <input type="search" id="queue-search-input" placeholder="Search tasks… (id, instruction, reasons; all words must match)" autocomplete="off" spellcheck="false" enterkeyhint="search">
+          <button class="btn btn-quiet" type="button" id="queue-search-clear" hidden>Clear</button>
+        </div>
+        <div class="runs-scope" id="queue-scope-wrap" hidden>
+          <label class="sr-only" for="queue-scope">Section and repository</label>
+          <select id="queue-scope"></select>
+        </div>
+      </div>
+      <div class="state-chips" id="queue-state-chips" role="radiogroup" aria-label="Filter tasks by state" hidden></div>
     </div>
     <p class="queue-focus-status" id="queue-focus-status" role="status" hidden></p>
     <p class="queue-search-status" id="queue-search-status" role="status" hidden></p>
@@ -406,6 +415,10 @@
     <p class="panel-note" id="queue-reorder-status"></p>
     <ol class="cards" id="queue-search-results" hidden></ol>
     <p class="empty" id="queue-search-empty" hidden>No task matches this search.</p>
+    <p class="empty" id="queue-filter-empty" hidden>
+      No task matches the current filters.
+      <button class="btn btn-quiet" type="button" id="queue-filter-clear">Show all tasks</button>
+    </p>
 
     <div id="queue-sections"></div>
     <p class="empty" id="queue-empty" hidden>
