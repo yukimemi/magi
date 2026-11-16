@@ -2099,13 +2099,17 @@ const repoLabel = (run) => run.repo_name || run.repo || "Unknown repository";
    it. Sections and repos with nothing in them are left out rather than shown
    at zero: an empty branch is not something to file into. */
 function buildRunsTree(bySection) {
+  return buildScopeSections(bySection, RUN_SECTIONS, repoLabel);
+}
+
+function buildScopeSections(bySection, definitions, repositoryLabel) {
   const sections = [];
-  for (const { key, label } of RUN_SECTIONS) {
+  for (const { key, label } of definitions) {
     const heads = bySection.get(key);
     if (heads.length === 0) continue;
     const byRepo = new Map();
     for (const run of heads) {
-      const repo = repoLabel(run);
+      const repo = repositoryLabel(run);
       if (!byRepo.has(repo)) byRepo.set(repo, 0);
       byRepo.set(repo, byRepo.get(repo) + 1);
     }
@@ -3536,22 +3540,7 @@ function queueScopeCompatible(section, key) {
 }
 
 function buildQueueTree(tasks) {
-  const bySection = groupQueueBySection(tasks);
-  const sections = [];
-  for (const { key, label } of QUEUE_SECTIONS) {
-    const group = bySection.get(key);
-    if (group.length === 0) continue;
-    const byRepo = new Map();
-    for (const t of group) {
-      const name = queueRepoName(t);
-      byRepo.set(name, (byRepo.get(name) || 0) + 1);
-    }
-    const repos = [...byRepo.entries()]
-      .sort((a, b) => a[0].localeCompare(b[0]))
-      .map(([repo, count]) => ({ repo, count }));
-    sections.push({ key, label, count: group.length, repos });
-  }
-  return sections;
+  return buildScopeSections(groupQueueBySection(tasks), QUEUE_SECTIONS, queueRepoName);
 }
 
 function selectQueueScope(value) {
@@ -3863,7 +3852,8 @@ function setRunsSearch(value) {
    card the operator typed an id to find. */
 function renderQueueSearch(tasks, query, allowSearchJump = false, allTasks = tasks) {
   const results = $("queue-search-results");
-  const matches = tasks.filter((t) => state.search.tasks.hits.has(t.id) || matchesTaskId(t.id, query));
+  const matches = [...groupQueueBySection(tasks.filter((t) =>
+    state.search.tasks.hits.has(t.id) || matchesTaskId(t.id, query))).values()].flat();
   const hiddenByFilters = allTasks.filter((t) => state.search.tasks.hits.has(t.id) || matchesTaskId(t.id, query)).length
     - matches.length;
 
