@@ -675,17 +675,6 @@
       <p class="view-sub" id="talk-meta"></p>
     </div>
 
-    <div class="talk-task-progress" id="talk-task-progress" role="status">
-      <div class="talk-goal" id="talk-goal" hidden>
-        <strong id="talk-goal-purpose"></strong>
-        <span class="talk-goal-state" id="talk-goal-state"></span>
-        <span class="talk-goal-step" id="talk-goal-step"></span>
-        <a id="talk-goal-open" hidden></a>
-      </div>
-      <span id="talk-task-progress-text">Linked tasks: not loaded yet.</span>
-      <button type="button" class="btn btn-quiet" id="talk-task-progress-open" aria-controls="talk-tasks-panel" hidden></button>
-      <p class="panel-note" id="talk-task-progress-note" hidden>Other unresolved matters in this conversation still need your review before closing it.</p>
-    </div>
     <div id="talk-inquiry" class="panel decision-inquiry" tabindex="-1" hidden></div>
 
     <ol class="turns" id="talk-turns"></ol>
@@ -712,6 +701,29 @@
     </details>
 
     <div class="talk-composer" id="talk-composer">
+      <!-- One sticky summary travels with the composer, including closed chats. -->
+      <div class="talk-task-progress" id="talk-task-progress" role="status">
+        <div class="talk-goal" id="talk-goal" hidden>
+          <details id="talk-summary-details">
+            <summary>
+              <strong id="talk-goal-purpose"></strong>
+              <span class="talk-goal-state" id="talk-goal-state"></span>
+              <span class="talk-goal-freshness" id="talk-goal-freshness"></span>
+              <span class="talk-goal-step" id="talk-goal-step"></span>
+            </summary>
+            <div class="talk-summary-expanded">
+              <p id="talk-summary-purpose"></p>
+              <p id="talk-summary-step"></p>
+              <p class="panel-note" id="talk-task-progress-note" hidden>Other unresolved matters in this conversation still need your review before closing it.</p>
+            </div>
+          </details>
+          <a id="talk-goal-open" hidden></a>
+        </div>
+        <div class="talk-task-counts">
+          <span id="talk-task-progress-text">Linked tasks: not loaded yet.</span>
+          <button type="button" class="btn btn-quiet" id="talk-task-progress-open" aria-controls="talk-tasks-panel" hidden></button>
+        </div>
+      </div>
       <div class="talk-selectors">
         <label class="talk-agent" id="talk-agent-box">
           <span class="talk-agent-label">Agent</span>

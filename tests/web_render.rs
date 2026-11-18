@@ -264,7 +264,7 @@ async fn serve_with_client_probe(
             "state, loadRun, observeRunProgress, renderRunProgress, tickActive, applyRevisions_",
         ),
         ClientProbe::TalkScroll => Some("state, renderTalk, applyRoute, scheduleTalkPosition"),
-        ClientProbe::Goals => Some("state, loadTalk, detailSections"),
+        ClientProbe::Goals => Some("state, loadTalk, detailSections, renderTalk, renderTalkTasks"),
         ClientProbe::Dependencies { .. } => Some("loadDependencies, dependenciesState"),
         ClientProbe::Upgrade => {
             Some("state, upgrade, renderLoop, renderUpgradeError, loadHealth, ok")
@@ -6603,6 +6603,275 @@ async fn chat_task_progress_refreshes_and_survives_operation_races() {
     }
 }
 
+/// Discussion-only chats use owner context, never execution-shaped prose.
+/// Exercise the actual tail in both scroll hosts, not just a short header view.
+#[tokio::test]
+async fn chat_context_summary_follows_topic_and_stays_at_closed_tail() {
+    let Some(chrome) = cdp::find_chrome() else {
+        assert!(std::env::var_os("CI").is_none(), "Chrome required in CI");
+        eprintln!("SKIP chat context summary: no Chrome");
+        return;
+    };
+    let guard = common::home_lock().await;
+    let fx = common::fixture(guard, common::Judges::Unanimous, false);
+    let home = fx.tmp.path().join("magi-home");
+    let talks = Talks::at(home.join("talks"));
+    let base = serve_with_client_probe(
+        &home,
+        Queue::at(home.join("queue")),
+        talks.clone(),
+        home.join("runs"),
+        &fx.repo,
+        ClientProbe::Goals,
+    )
+    .await;
+    let mut browser = cdp::Browser::launch(&chrome).await.unwrap();
+    for (width, height, mobile) in [(390, 844, true), (1280, 900, false)] {
+        let mut chat = talk::begin(&talks, &fx.config, fx.repo.clone(), None).unwrap();
+        for index in 0..240 {
+            talk::record(
+                &mut chat,
+                &talks,
+                &format!(
+                    "Earlier question {index}\n\n{}",
+                    "Discussion paragraph.\n\n".repeat(3)
+                ),
+                Vec::new(),
+            )
+            .unwrap();
+        }
+        let topic = "Compare the deployment choices without starting implementation. ".repeat(8);
+        talk::record(&mut chat, &talks, &topic, Vec::new()).unwrap();
+        let page = browser
+            .open_page(&format!("{base}#/chat/{}", chat.id), width, height, mobile)
+            .await
+            .unwrap();
+        browser.wait_for(&page, "!!window.deck && !!deck.state.talkDetail.sections && document.querySelectorAll('#talk-turns > li').length === 241",
+            Duration::from_secs(30)).await.unwrap();
+        let got = browser.eval(&page, r##"(async () => {
+          const check = (ok, why) => { if (!ok) throw new Error(why); };
+          const pane = document.getElementById('view-talk');
+          const split = document.getElementById('main').dataset.split === '1';
+          const move = top => split ? pane.scrollTo(0, top) : window.scrollTo(0, top);
+          const position = () => split ? pane.scrollTop : scrollY;
+          const frame = () => new Promise(requestAnimationFrame);
+          const strip = document.getElementById('talk-task-progress');
+          const details = document.getElementById('talk-summary-details');
+          const purpose = deck.state.talkDetail.talk.display_context.purpose;
+          check(purpose && document.getElementById('talk-goal-purpose').textContent === purpose, 'server-projected owner context');
+          check(document.getElementById('talk-goal-state').textContent.includes('Discussion'), 'no goal is discussion, not working');
+          check(document.getElementById('talk-goal-state').textContent.includes('Recent topic'), 'recent fallback is labelled');
+          check(document.getElementById('talk-goal-open').hidden, 'context is not an execution link');
+          check(!details.open, 'compact by default');
+          const measure = () => {
+            const sr = strip.getBoundingClientRect();
+            const ir = document.getElementById('f-talk-say').getBoundingClientRect();
+            const lr = document.getElementById('talk-turns').lastElementChild.getBoundingClientRect();
+            const top = split ? pane.getBoundingClientRect().top : document.querySelector('.top').getBoundingClientRect().bottom;
+            const dock = document.querySelector('.dock');
+            const bottom = split ? pane.getBoundingClientRect().bottom : dock.getBoundingClientRect().top;
+            check(sr.top >= top && sr.bottom <= ir.top, 'summary and input visible without overlap');
+            check(ir.bottom <= bottom, 'input not covered by dock');
+            check(lr.bottom > top && lr.bottom <= sr.top, 'last message visible above summary');
+            check(strip.scrollWidth <= strip.clientWidth && sr.left >= 0 && sr.right <= innerWidth, 'summary fits pane');
+          };
+          await frame();
+          await frame();
+          measure();
+          check(position() > 10000 && document.getElementById('talk-turns').scrollHeight > 50000, 'long chat initially opens at the tail');
+          window.dispatchEvent(new WheelEvent('wheel'));
+          move(split ? pane.scrollHeight : document.documentElement.scrollHeight);
+          await frame();
+          measure();
+          details.querySelector('summary').click();
+          await frame();
+          check(details.open && document.getElementById('talk-summary-purpose').innerText === purpose, 'disclosure exposes full context text');
+          details.querySelector('summary').click();
+          // Exercise the real file-input/upload/preview path, not a painted thumbnail.
+          const transfer = new DataTransfer();
+          const png = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNQaDjwHwAEhAJgikCezQAAAABJRU5ErkJggg=='), c => c.charCodeAt(0));
+          transfer.items.add(new File([png], 'context-preview.png', {type:'image/png'}));
+          const files = document.getElementById('talk-file-input');
+          files.files = transfer.files;
+          files.dispatchEvent(new Event('change', {bubbles:true}));
+          for (let n = 0; n < 100; n++) {
+            const image = document.querySelector('#talk-say-thumbs img');
+            if (image?.complete && image.naturalWidth && !document.querySelector('#talk-say-thumbs .is-uploading')) break;
+            await new Promise(resolve => setTimeout(resolve, 20));
+          }
+          const preview = document.querySelector('#talk-say-thumbs img');
+          check(preview?.naturalWidth > 0 && !document.querySelector('#talk-say-thumbs .is-failed'), 'uploaded attachment preview remains usable');
+          move(split ? pane.scrollHeight : document.documentElement.scrollHeight);
+          await frame();
+          measure();
+          document.querySelector('#talk-say-thumbs button').click();
+          document.querySelector('#talk-turns > li:last-child .turn-actions button').click();
+          await frame();
+          check(!document.getElementById('talk-reply-preview').hidden, 'reply still works beside summary');
+          document.querySelector('#talk-reply-preview button').click();
+          const input = document.getElementById('f-talk-say');
+          input.value = 'Unsent discussion draft';
+          input.dispatchEvent(new Event('input', {bubbles:true}));
+          check(document.getElementById('talk-close-go').disabled, 'draft guard retained');
+          window.dispatchEvent(new WheelEvent('wheel'));
+          move(500); await frame();
+          window.summaryReadingPosition = position();
+          const anchor = [...document.querySelectorAll('#talk-turns > li')].find(row => row.getBoundingClientRect().bottom > 200);
+          window.summaryReadingAnchor = {id:anchor.id, top:anchor.getBoundingClientRect().top};
+          return true;
+        })()"##).await.unwrap();
+        assert_eq!(got, true, "discussion at {width}px");
+        talk::record(
+            &mut chat,
+            &talks,
+            "New topic: compare accessibility tradeoffs instead.",
+            Vec::new(),
+        )
+        .unwrap();
+        browser
+            .eval(&page, &format!("deck.loadTalk({:?})", chat.id))
+            .await
+            .unwrap();
+        let got = browser.eval(&page, r##"(() => {
+          const pane = document.getElementById('view-talk');
+          const position = document.getElementById('main').dataset.split === '1' ? pane.scrollTop : scrollY;
+          return {
+            topic: document.getElementById('talk-goal-purpose').textContent.includes('accessibility tradeoffs'),
+            // Preserve the visible message, allowing native anchoring when the
+            // independently loaded global header changes its height.
+            reading: position > 100 && Math.abs(document.getElementById(window.summaryReadingAnchor.id).getBoundingClientRect().top - window.summaryReadingAnchor.top) <= 1,
+            before: window.summaryReadingPosition, after: position,
+            anchor: window.summaryReadingAnchor, anchorAfter: document.getElementById(window.summaryReadingAnchor.id)?.getBoundingClientRect().top,
+            draft: document.getElementById('f-talk-say').value === 'Unsent discussion draft'
+          };
+        })()"##).await.unwrap();
+        for key in ["topic", "reading", "draft"] {
+            assert_eq!(got[key], true, "{key} at {width}px: {got}");
+        }
+        if let Ok(dir) = std::env::var("MAGI_CHAT_SUMMARY_EVIDENCE") {
+            browser.eval(&page, r##"(async () => {
+              const pane = document.getElementById('view-talk');
+              window.dispatchEvent(new WheelEvent('wheel'));
+              if (document.getElementById('main').dataset.split === '1') pane.scrollTo(0, pane.scrollHeight);
+              else window.scrollTo(0, document.documentElement.scrollHeight);
+              await new Promise(requestAnimationFrame);
+            })()"##).await.unwrap();
+            std::fs::create_dir_all(&dir).unwrap();
+            let shot = browser
+                .call(
+                    Some(&page.session),
+                    "Page.captureScreenshot",
+                    serde_json::json!({"format":"png", "captureBeyondViewport":false}),
+                )
+                .await
+                .unwrap();
+            std::fs::write(
+                std::path::Path::new(&dir).join(format!("chat-context-tail-{width}.png.base64")),
+                shot["data"].as_str().unwrap(),
+            )
+            .unwrap();
+        }
+        // A finished authorization predates the current owner topic. It is
+        // retained as execution history, but must not replace the discussion.
+        chat.goals = vec![
+            serde_json::from_value(serde_json::json!({
+                "id":"old-goal", "purpose":"Old finished work", "scope":"old",
+                "condition":{"description":"Reviewed", "kind":"owner_review"},
+                "state":"completed", "step":"Previously completed", "source_turn":0,
+                "owner_input":"Earlier question 0", "tasks":[], "runs":[], "watches":[],
+                "evidence":"{}", "wake":1, "handled":1, "started":null, "wakes":0,
+                "last_checked":null, "fingerprint":""
+            }))
+            .unwrap(),
+        ];
+        chat.selected_goal = Some("old-goal".into());
+        talks.put(&mut chat).unwrap();
+        browser
+            .eval(&page, &format!("deck.loadTalk({:?})", chat.id))
+            .await
+            .unwrap();
+        assert_eq!(browser.eval(&page, "document.getElementById('talk-goal-purpose').textContent.includes('accessibility tradeoffs') && document.getElementById('talk-goal-state').textContent.includes('Discussion')").await.unwrap(), true);
+        chat.goals[0].state = serde_json::from_value(serde_json::json!("stopped")).unwrap();
+        chat.goals[0].rev += 1;
+        talks.put(&mut chat).unwrap();
+        talk::close(&mut chat, &talks).unwrap();
+        browser
+            .eval(&page, &format!("deck.loadTalk({:?})", chat.id))
+            .await
+            .unwrap();
+        let got = browser.eval(&page, r##"(async () => {
+          const pane = document.getElementById('view-talk');
+          const split = document.getElementById('main').dataset.split === '1';
+          window.dispatchEvent(new WheelEvent('wheel'));
+          if (split) pane.scrollTo(0, pane.scrollHeight);
+          else window.scrollTo(0, document.documentElement.scrollHeight);
+          await new Promise(requestAnimationFrame);
+          const strip = document.getElementById('talk-task-progress');
+          const r = strip.getBoundingClientRect();
+          return {
+            summary: !strip.hidden && r.top >= 0 && r.bottom <= innerHeight,
+            discussion: document.getElementById('talk-goal-state').textContent.includes('Discussion'),
+            closed: document.getElementById('talk-say').hidden && !document.getElementById('talk-closed').hidden,
+            draft: document.getElementById('f-talk-say').value === 'Unsent discussion draft',
+            reopen: !document.getElementById('talk-reopen-go').hidden,
+            transcript: document.getElementById('talk-turns').lastElementChild.getBoundingClientRect().bottom <= r.top
+          };
+        })()"##).await.unwrap();
+        for key in [
+            "summary",
+            "discussion",
+            "closed",
+            "draft",
+            "reopen",
+            "transcript",
+        ] {
+            assert_eq!(got[key], true, "closed {key} at {width}px: {got}");
+        }
+        if let Ok(dir) = std::env::var("MAGI_CHAT_SUMMARY_EVIDENCE") {
+            std::fs::create_dir_all(&dir).unwrap();
+            let shot = browser
+                .call(
+                    Some(&page.session),
+                    "Page.captureScreenshot",
+                    serde_json::json!({"format":"png", "captureBeyondViewport":false}),
+                )
+                .await
+                .unwrap();
+            std::fs::write(
+                std::path::Path::new(&dir)
+                    .join(format!("chat-context-closed-tail-{width}.png.base64")),
+                shot["data"].as_str().unwrap(),
+            )
+            .unwrap();
+        }
+        browser
+            .eval(&page, "document.getElementById('talk-reopen-go').click()")
+            .await
+            .unwrap();
+        browser.wait_for(&page, "!document.getElementById('talk-say').hidden && document.getElementById('talk-closed').hidden",
+            Duration::from_secs(30)).await.unwrap();
+        assert_eq!(browser.eval(&page, "document.getElementById('f-talk-say').value === 'Unsent discussion draft' && !document.getElementById('talk-task-progress').hidden").await.unwrap(), true);
+        let got = browser.eval(&page, r##"(() => {
+          const talk = deck.state.talkDetail.talk;
+          deck.renderTalkTasks({...talk, goals:[], display_context:{purpose:'', state:'unavailable', owner_at:null}});
+          const unavailable = document.getElementById('talk-goal-purpose').textContent.includes('unavailable')
+            && document.getElementById('talk-goal-state').textContent.includes('Discussion')
+            && document.getElementById('talk-goal-open').hidden;
+          deck.renderTalkTasks({...talk, goals:[], display_context:{purpose:'', state:'empty', owner_at:null}});
+          const empty = document.getElementById('talk-goal-purpose').textContent.includes('No conversation topic');
+          deck.renderTalkTasks({...talk, goals:[], display_context:{purpose:'Saved compact topic', state:'current', owner_at:null}});
+          const current = document.getElementById('talk-goal-state').textContent === 'Discussion'
+            && document.getElementById('talk-summary-purpose').textContent === 'Saved compact topic';
+          deck.renderTalkTasks(talk);
+          return {unavailable, empty, current};
+        })()"##).await.unwrap();
+        for key in ["unavailable", "empty", "current"] {
+            assert_eq!(got[key], true, "{key} at {width}px: {got}");
+        }
+        browser.close_page(&page).await;
+    }
+}
+
 // Durable goal summaries share the task-progress strip; links are resolved
 // through owned records rather than model-authored text or guessed ids.
 common::e2e! {
@@ -6635,6 +6904,18 @@ printf 'Registered the cross-repository goal.\n'
     config.agents[0].command = vec!["sh".into(), script.display().to_string()];
     config.agents[0].env.extend(common::magi_cli_env(&home, "GOAL_MAGI"));
     let mut chat = talk::begin(&talks, &config, conversation.clone(), None).unwrap();
+    for index in 0..240 {
+        talk::record(
+            &mut chat,
+            &talks,
+            &format!(
+                "Earlier discussion {index}\n\n{}",
+                "Transcript context.\n\n".repeat(3)
+            ),
+            Vec::new(),
+        )
+        .unwrap();
+    }
     let mut task = Task::new(
         "Retry fix".into(),
         owner_input.into(),
@@ -6743,7 +7024,7 @@ printf 'Registered the cross-repository goal.\n'
             "id": id, "purpose": purpose, "scope": "retry fix",
             "repo": fx.repo.canonicalize().unwrap(),
             "condition": {"description": "Owner reviews the result", "kind": "owner_review"},
-            "state": state, "step": step, "source_turn": 0, "owner_input": owner_input,
+            "state": state, "step": step, "source_turn": chat.turns.len() - 1, "owner_input": owner_input,
             "tasks": tasks, "runs": runs, "watches": [],
             "evidence": "Seeded durable goal", "wake": 1, "handled": 1,
             "started": null, "wakes": 0, "last_checked": null, "fingerprint": ""
@@ -6810,13 +7091,16 @@ printf 'Registered the cross-repository goal.\n'
           check(goal.parentElement === strip && !goal.hidden, 'one integrated progress strip');
           check(document.getElementById('talk-goal-purpose').textContent === 'Goal: ' + {purpose:?}, 'literal purpose');
           check(!goal.querySelector('img'), 'goal text cannot create HTML');
-          check(document.getElementById('talk-goal-state').textContent === 'Following through', 'selected goal, not latest goal');
-          check(document.getElementById('talk-goal-step').textContent.includes('Wait for a worker'), 'current step');
+          check(document.getElementById('talk-goal-state').textContent === 'Ready to continue', 'runnable is not proof of working');
           const step = document.getElementById('talk-goal-step');
+          check(step.innerText.includes('Wait for a worker') && step.getBoundingClientRect().height > 0, 'current step visible while compact');
           check(step.title === {repo_path:?} && step.textContent.includes('Repo: '), 'target checkout, not chat directory');
           check(link.getAttribute('href') === '#/tasks/' + {task_id:?}, 'owned pre-run task link');
           check(!document.getElementById('talk-tasks-panel').open, 'task panel stays folded');
           check(strip.textContent.includes('1 of 1 unfinished'), 'task progress retained');
+          check(strip.parentElement.id === 'talk-composer', 'summary travels with composer, not header');
+          check(document.querySelectorAll('#talk-task-progress').length === 1, 'no duplicate header panel');
+          check(document.getElementById('talk-goal-freshness').textContent.includes('Evidence not checked'), 'freshness visible while compact');
           const rect = strip.getBoundingClientRect();
           check(rect.height < 260, `compact summary, not a second dashboard (${{innerWidth}}px: ${{rect.height}}px)`);
           check(rect.left >= 0 && rect.right <= innerWidth && strip.scrollWidth <= strip.clientWidth, 'phone wrapping');
@@ -6828,6 +7112,75 @@ printf 'Registered the cross-repository goal.\n'
           return true;
         }})()"##, purpose = purpose, task_id = task.id, repo_path = fx.repo.canonicalize().unwrap().display().to_string())).await.unwrap();
         assert_eq!(got, true, "initial goal at {width}px");
+        let tail = browser.eval(&page, r##"(async () => {
+          await new Promise(requestAnimationFrame);
+          const pane = document.getElementById('view-talk');
+          const split = document.getElementById('main').dataset.split === '1';
+          if ((split ? pane.scrollTop : scrollY) < 10000
+              || document.getElementById('talk-turns').scrollHeight < 50000)
+            throw new Error('long goal conversation did not initially open at the tail');
+          const initialSummary = document.getElementById('talk-task-progress').getBoundingClientRect();
+          const initialInput = document.getElementById('f-talk-say').getBoundingClientRect();
+          const initialLast = document.getElementById('talk-turns').lastElementChild.getBoundingClientRect();
+          if (initialLast.bottom > initialSummary.top || initialSummary.bottom > initialInput.top
+              || initialInput.bottom > innerHeight) throw new Error('initial tail summary/input cover the last message');
+          const summary = document.getElementById('talk-task-progress');
+          const sr = summary.getBoundingClientRect();
+          const input = document.getElementById('f-talk-say').getBoundingClientRect();
+          const last = document.getElementById('talk-turns').lastElementChild.getBoundingClientRect();
+          const top = split ? pane.getBoundingClientRect().top : document.querySelector('.top').getBoundingClientRect().bottom;
+          const bottom = split ? pane.getBoundingClientRect().bottom : innerHeight;
+          if (last.top < top) throw new Error('latest message text is hidden behind the header');
+          return {split, summary: sr.top >= top && sr.bottom <= input.top,
+            input: input.top >= top && input.bottom <= bottom,
+            transcript: last.bottom > top && last.bottom <= sr.top,
+            hit: summary.contains(document.elementFromPoint(sr.left + sr.width / 2, sr.top + sr.height / 2))};
+        })()"##).await.unwrap();
+        for key in ["summary", "input", "transcript", "hit"] {
+            assert_eq!(tail[key], true, "tail {key} at {width}px: {tail}");
+        }
+        assert_eq!(tail["split"], !mobile, "desktop exercises split pane");
+        if let Ok(dir) = std::env::var("MAGI_CHAT_SUMMARY_EVIDENCE") {
+            std::fs::create_dir_all(&dir).unwrap();
+            let shot = browser
+                .call(
+                    Some(&page.session),
+                    "Page.captureScreenshot",
+                    serde_json::json!({"format":"png", "captureBeyondViewport":false}),
+                )
+                .await
+                .unwrap();
+            std::fs::write(
+                std::path::Path::new(&dir).join(format!("chat-goal-tail-{width}.png.base64")),
+                shot["data"].as_str().unwrap(),
+            )
+            .unwrap();
+        }
+        // An unrelated automatic watch notice must not replace the selected goal.
+        let watch = magi::prompt::chat_watch_notice(
+            "unrelated-watch",
+            "exit status 0",
+            "Unrelated background observation",
+        );
+        talk::queue_once(&mut chat, &talks, &watch, &format!("summary-watch-{width}")).unwrap();
+        talk::drain(&mut chat, &talks).unwrap();
+        browser
+            .eval(&page, &format!("deck.loadTalk({:?})", chat.id))
+            .await
+            .unwrap();
+        assert_eq!(
+            browser
+                .eval(
+                    &page,
+                    &format!(
+                        "document.getElementById('talk-goal-purpose').textContent === {:?}",
+                        format!("Goal: {purpose}")
+                    )
+                )
+                .await
+                .unwrap(),
+            true
+        );
         browser
             .eval(&page, "document.getElementById('talk-goal-open').click()")
             .await
@@ -6915,6 +7268,29 @@ printf 'Registered the cross-repository goal.\n'
             folded: !document.getElementById('talk-tasks-panel').open,
             guarded: document.getElementById('talk-close-go').disabled,
           }};
+          const talk = deck.state.talkDetail.talk;
+          deck.renderTalkTasks({{...talk, updated_at: 'newer-core'}});
+          out.staleHidden = link.hidden && !link.hasAttribute('href');
+          out.invalidHidden = ['..', '../escape', 'a/b', 'a\\b', ''].every(id => {{
+            deck.renderTalkTasks({{...talk, goal_link:{{...talk.goal_link, id}}}});
+            return link.hidden && !link.hasAttribute('href');
+          }});
+          deck.renderTalkTasks({{...talk, goals:talk.goals.map(goal => goal.id === talk.selected_goal
+            ? {{...goal, last_checked:'2000-01-01T00:00:00Z', evidence:JSON.stringify({{tasks:[{{evidence:{{unavailable:true}}}}]}})}}
+            : goal)}});
+          const freshness = document.getElementById('talk-goal-freshness').textContent;
+          out.freshness = freshness.includes('Evidence may be stale') && freshness.includes('Evidence unavailable')
+            && !document.getElementById('talk-summary-details').open;
+          const runnable = talk.goals.map(goal => goal.id === talk.selected_goal
+            ? {{...goal, state:'runnable', started:null}} : goal);
+          deck.renderTalkTasks({{...talk, thinking:true, goals:runnable}});
+          out.eligible = document.getElementById('talk-goal-state').textContent === 'Ready to continue';
+          const started = runnable.map(goal => ({{...goal, started:goal.wake}}));
+          deck.renderTalkTasks({{...talk, thinking:true, goals:started}});
+          out.working = document.getElementById('talk-goal-state').textContent === 'Working';
+          deck.renderTalkTasks({{...talk, thinking:false, goals:started}});
+          out.settled = document.getElementById('talk-goal-state').textContent === 'Ready to continue';
+          deck.renderTalkTasks(talk);
           link.click();
           return out;
         }})()"##
@@ -6928,6 +7304,12 @@ printf 'Registered the cross-repository goal.\n'
             "draft",
             "folded",
             "guarded",
+            "staleHidden",
+            "invalidHidden",
+            "freshness",
+            "eligible",
+            "working",
+            "settled",
         ] {
             assert_eq!(got[key], true, "{key} at {width}px: {got}");
         }

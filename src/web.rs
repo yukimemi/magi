@@ -9295,6 +9295,8 @@ struct TalkView {
     /// [`talk::context_usage`]. Carried on every talk response (list, detail
     /// and each mutation) so the phone needs no extra call or polling.
     context: talk::ContextUsage,
+    /// Display-only topic; independent of executable goals and manual titles.
+    display_context: talk::ContextView,
     /// `[talk] operator_name`, when configured; the Chat labels the
     /// operator's turns with it.
     operator_name: Option<String>,
@@ -9528,6 +9530,7 @@ impl TalkView {
             })
             .collect();
         let operator_name = cfg.and_then(|c| c.talk.operator_name()).map(str::to_owned);
+        let display_context = talk::display_context(&talk);
         Self {
             turn_bodies_md,
             turn_messages_md,
@@ -9535,6 +9538,7 @@ impl TalkView {
             merge_approvals,
             thinking,
             context,
+            display_context,
             operator_name,
             persona_name,
             persona_avatar,

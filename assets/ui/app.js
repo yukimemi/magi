@@ -8066,22 +8066,42 @@ const TALK_TASKS_STORAGE_KEY = "magi.talkTasksOpen";
 
 function renderTalkGoal(talk) {
   const goals = Array.isArray(talk && talk.goals) ? talk.goals : [];
-  const goal = goals.find(goal => goal.id === talk.selected_goal) || goals.at(-1);
+  let goal = goals.find(goal => goal.id === talk.selected_goal) || goals.at(-1);
+  const context = talk?.display_context;
+  // A newer owner topic can supersede a finished goal for display only.
+  // Automatic notices must never displace an active authorization.
+  const ownerTurn = (talk?.turns || []).findLastIndex(turn => turn.messages?.length
+    ? turn.messages.some(message => turnWho({ ...turn, ...message }) === "operator")
+    : turnWho(turn) === "operator");
+  if (goal && context?.purpose && ["completed", "stopped"].includes(goal.state)
+      && Number.isInteger(goal.source_turn) && ownerTurn > goal.source_turn) goal = null;
   const link = $("talk-goal-open");
-  show($("talk-goal"), Boolean(goal));
+  const details = $("talk-summary-details");
+  if (details.dataset.talkId !== String(talk?.id || "")) {
+    details.dataset.talkId = String(talk?.id || "");
+    details.open = false;
+  }
+  show($("talk-goal"), Boolean(talk));
   show(link, false);
   setAttr(link, "href", null);
-  if (!goal) return;
-  setText($("talk-goal-purpose"), `Goal: ${goal.purpose}`);
-  const labels = { runnable: "Following through", waiting: "Waiting", owner: "Needs your input",
+  const purpose = goal ? `Goal: ${goal.purpose}` : context?.purpose || (
+    context?.state === "empty" ? "No conversation topic yet." : "Conversation context unavailable.");
+  setText($("talk-goal-purpose"), purpose);
+  setText($("talk-summary-purpose"), purpose);
+  const runnableLabel = talk?.thinking && goal?.started != null && goal.started === goal.wake
+    ? "Working" : "Ready to continue";
+  const labels = { runnable: runnableLabel, waiting: "Waiting", owner: "Needs your input",
     completed: "Completed", paused: "Paused", stopped: "Stopped" };
-  setText($("talk-goal-state"), labels[goal.state] || goal.state);
-  const repo = goal.repo ?? talk.repo;
+  const contextLabels = { current: "Discussion", recent: "Discussion · Recent topic",
+    unavailable: "Discussion · Context unavailable", empty: "Discussion · No topic yet" };
+  setText($("talk-goal-state"), goal ? labels[goal.state] || goal.state
+    : contextLabels[context?.state] || "Discussion · Context unavailable");
+  const repo = goal ? goal.repo ?? talk.repo : null;
   const repoName = typeof repo === "string" ? repo.split(/[\\/]/).filter(Boolean).slice(-2).join("/") : "";
   setAttr($("talk-goal-step"), "title", repoName ? repo : null);
   const step = repoName ? [`Repo: ${repoName}`] : [];
-  if (goal.step) step.push(`Step: ${goal.step}`);
-  if (["runnable", "waiting"].includes(goal.state)) {
+  if (goal?.step) step.push(`Step: ${goal.step}`);
+  if (goal && ["runnable", "waiting"].includes(goal.state)) {
     const checked = Date.parse(goal.last_checked || "");
     if (!Number.isFinite(checked)) step.push("Evidence not checked yet");
     else if (Date.now() - checked > 5 * 60 * 1000) step.push("Evidence may be stale");
@@ -8090,10 +8110,13 @@ function renderTalkGoal(talk) {
       if (["tasks", "runs", "prs", "watches"].some(key => Array.isArray(facts[key])
           && facts[key].some(item => item.evidence?.unavailable || item.observation?.unavailable))
           || facts.decisions?.unavailable) step.push("Evidence unavailable");
-    } catch { /* Historical non-JSON evidence is not a fresh observation. */ }
+    } catch { step.push("Evidence unavailable"); }
   }
-  setText($("talk-goal-step"), step.join(" · "));
-  show($("talk-goal-step"), step.length > 0);
+  setText($("talk-goal-freshness"), step.filter(text => text.startsWith("Evidence")).join(" · "));
+  setText($("talk-goal-step"), step.filter(text => !text.startsWith("Evidence")).join(" · "));
+  setText($("talk-summary-step"), step.join(" · "));
+  show($("talk-goal-step"), Boolean(repoName || goal?.step));
+  if (!goal) return;
   const target = talk.goal_link;
   // References arrive separately from the transcript. Never retain a link
   // from an older selected goal or a stale enrichment response.
@@ -8101,7 +8124,8 @@ function renderTalkGoal(talk) {
       || !["run", "task"].includes(target.kind) || typeof target.id !== "string"
       || !target.id || target.id === "." || target.id === ".." || /[/\\]/.test(target.id)) {
     step.push((goal.tasks?.length || goal.runs?.length) ? "Run details unavailable" : "No run yet");
-    setText($("talk-goal-step"), step.join(" · "));
+    setText($("talk-goal-step"), step.filter(text => !text.startsWith("Evidence")).join(" · "));
+    setText($("talk-summary-step"), step.join(" · "));
     show($("talk-goal-step"), true);
     return;
   }
