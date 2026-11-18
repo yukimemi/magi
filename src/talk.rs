@@ -574,6 +574,9 @@ pub struct Talk {
     /// Display metadata only; never included in execution authority or prompts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_summary: Option<DisplayContext>,
+    /// 表示文脈の試行境界。タイトルの変更や試行とは独立して保持する。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_attempted_at: Option<usize>,
     /// Goal selected for compact presentation.
     #[serde(default)]
     pub selected_goal: Option<String>,
@@ -937,6 +940,7 @@ impl Talks {
                 t.title = old.title;
                 t.title_attempted_at = old.title_attempted_at;
                 t.context_summary = old.context_summary;
+                t.context_attempted_at = old.context_attempted_at;
             }
         }
         t.updated_at = Timestamp::now();
@@ -1191,6 +1195,7 @@ pub(crate) fn seeded_for_test(id: &str, repo: PathBuf) -> Talk {
     Talk {
         title: None,
         context_summary: None,
+        context_attempted_at: None,
         goals: Vec::new(),
         selected_goal: None,
         title_attempted_at: None,
@@ -1744,6 +1749,7 @@ pub(crate) fn begin_with_id(
     let mut talk = Talk {
         title: None,
         context_summary: None,
+        context_attempted_at: None,
         goals: Vec::new(),
         selected_goal: None,
         title_attempted_at: None,
@@ -4408,6 +4414,7 @@ mod tests {
         Talk {
             title: None,
             context_summary: None,
+            context_attempted_at: None,
             goals: Vec::new(),
             selected_goal: None,
             title_attempted_at: None,
@@ -4778,6 +4785,7 @@ mod tests {
         let mut talk = Talk {
             title: None,
             context_summary: None,
+            context_attempted_at: None,
             goals: Vec::new(),
             selected_goal: None,
             title_attempted_at: None,
@@ -7516,6 +7524,7 @@ mod tests {
             let mut t = Talk {
                 title: None,
                 context_summary: None,
+                context_attempted_at: None,
                 goals: Vec::new(),
                 selected_goal: None,
                 title_attempted_at: None,

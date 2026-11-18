@@ -585,3 +585,7 @@ area, read its file.** What is written there is not repeated here.
   Stale writes must preserve newer input and metadata. Keep the compact
   context/goal strip beside the composer, with full text and validated detail
   links; runnable is not working, and terminal goals yield to newer discussion.
+  タイトルと表示文脈の試行境界は `title_attempted_at` と
+  `context_attempted_at` で独立させる。guard 内でも保存可否を個別に判定し、
+  手動タイトルの変更で有効な文脈要約を捨てない。生成 purpose は120文字以内で
+  制御文字を含まない非空の単一行に制限し、通常の会話保存でも両方の境界を保持する。

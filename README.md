@@ -912,6 +912,10 @@ and external submissions do not replace it. Unavailable generation is labelled.
 Opening or refreshing Chat makes no summary call. Display context never establishes
 execution authority, starts work, sends a draft, or changes a goal's status.
 
+タイトルと表示文脈は試行境界・保存判定を別々に保持します。生成中に手動タイトルを
+変更しても、有効な文脈要約は保存されます。purpose は最大120文字の単一行とし、
+空白だけの値や制御文字を含む値は保存しません。
+
 ### External CLI conversations
 
 An external tool can join an existing standing conversation without the web UI:
