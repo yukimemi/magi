@@ -7165,7 +7165,10 @@ printf 'Registered the cross-repository goal.\n'
         talk::queue_once(&mut chat, &talks, &watch, &format!("summary-watch-{width}")).unwrap();
         talk::drain(&mut chat, &talks).unwrap();
         browser
-            .eval(&page, &format!("deck.loadTalk({:?})", chat.id))
+            .eval(
+                &page,
+                &format!("deck.loadTalk({:?}, {{background:true}})", chat.id),
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -7181,8 +7184,25 @@ printf 'Registered the cross-repository goal.\n'
                 .unwrap(),
             true
         );
+        // A refresh can join an in-flight core/sections read. The link is
+        // deliberately absent until both snapshots agree; click only the
+        // actual, freshly bound task link, in the same browser evaluation.
         browser
-            .eval(&page, "document.getElementById('talk-goal-open').click()")
+            .wait_for(
+                &page,
+                &format!(
+                    r##"(() => {{
+                  const talk = deck.state.talkDetail.talk;
+                  const link = document.getElementById('talk-goal-open');
+                  if (!talk || talk.goal_link_for !== talk.updated_at || link.hidden
+                      || link.getAttribute('href') !== {href:?}) return false;
+                  link.click();
+                  return true;
+                }})()"##,
+                    href = format!("#/tasks/{}", task.id)
+                ),
+                Duration::from_secs(30),
+            )
             .await
             .unwrap();
         browser
