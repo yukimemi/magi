@@ -5701,6 +5701,18 @@ pub(crate) async fn public_resume_owner(
 ) -> Result<Option<RunState>> {
     let mut owner = None;
     for id in runs.iter().collect::<std::collections::BTreeSet<_>>() {
+        let dir = home.join("runs").join(id);
+        match std::fs::symlink_metadata(&dir) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                tracing::info!(run = id, path = %dir.display(), "skipping missing run directory in public ownership scan");
+                continue;
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("inspect run directory {}", dir.display()));
+            }
+        }
         let _lock = resume_owner_lock(home, id).await?;
         let state = RunState::load_under(id, home)?;
         if state.released()
@@ -15429,12 +15441,36 @@ mod tests {
         let repo = tempfile::tempdir().unwrap();
         crate::git::git(repo.path(), &["init"]).await.unwrap();
         owner.repo = crate::git::toplevel(repo.path()).await.unwrap();
-        owner.id = "20260101-000000-aaaa".into();
+        owner.id = "20260101-000001-bbbb".into();
         owner.save_under(home.path()).unwrap();
         let mut successor = run_state(RunStatus::Blocked);
-        successor.id = "20260101-000001-bbbb".into();
+        successor.id = "20260101-000002-cccc".into();
         successor.save_under(home.path()).unwrap();
-        let runs = vec![owner.id.clone(), successor.id.clone()];
+        let pruned = "20260101-000000-aaaa".to_owned();
+        let pruned_dir = home.path().join("runs").join(&pruned);
+        let nonowners = vec![pruned.clone(), successor.id.clone()];
+        assert!(
+            public_resume_owner(home.path(), &nonowners, &owner.repo)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(!pruned_dir.exists());
+
+        let lock_path = home
+            .path()
+            .join("runs")
+            .join(&successor.id)
+            .join("pr-owner.lock");
+        std::fs::remove_file(&lock_path).unwrap();
+        std::fs::create_dir(&lock_path).unwrap();
+        let error = public_resume_owner(home.path(), &nonowners, &owner.repo)
+            .await
+            .expect_err("an invalid lock path must stop the scan");
+        assert!(error.downcast_ref::<std::io::Error>().is_some());
+        std::fs::remove_dir(lock_path).unwrap();
+
+        let runs = vec![pruned, owner.id.clone(), successor.id.clone()];
         assert_eq!(
             public_resume_owner(home.path(), &runs, &owner.repo)
                 .await

@@ -193,6 +193,10 @@ when admission holds. Verified retirement or ownership transfer frees a slot;
 an operator can deliberately change the configured limit (`0` disables it).
 This caps accumulation even when input changes create new failure generations.
 
+The public-owner resume scan logs and skips run directories that no longer
+exist. If a directory remains, its lock and state must still be verified.
+This does not relax the retained-attempt check for starting a new run.
+
 Before candidate creation, a durable `prep-intent` event records the planned
 branch, worktree, starting commit and cherry-picks. A creation failure or crash
 before candidate registration therefore leaves an inventory for diagnosis.
