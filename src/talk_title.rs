@@ -545,8 +545,8 @@ mod tests {
         assert!(saved.pending.is_empty());
     }
 
-    #[test]
-    fn concurrent_goal_authorization_and_stop_survive_display_summary_save() {
+    #[tokio::test]
+    async fn concurrent_goal_authorization_and_stop_survive_display_summary_save() {
         use crate::chat_goal::{Command, Completion, Source, State, apply};
         let tmp = tempfile::tempdir().unwrap();
         let store = Talks::at(tmp.path().join("talks"));
@@ -572,11 +572,13 @@ mod tests {
                 scope: "No merge".into(),
                 condition: "Verified patch".into(),
                 completion: Completion::TasksDone,
+                repo: None,
                 tasks: vec![],
                 runs: vec![],
                 watches: vec![],
             },
         )
+        .await
         .unwrap();
         apply(
             &queue,
@@ -589,6 +591,7 @@ mod tests {
                 reason: "Owner stopped".into(),
             },
         )
+        .await
         .unwrap();
         let before = store.get(&talk.id).unwrap();
         let saved = save_summary(&store, &snapshot, None, Some("Patch discussion".into()))
