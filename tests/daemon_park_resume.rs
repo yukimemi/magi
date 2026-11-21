@@ -141,6 +141,10 @@ async fn park_resume(upgrade: bool) {
         fx.config.roles.reviewers = roster;
         fx.config.roles.conductor = Some(conductor.id.as_str().into());
         fx.config.agents.push(conductor);
+        // The fresh task only proves dispatch order and forward progress.
+        // Keep its real graph small; the parked run above already exercised
+        // competition and judging, whose recorded evidence we check below.
+        fx.config.graph.implementers = 1;
     }
 
     let config_path = fx.tmp.path().join("magi.toml");
