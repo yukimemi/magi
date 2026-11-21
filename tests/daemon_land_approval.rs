@@ -125,9 +125,10 @@ async fn serve_once(
     scenario: &str,
     gh: &UnavailableGh,
 ) {
-    // This bounds a stall, not task latency. The real worker can still be
-    // advancing through review and gate at 60s on a loaded Windows runner.
-    const HANG_GUARD: Duration = Duration::from_secs(120);
+    // This bounds the whole daemon drain, not the approval check alone.
+    // Leave time beyond the fixture's 120s implementation budget for
+    // review and verification on a contended Windows runner.
+    const HANG_GUARD: Duration = Duration::from_secs(180);
 
     let started = Instant::now();
     match tokio::time::timeout(HANG_GUARD, daemon::serve(opts)).await {
