@@ -569,3 +569,24 @@ area, read its file.** What is written there is not repeated here.
   upstream CRLF template, not a change to commit.
 - A new convention goes into the matching `docs/conventions/` file. Add a
   line here only when every change has to know it.
+
+### Durable chat goals: observation policy
+
+The following supersedes the observation limits and scheduling in
+`docs/conventions/chat.md` under Durable chat goals.
+
+Reconciliation admits at most eight due goals per service pass,
+oldest first, at least sixty seconds apart per goal. Reserve the probe under
+the talk store lock, observe outside it, and match the saved revision before
+publishing. `rechecks` is a cumulative diagnostic, not a lifetime limit; keep
+it across `goal wait` and `goal update`. The thirty-two automatic turns per
+authorization and existing effect receipts are independent.
+
+Read every associated task/run/watch. Rotate through at most four distinct PRs
+per goal per pass and share same-repository lookups within the pass. Persist
+round progress and back off unchanged/erroring rounds up to five minutes.
+Prior known PR values stabilize the wake fingerprint only. Landing completion
+requires exact-head evidence for every run from the current observation round,
+never a prior round or a truncated prefix. Owner-wait and stopped goals do not
+auto-reactivate. Resume a legacy recheck-budget pause only from actual owner
+input with `goal wait`; interrupted effects still need receipt reconciliation.

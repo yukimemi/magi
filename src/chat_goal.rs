@@ -98,11 +98,16 @@ pub struct Goal {
     pub started: Option<u64>,
     /// Number of automatic turns consumed under this authorization.
     pub wakes: u32,
-    /// Independent evidence probes consumed under this authorization.
+    /// Cumulative completed evidence observations, not an authorization budget.
     #[serde(default)]
     pub rechecks: u32,
-    /// Last independent observation time, for bounded fair scheduling.
+    /// Last admitted observation time, for bounded fair scheduling.
     pub last_checked: Option<Timestamp>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::chat_goal_runtime::PrSchedule::is_empty"
+    )]
+    pub(crate) pr_schedule: crate::chat_goal_runtime::PrSchedule,
     /// Stable event fingerprint, excluding observation time.
     pub fingerprint: String,
     /// Earlier accepted authorizations and their last recorded outcomes.
@@ -156,7 +161,6 @@ impl Goal {
         if !self.active() {
             return false;
         }
-        self.last_checked = Some(Timestamp::now());
         let changed = self.fingerprint != fingerprint;
         self.fingerprint = fingerprint;
         self.evidence = evidence;
@@ -171,7 +175,9 @@ impl Goal {
         }
         if self.wakes >= MAX_WAKES {
             self.state = State::Owner;
-            self.step = "Automatic follow-through budget exhausted; owner input required".into();
+            self.step = format!(
+                "Automatic turn budget exhausted ({MAX_WAKES} turns); ask in this chat to renew follow-through"
+            );
             return true;
         }
         self.wake = self.wake.saturating_add(1);
@@ -606,6 +612,7 @@ pub(crate) async fn apply(
                     wakes: 0,
                     rechecks: 0,
                     last_checked: None,
+                    pr_schedule: Default::default(),
                     fingerprint: String::new(),
                     history: Vec::new(),
                 });
@@ -672,6 +679,7 @@ pub(crate) async fn apply(
                     });
                 }
                 if target.is_some() {
+                    goal.pr_schedule = Default::default();
                     goal.repo = target;
                 }
                 if let Some(value) = purpose {
@@ -715,10 +723,8 @@ pub(crate) async fn apply(
                     goal.wake = goal.wake.saturating_add(1);
                     goal.started = None;
                     goal.wakes = 0;
-                    goal.rechecks = 0;
                     goal.fingerprint.clear();
                     goal.evidence.clear();
-                    goal.last_checked = None;
                 }
                 talk.selected_goal = Some(id.clone());
                 Ok(format!("updated goal {id}"))
@@ -938,6 +944,7 @@ pub(crate) fn apply_recovery(
                 wakes: 0,
                 rechecks: 0,
                 last_checked: None,
+                pr_schedule: Default::default(),
                 fingerprint: String::new(),
                 history: Vec::new(),
             });
@@ -966,6 +973,7 @@ pub(crate) fn prompt_goals(goals: &[Goal]) -> serde_json::Result<String> {
     for goal in data.as_array_mut().expect("serialized goal list") {
         let fields = goal.as_object_mut().expect("serialized goal");
         fields.remove("fingerprint");
+        fields.remove("pr_schedule");
     }
     serde_json::to_string(&data)
 }
@@ -1012,6 +1020,7 @@ mod tests {
             wakes: 0,
             rechecks: 0,
             last_checked: None,
+            pr_schedule: Default::default(),
             fingerprint: String::new(),
             history: Vec::new(),
         }
@@ -1031,8 +1040,12 @@ mod tests {
         let mut g = goal();
         g.condition.kind = Completion::OwnerReview;
         g.wakes = MAX_WAKES;
+        g.fingerprint = "pending".into();
+        assert!(!g.observe("pending".into(), "still waiting".into(), false));
+        assert_eq!(g.state, State::Waiting);
         g.observe("changed".into(), "model says done".into(), true);
         assert_eq!(g.state, State::Owner);
+        assert!(g.step.contains("Automatic turn budget exhausted"));
     }
     #[test]
     fn stale_stopped_and_unstarted_generations_are_fenced() {
