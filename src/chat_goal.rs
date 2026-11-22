@@ -172,6 +172,9 @@ impl Goal {
         self.evidence = evidence;
         if satisfied && self.condition.kind != Completion::OwnerReview {
             self.state = State::Completed;
+            if self.condition.kind == Completion::RunsMerged {
+                self.step = "Merge confirmed for every recorded head".into();
+            }
             self.wake = self.wake.saturating_add(1);
             self.started = None;
             return true;
@@ -180,6 +183,13 @@ impl Goal {
             return false;
         }
         if self.wakes >= MAX_WAKES {
+            if self.condition.kind == Completion::RunsMerged {
+                self.state = State::Waiting;
+                self.step = format!(
+                    "Monitoring for merge; automatic turn budget exhausted ({MAX_WAKES} turns). Ask in this chat to renew follow-through if another turn is needed."
+                );
+                return true;
+            }
             self.state = State::Owner;
             self.step = format!(
                 "Automatic turn budget exhausted ({MAX_WAKES} turns); ask in this chat to renew follow-through"

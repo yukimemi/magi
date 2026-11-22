@@ -23,8 +23,6 @@ pub(crate) struct PrSchedule {
     targets: PrTargets,
     observations: BTreeMap<String, Value>,
     after: Option<String>,
-    last_batch: Option<Timestamp>,
-    expired: bool,
     round_changed: bool,
 }
 
@@ -113,14 +111,8 @@ async fn observe_prs(
         schedule.targets = targets;
         goal.forge_next = None;
         if schedule.observations.is_empty() {
-            schedule.last_batch = None;
-            schedule.expired = false;
             schedule.round_changed = false;
         }
-    }
-    // A partial round cannot prove a merge after a long gap between batches.
-    if schedule.last_batch.is_some() && due(schedule.last_batch, now, MAX_PR_INTERVAL) {
-        schedule.expired = true;
     }
     let mut batch = Vec::new();
     if !schedule.is_empty() && goal.forge_next.is_none_or(|next| now >= next) {
@@ -142,7 +134,6 @@ async fn observe_prs(
                 lookup_pr(lookups, observer, repo, url).await.clone(),
             ));
         }
-        schedule.last_batch = Some(now);
         schedule.after = batch.last().map(|(url, _)| url.clone());
     }
     let finished =
@@ -153,14 +144,13 @@ async fn observe_prs(
             .find(|(target, _)| target == url)
             .map(|(_, value)| value)
     };
-    let all_fresh = finished && !schedule.expired;
     let old_runs = index_by_id(&previous["runs"], "id");
     let old_prs = index_by_id(&previous["prs"], "run");
     let mut changed = false;
     let mut stable_prs = Vec::new();
     for (url, runs) in &schedule.targets {
         let fresh = batch_value(url)
-            .or_else(|| all_fresh.then(|| schedule.observations.get(url)).flatten())
+            .or_else(|| finished.then(|| schedule.observations.get(url)).flatten())
             .and_then(known_pr);
         for (id, head) in runs {
             let old = old_runs
@@ -177,7 +167,7 @@ async fn observe_prs(
             stable_prs.push(json!({"run":id,"observation":fresh.or(old)}));
         }
     }
-    if all_fresh {
+    if finished {
         facts["prs"] = pr_facts(&schedule.targets, |url| {
             batch_value(url).or_else(|| schedule.observations.get(url))
         });
@@ -187,8 +177,6 @@ async fn observe_prs(
     schedule.round_changed |= changed;
     if finished {
         schedule.observations.clear();
-        schedule.last_batch = None;
-        schedule.expired = false;
         goal.forge_backoff = if schedule.round_changed {
             LOCAL_INTERVAL
         } else {
@@ -202,7 +190,7 @@ async fn observe_prs(
     } else {
         schedule.observations.extend(batch);
     }
-    (Value::Array(stable_prs), all_fresh)
+    (Value::Array(stable_prs), finished)
 }
 
 #[derive(Debug)]
@@ -1239,14 +1227,14 @@ mod tests {
             .unwrap()
             .insert(urls[0].clone(), known_merge);
         assert_eq!(
-            reconcile_at(&talks, &talk.id, &observer, 120)
+            reconcile_at(&talks, &talk.id, &observer, 420)
                 .await
                 .unwrap(),
             None
         );
         assert_eq!(talks.get(&talk.id).unwrap().goals[0].state, State::Waiting);
         assert_eq!(
-            reconcile_at(&talks, &talk.id, &observer, 180)
+            reconcile_at(&talks, &talk.id, &observer, 780)
                 .await
                 .unwrap(),
             None
@@ -1254,6 +1242,59 @@ mod tests {
         let saved = talks.get(&talk.id).unwrap();
         assert_eq!(saved.goals[0].state, State::Completed);
         assert_eq!(saved.goals[0].wakes, 0);
+    }
+
+    #[tokio::test]
+    async fn exhausted_turn_budget_does_not_stop_passive_landing_confirmation() {
+        use crate::talk::{Talks, seeded_for_test};
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let (mut goal, observer, urls) = pr_goal_fixture(home);
+        let proof = observer.replies.lock().unwrap().clone();
+        for reply in observer.replies.lock().unwrap().values_mut() {
+            reply["state"] = json!("OPEN");
+            reply["merged_at"] = Value::Null;
+        }
+        goal.fingerprint = observe_with(home, home, &[], &goal.runs, &[], &observer)
+            .await
+            .fingerprint;
+        observer.assert_one_lookup_per_pr(&urls);
+        goal.wakes = crate::chat_goal::MAX_WAKES;
+        goal.wake = u64::from(goal.wakes);
+        goal.handled = goal.wake;
+        let talks = Talks::at(home.join("talks"));
+        let mut talk = seeded_for_test("exhausted", home.into());
+        talk.goals.push(goal);
+        talks.put(&mut talk).unwrap();
+
+        let path = home.join("runs/run-0/run.json");
+        let mut run = read_json(&path).unwrap();
+        run["status"] = json!("merged");
+        std::fs::write(path, run.to_string()).unwrap();
+        *observer.replies.lock().unwrap() = proof;
+
+        assert_eq!(
+            reconcile_at(&talks, &talk.id, &observer, 0).await.unwrap(),
+            None
+        );
+        let reopened = Talks::at(home.join("talks"));
+        assert_eq!(
+            reopened.get(&talk.id).unwrap().goals[0].state,
+            State::Waiting
+        );
+        assert_eq!(*observer.calls.lock().unwrap(), urls[..4]);
+        assert_eq!(
+            reconcile_at(&reopened, &talk.id, &observer, 60)
+                .await
+                .unwrap(),
+            None
+        );
+        observer.assert_one_lookup_per_pr(&urls);
+        let saved = reopened.get(&talk.id).unwrap();
+        assert_eq!(saved.goals[0].state, State::Completed);
+        assert_eq!(saved.goals[0].wakes, crate::chat_goal::MAX_WAKES);
+        assert!(saved.turns.is_empty());
     }
 
     #[derive(Default)]

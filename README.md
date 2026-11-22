@@ -858,6 +858,7 @@ one finite conversation worker. A goal can spend at most 32 automatic turns
 per owner authorization. If another turn is needed after that, ask in the
 same chat to renew follow-through. The chat can use
 `goal update <id> --purpose <existing-purpose>` from that owner request.
+Landing goals can still confirm a merge without another automatic turn.
 
 If an old goal shows “Evidence recheck budget exhausted,” ask in the same
 chat to keep watching. The chat can use `goal wait <id> --reason <event>` to

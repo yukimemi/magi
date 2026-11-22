@@ -589,6 +589,9 @@ evidence separately from `Goal::forge_next` and `Goal::forge_backoff`;
 unchanged/erroring rounds back off up to five minutes.
 Prior known PR values stabilize the wake fingerprint only. Landing completion
 requires exact-head evidence for every run from the current observation round,
-never a prior round or a truncated prefix. Owner-wait and stopped goals do not
-auto-reactivate. Resume a legacy recheck-budget pause only from actual owner
-input with `goal wait`; interrupted effects still need receipt reconciliation.
+never a prior round or a truncated prefix. Slow scheduling does not expire a
+partial round. A changed PR target or head invalidates evidence for that target.
+Exhausted automatic turns do not stop passive landing confirmation. Owner-wait
+and stopped goals do not auto-reactivate. Resume a legacy recheck-budget pause
+only from actual owner input with `goal wait`; interrupted effects still need
+receipt reconciliation.
