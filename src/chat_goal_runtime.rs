@@ -26,8 +26,6 @@ pub(crate) struct PrSchedule {
     last_batch: Option<Timestamp>,
     expired: bool,
     round_changed: bool,
-    last_round: Option<Timestamp>,
-    interval: i64,
 }
 
 impl PrSchedule {
@@ -97,21 +95,23 @@ fn index_by_id<'a>(facts: &'a Value, key: &str) -> BTreeMap<&'a str, &'a Value> 
 }
 
 async fn observe_prs(
-    schedule: &mut PrSchedule,
+    goal: &mut crate::chat_goal::Goal,
     facts: &mut Value,
     previous: &Value,
-    repo: &Path,
+    chat_repo: &Path,
     now: Timestamp,
     observer: &impl EvidenceObserver,
     lookups: &mut PrLookups,
 ) -> (Value, bool) {
+    let repo = goal.repo.as_deref().unwrap_or(chat_repo);
+    let schedule = &mut goal.pr_schedule;
     let targets = pr_targets(facts);
     if schedule.targets != targets {
         schedule
             .observations
             .retain(|url, _| schedule.targets.get(url) == targets.get(url));
         schedule.targets = targets;
-        schedule.last_round = None;
+        goal.forge_next = None;
         if schedule.observations.is_empty() {
             schedule.last_batch = None;
             schedule.expired = false;
@@ -123,7 +123,7 @@ async fn observe_prs(
         schedule.expired = true;
     }
     let mut batch = Vec::new();
-    if !schedule.is_empty() && due(schedule.last_round, now, schedule.interval) {
+    if !schedule.is_empty() && goal.forge_next.is_none_or(|next| now >= next) {
         use std::ops::Bound::{Excluded, Included, Unbounded};
         let after = schedule.after.as_deref().map_or(Unbounded, Excluded);
         let tail = schedule.targets.range::<str, _>((after, Unbounded));
@@ -189,12 +189,15 @@ async fn observe_prs(
         schedule.observations.clear();
         schedule.last_batch = None;
         schedule.expired = false;
-        schedule.last_round = Some(now);
-        schedule.interval = if schedule.round_changed {
+        goal.forge_backoff = if schedule.round_changed {
             LOCAL_INTERVAL
         } else {
-            (schedule.interval * 2).clamp(LOCAL_INTERVAL, MAX_PR_INTERVAL)
+            goal.forge_backoff
+                .saturating_mul(2)
+                .clamp(LOCAL_INTERVAL, MAX_PR_INTERVAL)
         };
+        let delay = jiff::SignedDuration::from_secs(goal.forge_backoff);
+        goal.forge_next = Some(now.checked_add(delay).unwrap_or(Timestamp::MAX));
         schedule.round_changed = false;
     } else {
         schedule.observations.extend(batch);
@@ -768,15 +771,16 @@ async fn reconcile_with(
     let mut previous = serde_json::from_str(comparison).unwrap_or(Value::Null);
     normalize_fingerprint(&mut previous);
     let (stable_prs, all_fresh) = observe_prs(
-        &mut goal.pr_schedule,
+        &mut goal,
         &mut observation.facts,
         &previous,
-        repo,
+        &chat_repo,
         now,
         observer,
         lookups,
     )
     .await;
+    let repo = goal.repo.as_deref().unwrap_or(&chat_repo);
     if !pr_scope_current(talks.home(), repo, &observation.facts) {
         return Ok(None);
     }
@@ -801,6 +805,8 @@ async fn reconcile_with(
             return Ok(None);
         }
         current.pr_schedule = goal.pr_schedule;
+        current.forge_next = goal.forge_next;
+        current.forge_backoff = goal.forge_backoff;
         current.rechecks = current.rechecks.saturating_add(1);
         observation.apply_with(current, stable_prs, complete);
         Ok(Some(
@@ -1073,6 +1079,58 @@ mod tests {
         assert!(goal.started.is_none());
         assert_eq!(saved.turns.len(), 1);
         assert!(crate::worker::active(home).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn local_run_progress_wakes_during_persisted_forge_backoff() {
+        use crate::talk::{Talks, seeded_for_test};
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let (mut goal, observer, urls) = pr_goal_fixture(home);
+        goal.runs.truncate(1);
+        let url = &urls[0];
+        let head = format!("{:040x}", 1);
+        observer
+            .replies
+            .lock()
+            .unwrap()
+            .insert(url.clone(), json!({"state":"OPEN","head":head}));
+        goal.fingerprint = observe_with(home, home, &[], &goal.runs, &[], &observer)
+            .await
+            .facts
+            .to_string();
+        observer.assert_one_lookup_per_pr(std::slice::from_ref(url));
+        let talks = Talks::at(home.join("talks"));
+        let mut talk = seeded_for_test("backoff", home.into());
+        talk.goals.push(goal);
+        talks.put(&mut talk).unwrap();
+        for second in [0, 60] {
+            assert_eq!(
+                reconcile_at(&talks, &talk.id, &observer, second)
+                    .await
+                    .unwrap(),
+                None
+            );
+            observer.assert_one_lookup_per_pr(std::slice::from_ref(url));
+        }
+
+        let path = home.join("runs/run-0/run.json");
+        let mut run = read_json(&path).unwrap();
+        run["status"] = json!("gating");
+        std::fs::write(path, run.to_string()).unwrap();
+        let reopened = Talks::at(home.join("talks"));
+        assert_eq!(
+            reconcile_at(&reopened, &talk.id, &observer, 120)
+                .await
+                .unwrap(),
+            Some(1)
+        );
+        assert!(observer.calls.lock().unwrap().is_empty());
+        let saved = reopened.get(&talk.id).unwrap();
+        let evidence: Value = serde_json::from_str(&saved.goals[0].evidence).unwrap();
+        assert_eq!(evidence["runs"][0]["status"], "gating");
+        assert!(evidence["prs"][0]["observation"].is_null());
     }
 
     #[tokio::test]

@@ -850,6 +850,7 @@ later pull requests are checked after restart. Unchanged or unavailable
 results back off to a five-minute maximum between rounds. A changed pull
 request or recorded head makes the next local check eligible to start a
 lookup sooner. Unavailable or deferred results are unknown, not merge proof.
+The forge backoff never delays a due check of local task or run progress.
 
 `rechecks` counts completed passive observations across authorizations. It
 does not limit waiting or consume automatic turns. Changed evidence can start

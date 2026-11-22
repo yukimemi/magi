@@ -103,6 +103,12 @@ pub struct Goal {
     pub rechecks: u32,
     /// Last admitted observation time, for bounded fair scheduling.
     pub last_checked: Option<Timestamp>,
+    /// Earliest start of the next forge round; does not delay local observations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) forge_next: Option<Timestamp>,
+    /// Delay in seconds between forge rounds, backed off through unchanged evidence.
+    #[serde(default)]
+    pub(crate) forge_backoff: i64,
     #[serde(
         default,
         skip_serializing_if = "crate::chat_goal_runtime::PrSchedule::is_empty"
@@ -612,6 +618,8 @@ pub(crate) async fn apply(
                     wakes: 0,
                     rechecks: 0,
                     last_checked: None,
+                    forge_next: None,
+                    forge_backoff: 0,
                     pr_schedule: Default::default(),
                     fingerprint: String::new(),
                     history: Vec::new(),
@@ -679,6 +687,8 @@ pub(crate) async fn apply(
                     });
                 }
                 if target.is_some() {
+                    goal.forge_next = None;
+                    goal.forge_backoff = 0;
                     goal.pr_schedule = Default::default();
                     goal.repo = target;
                 }
@@ -944,6 +954,8 @@ pub(crate) fn apply_recovery(
                 wakes: 0,
                 rechecks: 0,
                 last_checked: None,
+                forge_next: None,
+                forge_backoff: 0,
                 pr_schedule: Default::default(),
                 fingerprint: String::new(),
                 history: Vec::new(),
@@ -1020,6 +1032,8 @@ mod tests {
             wakes: 0,
             rechecks: 0,
             last_checked: None,
+            forge_next: None,
+            forge_backoff: 0,
             pr_schedule: Default::default(),
             fingerprint: String::new(),
             history: Vec::new(),
