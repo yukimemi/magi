@@ -571,24 +571,6 @@ async fn dependencies_page_vertical_explorer_dense_fixture_and_states() {
         .await
         .unwrap();
 
-    // A real store read failure must retain the same successful snapshot.
-    dep_tx.send_replace(DependencyRead::Pass);
-    let corrupt = queue.root().join("unreadable-task.json");
-    std::fs::write(&corrupt, "corrupt").unwrap();
-    browser
-        .eval(&phone, "deck.loadDependencies({ background: true })")
-        .await
-        .unwrap();
-    browser
-        .wait_for(
-            &phone,
-            "!deck.dependenciesState.loading && !!deck.dependenciesState.error && savedBtn.isConnected",
-            WAIT,
-        )
-        .await
-        .unwrap();
-    std::fs::remove_file(corrupt).unwrap();
-
     top.title = format!("{top_title} after refresh");
     queue.put(&mut top).unwrap();
     dep_tx.send_replace(DependencyRead::Pass);
@@ -949,6 +931,27 @@ async fn dependencies_page_vertical_explorer_dense_fixture_and_states() {
     maybe_screenshot(&mut browser, &desktop, "05-desktop-1280-split.png").await;
     check_nav_keyboard(&mut browser, &desktop, false).await;
     browser.close_page(&desktop).await;
+
+    // An unreadable record must not prevent a fresh overview or hide a
+    // referenced unavailable blocker.
+    dep_tx.send_replace(DependencyRead::Pass);
+    let corrupt = queue.root().join("unreadable-task.json");
+    std::fs::write(&corrupt, "corrupt").unwrap();
+    top.blocked_by.push("unreadable-task".into());
+    queue.put(&mut top).unwrap();
+    let partial = browser.open_page(&url, 390, 844, true).await.unwrap();
+    browser
+        .wait_for(
+            &partial,
+            r#"document.querySelector('#dependencies-partial')?.hidden === false
+                && document.querySelector('[data-root-key="unavailable:unreadable-task"]')
+                && document.querySelector('[data-root-key="missing:missing-ref-9999"]')
+                && !document.querySelector('#dependencies-explorer').hidden"#,
+            WAIT,
+        )
+        .await
+        .unwrap();
+    browser.close_page(&partial).await;
 }
 
 async fn check_nav_keyboard(browser: &mut cdp::Browser, page: &cdp::Page, mobile: bool) {

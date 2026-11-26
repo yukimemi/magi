@@ -265,20 +265,23 @@ impl Inventory {
         inventory
     }
 
-    /// A complete overview must not silently omit unreadable task or decision records.
-    pub(crate) fn require_overview(
+    /// Enumeration failure is fatal to the overview; unreadable records are
+    /// counted separately without changing reference resolution or scheduling.
+    pub(crate) fn overview_unreadable(
         &self,
         queue: &crate::queue::Queue,
         questions: &crate::ask::Questions,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<usize> {
         anyhow::ensure!(self.complete, "Dependency store enumeration failed");
-        for id in crate::queue::record_ids(queue.root(), "json")? {
-            anyhow::ensure!(self.tasks.contains_key(&id), "Task record unavailable: {id}");
-        }
-        for id in crate::queue::record_ids(questions.root(), "json")? {
-            anyhow::ensure!(self.questions.contains_key(&id), "Decision record unavailable: {id}");
-        }
-        Ok(())
+        let tasks = crate::queue::record_ids(queue.root(), "json")?
+            .into_iter()
+            .filter(|id| !self.tasks.contains_key(id))
+            .count();
+        let decisions = crate::queue::record_ids(questions.root(), "json")?
+            .into_iter()
+            .filter(|id| !self.questions.contains_key(id))
+            .count();
+        Ok(tasks + decisions)
     }
 
     /// Read only the dependency closure for a detail view. Names across both

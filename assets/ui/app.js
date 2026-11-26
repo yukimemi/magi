@@ -5499,6 +5499,9 @@ function renderDependencies({ force = false } = {}) {
     isErrorBanner = true;
   } else if (!loaded) {
     statusMessage = "Loading dependencies…";
+  } else if (error && !data.complete) {
+    statusMessage = `Refresh failed (${error}). Showing the last incomplete scan${timeText ? ` from ${timeText}` : ""}; data may be stale.`;
+    isErrorBanner = true;
   } else if (error && !hasSnapshotData) {
     statusMessage = `Refresh failed (${error}). No active dependencies were present at the last successful check${timeText ? ` (${timeText})` : ""}; current status may be out of date.`;
     isErrorBanner = true;
@@ -5520,7 +5523,7 @@ function renderDependencies({ force = false } = {}) {
   }
 
   const partialWarning = !data.complete
-    ? "Store scan was incomplete; short-ID resolution and missing-reference checks may be partial."
+    ? "Some task or question records could not be read. Showing readable dependencies only; affected work and totals may be incomplete."
     : "";
   setText(partialEl, partialWarning);
   show(partialEl, Boolean(partialWarning));
@@ -5530,7 +5533,7 @@ function renderDependencies({ force = false } = {}) {
     if (explorerEl.contains(document.activeElement)) $("dependencies-h").focus({ preventScroll: true });
     show(countEl, false);
     show(explorerEl, false);
-    show(emptyEl, !error);
+    show(emptyEl, !error && data.complete);
     dependenciesState.renderKey = `empty:${data.complete}:${error || ""}`;
     return;
   }

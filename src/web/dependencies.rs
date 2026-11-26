@@ -171,12 +171,14 @@ pub(super) async fn dependencies_get(
 ) -> ApiResult<Json<DependenciesView>> {
     blocking(move || {
         let inv = Inventory::load(&ui.queue, &ui.questions);
-        inv.require_overview(&ui.queue, &ui.questions)?;
-        Ok(Json(build_from_inventory(
+        let unreadable = inv.overview_unreadable(&ui.queue, &ui.questions)?;
+        let mut view = build_from_inventory(
             &inv,
             Some(&ui.questions),
             Timestamp::now().to_string(),
-        )))
+        );
+        view.complete &= unreadable == 0;
+        Ok(Json(view))
     })
     .await
 }
