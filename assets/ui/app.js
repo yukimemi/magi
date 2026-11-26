@@ -4679,7 +4679,7 @@ function depRouteParams(route = state.route) {
 function buildDependenciesHash(params) {
   const query = new URLSearchParams();
   if (params.focus) query.set("focus", params.focus);
-  if (params.q && params.q.trim()) query.set("q", params.q.trim());
+  if (params.q) query.set("q", params.q);
   if (params.group && params.group !== "all") query.set("group", params.group);
   if (params.repo) query.set("repo", params.repo);
   if (params.comp) query.set("comp", params.comp);
@@ -4873,47 +4873,51 @@ function depRootMatchesRepo(root, repo, nodesByKey) {
    recursion or exponential DAG blowup. Every item carries its exact hop
    distance, immediate parent, whether it is already listed via another path
    (shared diamond node), and whether the step closes a cycle. */
-function buildChainRows(startKeys, direction, nodesByKey, { maxDepth = 12 } = {}) {
+function buildChainRows(startKeys, direction, nodesByKey) {
   const rows = [];
-  const expanded = new Set(startKeys);
-  const visitedOnce = new Set(startKeys);
-
-  function walk(parentKey, depth, ancestors) {
-    if (depth > maxDepth) return;
-    const parent = nodesByKey.get(parentKey);
-    if (!parent) return;
-    const nextIds = direction === "up" ? (parent.upstream_ids || []) : (parent.downstream_ids || []);
-    for (const childKey of nextIds) {
+  const visited = new Set(startKeys);
+  const ancestors = new Set(startKeys);
+  const neighbors = (key) => {
+    const node = nodesByKey.get(key);
+    return (direction === "up" ? node?.upstream_ids : node?.downstream_ids) || [];
+  };
+  for (const start of startKeys) {
+    const stack = [{ key: start, ids: neighbors(start), index: 0 }];
+    while (stack.length) {
+      const frame = stack[stack.length - 1];
+      if (frame.index === frame.ids.length) {
+        stack.pop();
+        if (frame.key !== start) ancestors.delete(frame.key);
+        continue;
+      }
+      const childKey = frame.ids[frame.index++];
       const child = nodesByKey.get(childKey);
       if (!child) continue;
+      const depth = stack.length;
       const isCycleBack = ancestors.has(childKey);
-      const alreadyListed = !isCycleBack && visitedOnce.has(childKey);
+      const alreadyListed = !isCycleBack && visited.has(childKey);
       rows.push({
         key: childKey,
         node: child,
-        parentKey,
-        parentShort: parent.short_id,
+        parentKey: frame.key,
+        parentShort: nodesByKey.get(frame.key).short_id,
         depth,
         indent: Math.min(depth - 1, DEP_MAX_INDENT),
         isCycleBack,
         alreadyListed,
       });
       if (isCycleBack || alreadyListed) continue;
-      visitedOnce.add(childKey);
-      if (!expanded.has(childKey)) {
-        expanded.add(childKey);
-        const nextAncestors = new Set(ancestors);
-        nextAncestors.add(childKey);
-        walk(childKey, depth + 1, nextAncestors);
-      }
+      visited.add(childKey);
+      ancestors.add(childKey);
+      stack.push({ key: childKey, ids: neighbors(childKey), index: 0 });
     }
   }
-
-  const rootAncestors = new Set(startKeys);
-  for (const startKey of startKeys) {
-    walk(startKey, 1, rootAncestors);
-  }
   return rows;
+}
+
+// URL filters identify a node, not the component's position in the current sort.
+function selectedDependencyComponent(data, anchor) {
+  return data.nodes.find((node) => node.key === anchor)?.component_id;
 }
 
 function depDetailLink(dest, controlKey, { quiet = true } = {}) {
@@ -5210,13 +5214,13 @@ function renderInspector(data, nodesByKey, cyclesByKey, params) {
       box.append(el("h3", { class: "dep-section-head", text: `Connected components (${data.components.length})` }));
       const list = el("ul", { class: "dep-comp-list" });
       for (const comp of data.components) {
-        const active = params.comp === String(comp.id);
+        const active = selectedDependencyComponent(data, params.comp) === comp.id;
         list.append(el("li", {}, el("button", {
           class: active ? "btn btn-gold dep-comp-btn" : "btn btn-quiet dep-comp-btn",
           type: "button",
           "aria-pressed": active ? "true" : "false",
-          "data-dep-control-key": `inspector:comp:${comp.id}`,
-          onclick: () => setDependenciesParams({ comp: active ? "" : String(comp.id) }),
+          "data-dep-control-key": `inspector:comp:${comp.anchor}`,
+          onclick: () => setDependenciesParams({ comp: active ? "" : comp.anchor }),
         },
           el("span", { text: `Component #${comp.id}${comp.has_cycle ? " · cycle" : ""}` }),
           el("span", {
@@ -5449,18 +5453,19 @@ function renderDependenciesToolbarControls(data, params) {
 
   const compSel = $("dependencies-component");
   const comps = data.components || [];
+  const selectedComp = selectedDependencyComponent(data, params.comp);
   const showComp = comps.length > 1 || Boolean(params.comp);
   show(compSel, showComp);
   if (showComp) {
     const options = [el("option", { value: "", text: `All groups (${comps.length})` })];
     for (const c of comps) {
       options.push(el("option", {
-        value: String(c.id),
+        value: c.id === selectedComp ? params.comp : c.anchor,
         text: `Component #${c.id} (${plural(c.blocked_count, "blocked", "blocked")}${c.has_cycle ? ", cycle" : ""})`,
       }));
     }
-    if (params.comp && !comps.some((c) => String(c.id) === params.comp)) {
-      options.push(el("option", { value: params.comp, text: `Component #${params.comp} (no matches)` }));
+    if (params.comp && selectedComp === undefined) {
+      options.push(el("option", { value: params.comp, text: "Selected component (no matches)" }));
     }
     compSel.replaceChildren(...options);
     compSel.value = params.comp;
@@ -5570,11 +5575,12 @@ function renderDependencies({ force = false } = {}) {
   const nodesByKey = new Map(data.nodes.map((n) => [n.key, n]));
   const cyclesByKey = new Map(data.cycles.map((c) => [c.key, c]));
   const words = depSearchWords(params.q);
+  const selectedComp = selectedDependencyComponent(data, params.comp);
 
   const filteredRoots = data.roots.filter((root) => (
     depRootMatchesGroup(root, params.group)
     && depRootMatchesRepo(root, params.repo, nodesByKey)
-    && (!params.comp || String(root.component_id) === params.comp)
+    && (!params.comp || root.component_id === selectedComp)
     && depRootMatchesWords(root, words, nodesByKey)
   ));
 
@@ -5582,7 +5588,7 @@ function renderDependencies({ force = false } = {}) {
     ? data.nodes.filter((n) => (
       n.kind === "task" && n.status === "blocked"
       && (!params.repo || n.repo === params.repo)
-      && (!params.comp || String(n.component_id) === params.comp)
+      && (!params.comp || n.component_id === selectedComp)
       && depNodeMatchesWords(n, words)
     ))
     : [];

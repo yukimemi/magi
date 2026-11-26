@@ -180,7 +180,7 @@ async fn dependencies_page_vertical_explorer_dense_fixture_and_states() {
     // - Multiple repos, long Japanese & English titles
     // - Held manual root, running progressing root, done settling root
     // - Direct open question, chat-routed open question, undelivered routed question, answered question
-    // - Fan-out (parallel dependents), long chain (6 hops), fan-in diamond merge & shared blockers
+    // - Fan-out (parallel dependents), long chain (15+ hops), fan-in diamond merge & shared blockers
     // - Missing reference & ambiguous short-id collision
     // - 2-node dependency cycle with external held blocker + outside dependent, and a self-cycle
     // - Separate connected component in another repository
@@ -260,7 +260,7 @@ async fn dependencies_page_vertical_explorer_dense_fixture_and_states() {
 
     // Ambiguous short-id collision files on disk.
     std::fs::create_dir_all(queue.root()).unwrap();
-    std::fs::write(queue.root().join("a-ambig9.json"), "corrupt").unwrap();
+    std::fs::write(queue.root().join("a-ambig9.removed"), "removed").unwrap();
     std::fs::write(queue.root().join("b-ambig9.removed"), "removed").unwrap();
 
     let put_task =
@@ -316,7 +316,7 @@ async fn dependencies_page_vertical_explorer_dense_fixture_and_states() {
         );
     }
     let mut prev_id = DIRECT_QUESTION.to_string();
-    for i in 0..5 {
+    for i in 0..15 {
         let link = put_task(
             &format!("Chain step {i}: 段階的なデータベース移行検証ステップ"),
             &repo_alpha,
@@ -571,6 +571,24 @@ async fn dependencies_page_vertical_explorer_dense_fixture_and_states() {
         .await
         .unwrap();
 
+    // A real store read failure must retain the same successful snapshot.
+    dep_tx.send_replace(DependencyRead::Pass);
+    let corrupt = queue.root().join("unreadable-task.json");
+    std::fs::write(&corrupt, "corrupt").unwrap();
+    browser
+        .eval(&phone, "deck.loadDependencies({ background: true })")
+        .await
+        .unwrap();
+    browser
+        .wait_for(
+            &phone,
+            "!deck.dependenciesState.loading && !!deck.dependenciesState.error && savedBtn.isConnected",
+            WAIT,
+        )
+        .await
+        .unwrap();
+    std::fs::remove_file(corrupt).unwrap();
+
     top.title = format!("{top_title} after refresh");
     queue.put(&mut top).unwrap();
     dep_tx.send_replace(DependencyRead::Pass);
@@ -603,8 +621,10 @@ async fn dependencies_page_vertical_explorer_dense_fixture_and_states() {
             &phone,
             r#"(() => {
                 const input = document.querySelector('#dependencies-search-input');
-                input.value = 'after refresh';
-                input.dispatchEvent(new Event('input', { bubbles: true }));
+                for (const ch of 'after refresh') {
+                    input.value += ch;
+                    input.dispatchEvent(new Event('input', { bubbles: true }));
+                }
             })()"#,
         )
         .await
@@ -639,7 +659,8 @@ async fn dependencies_page_vertical_explorer_dense_fixture_and_states() {
                 && document.querySelector('#dependencies-inspector').textContent.includes('Upstream')
                 && document.querySelector('#dependencies-inspector').textContent.includes('Downstream')
                 && document.querySelector('#dependencies-inspector').textContent.includes('Branch A')
-                && document.querySelector('#dependencies-inspector').textContent.includes('missing-ref-9999')"#,
+                && document.querySelector('#dependencies-inspector').textContent.includes('missing-ref-9999')
+                && document.querySelector('#dependencies-inspector').textContent.includes('Chain step 0')"#,
                 top.id
             ),
             WAIT,
@@ -758,6 +779,65 @@ async fn dependencies_page_vertical_explorer_dense_fixture_and_states() {
         .await
         .unwrap();
     browser.wait_for(&phone, EXPLORER, WAIT).await.unwrap();
+
+    // Increasing another component's impact must not silently change the filter.
+    browser
+        .eval(
+            &phone,
+            &format!(
+                r#"(() => {{
+                    const data = deck.dependenciesState.data;
+                    const node = data.nodes.find(n => n.key === '{}');
+                    window.selectedComponentBefore = node.component_id;
+                    const select = document.querySelector('#dependencies-component');
+                    select.value = data.components.find(c => c.id === node.component_id).anchor;
+                    select.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                    window.selectedComponentHash = location.hash;
+                }})()"#,
+                cyc_a.id
+            ),
+        )
+        .await
+        .unwrap();
+    for i in 0..4 {
+        put_task(
+            &format!("Additional self-cycle dependent {i}"),
+            &repo_infra,
+            TaskStatus::Blocked,
+            &[&self_cyc.id],
+            None,
+        );
+    }
+    browser
+        .eval(&phone, "deck.loadDependencies({ background: true })")
+        .await
+        .unwrap();
+    browser
+        .wait_for(
+            &phone,
+            &format!(
+                r#"!deck.dependenciesState.loading
+                && deck.dependenciesState.data.nodes.find(n => n.key === '{}').component_id !== selectedComponentBefore
+                && location.hash === selectedComponentHash
+                && document.querySelector('[data-root-key="{}"]')
+                && !document.querySelector('[data-root-key="{DIRECT_QUESTION}"]')"#,
+                cyc_a.id, ext_held.id
+            ),
+            WAIT,
+        )
+        .await
+        .unwrap();
+    browser
+        .eval(
+            &phone,
+            r#"(() => {
+                const select = document.querySelector('#dependencies-component');
+                select.value = '';
+                select.dispatchEvent(new Event('change', { bubbles: true }));
+            })()"#,
+        )
+        .await
+        .unwrap();
 
     // Navigate to direct Question detail and chat-routed Question detail!
     let q_href = format!("#/questions/{DIRECT_QUESTION}");

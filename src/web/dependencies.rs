@@ -45,6 +45,7 @@ struct DependencySummary {
 #[derive(Debug, Serialize)]
 struct ComponentSummary {
     id: usize,
+    anchor: String,
     blocked_count: usize,
     node_count: usize,
     root_keys: Vec<String>,
@@ -170,6 +171,7 @@ pub(super) async fn dependencies_get(
 ) -> ApiResult<Json<DependenciesView>> {
     blocking(move || {
         let inv = Inventory::load(&ui.queue, &ui.questions);
+        inv.require_overview(&ui.queue, &ui.questions)?;
         Ok(Json(build_from_inventory(
             &inv,
             Some(&ui.questions),
@@ -998,6 +1000,7 @@ pub(crate) fn build_from_inventory(
         repos.dedup();
         components.push(ComponentSummary {
             id: comp_id,
+            anchor: members[0].clone(),
             blocked_count: component_blocked_count(members),
             node_count: members.len(),
             root_keys: root_keys_by_comp.remove(&comp_id).unwrap_or_default(),
