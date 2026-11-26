@@ -172,11 +172,8 @@ pub(super) async fn dependencies_get(
     blocking(move || {
         let inv = Inventory::load(&ui.queue, &ui.questions);
         let unreadable = inv.overview_unreadable(&ui.queue, &ui.questions)?;
-        let mut view = build_from_inventory(
-            &inv,
-            Some(&ui.questions),
-            Timestamp::now().to_string(),
-        );
+        let mut view =
+            build_from_inventory(&inv, Some(&ui.questions), Timestamp::now().to_string());
         view.complete &= unreadable == 0;
         Ok(Json(view))
     })
