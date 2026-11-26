@@ -15121,11 +15121,7 @@ mod tests {
             command: "verify".into(),
             code: Some(1),
             output_tail: "previous verification failed".into(),
-            duration_ms: 0,
-            resource_blocked: false,
-            artifact: None,
-            failure_evidence: None,
-            rerun_comparison: None,
+            ..Default::default()
         });
         state.reviews.push(unresolved);
         state.base_sync = Some(crate::run::BaseSync {
