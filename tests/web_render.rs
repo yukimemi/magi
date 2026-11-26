@@ -221,11 +221,7 @@ enum ClientProbe {
     Upgrade,
     TalkScroll,
     Goals,
-    Dependencies {
-        older_queue: DependencyGate,
-        questions: DependencyGate,
-        question_origins: DependencyGate,
-    },
+    Dependencies { dependencies: DependencyGate },
 }
 
 // Expose the live module's functions without installing a second client that
@@ -269,7 +265,7 @@ async fn serve_with_client_probe(
         ),
         ClientProbe::TalkScroll => Some("state, renderTalk, applyRoute, scheduleTalkPosition"),
         ClientProbe::Goals => Some("state, loadTalk, detailSections"),
-        ClientProbe::Dependencies { .. } => Some("loadQueue, loadQuestions"),
+        ClientProbe::Dependencies { .. } => Some("loadDependencies, dependenciesState"),
         ClientProbe::Upgrade => {
             Some("state, upgrade, renderLoop, renderUpgradeError, loadHealth, ok")
         }
@@ -321,22 +317,11 @@ async fn serve_with_client_probe(
             next.run(request).await
         },
     ));
-    let router = if let ClientProbe::Dependencies {
-        older_queue,
-        questions,
-        question_origins,
-    } = probe
-    {
+    let router = if let ClientProbe::Dependencies { dependencies } = probe {
         router.layer(axum::middleware::from_fn(
             move |request: axum::extract::Request, next: axum::middleware::Next| {
-                let gate = match request.uri().path() {
-                    "/api/queue/page" if request.uri().query().is_some() => {
-                        Some(older_queue.clone())
-                    }
-                    "/api/questions/core" => Some(questions.clone()),
-                    "/api/questions/origins" => Some(question_origins.clone()),
-                    _ => None,
-                };
+                let gate =
+                    (request.uri().path() == "/api/dependencies").then(|| dependencies.clone());
                 async move {
                     if let Some(mut gate) = gate {
                         let _ = gate.wait_for(|mode| *mode != DependencyRead::Wait).await;

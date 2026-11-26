@@ -69,6 +69,28 @@ enum Dep<'a> {
     Unknown,
 }
 
+#[derive(Debug)]
+pub(crate) struct ResolvedDecision {
+    pub(crate) id: String,
+    pub(crate) status: QuestionStatus,
+    pub(crate) summary: String,
+    pub(crate) routed_task: Option<String>,
+    pub(crate) routed_chat: Option<String>,
+    pub(crate) view: BlockerView,
+}
+
+/// Read-only resolution result used by the web Dependencies projection so it
+/// shares [`Inventory`]'s exact reference-resolution and decision-routing rules
+/// without duplicating them.
+#[derive(Debug)]
+pub(crate) enum ResolvedBlocker<'a> {
+    Task(&'a Task),
+    Decision(Box<ResolvedDecision>),
+    Missing,
+    Ambiguous,
+    Unavailable,
+}
+
 type Roots = Option<BTreeSet<String>>;
 
 /// Read-only dependency presentation. Decision records are interpreted only
@@ -481,6 +503,49 @@ impl Inventory {
         match self.dep(id) {
             Dep::Task(t) => Some(t),
             _ => None,
+        }
+    }
+
+    pub(crate) fn is_complete(&self) -> bool {
+        self.complete
+    }
+
+    pub(crate) fn tasks(&self) -> &BTreeMap<String, Task> {
+        &self.tasks
+    }
+
+    pub(crate) fn resolve_blocker(&self, id: &str) -> ResolvedBlocker<'_> {
+        let to_decision = |q: &DecisionRecord| {
+            ResolvedBlocker::Decision(Box::new(ResolvedDecision {
+                id: q.id.clone(),
+                status: q.status,
+                summary: q.summary.clone(),
+                routed_task: q.routed_task.clone(),
+                routed_chat: q.routed_chat.clone(),
+                view: decision_view(q),
+            }))
+        };
+        if let Some(t) = self.tasks.get(id) {
+            return ResolvedBlocker::Task(t);
+        }
+        if let Some(q) = self.questions.get(id) {
+            return to_decision(q);
+        }
+        if !self.complete {
+            return ResolvedBlocker::Unavailable;
+        }
+        match crate::queue::resolve_reference(id, self.ids.iter().map(String::as_str)) {
+            crate::queue::Reference::Found(full) => {
+                if let Some(t) = self.tasks.get(&full) {
+                    ResolvedBlocker::Task(t)
+                } else if let Some(q) = self.questions.get(&full) {
+                    to_decision(q)
+                } else {
+                    ResolvedBlocker::Unavailable
+                }
+            }
+            crate::queue::Reference::Missing => ResolvedBlocker::Missing,
+            crate::queue::Reference::Ambiguous => ResolvedBlocker::Ambiguous,
         }
     }
 }
