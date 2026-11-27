@@ -121,14 +121,14 @@ async fn an_urgent_task_starts_alongside_an_already_running_task() {
 
     block.release();
 
-    let is_complete = |t: &Task| t.status == TaskStatus::Done;
+    let is_complete = Task::has_awaiting_landing_cause;
     poll_for_completion(
         &mut serve,
         || {
             poll_task_completion(&queue, &ordinary.id, is_complete)
                 .and(poll_task_completion(&queue, &urgent.id, is_complete))
         },
-        "both tasks never reached a terminal status",
+        "both tasks never reached Ready/awaiting-landing",
     )
     .await;
 
@@ -142,7 +142,11 @@ async fn an_urgent_task_starts_alongside_an_already_running_task() {
     let after_ordinary = queue.get(&ordinary.id).unwrap();
     assert_eq!(
         after_ordinary.status,
-        TaskStatus::Done,
+        TaskStatus::Held,
+        "{after_ordinary:?}"
+    );
+    assert!(
+        after_ordinary.has_awaiting_landing_cause(),
         "{after_ordinary:?}"
     );
     assert_eq!(
@@ -152,7 +156,8 @@ async fn an_urgent_task_starts_alongside_an_already_running_task() {
     );
 
     let after_urgent = queue.get(&urgent.id).unwrap();
-    assert_eq!(after_urgent.status, TaskStatus::Done, "{after_urgent:?}");
+    assert_eq!(after_urgent.status, TaskStatus::Held, "{after_urgent:?}");
+    assert!(after_urgent.has_awaiting_landing_cause(), "{after_urgent:?}");
     assert_eq!(after_urgent.runs.len(), 1);
 }
 }
@@ -226,7 +231,7 @@ async fn an_ordinary_task_still_waits_for_the_ordinary_slot_to_free() {
 
     block.release();
 
-    let is_complete = |t: &Task| t.status == TaskStatus::Done;
+    let is_complete = Task::has_awaiting_landing_cause;
     poll_for_completion(
         &mut serve,
         || {
@@ -256,11 +261,16 @@ async fn an_ordinary_task_still_waits_for_the_ordinary_slot_to_free() {
     let after_ordinary = queue.get(&ordinary.id).unwrap();
     assert_eq!(
         after_ordinary.status,
-        TaskStatus::Done,
+        TaskStatus::Held,
+        "{after_ordinary:?}"
+    );
+    assert!(
+        after_ordinary.has_awaiting_landing_cause(),
         "{after_ordinary:?}"
     );
     let after_plain = queue.get(&plain.id).unwrap();
-    assert_eq!(after_plain.status, TaskStatus::Done, "{after_plain:?}");
+    assert_eq!(after_plain.status, TaskStatus::Held, "{after_plain:?}");
+    assert!(after_plain.has_awaiting_landing_cause(), "{after_plain:?}");
 }
 }
 
