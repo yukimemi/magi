@@ -211,32 +211,22 @@ where
     R: FnMut() -> bool,
     E: FnMut() -> Option<String>,
 {
-    let mut tick = tokio::time::interval(Duration::from_millis(10));
-    loop {
-        tokio::select! {
-            biased;
-            out = &mut *run => {
-                panic!("{what}: run finished early with {out:?}");
+    poll_while_running(
+        run,
+        || {
+            if let Some(reason) = ended() {
+                PollOutcome::Failed(reason)
+            } else if ready() {
+                PollOutcome::Ready
+            } else {
+                PollOutcome::Pending
             }
-            _ = tick.tick() => {
-                if let Some(reason) = ended() {
-                    panic!("{what}: {reason}");
-                }
-                if ready() {
-                    if let std::task::Poll::Ready(out) = std::future::poll_fn(|cx| {
-                        std::task::Poll::Ready(std::pin::Pin::new(&mut *run).poll(cx))
-                    })
-                    .await
-                    {
-                        panic!("{what}: run finished early with {out:?}");
-                    }
-                    if let Some(reason) = ended() {
-                        panic!("{what}: {reason}");
-                    }
-                    return;
-                }
-            }
-        }
+        },
+        what,
+    )
+    .await;
+    if let Some(reason) = ended() {
+        panic!("{what}: {reason}");
     }
 }
 
