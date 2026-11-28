@@ -22737,11 +22737,9 @@ mod tests {
         // stale search still active. state.queueFocus must only be cleared
         // right before jumpToTask() actually runs.
         assert!(
-            APP_JS.contains(
-                "  }\n  if (state.queueSearch.trim() !== \"\") {\n    state.queueSearch = \"\";"
-            ),
-            "the search-clearing branch must run before state.queueFocus is cleared, or the \
-             recursive renderQueue() call has nothing left to jump to"
+            APP_JS.contains("  if (revealQueueTask(id)) {\n    renderQueue();\n    return;\n  }\n  if (jumpToTask(id)) state.queueFocus = null;"),
+            "the reveal branch must recurse into renderQueue() before state.queueFocus is \
+             cleared, or the recursive pass has nothing left to jump to"
         );
         assert!(
             APP_JS.contains("if (jumpToTask(id)) state.queueFocus = null;"),
@@ -22915,9 +22913,9 @@ mod tests {
         );
         assert!(
             APP_JS.contains(
-                "  const key = state.queueSectionFocus;\n  if (!key || state.queue === null) return;\n  if (state.queueSearch.trim() !== \"\") {"
+                "  if (revealQueueSectionFilters(key)) {\n    renderQueue();\n    return;\n  }"
             ),
-            "the search-clearing branch must run before state.queueSectionFocus is cleared, or \
+            "the filter-revealing branch must run before state.queueSectionFocus is cleared, or \
              the recursive renderQueue() call has nothing left to reveal"
         );
         assert!(
