@@ -121,6 +121,8 @@ inside `land.rs` after acquiring the execution lease, before changing `status` t
   markers are archived into `land_sync_recovery.authorizations[*].archived_verification`
   and `verification_history` and cleared so **fresh head-bound E2E and gate**
   must pass before pushing to the existing PR (even if HEAD is unchanged).
+  Pre-gate outcomes and their original `pre_gate_commit` are retained only
+  in the authorization's archive, not in `verification_history`.
 - Prior merge approval questions asked before the consumed recovery are never
   reused; fresh head-bound owner approval is requested whenever required.
 

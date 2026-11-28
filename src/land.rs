@@ -12359,6 +12359,21 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         // Advance origin/main once so landing rebase has real work to replay.
         advance_landing_base(&state).await;
 
+        state.pre_gate = vec![
+            serde_json::from_value(serde_json::json!({
+                "command": "prepare sources",
+                "code": 0,
+                "output_tail": "prepared",
+                "duration_ms": 15
+            }))
+            .unwrap(),
+        ];
+        let pre_gate_commit = git::rev_parse(&state.repo, "HEAD^").await.unwrap();
+        assert_ne!(pre_gate_commit, old);
+        state.pre_gate_commit = Some(pre_gate_commit.clone());
+        let pre_gate = serde_json::to_value(&state.pre_gate).unwrap();
+        state.save_under(home).unwrap();
+
         // Pre-recovery: legacy shape recognized, recover-base refused, ordinary resume/release refused.
         assert!(state.land_sync_exhausted());
         assert!(!state.base_sync_blocked());
@@ -12504,7 +12519,29 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         let auth = &run.land_sync_recovery.authorizations[0];
         assert!(auth.consumed);
         assert!(auth.invalidated.is_none());
-        assert!(auth.archived_verification.is_some());
+        assert!(run.pre_gate.is_empty());
+        assert!(run.pre_gate_commit.is_none());
+        let saved = RunState::load_under(&run.id, home).unwrap();
+        assert!(saved.pre_gate.is_empty());
+        assert!(saved.pre_gate_commit.is_none());
+        let archived = saved.land_sync_recovery.authorizations[0]
+            .archived_verification
+            .as_ref()
+            .unwrap();
+        assert_eq!(serde_json::to_value(&archived.pre_gate).unwrap(), pre_gate);
+        assert_eq!(
+            archived.pre_gate_commit.as_deref(),
+            Some(pre_gate_commit.as_str())
+        );
+
+        let mut legacy = serde_json::to_value(archived).unwrap();
+        let fields = legacy.as_object_mut().unwrap();
+        fields.remove("pre_gate");
+        fields.remove("pre_gate_commit");
+        let legacy: crate::land_sync_recovery::ArchivedVerification =
+            serde_json::from_value(legacy).unwrap();
+        assert!(legacy.pre_gate.is_empty());
+        assert!(legacy.pre_gate_commit.is_none());
         let new_approval = run.land_approval.as_ref().unwrap();
         assert_ne!(new_approval.question, old_q.id);
         assert_eq!(new_approval.head, new_head);

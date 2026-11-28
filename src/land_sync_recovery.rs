@@ -84,6 +84,12 @@ pub struct ArchivedVerification {
     pub gate_ran: bool,
     /// Previous gate command outcomes.
     pub gate: Vec<CommandOutcome>,
+    /// Previous pre-gate command outcomes.
+    #[serde(default)]
+    pub pre_gate: Vec<CommandOutcome>,
+    /// Previous commit made by a pre-gate pass.
+    #[serde(default)]
+    pub pre_gate_commit: Option<String>,
     /// Previous current-head E2E record.
     pub head_e2e: Option<GateRepairE2e>,
     /// Previous post-repair E2E record.
@@ -501,8 +507,8 @@ impl RunState {
         let gate_ran = std::mem::replace(&mut self.gate_ran, false);
         let head_e2e = self.head_e2e.take();
         let gate_repair_e2e = self.gate_repair_e2e.take();
-        self.pre_gate.clear();
-        self.pre_gate_commit = None;
+        let pre_gate = std::mem::take(&mut self.pre_gate);
+        let pre_gate_commit = self.pre_gate_commit.take();
 
         let mut review_verified_heads = Vec::with_capacity(self.reviews.len());
         for review in &mut self.reviews {
@@ -538,6 +544,8 @@ impl RunState {
             gate_head,
             gate_ran,
             gate,
+            pre_gate,
+            pre_gate_commit,
             head_e2e,
             gate_repair_e2e,
             review_verified_heads,
