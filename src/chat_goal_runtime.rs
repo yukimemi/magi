@@ -217,7 +217,10 @@ async fn observe_prs(
         schedule.backoff = if schedule.round_changed {
             LOCAL_INTERVAL
         } else {
-            schedule.backoff.saturating_mul(2).clamp(LOCAL_INTERVAL, MAX_PR_INTERVAL)
+            schedule
+                .backoff
+                .saturating_mul(2)
+                .clamp(LOCAL_INTERVAL, MAX_PR_INTERVAL)
         };
         let delay = jiff::SignedDuration::from_secs(schedule.backoff);
         schedule.next = Some(now.checked_add(delay).unwrap_or(Timestamp::MAX));
@@ -250,12 +253,15 @@ impl Observation {
 
         // Keep provenance inside the existing string so older builds can read the talk.
         // The first line is the comparison; the optional second line binds its heads.
-        let (previous, bindings) = goal
-            .fingerprint
-            .split_once('\n')
-            .map_or((goal.fingerprint.as_str(), None), |(facts, bindings)| {
-                (facts, bindings.split('\n').next().filter(|line| !line.is_empty()))
-            });
+        let (previous, bindings) = goal.fingerprint.split_once('\n').map_or(
+            (goal.fingerprint.as_str(), None),
+            |(facts, bindings)| {
+                (
+                    facts,
+                    bindings.split('\n').next().filter(|line| !line.is_empty()),
+                )
+            },
+        );
         let bound = bindings.and_then(|data| {
             serde_json::from_str::<(PathBuf, BTreeMap<String, String>)>(data).ok()
         });
@@ -1247,7 +1253,8 @@ mod tests {
         let prompt: Value =
             serde_json::from_str(&crate::chat_goal::prompt_goals(&saved.goals).unwrap()).unwrap();
         assert_eq!(
-            prompt[0]["historical_wake_pr_evidence"]["observations"][4]["observation"]["checks"][0]["verdict"],
+            prompt[0]["historical_wake_pr_evidence"]["observations"][4]["observation"]["checks"][0]
+                ["verdict"],
             "failed"
         );
         assert_eq!(goal.wakes, 0);
@@ -1319,7 +1326,8 @@ mod tests {
         }
         goal.fingerprint = observe_with(home, home, &[], &goal.runs, &[], &observer)
             .await
-            .facts.to_string();
+            .facts
+            .to_string();
         observer.assert_one_lookup_per_pr(&urls);
         goal.wakes = crate::chat_goal::MAX_WAKES;
         goal.wake = u64::from(goal.wakes);
