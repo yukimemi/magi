@@ -19,16 +19,44 @@ type PrLookups = BTreeMap<(PathBuf, String), Value>;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
-pub(crate) struct PrSchedule {
+struct PrSchedule {
     targets: PrTargets,
     observations: BTreeMap<String, Value>,
     after: Option<String>,
     round_changed: bool,
+    next: Option<Timestamp>,
+    backoff: i64,
 }
 
 impl PrSchedule {
     pub(crate) fn is_empty(&self) -> bool {
         self.targets.is_empty()
+    }
+}
+
+// Keep scheduling metadata in the existing opaque string: retained workers
+// strictly decode Goal's fields and must be able to round-trip new records.
+pub(crate) fn clear_pr_schedule(fingerprint: &mut String) {
+    if let Some((index, _)) = fingerprint.match_indices('\n').nth(1) {
+        fingerprint.truncate(index);
+    }
+}
+
+fn read_pr_schedule(fingerprint: &str) -> PrSchedule {
+    fingerprint
+        .split('\n')
+        .nth(2)
+        .and_then(|data| serde_json::from_str(data).ok())
+        .unwrap_or_default()
+}
+
+fn save_pr_schedule(fingerprint: &mut String, schedule: &PrSchedule) {
+    if !schedule.is_empty() {
+        if !fingerprint.contains('\n') {
+            fingerprint.push('\n');
+        }
+        fingerprint.push('\n');
+        fingerprint.push_str(&serde_json::to_string(schedule).expect("serialize PR schedule"));
     }
 }
 
@@ -93,29 +121,27 @@ fn index_by_id<'a>(facts: &'a Value, key: &str) -> BTreeMap<&'a str, &'a Value> 
 }
 
 async fn observe_prs(
-    goal: &mut crate::chat_goal::Goal,
+    schedule: &mut PrSchedule,
     facts: &mut Value,
     previous: &Value,
-    chat_repo: &Path,
+    repo: &Path,
     now: Timestamp,
     observer: &impl EvidenceObserver,
     lookups: &mut PrLookups,
 ) -> (Value, bool) {
-    let repo = goal.repo.as_deref().unwrap_or(chat_repo);
-    let schedule = &mut goal.pr_schedule;
     let targets = pr_targets(facts);
     if schedule.targets != targets {
         schedule
             .observations
             .retain(|url, _| schedule.targets.get(url) == targets.get(url));
         schedule.targets = targets;
-        goal.forge_next = None;
+        schedule.next = None;
         if schedule.observations.is_empty() {
             schedule.round_changed = false;
         }
     }
     let mut batch = Vec::new();
-    if !schedule.is_empty() && goal.forge_next.is_none_or(|next| now >= next) {
+    if !schedule.is_empty() && schedule.next.is_none_or(|next| now >= next) {
         use std::ops::Bound::{Excluded, Included, Unbounded};
         let after = schedule.after.as_deref().map_or(Unbounded, Excluded);
         let tail = schedule.targets.range::<str, _>((after, Unbounded));
@@ -177,15 +203,13 @@ async fn observe_prs(
     schedule.round_changed |= changed;
     if finished {
         schedule.observations.clear();
-        goal.forge_backoff = if schedule.round_changed {
+        schedule.backoff = if schedule.round_changed {
             LOCAL_INTERVAL
         } else {
-            goal.forge_backoff
-                .saturating_mul(2)
-                .clamp(LOCAL_INTERVAL, MAX_PR_INTERVAL)
+            schedule.backoff.saturating_mul(2).clamp(LOCAL_INTERVAL, MAX_PR_INTERVAL)
         };
-        let delay = jiff::SignedDuration::from_secs(goal.forge_backoff);
-        goal.forge_next = Some(now.checked_add(delay).unwrap_or(Timestamp::MAX));
+        let delay = jiff::SignedDuration::from_secs(schedule.backoff);
+        schedule.next = Some(now.checked_add(delay).unwrap_or(Timestamp::MAX));
         schedule.round_changed = false;
     } else {
         schedule.observations.extend(batch);
@@ -219,7 +243,7 @@ impl Observation {
             .fingerprint
             .split_once('\n')
             .map_or((goal.fingerprint.as_str(), None), |(facts, bindings)| {
-                (facts, Some(bindings))
+                (facts, bindings.split('\n').next().filter(|line| !line.is_empty()))
             });
         let bound = bindings.and_then(|data| {
             serde_json::from_str::<(PathBuf, BTreeMap<String, String>)>(data).ok()
@@ -739,7 +763,7 @@ async fn reconcile_with(
             talk.turns.len(),
         ))))
     })?;
-    let Some(Some((mut goal, chat_repo, turns))) = claim else {
+    let Some(Some((goal, chat_repo, turns))) = claim else {
         return Ok(None);
     };
     let repo = goal.repo.as_deref().unwrap_or(&chat_repo);
@@ -757,18 +781,18 @@ async fn reconcile_with(
         .split_once('\n')
         .map_or(goal.fingerprint.as_str(), |(facts, _)| facts);
     let mut previous = serde_json::from_str(comparison).unwrap_or(Value::Null);
+    let mut schedule = read_pr_schedule(&goal.fingerprint);
     normalize_fingerprint(&mut previous);
     let (stable_prs, all_fresh) = observe_prs(
-        &mut goal,
+        &mut schedule,
         &mut observation.facts,
         &previous,
-        &chat_repo,
+        repo,
         now,
         observer,
         lookups,
     )
     .await;
-    let repo = goal.repo.as_deref().unwrap_or(&chat_repo);
     if !pr_scope_current(talks.home(), repo, &observation.facts) {
         return Ok(None);
     }
@@ -792,11 +816,9 @@ async fn reconcile_with(
         {
             return Ok(None);
         }
-        current.pr_schedule = goal.pr_schedule;
-        current.forge_next = goal.forge_next;
-        current.forge_backoff = goal.forge_backoff;
         current.rechecks = current.rechecks.saturating_add(1);
         observation.apply_with(current, stable_prs, complete);
+        save_pr_schedule(&mut current.fingerprint, &schedule);
         Ok(Some(
             (current.wake > current.handled && current.state == State::Runnable)
                 .then_some(current.wake),
@@ -1258,7 +1280,7 @@ mod tests {
         }
         goal.fingerprint = observe_with(home, home, &[], &goal.runs, &[], &observer)
             .await
-            .fingerprint;
+            .facts.to_string();
         observer.assert_one_lookup_per_pr(&urls);
         goal.wakes = crate::chat_goal::MAX_WAKES;
         goal.wake = u64::from(goal.wakes);

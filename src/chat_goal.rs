@@ -103,17 +103,6 @@ pub struct Goal {
     pub rechecks: u32,
     /// Last admitted observation time, for bounded fair scheduling.
     pub last_checked: Option<Timestamp>,
-    /// Earliest start of the next forge round; does not delay local observations.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) forge_next: Option<Timestamp>,
-    /// Delay in seconds between forge rounds, backed off through unchanged evidence.
-    #[serde(default)]
-    pub(crate) forge_backoff: i64,
-    #[serde(
-        default,
-        skip_serializing_if = "crate::chat_goal_runtime::PrSchedule::is_empty"
-    )]
-    pub(crate) pr_schedule: crate::chat_goal_runtime::PrSchedule,
     /// Stable event fingerprint, excluding observation time.
     pub fingerprint: String,
     /// Earlier accepted authorizations and their last recorded outcomes.
@@ -628,9 +617,6 @@ pub(crate) async fn apply(
                     wakes: 0,
                     rechecks: 0,
                     last_checked: None,
-                    forge_next: None,
-                    forge_backoff: 0,
-                    pr_schedule: Default::default(),
                     fingerprint: String::new(),
                     history: Vec::new(),
                 });
@@ -697,9 +683,7 @@ pub(crate) async fn apply(
                     });
                 }
                 if target.is_some() {
-                    goal.forge_next = None;
-                    goal.forge_backoff = 0;
-                    goal.pr_schedule = Default::default();
+                    crate::chat_goal_runtime::clear_pr_schedule(&mut goal.fingerprint);
                     goal.repo = target;
                 }
                 if let Some(value) = purpose {
@@ -964,9 +948,6 @@ pub(crate) fn apply_recovery(
                 wakes: 0,
                 rechecks: 0,
                 last_checked: None,
-                forge_next: None,
-                forge_backoff: 0,
-                pr_schedule: Default::default(),
                 fingerprint: String::new(),
                 history: Vec::new(),
             });
@@ -995,7 +976,6 @@ pub(crate) fn prompt_goals(goals: &[Goal]) -> serde_json::Result<String> {
     for goal in data.as_array_mut().expect("serialized goal list") {
         let fields = goal.as_object_mut().expect("serialized goal");
         fields.remove("fingerprint");
-        fields.remove("pr_schedule");
     }
     serde_json::to_string(&data)
 }
@@ -1042,9 +1022,6 @@ mod tests {
             wakes: 0,
             rechecks: 0,
             last_checked: None,
-            forge_next: None,
-            forge_backoff: 0,
-            pr_schedule: Default::default(),
             fingerprint: String::new(),
             history: Vec::new(),
         }

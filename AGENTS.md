@@ -585,8 +585,10 @@ authorization and existing effect receipts are independent.
 Read every associated task/run/watch on each due local check, even during
 forge backoff. Rotate through at most four distinct PRs per goal per pass
 and share same-repository lookups within the pass. Persist partial round
-evidence separately from `Goal::forge_next` and `Goal::forge_backoff`;
-unchanged/erroring rounds back off up to five minutes.
+evidence and forge backoff in the third line of `Goal::fingerprint`, after
+the comparison and optional artifact bindings. Retained older workers can
+round-trip this opaque string without encountering new strict Goal fields.
+Unchanged/erroring rounds back off up to five minutes.
 Prior known PR values stabilize the wake fingerprint only. Landing completion
 requires exact-head evidence for every run from the current observation round,
 never a prior round or a truncated prefix. Slow scheduling does not expire a
