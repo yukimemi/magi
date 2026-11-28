@@ -1385,6 +1385,12 @@ back to loopback and says so.
 deliberate choice for a single-operator tool on a private network, and it is the
 reason the default bind is not `0.0.0.0`.
 
+Typefaces are local system fonts only and split by purpose: ordinary text
+(titles, prose, controls, Markdown) uses a system sans-serif stack with
+Japanese Gothic fallbacks; technical content (code, logs, identifiers, SHAs,
+statistical numbers) uses monospace; the NERV Mincho serif is kept only for
+decorative marks (brand, verdict stamps, MAGI seat names).
+
 It is still one binary. The interface is three files compiled in with
 `include_str!` — no JavaScript toolchain, no CDN, no remote font, nothing
 fetched at runtime. `cargo install magi-cli` gives you the phone UI too.
