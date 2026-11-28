@@ -647,7 +647,6 @@ fn parse_libtest_stream(
                     NextestCapturedMode::Unindented => {
                         if trimmed.starts_with("Cancelling due to ")
                             || trimmed == "test run cancelled"
-                            || trimmed.starts_with("error:")
                             || is_nextest_starting_line(trimmed)
                         {
                             nextest_captured = None;
@@ -2333,6 +2332,7 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
 Starting 1 test across 1 binary
         FAIL [   0.100s] pkg::bin outer
 --- STDOUT: pkg::bin outer ---
+error: nested command failed
 running 1 test
 test inner ... FAILED
 
