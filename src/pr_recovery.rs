@@ -58,6 +58,240 @@ pub struct Selection {
     pub approved_at: jiff::Timestamp,
 }
 
+/// Audit receipt for ending delivery ownership without discarding source history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClosedRetirement {
+    /// Closed, unmerged pull request URL.
+    pub old_pr: String,
+    /// Native inquiry whose accepted legacy effect was cancelled.
+    pub inquiry: String,
+    /// Exact replacement selection, including its approval generation.
+    pub selection: Selection,
+    /// Repository assignment owning both executions.
+    pub assignment: usize,
+    /// Time of the original retirement save.
+    pub at: jiff::Timestamp,
+}
+
+/// Explicit terminal-only reconciliation of a cancelled legacy approval.
+pub async fn retire_closed(
+    queue: &crate::queue::Queue,
+    home: &Path,
+    task_id: &str,
+    run_id: &str,
+    inquiry_id: &str,
+) -> Result<()> {
+    retire_closed_with(
+        queue,
+        home,
+        task_id,
+        run_id,
+        inquiry_id,
+        async |repo, state, selected| {
+            let lifecycle =
+                land::lifecycle(repo, &state.pr.as_ref().context("missing old PR")?.url).await?;
+            if matches!(lifecycle, land::PrLifecycle::Closed) {
+                selected
+                    .verify(
+                        repo,
+                        &state.config.merge.remote,
+                        &state.base_branch,
+                        &selected.head,
+                    )
+                    .await?;
+            }
+            Ok(lifecycle)
+        },
+    )
+    .await
+}
+
+async fn retire_closed_with(
+    queue: &crate::queue::Queue,
+    home: &Path,
+    task_id: &str,
+    run_id: &str,
+    inquiry_id: &str,
+    observe: impl AsyncFnOnce(&Path, &crate::run::RunState, &Selection) -> Result<land::PrLifecycle>,
+) -> Result<()> {
+    use crate::{
+        ask::Questions,
+        queue::{HoldSource, TaskStatus},
+        run::{Liveness, RunState, RunStatus},
+    };
+    let id = queue.resolve_id(task_id)?;
+    let _claim = queue.claim(&id)?;
+    let task = queue.get(&id)?;
+    ensure!(
+        task.fresh_start && task.execution_runs().last().is_some_and(|r| r == run_id),
+        "retirement requires the latest execution and an already selected fresh start"
+    );
+    let selected = task
+        .pr_recovery
+        .clone()
+        .context("no saved replacement selection")?;
+    selected.check_task_assignment(&task.id, &task.instruction, task.reassignments.len())?;
+    ensure!(
+        selected.disposition == Some(Disposition::Land),
+        "replacement must be selected for delivery"
+    );
+    let outbox = crate::task_inquiry::Outbox::at(home);
+    let _effect = outbox.execution_claim(inquiry_id)?;
+    let inquiry = outbox.get(inquiry_id)?;
+    ensure!(crate::run::is_run_id(run_id), "full run id required");
+    let _owner = crate::pr_head::owner_lock(home, run_id)?;
+    let state = RunState::load_under(run_id, home)?;
+    ensure!(
+        state.liveness_under(
+            home,
+            crate::daemon::is_working_on_other(home, run_id, jiff::Timestamp::now())?
+        ) == Liveness::Dead,
+        "obsolete execution is live or unknown"
+    );
+    let _execution = crate::driver::maintenance(home, run_id)?;
+    let mut state = RunState::load_under(run_id, home)?;
+    let repo = git::toplevel(&task.repo).await?.canonicalize()?;
+    ensure!(
+        state.id == run_id
+            && state.origin.as_ref().and_then(|o| o.task.as_deref()) == Some(task.id.as_str())
+            && state.task_assignment == task.reassignments.len()
+            && git::toplevel(&state.repo).await?.canonicalize()? == repo
+            && inquiry.task == task.id
+            && inquiry.run.as_deref() == Some(run_id)
+            && git::toplevel(&inquiry.repo).await?.canonicalize()? == repo,
+        "retirement ownership does not match task, run and repository assignment"
+    );
+    ensure!(
+        !state.released()
+            && state.retired_to.is_none()
+            && state.pr_taken_over_by.is_none()
+            && !state.pr_publication_pending
+            && state.land_armed_head.is_none()
+            && !state.land_sync_pending
+            && state.land_rebase_from.is_none()
+            && state.land_sync_target.is_none()
+            && state.sequencer_stop.is_none()
+            && state.merge_repairs.is_empty()
+            && state.merge_decision.is_none()
+            && state.pr_merged_head.is_none(),
+        "execution has competing ownership or an unresolved publication or repair checkpoint"
+    );
+    let pr = state.pr.as_ref().context("missing old PR")?;
+    ensure!(
+        pr.url != selected.url
+            && land::slug_of_pr_url(&pr.url) == land::slug_of_pr_url(&selected.url),
+        "replacement must be a different PR in the same repository"
+    );
+    let approval = state
+        .land_approval
+        .as_ref()
+        .context("missing old approval binding")?;
+    let questions = Questions::at(home.join("questions"));
+    let question = questions.read_history(&approval.question)?;
+    let decision = inquiry
+        .decision
+        .as_ref()
+        .context("missing native decision")?;
+    ensure!(
+        inquiry.id == inquiry_id
+            && inquiry.key == format!("question:{}", approval.question)
+            && question.id == approval.question
+            && question.run == run_id
+            && question.node == land::APPROVAL_NODE
+            && question
+                .merge_target
+                .as_ref()
+                .is_some_and(|t| t.pr == pr.url && t.head == approval.head)
+            && decision.status == crate::task_decision::Status::Resolved
+            && decision.legacy_settled
+            && decision.request.as_deref() == Some("decision: merge")
+            && decision.error.is_none()
+            && decision.source_answer_at.is_some()
+            && decision.source_answer_at == question.answered_at
+            && question.resolution().as_deref() == Some("merge")
+            && !task.actions_applied.contains(&question.id)
+            && !task.decision_effects.contains_key(inquiry_id)
+            && !task.decision_effects.contains_key(&question.id),
+        "old approval lacks an explicit settled cancellation or has conflicting effect evidence"
+    );
+    let expected_hold =
+        |reason: &str| reason.starts_with(&format!("Existing PR belongs to run {run_id};"));
+    ensure!(
+        task.status == TaskStatus::Queued
+            || (task.status == TaskStatus::Held
+                && task.hold_source == Some(HoldSource::Machine)
+                && task.hold_reason.as_deref().is_some_and(expected_hold)),
+        "task is not queued or held for this exact obsolete public owner"
+    );
+    let receipt = ClosedRetirement {
+        old_pr: pr.url.clone(),
+        inquiry: inquiry_id.into(),
+        selection: selected.clone(),
+        assignment: task.reassignments.len(),
+        at: state
+            .closed_pr_retirement
+            .as_ref()
+            .map_or_else(jiff::Timestamp::now, |r| r.at),
+    };
+    if let Some(saved) = &state.closed_pr_retirement {
+        ensure!(
+            saved == &receipt && state.status == RunStatus::Superseded && pr.state == "closed",
+            "retirement receipt differs from this request"
+        );
+    } else {
+        ensure!(
+            crate::handover::landing_checkpoint(&state),
+            "old run is not a retained public owner"
+        );
+    }
+    ensure!(
+        matches!(
+            observe(&task.repo, &state, &selected).await?,
+            land::PrLifecycle::Closed
+        ),
+        "old PR is not confirmed closed unmerged"
+    );
+    selected.verify_source_under(&task.repo, home).await?;
+    retain_sources(&task, home)?;
+    if state.closed_pr_retirement.is_none() {
+        state.pr.as_mut().unwrap().state = "closed".into();
+        state.status = RunStatus::Superseded;
+        state.closed_pr_retirement = Some(receipt);
+        state.event(
+            "recovery",
+            "explicitly retired cancelled closed PR delivery ownership",
+        );
+        state.save_under(home)?;
+    }
+    // The cancelled question remains quarantined, including its original answer.
+    // No legacy consumer may interpret cancellation as a fallback decision.
+    if task.status == TaskStatus::Held {
+        ensure!(
+            queue.modify(&task.id, |current| {
+                if current.status != task.status
+                    || current.held_at != task.held_at
+                    || current.hold_reason != task.hold_reason
+                    || current.hold_source != task.hold_source
+                    || current.pr_recovery != task.pr_recovery
+                    || current.operator_decided_at != task.operator_decided_at
+                    || current.runs != task.runs
+                    || current.reassignments.len() != task.reassignments.len()
+                    || !current.fresh_start
+                {
+                    return false;
+                }
+                let attempts = current.attempts;
+                current.release();
+                current.attempts = attempts;
+                current.fresh_start = true;
+                true
+            })?,
+            "task changed during retirement; inspect its current hold before retrying"
+        );
+    }
+    Ok(())
+}
+
 mod lineage;
 pub use lineage::SourceProof;
 
@@ -371,6 +605,195 @@ fn validate_view(raw: &str, branch: &str, base: &str, lease: &str) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelled_closed_owner_retires_only_after_exact_selection_and_stopped_driver() {
+        use crate::{
+            ask::{Answer, Question, Questions},
+            queue::{Queue, Source, Task, TaskStatus},
+            run::{LandApproval, MergeOutcome, Origin, PrRecord, RunState, RunStatus},
+            task_decision::Decision,
+            task_inquiry::{Inquiry, Outbox},
+        };
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        git::git(repo.path(), &["init"]).await.unwrap();
+        git::git(
+            repo.path(),
+            &[
+                "-c",
+                "user.name=fixture",
+                "-c",
+                "user.email=fixture@example.test",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "source",
+            ],
+        )
+        .await
+        .unwrap();
+        let sha = git::rev_parse(repo.path(), "HEAD").await.unwrap();
+        let queue = Queue::at(home.path().join("queue"));
+        let mut task = Task::new(
+            "recover".into(),
+            "criteria".into(),
+            repo.path().into(),
+            Source::Human,
+        );
+        queue.put(&mut task).unwrap();
+        let mut state = RunState::new(
+            repo.path().into(),
+            "main".into(),
+            sha.clone(),
+            task.instruction.clone(),
+            Config::default(),
+        );
+        state.origin = Some(Origin::queue(&task.id));
+        state.status = RunStatus::Blocked;
+        state.driver_exited = true;
+        state.config.graph.land = true;
+        state.merge = Some(MergeOutcome {
+            mode: MergeMode::Pr,
+            ok: false,
+            empty: false,
+            detail: "held".into(),
+        });
+        let old_pr = "https://github.com/example/repo/pull/1";
+        state.pr = Some(PrRecord {
+            url: old_pr.into(),
+            number: 1,
+            state: "open".into(),
+            checks: "green".into(),
+            round: 1,
+            rounds: 1,
+            red_at_merge: vec![],
+        });
+        let mut question = Question::new(
+            state.id.clone(),
+            land::APPROVAL_NODE.into(),
+            "land".into(),
+            "merge?".into(),
+            "approval".into(),
+            vec!["merge".into()],
+        );
+        question.merge_target = Some(crate::merge_decision::Target {
+            pr: old_pr.into(),
+            head: sha.clone(),
+            language: "en".into(),
+        });
+        question.answer(Answer::Choice("merge".into())).unwrap();
+        let questions = Questions::at(home.path().join("questions"));
+        questions.put(&mut question).unwrap();
+        state.land_approval = Some(LandApproval {
+            question: question.id.clone(),
+            head: sha.clone(),
+        });
+        state.save_under(home.path()).unwrap();
+        task.start(state.id.clone());
+        task.hold_machine(Some(format!("Existing PR belongs to run {};", state.id)));
+        task.fresh_start = true;
+        let selected = Selection {
+            url: "https://github.com/example/repo/pull/2".into(),
+            branch: task.publication_branch(),
+            head: sha,
+            source_head: None,
+            source_run: None,
+            source_proof: None,
+            disposition: Some(Disposition::Land),
+            instruction: task.instruction.clone(),
+            approved_at: jiff::Timestamp::now(),
+        };
+        task.pr_recovery = Some(selected.clone());
+        queue.put(&mut task).unwrap();
+        let outbox = Outbox::at(home.path());
+        let mut decision = Decision::awaiting("merge?".into());
+        decision.accept("decision: merge").unwrap();
+        decision.source_answer_at = question.answered_at;
+        outbox
+            .enqueue(Inquiry {
+                schema: 1,
+                id: question.id.clone(),
+                task: task.id.clone(),
+                run: Some(state.id.clone()),
+                repo: task.repo.clone(),
+                source: land::APPROVAL_NODE.into(),
+                occurrence: None,
+                text: "approval".into(),
+                display: "approval".into(),
+                key: format!("question:{}", question.id),
+                evidence: None,
+                created_at: question.asked_at,
+                delivered_to: None,
+                decision: Some(decision),
+                delivery_error: None,
+                archived: false,
+            })
+            .unwrap();
+        let retire = async |lifecycle| {
+            retire_closed_with(
+                &queue,
+                home.path(),
+                &task.id,
+                &state.id,
+                &question.id,
+                async |_, _, _| lifecycle,
+            )
+            .await
+        };
+        assert!(retire(Ok(land::PrLifecycle::Closed)).await.is_err());
+        outbox
+            .update_decision(&question.id, |d| {
+                d.settle_legacy("owner cancelled obsolete approval")
+            })
+            .unwrap();
+        for lifecycle in [
+            Ok(land::PrLifecycle::Open),
+            Ok(land::PrLifecycle::Merged),
+            Err(anyhow::anyhow!("unknown")),
+        ] {
+            assert!(retire(lifecycle).await.is_err());
+        }
+        let held = crate::driver::maintenance(home.path(), &state.id).unwrap();
+        assert!(retire(Ok(land::PrLifecycle::Closed)).await.is_err());
+        drop(held);
+        assert_eq!(
+            RunState::load_under(&state.id, home.path()).unwrap().status,
+            RunStatus::Blocked
+        );
+        retire(Ok(land::PrLifecycle::Closed)).await.unwrap();
+        let retired = RunState::load_under(&state.id, home.path()).unwrap();
+        assert_eq!(retired.status, RunStatus::Superseded);
+        assert_eq!(retired.pr.as_ref().unwrap().state, "closed");
+        assert!(!crate::handover::landing_checkpoint(&retired));
+        assert_eq!(
+            questions
+                .read_history(&question.id)
+                .unwrap()
+                .resolution()
+                .as_deref(),
+            Some("merge")
+        );
+        assert!(
+            questions
+                .get_for_effects(&question.id)
+                .unwrap()
+                .resolution()
+                .is_none()
+        );
+        let queued = queue.get(&task.id).unwrap();
+        assert_eq!(queued.status, TaskStatus::Queued);
+        assert!(queued.fresh_start);
+        assert_eq!(queued.pr_recovery.as_ref(), Some(&selected));
+        assert_eq!(queued.attempts, task.attempts);
+        retire(Ok(land::PrLifecycle::Closed)).await.unwrap();
+        assert_eq!(
+            RunState::load_under(&state.id, home.path())
+                .unwrap()
+                .closed_pr_retirement,
+            retired.closed_pr_retirement
+        );
+    }
 
     #[test]
     fn recovery_uses_resolved_layers_and_preserves_unrelated_overrides() {

@@ -5764,7 +5764,7 @@ async fn attempt(
     if let Some(owner) = &public_owner
         && (task.fresh_start || !may_resume_run(owner, task))
     {
-        task.hold_machine(Some(format!("Existing PR belongs to run {}; resume its authorized instructions or explicitly resolve its owner decision before starting a successor. No attempt started.", owner.id)));
+        task.hold_machine(Some(format!("Existing PR belongs to run {}; resume its authorized instructions or explicitly resolve its owner decision before starting a successor. For a closed unmerged PR with a cancelled approval and selected replacement, use magi task recover-pr {} --retire-closed-run {} --cancelled-decision <inquiry-id>. No attempt started.", owner.id, task.id, owner.id)));
         record(queue, task);
         return Vec::new();
     }
@@ -15352,6 +15352,17 @@ mod tests {
             public_resume_owner(home.path(), &runs, different.path())
                 .await
                 .is_err()
+        );
+        // Explicit retirement leaves the historical approval on disk but
+        // removes the predecessor from public-delivery admission.
+        owner.status = RunStatus::Superseded;
+        owner.pr.as_mut().unwrap().state = "closed".into();
+        owner.save_under(home.path()).unwrap();
+        assert!(
+            public_resume_owner(home.path(), &runs, &owner.repo)
+                .await
+                .unwrap()
+                .is_none()
         );
         std::fs::remove_file(
             home.path()

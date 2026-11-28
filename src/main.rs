@@ -1146,13 +1146,19 @@ enum TaskCmd {
     /// Recover an existing task PR with an explicit source and delivery disposition.
     RecoverPr {
         id: String,
-        #[arg(long)]
-        pr: String,
-        #[arg(long)]
-        head: String,
+        #[arg(long, required_unless_present = "retire_closed_run")]
+        pr: Option<String>,
+        #[arg(long, required_unless_present = "retire_closed_run")]
+        head: Option<String>,
         /// Explicit delivery or local-review contract (replaces inherited merge mode).
-        #[arg(long, value_enum)]
-        disposition: magi::pr_recovery::Disposition,
+        #[arg(long, value_enum, required_unless_present = "retire_closed_run")]
+        disposition: Option<magi::pr_recovery::Disposition>,
+        /// Retire the obsolete closed delivery owner of an already selected PR.
+        #[arg(long, requires = "cancelled_decision", conflicts_with_all = ["pr", "head", "disposition", "source_head", "source_run", "config"])]
+        retire_closed_run: Option<String>,
+        /// Exact native inquiry explicitly cancelled with settle-decision.
+        #[arg(long, requires = "retire_closed_run")]
+        cancelled_decision: Option<String>,
         /// Full source commit containing the selected public implementation and reviewed fixes.
         #[arg(long)]
         source_head: Option<String>,
@@ -4777,7 +4783,24 @@ async fn task_cmd_inner(command: TaskCmd, q: Queue) -> Result<()> {
             source_head,
             source_run,
             config: config_path,
+            retire_closed_run,
+            cancelled_decision,
         } => {
+            if let Some(run) = retire_closed_run {
+                magi::pr_recovery::retire_closed(
+                    &q,
+                    &magi::run::home(),
+                    &id,
+                    &run,
+                    &cancelled_decision.expect("required by clap"),
+                )
+                .await?;
+                println!("retired obsolete closed PR ownership for {run}");
+                return Ok(());
+            }
+            let pr = pr.expect("required by clap");
+            let head = head.expect("required by clap");
+            let disposition = disposition.expect("required by clap");
             let resolved = q.resolve_id(&id)?;
             let _claim = q
                 .claim(&resolved)
@@ -7250,6 +7273,45 @@ mod tests {
         );
         assert!(Cli::try_parse_from(["magi", "task", "recover-pr", "t", "--pr", "url"]).is_err());
         assert!(Cli::try_parse_from(["magi", "task", "recover-pr", "t", "--head", "sha"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "magi",
+                "task",
+                "recover-pr",
+                "t",
+                "--retire-closed-run",
+                "20261018-200357-abcd",
+                "--cancelled-decision",
+                "inquiry",
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "magi",
+                "task",
+                "recover-pr",
+                "t",
+                "--retire-closed-run",
+                "20261018-200357-abcd",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "magi",
+                "task",
+                "recover-pr",
+                "t",
+                "--retire-closed-run",
+                "20261018-200357-abcd",
+                "--cancelled-decision",
+                "inquiry",
+                "--pr",
+                "url",
+            ])
+            .is_err()
+        );
     }
 
     #[test]

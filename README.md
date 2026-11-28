@@ -290,6 +290,23 @@ after reassignment, targeting the configured base in the task's repository.
 Active or unknown previous publishers prevent takeover; historical source
 branches and worktrees remain.
 
+If a previously retained delivery owner still records an externally closed,
+unmerged PR, first select the replacement as above and explicitly settle the
+obsolete accepted merge inquiry (`magi task control settle-decision ...`).
+Then run:
+
+```sh
+magi task recover-pr <task-id> --retire-closed-run <full-run-id> --cancelled-decision <inquiry-id>
+```
+
+This reconciles only the exact cancelled approval and saved replacement. It
+requires a stopped driver, closed (not merged) old PR, no armed merge or pending
+repair, and the unchanged unique open replacement and source commit. A manual
+hold, unknown ownership, or changed selection is refused. The old run becomes
+superseded without removing its source or historical approval. The task remains
+undelivered; the replacement must obtain fresh verification and merge approval.
+Repeating the command before the replacement starts reconciles the same receipt.
+
 Recovery synchronizes through the ordinary current-base path and still needs
 verification, review and owner merge approval. Publication checks ownership
 again and leases the public update to the approved head (or this run's last
