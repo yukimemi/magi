@@ -8652,8 +8652,24 @@ done
         assert_eq!(tasks[0].repo, repo.canonicalize().unwrap());
     }
 
-    #[tokio::test]
-    async fn task_add_refuses_a_duplicate_until_forced() {
+    #[test]
+    fn task_add_refuses_a_duplicate_until_forced() {
+        // Exercise the CLI dispatcher with the same stack budget as main.
+        std::thread::Builder::new()
+            .stack_size(STACK_SIZE)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(task_add_duplicate_case())
+            })
+            .unwrap()
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    }
+
+    async fn task_add_duplicate_case() {
         // The judge is an agent: a machine-layer agent that answers
         // "duplicate" stands in for it, so the refusal is the judge's.
         let cfg_dir = tempfile::tempdir().unwrap();
