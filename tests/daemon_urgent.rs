@@ -16,11 +16,12 @@ mod common;
 use std::time::Duration;
 
 use common::seat_block::{
-    SeatBlock, task_ended, task_failed, wait_for_completion, wait_while_running,
+    PollOutcome, SeatBlock, poll_for_completion, poll_task_completion, poll_task_running,
+    poll_while_running, task_ended,
 };
 use common::{Judges, fixture, home_lock};
 use magi::daemon::{self, Opts, Stop};
-use magi::queue::{Queue, Source, Task, TaskStatus};
+use magi::queue::{PassCost, Queue, Source, Task, TaskPass, TaskStatus};
 
 /// Write `config` to a `magi.toml` under `dir` and hand back the path, so
 /// `Opts::config` can point the daemon at it explicitly rather than at
@@ -102,14 +103,12 @@ async fn an_urgent_task_starts_alongside_an_already_running_task() {
     // execute` is even called) - unlike the daemon's own status file, which
     // is only refreshed on a multi-second heartbeat and so is not a fast or
     // reliable signal for a test to poll.
-    wait_while_running(
+    poll_while_running(
         &mut serve,
         || {
-            queue
-                .get(&urgent.id)
-                .is_ok_and(|t| t.status == TaskStatus::Running)
+            poll_task_running(&queue, &urgent.id)
+                .watch(PollOutcome::from_failure(task_ended(&queue, &ordinary.id)))
         },
-        || task_ended(&queue, &ordinary.id).or_else(|| task_ended(&queue, &urgent.id)),
         "the urgent task never joined the blocked ordinary run in flight",
     )
     .await;
@@ -122,17 +121,13 @@ async fn an_urgent_task_starts_alongside_an_already_running_task() {
 
     block.release();
 
-    wait_for_completion(
+    let is_complete = |t: &Task| t.status == TaskStatus::Done;
+    poll_for_completion(
         &mut serve,
         || {
-            queue
-                .get(&ordinary.id)
-                .is_ok_and(|t| t.status == TaskStatus::Done)
-                && queue
-                    .get(&urgent.id)
-                    .is_ok_and(|t| t.status == TaskStatus::Done)
+            poll_task_completion(&queue, &ordinary.id, is_complete)
+                .and(poll_task_completion(&queue, &urgent.id, is_complete))
         },
-        || task_failed(&queue, &ordinary.id).or_else(|| task_failed(&queue, &urgent.id)),
         "both tasks never reached a terminal status",
     )
     .await;
@@ -231,28 +226,22 @@ async fn an_ordinary_task_still_waits_for_the_ordinary_slot_to_free() {
 
     block.release();
 
-    wait_for_completion(
+    let is_complete = |t: &Task| t.status == TaskStatus::Done;
+    poll_for_completion(
         &mut serve,
         || {
-            queue
-                .get(&ordinary.id)
-                .is_ok_and(|t| t.status == TaskStatus::Done)
+            poll_task_completion(&queue, &ordinary.id, is_complete)
+                .watch(poll_task_completion(&queue, &plain.id, is_complete))
         },
-        || task_failed(&queue, &ordinary.id).or_else(|| task_failed(&queue, &plain.id)),
         "the ordinary task never finished",
     )
     .await;
 
     // Only now, with the ordinary slot free, does the second task get its
     // turn.
-    wait_for_completion(
+    poll_for_completion(
         &mut serve,
-        || {
-            queue
-                .get(&plain.id)
-                .is_ok_and(|t| t.status == TaskStatus::Done)
-        },
-        || task_failed(&queue, &plain.id),
+        || poll_task_completion(&queue, &plain.id, is_complete),
         "the second ordinary task never started once the slot freed",
     )
     .await;
@@ -273,4 +262,209 @@ async fn an_ordinary_task_still_waits_for_the_ordinary_slot_to_free() {
     let after_plain = queue.get(&plain.id).unwrap();
     assert_eq!(after_plain.status, TaskStatus::Done, "{after_plain:?}");
 }
+}
+
+#[test]
+fn poll_task_completion_accepts_expected_held_and_rejects_other_failures_from_one_snapshot() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let queue = Queue::at(tmp.path().to_path_buf());
+    let repo = tmp.path().join("repo");
+
+    let is_expected_hold = |t: &Task| {
+        t.status == TaskStatus::Done
+            || (t.status == TaskStatus::Held
+                && t.hold_reason.as_deref() == Some("awaiting landing"))
+    };
+
+    // Queued / active first-attempt Running stay Pending.
+    let mut task = Task::new("t".to_owned(), "do".to_owned(), repo.clone(), Source::Human);
+    queue.put(&mut task).unwrap();
+    assert_eq!(
+        poll_task_completion(&queue, &task.id, is_expected_hold),
+        PollOutcome::Pending
+    );
+
+    task.status = TaskStatus::Running;
+    task.attempts = 1;
+    queue.put(&mut task).unwrap();
+    assert_eq!(
+        poll_task_completion(&queue, &task.id, is_expected_hold),
+        PollOutcome::Pending
+    );
+
+    // Transition to an expected Held state is Ready on the single snapshot.
+    task.status = TaskStatus::Held;
+    task.hold_reason = Some("awaiting landing".to_owned());
+    queue.put(&mut task).unwrap();
+    assert_eq!(
+        poll_task_completion(&queue, &task.id, is_expected_hold),
+        PollOutcome::Ready
+    );
+
+    // Any other Held reason is still caught as Failed with full diagnostics.
+    task.hold_reason = Some("gate exploded".to_owned());
+    queue.put(&mut task).unwrap();
+    match poll_task_completion(&queue, &task.id, is_expected_hold) {
+        PollOutcome::Failed(msg) => {
+            assert!(msg.contains("status=Held"), "{msg}");
+            assert!(msg.contains("gate exploded"), "{msg}");
+        }
+        other => panic!("expected Failed for unexpected Held, got {other:?}"),
+    }
+
+    // Blocked, Failed, Parked, retries (attempts > 1), and settled passes fail.
+    for status in [TaskStatus::Failed, TaskStatus::Blocked, TaskStatus::Parked] {
+        task.status = status;
+        task.hold_reason = None;
+        queue.put(&mut task).unwrap();
+        assert!(
+            matches!(
+                poll_task_completion(&queue, &task.id, is_expected_hold),
+                PollOutcome::Failed(_)
+            ),
+            "expected Failed for {status:?}"
+        );
+    }
+
+    task.status = TaskStatus::Running;
+    task.attempts = 2;
+    queue.put(&mut task).unwrap();
+    assert!(matches!(
+        poll_task_completion(&queue, &task.id, is_expected_hold),
+        PollOutcome::Failed(_)
+    ));
+
+    task.attempts = 1;
+    task.passes.push(TaskPass {
+        run: "run-1".to_owned(),
+        pass_index: 0,
+        cost: PassCost::Spent,
+        attempts_after: 1,
+        started_at: None,
+        settled_at: jiff::Timestamp::now(),
+        parked: None,
+    });
+    queue.put(&mut task).unwrap();
+    assert!(matches!(
+        poll_task_completion(&queue, &task.id, is_expected_hold),
+        PollOutcome::Failed(_)
+    ));
+
+    // Done is Ready when accepted by the predicate, and Failed if the predicate rejects it.
+    task.passes.clear();
+    task.status = TaskStatus::Done;
+    queue.put(&mut task).unwrap();
+    assert_eq!(
+        poll_task_completion(&queue, &task.id, is_expected_hold),
+        PollOutcome::Ready
+    );
+    assert!(matches!(
+        poll_task_completion(&queue, &task.id, |t| t.status == TaskStatus::Held),
+        PollOutcome::Failed(msg) if msg.contains("status=Done")
+    ));
+
+    // Missing task surfaces a queue load error as Failed.
+    match poll_task_completion(&queue, "nonexistent-task", is_expected_hold) {
+        PollOutcome::Failed(msg) => assert!(msg.contains("could not load task"), "{msg}"),
+        other => panic!("expected Failed for missing task, got {other:?}"),
+    }
+}
+
+#[test]
+fn poll_outcome_combinators_and_running_checks_preserve_failure_precedence() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let queue = Queue::at(tmp.path().to_path_buf());
+    let repo = tmp.path().join("repo");
+
+    let is_expected_hold = |t: &Task| {
+        t.status == TaskStatus::Done
+            || (t.status == TaskStatus::Held
+                && t.hold_reason.as_deref() == Some("awaiting landing"))
+    };
+
+    let mut target = Task::new(
+        "target".to_owned(),
+        "do".to_owned(),
+        repo.clone(),
+        Source::Human,
+    );
+    target.status = TaskStatus::Held;
+    target.hold_reason = Some("awaiting landing".to_owned());
+    queue.put(&mut target).unwrap();
+
+    let mut watched = Task::new("watched".to_owned(), "do".to_owned(), repo, Source::Human);
+    watched.status = TaskStatus::Held;
+    watched.hold_reason = Some("unexpected hold".to_owned());
+    queue.put(&mut watched).unwrap();
+
+    // Watched failure still wins even when the target task is already Ready.
+    let combined = poll_task_completion(&queue, &target.id, is_expected_hold)
+        .watch(poll_task_completion(&queue, &watched.id, is_expected_hold));
+    assert!(matches!(
+        combined,
+        PollOutcome::Failed(msg) if msg.contains("unexpected hold")
+    ));
+
+    // If the watched task also reached an expected Held state, Ready is preserved.
+    watched.hold_reason = Some("awaiting landing".to_owned());
+    queue.put(&mut watched).unwrap();
+    let combined = poll_task_completion(&queue, &target.id, is_expected_hold)
+        .watch(poll_task_completion(&queue, &watched.id, is_expected_hold));
+    assert_eq!(combined, PollOutcome::Ready);
+
+    // PollOutcome::all surfaces failure even when earlier entries are Pending.
+    assert_eq!(
+        PollOutcome::all([
+            PollOutcome::Pending,
+            PollOutcome::Ready,
+            PollOutcome::Failed("boom".to_owned()),
+        ]),
+        PollOutcome::Failed("boom".to_owned())
+    );
+    assert_eq!(
+        PollOutcome::all([PollOutcome::Ready, PollOutcome::Pending]),
+        PollOutcome::Pending
+    );
+    assert_eq!(
+        PollOutcome::all([PollOutcome::Ready, PollOutcome::Ready]),
+        PollOutcome::Ready
+    );
+
+    // poll_task_running checks settlement and status on a single snapshot.
+    watched.status = TaskStatus::Queued;
+    watched.hold_reason = None;
+    watched.attempts = 0;
+    queue.put(&mut watched).unwrap();
+    assert_eq!(poll_task_running(&queue, &watched.id), PollOutcome::Pending);
+
+    watched.status = TaskStatus::Running;
+    watched.attempts = 1;
+    queue.put(&mut watched).unwrap();
+    assert_eq!(poll_task_running(&queue, &watched.id), PollOutcome::Ready);
+
+    watched.attempts = 2;
+    queue.put(&mut watched).unwrap();
+    assert!(matches!(
+        poll_task_running(&queue, &watched.id),
+        PollOutcome::Failed(msg) if msg.contains("attempts=2")
+    ));
+
+    // poll_while_running still reports an early run exit ahead of PollOutcome::Ready.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rt.block_on(async {
+            let mut run = Box::pin(async { Err::<(), &str>("daemon crashed") });
+            poll_while_running(&mut run, || PollOutcome::Ready, "wait failed").await;
+        });
+    }))
+    .expect_err("must panic when run finishes early");
+    let msg = err
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| err.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(msg.contains("daemon crashed"), "{msg}");
 }

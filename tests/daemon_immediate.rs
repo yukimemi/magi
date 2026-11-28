@@ -13,7 +13,9 @@ use std::path::Path;
 use std::process::{Child, Stdio};
 use std::time::Duration;
 
-use common::seat_block::{SeatBlock, task_ended, task_failed, wait_while_running};
+use common::seat_block::{
+    PollOutcome, SeatBlock, poll_task_completion, poll_task_running, poll_while_running, task_ended,
+};
 use common::{Judges, fixture, home_lock, magi_cli};
 use magi::daemon::{self, Opts, Stop};
 use magi::queue::{Queue, RunOverrides, Source, Task, TaskStatus};
@@ -110,10 +112,12 @@ async fn multiple_immediate_tasks_dispatch_while_ordinary_and_urgent_lanes_are_s
 
     // 2. Saturate the single urgent lane.
     let urgent_1 = file_task(&queue, &fx.repo, &config_path, "urgent-1", true, false);
-    wait_while_running(
+    poll_while_running(
         &mut serve,
-        || queue.get(&urgent_1.id).is_ok_and(|t| t.status == TaskStatus::Running),
-        || task_ended(&queue, &ordinary_1.id).or_else(|| task_ended(&queue, &urgent_1.id)),
+        || {
+            poll_task_running(&queue, &urgent_1.id)
+                .watch(PollOutcome::from_failure(task_ended(&queue, &ordinary_1.id)))
+        },
         "urgent-1 never joined ordinary-1 in flight",
     )
     .await;
@@ -125,17 +129,13 @@ async fn multiple_immediate_tasks_dispatch_while_ordinary_and_urgent_lanes_are_s
     let imm_1 = file_task(&queue, &fx.repo, &config_path, "immediate-1", false, true);
     let imm_2 = file_task(&queue, &fx.repo, &config_path, "immediate-2", true, true);
 
-    wait_while_running(
+    poll_while_running(
         &mut serve,
         || {
-            queue.get(&imm_1.id).is_ok_and(|t| t.status == TaskStatus::Running)
-                && queue.get(&imm_2.id).is_ok_and(|t| t.status == TaskStatus::Running)
-        },
-        || {
-            task_ended(&queue, &ordinary_1.id)
-                .or_else(|| task_ended(&queue, &urgent_1.id))
-                .or_else(|| task_ended(&queue, &imm_1.id))
-                .or_else(|| task_ended(&queue, &imm_2.id))
+            poll_task_running(&queue, &imm_1.id)
+                .and(poll_task_running(&queue, &imm_2.id))
+                .watch(PollOutcome::from_failure(task_ended(&queue, &ordinary_1.id)))
+                .watch(PollOutcome::from_failure(task_ended(&queue, &urgent_1.id)))
         },
         "both immediate tasks never dispatched while ordinary and urgent lanes were saturated",
     )
@@ -176,24 +176,21 @@ async fn multiple_immediate_tasks_dispatch_while_ordinary_and_urgent_lanes_are_s
     block.release();
 
     let all_tasks = [&ordinary_1, &urgent_1, &ordinary_2, &urgent_2, &imm_1, &imm_2];
-    tokio::time::timeout(Duration::from_secs(180), async {
-        loop {
-            if all_tasks
-                .iter()
-                .all(|t| queue.get(&t.id).is_ok_and(|s| s.status == TaskStatus::Done))
-            {
-                break;
-            }
-            if let Some(reason) = all_tasks.iter().find_map(|t| task_failed(&queue, &t.id)) {
-                panic!("task failed after release: {reason}");
-            }
-            tokio::select! {
-                biased;
-                out = &mut serve => panic!("daemon exited before tasks finished: {out:?}"),
-                _ = tokio::time::sleep(Duration::from_millis(25)) => {}
-            }
-        }
-    })
+    let is_complete = |t: &Task| t.status == TaskStatus::Done;
+    tokio::time::timeout(
+        Duration::from_secs(180),
+        poll_while_running(
+            &mut serve,
+            || {
+                PollOutcome::all(
+                    all_tasks
+                        .iter()
+                        .map(|t| poll_task_completion(&queue, &t.id, is_complete)),
+                )
+            },
+            "task failed after release",
+        ),
+    )
     .await
     .unwrap_or_else(|_| {
         let states: Vec<_> = all_tasks
