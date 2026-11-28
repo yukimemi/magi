@@ -589,6 +589,9 @@ evidence and forge backoff in the third line of `Goal::fingerprint`, after
 the comparison and optional artifact bindings. Retained older workers can
 round-trip this opaque string without encountering new strict Goal fields.
 Unchanged/erroring rounds back off up to five minutes.
+Pending continuation generations retain their triggering PR observations in
+the same metadata, projected to prompts as historical context, separately
+from current observations; they never establish completion or authority.
 Prior known PR values stabilize the wake fingerprint only. Landing completion
 requires exact-head evidence for every run from the current observation round,
 never a prior round or a truncated prefix. Slow scheduling does not expire a

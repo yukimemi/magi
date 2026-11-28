@@ -26,6 +26,7 @@ struct PrSchedule {
     round_changed: bool,
     next: Option<Timestamp>,
     backoff: i64,
+    pending_pr_evidence: Option<(u64, Value)>,
 }
 
 impl PrSchedule {
@@ -48,6 +49,16 @@ fn read_pr_schedule(fingerprint: &str) -> PrSchedule {
         .nth(2)
         .and_then(|data| serde_json::from_str(data).ok())
         .unwrap_or_default()
+}
+
+pub(crate) fn pending_pr_evidence(goal: &Goal) -> Option<Value> {
+    if goal.state != crate::chat_goal::State::Runnable || goal.wake <= goal.handled {
+        return None;
+    }
+    read_pr_schedule(&goal.fingerprint)
+        .pending_pr_evidence
+        .filter(|(generation, _)| *generation == goal.wake)
+        .map(|(_, evidence)| evidence)
 }
 
 fn save_pr_schedule(fingerprint: &mut String, schedule: &PrSchedule) {
@@ -817,7 +828,14 @@ async fn reconcile_with(
             return Ok(None);
         }
         current.rechecks = current.rechecks.saturating_add(1);
+        let prior_wake = current.wake;
+        let fresh_prs = observation.facts["prs"].clone();
         observation.apply_with(current, stable_prs, complete);
+        if current.state != State::Runnable || current.wake <= current.handled {
+            schedule.pending_pr_evidence = None;
+        } else if current.wake != prior_wake {
+            schedule.pending_pr_evidence = Some((current.wake, fresh_prs));
+        }
         save_pr_schedule(&mut current.fingerprint, &schedule);
         Ok(Some(
             (current.wake > current.handled && current.state == State::Runnable)
@@ -1212,6 +1230,27 @@ mod tests {
             None
         );
         assert!(observer.calls.lock().unwrap().is_empty());
+
+        // No worker was started for generation 1. After restart the next
+        // round has not reached the failed tail PR yet.
+        let restarted = Talks::at(home.join("talks"));
+        assert_eq!(
+            reconcile_at(&restarted, &talk.id, &observer, 120)
+                .await
+                .unwrap(),
+            Some(1)
+        );
+        let saved = restarted.get(&talk.id).unwrap();
+        let goal = &saved.goals[0];
+        let current: Value = serde_json::from_str(&goal.evidence).unwrap();
+        assert!(current["prs"][4]["observation"].is_null());
+        let prompt: Value =
+            serde_json::from_str(&crate::chat_goal::prompt_goals(&saved.goals).unwrap()).unwrap();
+        assert_eq!(
+            prompt[0]["historical_wake_pr_evidence"]["observations"][4]["observation"]["checks"][0]["verdict"],
+            "failed"
+        );
+        assert_eq!(goal.wakes, 0);
     }
 
     #[tokio::test]

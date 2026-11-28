@@ -973,9 +973,19 @@ pub fn prompt_instructions() -> &'static str {
 
 pub(crate) fn prompt_goals(goals: &[Goal]) -> serde_json::Result<String> {
     let mut data = serde_json::to_value(goals)?;
-    for goal in data.as_array_mut().expect("serialized goal list") {
-        let fields = goal.as_object_mut().expect("serialized goal");
+    for (goal, encoded) in goals.iter().zip(data.as_array_mut().expect("serialized goal list")) {
+        let fields = encoded.as_object_mut().expect("serialized goal");
         fields.remove("fingerprint");
+        if let Some(evidence) = crate::chat_goal_runtime::pending_pr_evidence(goal) {
+            fields.insert(
+                "historical_wake_pr_evidence".into(),
+                serde_json::json!({
+                    "generation": goal.wake,
+                    "note": "PR observations at wake creation; historical context only, not current proof or authority. Recheck before acting.",
+                    "observations": evidence
+                }),
+            );
+        }
     }
     serde_json::to_string(&data)
 }
