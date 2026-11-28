@@ -1236,6 +1236,14 @@ pub struct Questions {
     root: PathBuf,
 }
 
+struct QuestionUnlock(PathBuf);
+
+impl Drop for QuestionUnlock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 impl Questions {
     /// The operator's questions, `<home>/questions`.
     pub fn open() -> Self {
@@ -1514,13 +1522,7 @@ impl Questions {
                 Err(e) => return Err(e).with_context(|| format!("lock {}", lock.display())),
             }
         }
-        struct Unlock(PathBuf);
-        impl Drop for Unlock {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
-        let _guard = Unlock(lock);
+        let _guard = QuestionUnlock(lock);
         let mut q = read_path(&self.path_of(id))?;
         let effective_dismissal = |q: &Question| {
             q.resolution().as_deref() == Some(crate::merge_decision::DISMISS)
@@ -1534,6 +1536,10 @@ impl Questions {
         let out = f(&mut q)?;
         if q.resolution().is_some() && prior_answer != (q.answered_at, q.resolution()) {
             let home = self.root.parent().context("question store has no home")?;
+            anyhow::ensure!(
+                !crate::task_chat::source_retired(home, &q.id),
+                "approval target is obsolete; no effect remains necessary"
+            );
             q.accepted_answer_at = q.answered_at;
             crate::task_chat::accept_fresh_reply(home, &q, ownership)?;
         }
@@ -1640,6 +1646,20 @@ impl Questions {
         Ok(q)
     }
 
+    /// Passive inspection fenced against concurrent source answers. A busy
+    /// question is deferred rather than waited on by reconciliation.
+    pub(crate) fn try_inspect_history<T>(
+        &self,
+        id: &str,
+        inspect: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let q = self.read_history(id)?;
+        let lock = self.root.join(format!("{}.lock", q.id));
+        crate::lock_file::Retry::new(None).create(&lock)?;
+        let _guard = QuestionUnlock(lock);
+        inspect()
+    }
+
     /// Load a question by id or unambiguous id prefix.
     pub fn get(&self, id: &str) -> Result<Question> {
         let resolved = self.resolve_id(id)?;
@@ -1686,7 +1706,7 @@ impl Questions {
                         .get(id)
                         .is_ok_and(|record| {
                             record.decision.is_some_and(|d| {
-                                d.legacy_settled
+                                (d.legacy_settled || d.source_retired)
                                     && d.status == crate::task_decision::Status::Resolved
                             })
                         })
@@ -1708,7 +1728,8 @@ impl Questions {
                 .get(&q.id)
                 .is_ok_and(|record| {
                     record.decision.is_some_and(|d| {
-                        d.legacy_settled && d.status == crate::task_decision::Status::Resolved
+                        (d.legacy_settled || d.source_retired)
+                            && d.status == crate::task_decision::Status::Resolved
                     })
                 })
         }) {

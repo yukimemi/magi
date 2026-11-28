@@ -5879,13 +5879,13 @@ async fn pending_chat_links_survive_closed_chats_and_explicit_settlement() {
         browser
             .wait_for(
                 &page,
-                "document.querySelectorAll('#decisions-list .decision-card').length === 1",
+                "document.querySelectorAll('#decisions-checks .decision-card').length === 1",
                 Duration::from_secs(30),
             )
             .await
             .unwrap();
         let result = browser.eval(&page, r##"(() => {
-          const card = document.querySelector('#decisions-list .decision-card');
+          const card = document.querySelector('#decisions-checks .decision-card');
           const bounds = card.getBoundingClientRect();
           const links = [...card.querySelectorAll('a')];
           if (bounds.left < 0 || bounds.right > innerWidth) throw new Error('card overflow');
@@ -5893,7 +5893,7 @@ async fn pending_chat_links_survive_closed_chats_and_explicit_settlement() {
           const inquiry = links.find(link => link.hash.includes('/inquiry/'));
           if (!inquiry || !links.some(link => link.hash.startsWith('#/tasks/'))) throw new Error('missing ownership links');
           const count = document.querySelector('#decisions-count').innerText;
-          if (count !== '1 unresolved · 0 resolved (history)') throw new Error('ambiguous counts');
+          if (count !== '0 owner choices · 1 receipt verification · 0 resolved (history)') throw new Error('ambiguous counts');
           if (document.title !== 'Pending decisions — magi') throw new Error('document title');
           const chrome = ['#decisions-h', '#decisions-count', '.rail-link[data-nav="decisions"]', '.dock-item[data-nav="decisions"]'];
           for (const selector of chrome) {
@@ -5933,7 +5933,7 @@ async fn pending_chat_links_survive_closed_chats_and_explicit_settlement() {
         browser
             .eval(
                 &page,
-                "document.querySelector('#decisions-list a[href*=\"/inquiry/\"]').click()",
+                "document.querySelector('#decisions-checks a[href*=\"/inquiry/\"]').click()",
             )
             .await
             .unwrap();
@@ -5971,7 +5971,7 @@ async fn pending_chat_links_survive_closed_chats_and_explicit_settlement() {
             )
             .await
             .unwrap(),
-        "0 unresolved · 1 resolved (history)"
+        "0 owner choices · 0 receipt verification · 1 resolved (history)"
     );
     assert_eq!(
         browser

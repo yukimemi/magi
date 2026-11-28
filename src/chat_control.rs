@@ -1627,6 +1627,585 @@ fn merge_receipt(
     Ok(Some(receipt))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct ApprovalEvidence {
+    target: crate::merge_decision::Target,
+    terminal: bool,
+    successor: Option<(String, String)>,
+}
+
+impl ApprovalEvidence {
+    fn obsolete_reason(&self, state: &str, head: &str) -> Option<String> {
+        if self.terminal
+            && let Some(reason) = obsolete_pr_reason(state, head, &self.target)
+        {
+            return Some(reason);
+        }
+        let (question, successor_head) = self.successor.as_ref()?;
+        if state == "OPEN" && head == successor_head && head != self.target.head {
+            return Some(format!(
+                "Obsolete: approval for {} at {} was retired in favor of inquiry {question} at {head}",
+                self.target.pr, self.target.head
+            ));
+        }
+        None
+    }
+}
+
+/// Read the exact source target and whether no effect can remain.
+fn approval_target(
+    home: &Path,
+    queue: &Queue,
+    inquiry: &crate::task_inquiry::Inquiry,
+) -> Option<ApprovalEvidence> {
+    use crate::task_decision::Status;
+    let decision = inquiry.decision.as_ref()?;
+    if decision.status == Status::Resolved || inquiry.task.is_empty() {
+        return None;
+    }
+    let task = queue.get(&inquiry.task).ok()?;
+    if task.id != inquiry.task || task.repo != inquiry.repo {
+        return None;
+    }
+    let run_id = inquiry.run.as_ref()?;
+    if !task.execution_runs().contains(run_id) {
+        return None;
+    }
+    let q = crate::ask::Questions::at(home.join("questions"))
+        .read_history(&inquiry.id)
+        .ok()?;
+    if inquiry.key != format!("question:{}", q.id)
+        || q.node != crate::land::APPROVAL_NODE
+        || q.run != *run_id
+        || q.legacy_foreground
+        || q.routed_task.as_ref().is_some_and(|id| id != &task.id)
+        || crate::task_chat::task_of(&q, &queue.list()).as_ref() != Some(&task.id)
+    {
+        return None;
+    }
+    let no_reply = q.answer.is_none()
+        || (q.resolution().as_deref() == Some(crate::land::APPROVE)
+            && crate::task_chat::migration_sources(home)
+                .is_ok_and(|ids| ids.is_some_and(|ids| ids.contains(&q.id)))
+            && crate::task_chat::source_reply_needs_confirmation(home, &q));
+    let target = q.merge_target.clone()?;
+    let run = crate::run::RunState::load_under(run_id, home).ok()?;
+    if run.id != *run_id
+        || run.repo != task.repo
+        || !task.assignment_accepts(&run)
+        || run
+            .origin
+            .as_ref()
+            .and_then(|o| o.task.as_ref())
+            .is_some_and(|id| id != &task.id)
+        || target.head.is_empty()
+        || !run.pr.as_ref().is_some_and(|pr| pr.url == target.pr)
+        || run.pr_publication_pending
+    {
+        return None;
+    }
+    let safe_retry = decision.retry_safe
+        && decision.request.as_deref() == Some("decision: merge")
+        && q.resolution().as_deref() == Some(crate::land::APPROVE)
+        && decision.source_answer_at.is_some()
+        && decision.source_answer_at == q.answered_at;
+    let unstarted = ((decision.request.is_none() && no_reply) || safe_retry)
+        && !task.blocked_by.contains(&q.id)
+        && task.status != TaskStatus::Held;
+    let terminal = unstarted
+        && task.status == TaskStatus::Done
+        && matches!(
+            run.status,
+            crate::run::RunStatus::Merged | crate::run::RunStatus::Ready
+        );
+    let successor = if unstarted && q.status == crate::ask::QuestionStatus::Abandoned {
+        superseding_approval(home, inquiry, &run, &target)
+    } else {
+        None
+    };
+    Some(ApprovalEvidence {
+        target,
+        terminal,
+        successor,
+    })
+}
+
+fn superseding_approval(
+    home: &Path,
+    old: &crate::task_inquiry::Inquiry,
+    run: &crate::run::RunState,
+    target: &crate::merge_decision::Target,
+) -> Option<(String, String)> {
+    let binding = run.land_approval.as_ref()?;
+    if binding.question == old.id || binding.head == target.head {
+        return None;
+    }
+    let q = crate::ask::Questions::at(home.join("questions"))
+        .read_history(&binding.question)
+        .ok()?;
+    if q.run != run.id
+        || q.node != crate::land::APPROVAL_NODE
+        || !q.status.open()
+        || q.routed_task.as_ref().is_some_and(|task| task != &old.task)
+        || !q
+            .merge_target
+            .as_ref()
+            .is_some_and(|next| next.pr == target.pr && next.head == binding.head)
+    {
+        return None;
+    }
+    let next = crate::task_inquiry::Outbox::at(home).get(&q.id).ok()?;
+    if next.task != old.task
+        || next.repo != old.repo
+        || next.run != old.run
+        || next.key != format!("question:{}", q.id)
+        || next
+            .decision
+            .as_ref()
+            .is_none_or(|d| d.status == crate::task_decision::Status::Resolved)
+    {
+        return None;
+    }
+    Some((binding.question.clone(), binding.head.clone()))
+}
+
+/// Finite retrospective scan. Forge observations are made before taking any
+/// execution or queue claim, and never authorize a command.
+pub(crate) async fn retire_obsolete_decisions(queue: &Queue, home: &Path) -> Result<()> {
+    retire_obsolete_with(queue, home, |repo, pr| async move {
+        observe_decision_pr(&repo, &pr).await
+    })
+    .await
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DecisionCursor {
+    cursor: String,
+    high_water: String,
+}
+
+async fn retire_obsolete_with<F, Fut>(queue: &Queue, home: &Path, mut observe: F) -> Result<()>
+where
+    F: FnMut(std::path::PathBuf, String) -> Fut,
+    Fut: Future<Output = Option<(String, String)>>,
+{
+    let outbox = crate::task_inquiry::Outbox::at(home);
+    let (mut items, _) = outbox.list_readable()?;
+    items.retain(|i| {
+        i.decision
+            .as_ref()
+            .is_some_and(|d| d.status != crate::task_decision::Status::Resolved)
+    });
+    items.sort_by(|a, b| a.id.cmp(&b.id));
+    let cursor_path = home.join("decision-reconcile-cursor");
+    let Some(last) = items.last() else {
+        return Ok(());
+    };
+    let fresh = || DecisionCursor {
+        cursor: String::new(),
+        high_water: last.id.clone(),
+    };
+    let mut cycle = std::fs::read(&cursor_path)
+        .ok()
+        .and_then(|body| serde_json::from_slice::<DecisionCursor>(&body).ok())
+        .filter(|c| c.cursor <= c.high_water)
+        .unwrap_or_else(fresh);
+    let range = |cycle: &DecisionCursor| {
+        items.partition_point(|i| i.id <= cycle.cursor)
+            ..items.partition_point(|i| i.id <= cycle.high_water)
+    };
+    if range(&cycle).is_empty() {
+        cycle = fresh();
+    }
+    let range = range(&cycle);
+    let mut observations = std::collections::BTreeMap::new();
+    for inquiry in items[range].iter().take(32) {
+        if let Some(evidence) = approval_target(home, queue, inquiry) {
+            let target = evidence.target;
+            let key = (inquiry.repo.clone(), target.pr.clone());
+            if !observations.contains_key(&key) {
+                if observations.len() == 5 {
+                    break;
+                }
+                let result = observe(key.0.clone(), key.1.clone()).await;
+                observations.insert(key.clone(), result);
+            }
+            if let Ok(_execution) = outbox.execution_claim(&inquiry.id)
+                && let Ok(_claim) = queue.claim(&inquiry.task)
+                && let Ok(_task_write) = queue.lock_task(&inquiry.task)
+                && let Some(run) = &inquiry.run
+                && let Ok(_owner) = crate::pr_head::owner_lock(home, run)
+            {
+                let questions = crate::ask::Questions::at(home.join("questions"));
+                if let Err(error) = questions.try_inspect_history(&inquiry.id, || {
+                    let current = outbox.get(&inquiry.id)?;
+                    if current != *inquiry {
+                        return Ok(());
+                    }
+                    let Some(current_evidence) = approval_target(home, queue, &current) else {
+                        return Ok(());
+                    };
+                    if current_evidence.target != target {
+                        return Ok(());
+                    }
+                    let observed = observations.get(&key).and_then(Option::as_ref);
+                    let observation = target_observation(&target, observed);
+                    let reason = observed
+                        .and_then(|(state, head)| current_evidence.obsolete_reason(state, head));
+                    outbox.try_update_decision(&inquiry.id, |d| {
+                        if current.decision.as_ref() != Some(d) {
+                            return Ok(false);
+                        }
+                        let changed = d.observe(observation);
+                        if let Some(reason) = reason {
+                            return Ok(d.retire_target(&reason)? || changed);
+                        }
+                        Ok(changed)
+                    })
+                }) {
+                    tracing::debug!("decision {} reconciliation deferred: {error:#}", inquiry.id);
+                }
+            }
+        }
+        let temporary = cursor_path.with_extension("tmp");
+        cycle.cursor.clone_from(&inquiry.id);
+        std::fs::write(&temporary, serde_json::to_vec(&cycle)?)?;
+        std::fs::rename(temporary, &cursor_path)?;
+    }
+    Ok(())
+}
+
+async fn observe_decision_pr(repo: &Path, pr: &str) -> Option<(String, String)> {
+    let mut command = tokio::process::Command::new("gh");
+    command
+        .args(["pr", "view", pr, "--json", "url,state,headRefOid"])
+        .current_dir(repo)
+        .env_remove("GH_REPO")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(5), command.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let snapshot: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    let head = snapshot["headRefOid"].as_str()?;
+    if snapshot["url"].as_str()? != pr || head.is_empty() {
+        return None;
+    }
+    Some((snapshot["state"].as_str()?.to_owned(), head.to_owned()))
+}
+
+fn target_observation(
+    target: &crate::merge_decision::Target,
+    observed: Option<&(String, String)>,
+) -> crate::task_decision::TargetObservation {
+    use crate::task_decision::{TargetObservation, TargetState};
+    let state = match observed.map(|(state, _)| state.as_str()) {
+        Some("OPEN") => TargetState::Open,
+        Some("MERGED") => TargetState::Merged,
+        Some("CLOSED") => TargetState::Closed,
+        _ => TargetState::Unknown,
+    };
+    TargetObservation {
+        pr: target.pr.clone(),
+        target_head: target.head.clone(),
+        head: observed.map(|(_, head)| head.clone()),
+        state,
+    }
+}
+
+fn obsolete_pr_reason(
+    state: &str,
+    head: &str,
+    target: &crate::merge_decision::Target,
+) -> Option<String> {
+    let outcome = match state {
+        "MERGED" if head == target.head => "merged at the requested head",
+        "MERGED" => "merged at a different head",
+        "CLOSED" => "closed without merging",
+        _ => return None,
+    };
+    Some(format!(
+        "Obsolete: {} is {outcome} (observed head {head}); no approval effect remains. This does not confirm application of a request.",
+        target.pr
+    ))
+}
+
+#[cfg(test)]
+#[test]
+fn obsolete_pr_requires_terminal_forge_state() {
+    let target = crate::merge_decision::Target {
+        pr: "https://github.com/example/project/pull/42".into(),
+        head: "old-head".into(),
+        language: "en".into(),
+    };
+    assert!(obsolete_pr_reason("OPEN", "new-head", &target).is_none());
+    assert!(obsolete_pr_reason("UNKNOWN", "old-head", &target).is_none());
+    assert!(
+        obsolete_pr_reason("MERGED", "old-head", &target)
+            .unwrap()
+            .contains("requested head")
+    );
+    assert!(
+        obsolete_pr_reason("MERGED", "new-head", &target)
+            .unwrap()
+            .contains("different head")
+    );
+    assert!(
+        obsolete_pr_reason("CLOSED", "old-head", &target)
+            .unwrap()
+            .contains("without merging")
+    );
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn obsolete_approval_needs_original_run_and_unaccepted_source() {
+    use crate::{
+        ask::{Question, Questions},
+        queue::Source,
+        run::{RunState, RunStatus},
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let queue = Queue::at(home.join("queue"));
+    let mut task = Task::new("work".into(), "work".into(), home.into(), Source::Human);
+    task.status = TaskStatus::Done;
+    queue.put(&mut task).unwrap();
+    let mut run = RunState::new(
+        home.into(),
+        "main".into(),
+        "base".into(),
+        "work".into(),
+        crate::config::Config::default(),
+    );
+    run.reserve_under(home).unwrap();
+    let mut q = Question::new(
+        run.id.clone(),
+        crate::land::APPROVAL_NODE.into(),
+        "land".into(),
+        "Merge?".into(),
+        String::new(),
+        vec!["merge".into()],
+    );
+    let target = crate::merge_decision::Target {
+        pr: "https://github.com/example/project/pull/42".into(),
+        head: "old-head".into(),
+        language: "en".into(),
+    };
+    q.merge_target = Some(target.clone());
+    Questions::at(home.join("questions")).put(&mut q).unwrap();
+    task.runs.push(run.id.clone());
+    queue.put(&mut task).unwrap();
+    let mut inquiry = crate::task_chat::live_record(home, &task, &q);
+    assert!(approval_target(home, &queue, &inquiry).is_none());
+    run.status = RunStatus::Merged;
+    run.pr = Some(crate::run::PrRecord {
+        url: target.pr.clone(),
+        number: 42,
+        state: "merged".into(),
+        checks: "green".into(),
+        round: 1,
+        rounds: 1,
+        red_at_merge: vec![],
+    });
+    run.save_under(home).unwrap();
+    assert_eq!(
+        approval_target(home, &queue, &inquiry),
+        Some(ApprovalEvidence {
+            target: target.clone(),
+            terminal: true,
+            successor: None
+        })
+    );
+    let outbox = crate::task_inquiry::Outbox::at(home);
+    let id = inquiry.id.clone();
+    outbox.enqueue(inquiry.clone()).unwrap();
+    retire_obsolete_with(&queue, home, |_, _| async { None })
+        .await
+        .unwrap();
+    let observed = outbox.get(&id).unwrap().decision.unwrap();
+    assert_eq!(
+        observed.attention(false),
+        crate::task_decision::Attention::ReceiptCheck
+    );
+    assert_ne!(observed.status, crate::task_decision::Status::Resolved);
+    retire_obsolete_with(&queue, home, |_, _| async {
+        Some(("OPEN".into(), "new-head".into()))
+    })
+    .await
+    .unwrap();
+    let observed = outbox.get(&id).unwrap().decision.unwrap();
+    assert_eq!(
+        observed.attention(false),
+        crate::task_decision::Attention::StaleTarget
+    );
+    assert_ne!(observed.status, crate::task_decision::Status::Resolved);
+    let claim = outbox.execution_claim(&id).unwrap();
+    retire_obsolete_with(&queue, home, |_, _| async {
+        Some(("MERGED".into(), "new-head".into()))
+    })
+    .await
+    .unwrap();
+    assert_eq!(outbox.get(&id).unwrap().decision.unwrap(), observed);
+    drop(claim);
+    retire_obsolete_with(&queue, home, |_, _| async {
+        Some(("MERGED".into(), "new-head".into()))
+    })
+    .await
+    .unwrap();
+    let retired = outbox.get(&id).unwrap().decision.unwrap();
+    assert_eq!(
+        retired.closure,
+        Some(crate::task_decision::Closure::Obsolete)
+    );
+    assert!(retired.source_retired);
+    assert!(
+        Questions::at(home.join("questions"))
+            .read_history(&q.id)
+            .unwrap()
+            .answer
+            .is_none()
+    );
+    let questions = crate::ask::Questions::at(home.join("questions"));
+    assert!(
+        questions
+            .update(&q.id, |q| q
+                .answer(crate::ask::Answer::Choice("merge".into())))
+            .is_err()
+    );
+    retire_obsolete_with(&queue, home, |_, _| async {
+        panic!("resolved inquiry was queried again")
+    })
+    .await
+    .unwrap();
+    assert_eq!(outbox.get(&id).unwrap().decision.unwrap(), retired);
+    inquiry
+        .decision
+        .as_mut()
+        .unwrap()
+        .accept("decision: merge")
+        .unwrap();
+    assert_eq!(
+        approval_target(home, &queue, &inquiry),
+        Some(ApprovalEvidence {
+            target: target.clone(),
+            terminal: false,
+            successor: None
+        })
+    );
+    let replacement = ApprovalEvidence {
+        target: target.clone(),
+        terminal: false,
+        successor: Some(("successor".into(), "new-head".into())),
+    };
+    assert!(replacement.obsolete_reason("OPEN", "other-head").is_none());
+    assert!(replacement.obsolete_reason("UNKNOWN", "new-head").is_none());
+    assert!(
+        replacement
+            .obsolete_reason("OPEN", "new-head")
+            .unwrap()
+            .contains("successor")
+    );
+    // A finite high-water pass shares the same PR observation and resumes
+    // from disk. One accepted effect and one missing target stay unresolved.
+    let mut legacy = None;
+    for index in 0..34 {
+        let mut source = q.clone();
+        source.id = format!("approval-{index:02}");
+        if index == 1 {
+            source
+                .answer(crate::ask::Answer::Choice("merge".into()))
+                .unwrap();
+            legacy = Some(source.id.clone());
+        }
+        if index == 33 {
+            source.merge_target = None;
+        }
+        questions.put(&mut source).unwrap();
+        let mut record = crate::task_chat::live_record(home, &task, &source);
+        if index == 0 {
+            record
+                .decision
+                .as_mut()
+                .unwrap()
+                .accept("decision: merge")
+                .unwrap();
+        }
+        if index == 1 {
+            record
+                .decision
+                .as_mut()
+                .unwrap()
+                .fail("historical response has no receipt")
+                .unwrap();
+        }
+        outbox.enqueue(record).unwrap();
+    }
+    let journal = home.join("notifications/task-chat-migration-v1");
+    std::fs::create_dir_all(&journal).unwrap();
+    std::fs::write(
+        journal.join("state.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "schema": 1, "pending": [], "sources": [legacy.unwrap()]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let calls = std::cell::Cell::new(0);
+    let observe = |_, _| {
+        calls.set(calls.get() + 1);
+        async { Some(("MERGED".into(), "old-head".into())) }
+    };
+    retire_obsolete_with(&queue, home, observe).await.unwrap();
+    assert_eq!(calls.get(), 1);
+    assert_eq!(
+        outbox
+            .list_readable()
+            .unwrap()
+            .0
+            .iter()
+            .filter(|i| i
+                .decision
+                .as_ref()
+                .is_some_and(|d| d.status != crate::task_decision::Status::Resolved))
+            .count(),
+        3
+    );
+    retire_obsolete_with(&Queue::at(home.join("queue")), home, observe)
+        .await
+        .unwrap();
+    assert_eq!(calls.get(), 2);
+    let pending = outbox
+        .list_readable()
+        .unwrap()
+        .0
+        .into_iter()
+        .filter(|i| {
+            i.decision
+                .as_ref()
+                .is_some_and(|d| d.status != crate::task_decision::Status::Resolved)
+        })
+        .map(|i| i.id)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        pending,
+        ["approval-00".into(), "approval-33".into()]
+            .into_iter()
+            .collect()
+    );
+    let legacy = questions.read_history("approval-01").unwrap();
+    assert_eq!(legacy.resolution().as_deref(), Some("merge"));
+    assert!(questions.held_reply("approval-01"));
+    assert_eq!(
+        outbox.get("approval-01").unwrap().decision.unwrap().closure,
+        Some(crate::task_decision::Closure::Obsolete)
+    );
+}
+
 /// Repair the decision projection from independently durable command receipts.
 /// This starts no workers and retries no operation.
 pub fn reconcile_decisions(queue: &Queue, home: &Path) -> Result<()> {
@@ -1643,9 +2222,6 @@ pub fn reconcile_decisions(queue: &Queue, home: &Path) -> Result<()> {
                 "Decision receipt reconciliation failed: {error:#}. Inspect this inquiry's receipt before retrying."
             );
             tracing::warn!("decision {id}: {message}");
-            if let Err(error) = outbox.update_decision(&id, |d| d.fail(&message)) {
-                tracing::warn!("decision {id} error could not be persisted: {error:#}");
-            }
             errors.push(format!("{id}: {message}"));
         }
     }
@@ -1679,6 +2255,19 @@ fn reconcile_inquiry(
     };
     if let Operation::Resume { run } = &command {
         return reconcile_resume_decision(queue, home, outbox, &inquiry.id, run);
+    }
+    let Ok(_execution) = outbox.execution_claim(&inquiry.id) else {
+        return Ok(());
+    };
+    let Ok(_claim) = queue.claim(&inquiry.task) else {
+        return Ok(());
+    };
+    let current = outbox.get(&inquiry.id)?;
+    let Some(decision) = current.decision else {
+        return Ok(());
+    };
+    if decision.status == Status::Resolved || decision.request.as_ref() != Some(&request) {
+        return Ok(());
     }
     let task = queue.get(&inquiry.task)?;
     ensure!(task.repo == inquiry.repo, "decision repository changed");

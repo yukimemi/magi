@@ -10934,7 +10934,8 @@ function decisionPhase(d) {
         ? { key: "retry", label: "Retry needed", glyph: "!", tone: "blocked" }
         : { key: "check", label: "Result check needed", glyph: "!", tone: "blocked" };
     case "resolved":
-      return d.legacy_settled
+      if (d.closure === "obsolete") return { key: "obsolete", label: "Resolved: obsolete target", glyph: "\u2713", tone: "answered" };
+      return d.legacy_settled || d.closure === "owner_settled"
         ? { key: "settled", label: "Resolved: settled by owner", glyph: "\u2713", tone: "answered" }
         : { key: "done", label: decisionLabels.resolved, glyph: "\u2713", tone: "answered" };
     default: return { key: "unknown", label: String(d.status), glyph: "?", tone: "waiting" };
@@ -10945,7 +10946,9 @@ function decisionGuidance(d) {
     case "awaiting_owner": return "Open the owning chat to discuss or request an operation. A reply alone is not a confirmed outcome.";
     case "queued": return "The request is recorded and waiting for a confirmed effect. It may already have been delivered; do not submit it again.";
     case "in_progress": return "The consumer has started the operation. Wait for its result and confirmed receipt.";
-    case "resolved": return d.legacy_settled
+    case "resolved": return d.closure === "obsolete"
+      ? "The original target is no longer actionable. No request was replayed; see the recorded observation below."
+      : d.legacy_settled || d.closure === "owner_settled"
       ? "Explicitly settled by the owner. Settlement records that no work remains; it does not confirm that the operation was applied. See the recorded reason below."
       : "Completed by a confirmed effect receipt or explicit settlement. Check the recorded outcome in history; a resolved item does not always mean an operation was applied.";
     case "retry_needed":
@@ -10965,6 +10968,13 @@ function decisionCard(item, tag = "li") {
     el("h2", { text: d.reason }),
     el("p", { class: "decision-meta", text: `Inquiry ${item.id}${item.task ? ` · Task ${item.task}` : " · Owning task unavailable"}` }),
     el("p", { class: "decision-guidance", text: decisionGuidance(d) }));
+  const attentionLabels = {
+    receipt_check: "Receipt verification", in_flight: "Effect in flight",
+    release_followup: "Release follow-up", stale_target: "Target changed or closed",
+  };
+  if (attentionLabels[item.attention]) card.append(el("p", { class: "decision-meta", text: attentionLabels[item.attention] }));
+  if (item.next_step) card.append(el("p", { class: "decision-guidance", text: item.next_step }));
+  if (item.last_observation) card.append(el("p", { class: "decision-meta", text: `Last observation: ${item.last_observation}` }));
   if (d.status === "retry_needed" && !d.request) card.append(el("p", { class: "decision-status", text: "No operation request recorded · outcome unconfirmed. Saved replies do not prove completion." }));
   card.append(el("div", { class: "decision-links" },
     ...(item.chat ? [el("a", { class: "btn btn-quiet", href: decisionChatLink(item), text: "Open inquiry in chat" })] : []),
@@ -11021,12 +11031,14 @@ function renderDecisionList(list, items) {
 function renderDecisions() {
   const active = decisionState.items.filter(item => item.decision.status !== "resolved");
   const resolved = decisionState.items.filter(item => item.decision.status === "resolved");
-  const counts = `${active.length} unresolved · ${resolved.length} resolved (history)`;
+  const owner = active.filter(item => item.attention === "owner_choice");
+  const checks = active.filter(item => item.attention !== "owner_choice");
+  const counts = `${owner.length} owner choices · ${checks.length} receipt verification · ${resolved.length} resolved (history)`;
   const incomplete = decisionState.unreadable || decisionState.migrationErrors.length;
   for (const id of ["decision-badge-rail", "decision-badge-dock"]) {
     const badge = $(id);
-    setText(badge, String(active.length)); show(badge, active.length > 0);
-    badge.setAttribute("aria-label", `${active.length} unresolved${decisionState.error ? " (last loaded; refresh failed)" : incomplete ? " (partial list)" : ""}`);
+    setText(badge, String(owner.length)); show(badge, owner.length > 0);
+    badge.setAttribute("aria-label", `${owner.length} owner choices${decisionState.error ? " (last loaded; refresh failed)" : incomplete ? " (partial list)" : ""}`);
   }
   setText($("decisions-count"), decisionState.error
     ? decisionState.loaded ? `Refresh failed · last loaded: ${counts}` : "Unable to load decisions"
@@ -11039,7 +11051,10 @@ function renderDecisions() {
   show($("decisions-error"), Boolean(warning));
   if (warning) $("decisions-error").replaceChildren(
     el("p", { class: "decision-error", text: warning }), el("button", { class: "btn btn-quiet", type: "button", text: "Retry loading", onclick: () => loadDecisions() }));
-  renderDecisionList($("decisions-list"), active);
+  renderDecisionList($("decisions-list"), owner);
+  renderDecisionList($("decisions-checks"), checks);
+  setText($("decisions-verification").querySelector("summary"), `Receipt verification (${checks.length})`);
+  show($("decisions-verification"), checks.length > 0);
   renderDecisionList($("decisions-resolved"), resolved);
   setText($("decisions-history").querySelector("summary"), `Resolved history (${resolved.length})`);
   show($("decisions-empty"), decisionState.loaded && !active.length && !warning);

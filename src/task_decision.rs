@@ -33,6 +33,82 @@ pub struct Event {
     pub evidence: String,
 }
 
+/// Distinct reasons a decision no longer requires an operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Closure {
+    /// The exact effect receipt was confirmed.
+    Applied,
+    /// The original target no longer admits the decision.
+    Obsolete,
+    /// The owner explicitly settled the inquiry.
+    OwnerSettled,
+}
+
+/// The last confirmed read of an approval's exact forge target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetState {
+    /// The PR is open.
+    Open,
+    /// The PR is merged.
+    Merged,
+    /// The PR is closed without merging.
+    Closed,
+    /// The forge did not provide a usable observation.
+    Unknown,
+}
+
+/// Display evidence only; never a receipt or fresh consent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetObservation {
+    /// Exact saved approval target.
+    pub pr: String,
+    /// Head the approval was originally about.
+    pub target_head: String,
+    /// Head returned by the forge, if known.
+    pub head: Option<String>,
+    /// Lifecycle returned by the forge.
+    pub state: TargetState,
+}
+
+impl TargetObservation {
+    pub(crate) fn stale(&self) -> bool {
+        matches!(self.state, TargetState::Merged | TargetState::Closed)
+            || (self.state == TargetState::Open
+                && self
+                    .head
+                    .as_ref()
+                    .is_some_and(|head| head != &self.target_head))
+    }
+
+    pub(crate) fn describe(&self) -> String {
+        let state = match self.state {
+            TargetState::Open => "open",
+            TargetState::Merged => "merged",
+            TargetState::Closed => "closed without merging",
+            TargetState::Unknown => "unknown (forge observation unavailable)",
+        };
+        let head = self.head.as_deref().unwrap_or("unknown");
+        format!(
+            "PR {}: {state}; observed head {head}; approval head {}",
+            self.pr, self.target_head
+        )
+    }
+}
+
+/// Display classification shared by the list, its badge and chat triage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Attention {
+    OwnerChoice,
+    ReceiptCheck,
+    InFlight,
+    ReleaseFollowup,
+    StaleTarget,
+    Resolved,
+}
+
 /// Durable decision state embedded in an inquiry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -56,6 +132,15 @@ pub struct Decision {
     /// remaining work. Operational source readers must not consume it again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub legacy_settled: bool,
+    /// Resolution provenance; absent in historical records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closure: Option<Closure>,
+    /// A source question proven retired independently of its saved reply.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub source_retired: bool,
+    /// Latest read-only forge evidence, not a decision outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_observation: Option<TargetObservation>,
     /// Complete lifecycle history; never pruned by delivery or read receipts.
     pub history: Vec<Event>,
 }
@@ -71,8 +156,71 @@ impl Decision {
             retry_safe: false,
             source_answer_at: None,
             legacy_settled: false,
+            closure: None,
+            source_retired: false,
+            last_observation: None,
             history: vec![],
         }
+    }
+
+    pub(crate) fn attention(&self, release: bool) -> Attention {
+        if self.status == Status::Resolved {
+            return Attention::Resolved;
+        }
+        if self
+            .last_observation
+            .as_ref()
+            .is_some_and(TargetObservation::stale)
+        {
+            return if self.request.is_some() && !self.retry_safe {
+                Attention::ReceiptCheck
+            } else {
+                Attention::StaleTarget
+            };
+        }
+        if self
+            .last_observation
+            .as_ref()
+            .is_some_and(|o| o.state == TargetState::Unknown)
+        {
+            return Attention::ReceiptCheck;
+        }
+        match self.status {
+            Status::AwaitingOwner => Attention::OwnerChoice,
+            Status::RetryNeeded if self.retry_safe => Attention::OwnerChoice,
+            Status::RetryNeeded => Attention::ReceiptCheck,
+            Status::Queued | Status::InProgress if release => Attention::ReleaseFollowup,
+            Status::Queued | Status::InProgress => Attention::InFlight,
+            Status::Resolved => Attention::Resolved,
+        }
+    }
+
+    pub(crate) fn observe(&mut self, observation: TargetObservation) -> bool {
+        if self.status == Status::Resolved || self.last_observation.as_ref() == Some(&observation) {
+            return false;
+        }
+        self.last_observation = Some(observation);
+        true
+    }
+
+    pub(crate) fn retire_target(&mut self, reason: &str) -> Result<bool> {
+        let changed = if self.request.is_some() && self.retry_safe {
+            ensure!(
+                self.status == Status::RetryNeeded,
+                "effect is not proven unstarted"
+            );
+            ensure!(!reason.trim().is_empty(), "retirement reason is empty");
+            self.error = None;
+            self.retry_safe = false;
+            self.closure = Some(Closure::Obsolete);
+            self.event(Status::Resolved, reason)
+        } else {
+            self.retire(reason)?
+        };
+        if changed {
+            self.source_retired = true;
+        }
+        Ok(changed)
     }
 
     fn event(&mut self, status: Status, evidence: &str) -> bool {
@@ -168,6 +316,7 @@ impl Decision {
         }
         self.error = None;
         self.retry_safe = false;
+        self.closure = Some(Closure::Applied);
         Ok(self.event(Status::Resolved, receipt))
     }
 
@@ -184,6 +333,7 @@ impl Decision {
         );
         self.error = None;
         self.retry_safe = false;
+        self.closure = Some(Closure::Obsolete);
         Ok(self.event(Status::Resolved, reason))
     }
 
@@ -208,6 +358,7 @@ impl Decision {
         self.legacy_settled = true;
         self.error = None;
         self.retry_safe = false;
+        self.closure = Some(Closure::OwnerSettled);
         Ok(self.event(Status::Resolved, reason))
     }
 
@@ -222,6 +373,7 @@ impl Decision {
             "an accepted effect requires receipt reconciliation"
         );
         ensure!(!reason.trim().is_empty(), "settlement reason is empty");
+        self.closure = Some(Closure::OwnerSettled);
         Ok(self.event(Status::Resolved, reason))
     }
 }
@@ -242,6 +394,7 @@ mod tests {
             .applied("publication receipt: PR 42 confirmed")
             .unwrap();
         assert_eq!(decision.status, Status::Resolved);
+        assert_eq!(decision.closure, Some(Closure::Applied));
         assert_eq!(decision.history.len(), 3);
         assert!(!decision.applied("same receipt after restart").unwrap());
     }
@@ -275,6 +428,7 @@ mod tests {
             .settle("owner explicitly confirmed no change is necessary")
             .unwrap();
         assert_eq!(decision.status, Status::Resolved);
+        assert_eq!(decision.closure, Some(Closure::OwnerSettled));
         assert!(decision.request.is_none());
     }
 }
