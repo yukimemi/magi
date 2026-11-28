@@ -4,13 +4,14 @@
 //! the same commit and both attempts exit non-zero, exiting non-zero twice proves only
 //! that verification stays red — not that the same test failed twice. This module parses
 //! raw command output (before `run::summarize_verify` reduces it) to extract confirmed,
-//! count-reconciled terminal test failures, separates intermediate `TRY` failures,
+//! count-reconciled terminal test failures (including final-attempt `TRY N <FAIL>`
+//! entries under nextest `Summary`), separates intermediate `TRY` retries,
 //! `FLAKY` passes, and cancellations from terminal verdicts, compares both attempts
 //! conservatively (`Matching`, `Distinct`, or `Unknown`), and formats the saved record
 //! consistently across events, CLI/web reports, fixer prompts, recovery evidence, stop
 //! reasons, and automatic task chat reports.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
@@ -583,7 +584,7 @@ fn parse_libtest_stream(
     let mut active: Option<ActiveLibtest> = None;
     let mut standalone_collecting = false;
     let mut standalone_list: Vec<String> = Vec::new();
-    let mut nextest_captured = false;
+    let mut nextest_captured: Option<NextestCapturedMode> = None;
 
     let commit_active = |run: ActiveLibtest,
                          summary: &mut LibtestSummary,
@@ -609,47 +610,67 @@ fn parse_libtest_stream(
 
     for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
+        let top_level = is_top_level(line);
 
         // If an active libtest run already found a valid closing summary and a new
         // top-level runner boundary begins, close the previous run first.
         if let Some(run) = active.as_ref()
             && run.in_failures_section
             && run.last_valid_closing.is_some()
-            && (parse_libtest_running_header(trimmed).is_some()
+            && ((top_level && parse_libtest_running_header(trimmed).is_some())
                 || parse_cargo_running_suite(trimmed).is_some()
                 || parse_nextest_summary_header(trimmed).is_some()
-                || trimmed == "------------")
+                || (top_level && is_nextest_rule(trimmed)))
             && let Some(finished) = active.take()
         {
             commit_active(finished, &mut summary, &mut captured_ranges);
         }
 
         if active.is_none() {
-            if is_nextest_captured_header(trimmed) {
-                nextest_captured = true;
+            if let Some(mode) = parse_nextest_captured_header(line) {
+                nextest_captured = Some(mode);
                 continue;
             }
-            if nextest_captured {
-                if trimmed == "------------" {
-                    nextest_captured = false;
-                } else {
+            if let Some(mode) = nextest_captured {
+                if top_level && is_nextest_rule(trimmed) {
+                    nextest_captured = None;
                     continue;
+                }
+                match mode {
+                    NextestCapturedMode::Indented => {
+                        if !trimmed.is_empty() && !line.starts_with("    ") {
+                            nextest_captured = None;
+                        } else {
+                            continue;
+                        }
+                    }
+                    NextestCapturedMode::Unindented => {
+                        if trimmed.starts_with("Cancelling due to ")
+                            || trimmed == "test run cancelled"
+                            || trimmed.starts_with("error:")
+                            || is_nextest_starting_line(trimmed)
+                        {
+                            nextest_captured = None;
+                        } else {
+                            continue;
+                        }
+                    }
                 }
             }
         }
 
         if let Some(run) = active.as_mut() {
             if !run.in_failures_section {
-                if trimmed == "failures:" && !line.starts_with(' ') {
+                if top_level && trimmed == "failures:" {
                     run.in_failures_section = true;
                     run.captured_start = Some(idx);
                     run.collecting_list = true;
                     run.current_list.clear();
-                } else if let Some(name) = parse_libtest_live_failed(trimmed) {
+                } else if top_level && let Some(name) = parse_libtest_live_failed(trimmed) {
                     run.live_failed.insert(name);
-                } else if let Some(name) = parse_libtest_long_running(trimmed) {
+                } else if top_level && let Some(name) = parse_libtest_long_running(trimmed) {
                     intermediate.record_long_running(name);
-                } else if let Some(res) = parse_libtest_result(trimmed) {
+                } else if top_level && let Some(res) = parse_libtest_result(trimmed) {
                     if res.ok
                         && res.failed == 0
                         && res.total() == run.expected_total
@@ -660,20 +681,20 @@ fn parse_libtest_stream(
                         summary.inconsistent = true;
                         active = None;
                     }
-                } else if parse_libtest_running_header(trimmed).is_some()
+                } else if (top_level && parse_libtest_running_header(trimmed).is_some())
                     || parse_nextest_summary_header(trimmed).is_some()
                 {
                     if let Some(unfinished) = active.take() {
                         commit_active(unfinished, &mut summary, &mut captured_ranges);
                     }
-                    if let Some(total) = parse_libtest_running_header(trimmed) {
+                    if top_level && let Some(total) = parse_libtest_running_header(trimmed) {
                         summary.runs += 1;
                         active = Some(new_active_libtest(total, pending_suite.take()));
                     }
                 }
             } else {
                 // Inside failures: section (captured output + final failures list).
-                if trimmed == "failures:" && !line.starts_with(' ') {
+                if top_level && trimmed == "failures:" {
                     run.collecting_list = true;
                     run.current_list.clear();
                 } else if run.collecting_list {
@@ -686,14 +707,14 @@ fn parse_libtest_stream(
                         }
                     } else if trimmed.is_empty() {
                         run.collecting_list = false;
-                    } else if let Some(res) = parse_libtest_result(trimmed) {
+                    } else if top_level && let Some(res) = parse_libtest_result(trimmed) {
                         run.collecting_list = false;
                         try_close_libtest(run, idx, &res);
                     } else {
                         run.collecting_list = false;
                         run.current_list.clear();
                     }
-                } else if let Some(res) = parse_libtest_result(trimmed) {
+                } else if top_level && let Some(res) = parse_libtest_result(trimmed) {
                     try_close_libtest(run, idx, &res);
                 }
             }
@@ -707,12 +728,12 @@ fn parse_libtest_stream(
             pending_suite = Some(suite);
             standalone_collecting = false;
             standalone_list.clear();
-        } else if let Some(total) = parse_libtest_running_header(trimmed) {
+        } else if top_level && let Some(total) = parse_libtest_running_header(trimmed) {
             summary.runs += 1;
             standalone_collecting = false;
             standalone_list.clear();
             active = Some(new_active_libtest(total, pending_suite.take()));
-        } else if trimmed == "failures:" && !line.starts_with(' ') {
+        } else if top_level && trimmed == "failures:" {
             standalone_collecting = true;
             standalone_list.clear();
         } else if standalone_collecting {
@@ -722,7 +743,7 @@ fn parse_libtest_stream(
                 }
             } else if trimmed.is_empty() {
                 standalone_collecting = false;
-            } else if let Some(res) = parse_libtest_result(trimmed) {
+            } else if top_level && let Some(res) = parse_libtest_result(trimmed) {
                 standalone_collecting = false;
                 record_standalone_libtest(&res, &standalone_list, &mut summary);
                 standalone_list.clear();
@@ -730,11 +751,11 @@ fn parse_libtest_stream(
                 standalone_collecting = false;
                 standalone_list.clear();
             }
-        } else if let Some(res) = parse_libtest_result(trimmed) {
+        } else if top_level && let Some(res) = parse_libtest_result(trimmed) {
             record_standalone_libtest(&res, &standalone_list, &mut summary);
             standalone_list.clear();
             pending_suite = None;
-        } else if let Some(name) = parse_libtest_long_running(trimmed) {
+        } else if top_level && let Some(name) = parse_libtest_long_running(trimmed) {
             intermediate.record_long_running(name);
         }
     }
@@ -932,21 +953,88 @@ struct NextestHeader {
     unrecognized_failure_token: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NextestCapturedMode {
+    /// Indented captured output (`  stdout ───`, `  stderr ───`, `  combined ───`,
+    /// or ASCII `---`), where body lines are empty or indented by at least 4 spaces.
+    Indented,
+    /// Unindented captured output (`── stdout ──`, `-- stdout --`, `--- STDOUT: ... ---`,
+    /// `─── STDOUT: ... ───`, including `TRY N STDOUT:` variants).
+    Unindented,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NextestProgressToken {
+    /// Completed progress counter such as `(1/2)` or `( 475/3510)`.
+    Completed,
+    /// Retry placeholder indicating an intermediate attempt that will be retried,
+    /// such as `(───)`, `(─────────)`, `(---)`, or `(  ⋯/3510)`.
+    RetryPlaceholder,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NextestStatusKind {
-    TerminalFailure,
-    Try,
+    /// Failure status (`FAIL`, `TIMEOUT`, `ABORT`, `EXECFAIL`, `LEAK-FAIL`,
+    /// `FAIL+LEAK`, `SIG*`), either bare (`attempt == None`) or retried (`attempt == Some(n)`).
+    Failure,
+    /// Successful non-flaky completion (`PASS`, `LEAK`).
+    Pass,
+    /// Passed on retry (`FLAKY`, `FLAKY N/M`).
     Flaky,
+    /// Cancellation status (`CANCEL`, `CANCELLED`, `TERMINATING`).
     Cancel,
-    NonFailure,
+    /// Other non-terminal, non-failure status (`SKIP`, `SLOW`, `START`, `RETRY`).
+    Other,
 }
 
 struct NextestStatusLine {
     kind: NextestStatusKind,
+    attempt: Option<usize>,
+    progress: Option<NextestProgressToken>,
     failure: TerminalFailure,
+}
+
+#[derive(Default)]
+struct RunTestHistory {
+    max_attempt: usize,
+    passed: bool,
+    try_failures: Vec<usize>,
+}
+
+#[derive(Default)]
+struct SummaryTestEntries {
+    bare_failures: usize,
+    try_failures: Vec<(usize, bool)>,
+    saw_pass_or_flaky: bool,
+    max_attempt: usize,
+}
+
+fn is_top_level(line: &str) -> bool {
+    !line.starts_with(' ') && !line.starts_with('\t')
+}
+
+fn is_rule_chars(s: &str, min_chars: usize) -> bool {
+    s.chars().count() >= min_chars && (s.chars().all(|c| c == '-') || s.chars().all(|c| c == '─'))
+}
+
+fn is_nextest_rule(trimmed: &str) -> bool {
+    is_rule_chars(trimmed, 12)
 }
 
 fn in_ranges(idx: usize, ranges: &[(usize, usize)]) -> bool {
     ranges.iter().any(|&(a, b)| idx >= a && idx <= b)
+}
+
+fn flush_run_history(
+    run_history: &mut BTreeMap<TerminalFailure, RunTestHistory>,
+    intermediate: &mut IntermediateNotes,
+) {
+    for (failure, exec) in std::mem::take(run_history) {
+        let distinct_attempts: BTreeSet<usize> = exec.try_failures.into_iter().collect();
+        for _ in distinct_attempts {
+            intermediate.record_try(failure.display_name());
+        }
+    }
 }
 
 fn parse_nextest_stream(
@@ -955,9 +1043,10 @@ fn parse_nextest_stream(
     intermediate: &mut IntermediateNotes,
 ) -> NextestSummary {
     let mut summary = NextestSummary::default();
-    let mut in_captured = false;
+    let mut in_captured: Option<NextestCapturedMode> = None;
     let mut started_open = false;
     let mut saw_summary_flaky = 0usize;
+    let mut run_history: BTreeMap<TerminalFailure, RunTestHistory> = BTreeMap::new();
     let mut i = 0usize;
 
     while i < lines.len() {
@@ -965,32 +1054,53 @@ fn parse_nextest_stream(
             i += 1;
             continue;
         }
-        let trimmed = lines[i].trim();
+        let line = &lines[i];
+        let trimmed = line.trim();
+        let top_level = is_top_level(line);
 
-        if is_nextest_captured_header(trimmed) {
-            in_captured = true;
+        if let Some(mode) = parse_nextest_captured_header(line) {
+            in_captured = Some(mode);
             i += 1;
             continue;
         }
-        if trimmed == "------------" {
-            in_captured = false;
+        if top_level && is_nextest_rule(trimmed) {
+            in_captured = None;
             i += 1;
             continue;
         }
-        if in_captured {
-            // A genuine nextest cancellation banner or new start ends captured output.
-            if trimmed.starts_with("Cancelling due to ")
-                || trimmed == "test run cancelled"
-                || is_nextest_starting_line(trimmed)
-            {
-                in_captured = false;
-            } else {
-                i += 1;
-                continue;
+        if let Some(mode) = in_captured {
+            match mode {
+                NextestCapturedMode::Indented => {
+                    // Indented captured blocks consist solely of blank lines and 4-space-indented
+                    // test output; any non-empty line with fewer than 4 leading spaces (such as
+                    // `  TRY 2 PASS`, `   FLAKY 2/3`, `Cancelling due to ...`, `error:`) ends it.
+                    if !trimmed.is_empty() && !line.starts_with("    ") {
+                        in_captured = None;
+                    } else {
+                        i += 1;
+                        continue;
+                    }
+                }
+                NextestCapturedMode::Unindented => {
+                    // A genuine nextest cancellation banner or new start ends unindented captured output.
+                    if trimmed.starts_with("Cancelling due to ")
+                        || trimmed == "test run cancelled"
+                        || is_nextest_starting_line(trimmed)
+                    {
+                        in_captured = None;
+                    } else {
+                        i += 1;
+                        continue;
+                    }
+                }
             }
         }
 
         if is_nextest_starting_line(trimmed) {
+            if started_open {
+                summary.incomplete = true;
+                flush_run_history(&mut run_history, intermediate);
+            }
             started_open = true;
             i += 1;
             continue;
@@ -1016,12 +1126,31 @@ fn parse_nextest_stream(
                 summary.inconsistent = true;
             }
 
-            let mut block_failures = Vec::new();
+            let mut summary_tests: BTreeMap<TerminalFailure, SummaryTestEntries> = BTreeMap::new();
+            let mut block_inconsistent = false;
             let mut j = i + 1;
             while j < lines.len() && !in_ranges(j, libtest_captured) {
-                let next_trimmed = lines[j].trim();
+                let next_line = &lines[j];
+                let next_trimmed = next_line.trim();
+                if parse_nextest_captured_header(next_line) == Some(NextestCapturedMode::Indented) {
+                    j += 1;
+                    while j < lines.len() && !in_ranges(j, libtest_captured) {
+                        let cap_line = &lines[j];
+                        let cap_trimmed = cap_line.trim();
+                        if parse_nextest_captured_header(cap_line)
+                            == Some(NextestCapturedMode::Indented)
+                            || cap_trimmed.is_empty()
+                            || cap_line.starts_with("    ")
+                        {
+                            j += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    continue;
+                }
                 if next_trimmed.is_empty()
-                    || next_trimmed == "------------"
+                    || (is_top_level(next_line) && is_nextest_rule(next_trimmed))
                     || next_trimmed.starts_with("error:")
                     || next_trimmed.starts_with("[cargo-make]")
                     || parse_nextest_summary_header(next_trimmed).is_some()
@@ -1031,32 +1160,106 @@ fn parse_nextest_stream(
                 let Some(parsed) = parse_nextest_status_line(next_trimmed) else {
                     break;
                 };
+                let entry = summary_tests.entry(parsed.failure.clone()).or_default();
+                if let Some(attempt) = parsed.attempt {
+                    entry.max_attempt = entry.max_attempt.max(attempt);
+                }
                 match parsed.kind {
-                    NextestStatusKind::TerminalFailure => {
-                        if block_failures.len() <= MAX_TERMINAL_FAILURES {
-                            block_failures.push(parsed.failure);
+                    NextestStatusKind::Failure => {
+                        let is_placeholder =
+                            parsed.progress == Some(NextestProgressToken::RetryPlaceholder);
+                        if let Some(attempt) = parsed.attempt {
+                            entry.try_failures.push((attempt, is_placeholder));
+                        } else if is_placeholder {
+                            block_inconsistent = true;
+                        } else {
+                            entry.bare_failures += 1;
                         }
                     }
-                    NextestStatusKind::Try => {
-                        // Intermediate retry failures inside Summary are strictly separated
-                        // from terminal failures.
-                        intermediate.record_try(parsed.failure.display_name());
-                    }
                     NextestStatusKind::Flaky => {
+                        entry.saw_pass_or_flaky = true;
                         intermediate.record_flaky(parsed.failure.display_name());
+                    }
+                    NextestStatusKind::Pass => {
+                        entry.saw_pass_or_flaky = true;
                     }
                     NextestStatusKind::Cancel => {
                         intermediate.cancelled = true;
                     }
-                    NextestStatusKind::NonFailure => {}
+                    NextestStatusKind::Other => {}
                 }
                 j += 1;
             }
+
+            // Resolve terminal failures per `(suite, test)` from the Summary block,
+            // reinforced by execution history for this run:
+            // - A bare failure takes precedence over `TRY` lines for the same test.
+            // - Tests that reached `FLAKY` or `PASS` have no terminal failure.
+            // - `TRY` lines with a retry placeholder or a higher observed attempt are intermediate.
+            // - The remaining highest-attempt failure is terminal; earlier attempts (deduplicated
+            //   across execution and Summary) are recorded as intermediate retries.
+            let mut block_failures = Vec::new();
+            for (failure, entry) in summary_tests {
+                let exec = run_history.remove(&failure).unwrap_or_default();
+                let combined_max_attempt = entry.max_attempt.max(exec.max_attempt);
+                let reached_pass = entry.saw_pass_or_flaky || exec.passed;
+
+                let mut resolved_terminal_attempt: Option<usize> = None;
+                let mut is_terminal_failure = false;
+
+                if entry.bare_failures > 0 {
+                    if entry.bare_failures > 1 || reached_pass {
+                        block_inconsistent = true;
+                    } else {
+                        is_terminal_failure = true;
+                    }
+                } else if !entry.try_failures.is_empty() && !reached_pass {
+                    let eligible: Vec<usize> = entry
+                        .try_failures
+                        .iter()
+                        .filter(|&&(attempt, is_placeholder)| {
+                            !is_placeholder && attempt >= combined_max_attempt
+                        })
+                        .map(|&(attempt, _)| attempt)
+                        .collect();
+                    if let Some(&max_eligible) = eligible.iter().max() {
+                        let count_at_max = eligible.iter().filter(|&&a| a == max_eligible).count();
+                        if count_at_max > 1 {
+                            block_inconsistent = true;
+                        } else {
+                            is_terminal_failure = true;
+                            resolved_terminal_attempt = Some(max_eligible);
+                        }
+                    }
+                }
+
+                if is_terminal_failure {
+                    block_failures.push(failure.clone());
+                }
+
+                let mut intermediate_attempts: BTreeSet<usize> = BTreeSet::new();
+                for attempt in exec.try_failures {
+                    if Some(attempt) != resolved_terminal_attempt {
+                        intermediate_attempts.insert(attempt);
+                    }
+                }
+                for (attempt, _) in entry.try_failures {
+                    if Some(attempt) != resolved_terminal_attempt {
+                        intermediate_attempts.insert(attempt);
+                    }
+                }
+                for _ in intermediate_attempts {
+                    intermediate.record_try(failure.display_name());
+                }
+            }
+            flush_run_history(&mut run_history, intermediate);
 
             if header.expected_failures > MAX_TERMINAL_FAILURES
                 || block_failures.len() > MAX_TERMINAL_FAILURES
             {
                 summary.overflow = true;
+            } else if block_inconsistent {
+                summary.inconsistent = true;
             } else if header.expected_failures == 0 {
                 if !block_failures.is_empty() {
                     summary.inconsistent = true;
@@ -1072,20 +1275,34 @@ fn parse_nextest_stream(
             continue;
         }
 
-        // Non-summary status lines during execution: record intermediate TRY / FLAKY / CANCEL
-        // only, never terminal failures (only final Summary decides terminal failures).
+        // Non-summary status lines during execution: track per-test retry history, FLAKY,
+        // and CANCEL only; only final Summary decides terminal failures.
         if let Some(parsed) = parse_nextest_status_line(trimmed) {
+            let hist = run_history.entry(parsed.failure.clone()).or_default();
+            if let Some(attempt) = parsed.attempt {
+                hist.max_attempt = hist.max_attempt.max(attempt);
+            }
             match parsed.kind {
-                NextestStatusKind::Try => intermediate.record_try(parsed.failure.display_name()),
+                NextestStatusKind::Failure => {
+                    if let Some(attempt) = parsed.attempt {
+                        hist.try_failures.push(attempt);
+                    }
+                }
+                NextestStatusKind::Pass => {
+                    hist.passed = true;
+                }
                 NextestStatusKind::Flaky => {
-                    intermediate.record_flaky(parsed.failure.display_name())
+                    hist.passed = true;
+                    intermediate.record_flaky(parsed.failure.display_name());
                 }
                 NextestStatusKind::Cancel => intermediate.cancelled = true,
-                NextestStatusKind::TerminalFailure | NextestStatusKind::NonFailure => {}
+                NextestStatusKind::Other => {}
             }
         }
         i += 1;
     }
+
+    flush_run_history(&mut run_history, intermediate);
 
     if saw_summary_flaky > intermediate.flaky_count {
         intermediate.flaky_count = saw_summary_flaky;
@@ -1096,9 +1313,65 @@ fn parse_nextest_stream(
     summary
 }
 
-fn is_nextest_captured_header(trimmed: &str) -> bool {
-    (trimmed.starts_with("--- STDOUT:") || trimmed.starts_with("--- STDERR:"))
-        && trimmed.ends_with("---")
+fn parse_nextest_captured_header(line: &str) -> Option<NextestCapturedMode> {
+    let trimmed = line.trim();
+    if line.starts_with("  ") && !line.starts_with("    ") {
+        // Default nextest 0.9+ indented stream headers: `  stdout ───`, `  stderr ───`,
+        // `  combined ───`, and ASCII `---` equivalents.
+        for prefix in ["stdout ", "stderr ", "combined "] {
+            if let Some(rest) = trimmed.strip_prefix(prefix)
+                && is_rule_chars(rest.trim(), 2)
+            {
+                return Some(NextestCapturedMode::Indented);
+            }
+        }
+        return None;
+    }
+    if !is_top_level(line) {
+        return None;
+    }
+    // `--no-output-indent` headers: `── stdout ──`, `-- stderr --`, `── combined ──`.
+    for delim in ["──", "--"] {
+        if let Some(inner) = trimmed
+            .strip_prefix(delim)
+            .and_then(|s| s.strip_suffix(delim))
+        {
+            let inner = inner.trim_matches(['─', '-']).trim();
+            if matches!(inner, "stdout" | "stderr" | "combined") {
+                return Some(NextestCapturedMode::Unindented);
+            }
+        }
+    }
+    // Legacy / verbose nextest headers: `--- STDOUT: ... ---`, `--- TRY 1 STDERR: ... ---`,
+    // and Unicode `─── ... ───` equivalents.
+    for delim in ["---", "───"] {
+        if let Some(inner) = trimmed
+            .strip_prefix(delim)
+            .and_then(|s| s.strip_suffix(delim))
+        {
+            let inner = inner.trim();
+            let stream_part = if let Some(after_try) = inner.strip_prefix("TRY ") {
+                let mut parts = after_try.splitn(2, char::is_whitespace);
+                let Some(n) = parts.next() else {
+                    continue;
+                };
+                if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                parts.next().unwrap_or("").trim_start()
+            } else {
+                inner
+            };
+            if stream_part.starts_with("STDOUT:")
+                || stream_part.starts_with("STDERR:")
+                || stream_part.starts_with("COMBINED:")
+                || stream_part.starts_with("OUTPUT:")
+            {
+                return Some(NextestCapturedMode::Unindented);
+            }
+        }
+    }
+    None
 }
 
 fn is_nextest_starting_line(trimmed: &str) -> bool {
@@ -1225,6 +1498,62 @@ fn is_duration_token(tok: &str) -> bool {
     !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit() || b == b'.')
 }
 
+fn is_nextest_failure_status(status: &str) -> bool {
+    matches!(
+        status,
+        "FAIL" | "TIMEOUT" | "ABORT" | "EXECFAIL" | "LEAK-FAIL" | "FAIL+LEAK"
+    ) || (status.starts_with("SIG")
+        && status.len() >= 5
+        && status
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
+}
+
+fn parse_flaky_attempt(prefix: &str) -> Option<usize> {
+    let rest = prefix.strip_prefix("FLAKY ")?.trim();
+    let (attempt_str, total_str) = rest.split_once('/')?;
+    let attempt = attempt_str.trim().parse::<usize>().ok()?;
+    let total_token = total_str.split_whitespace().next()?;
+    let _total = total_token.parse::<usize>().ok()?;
+    (attempt > 0).then_some(attempt)
+}
+
+fn is_retry_placeholder_chars(s: &str) -> bool {
+    !s.is_empty() && (s.chars().all(|c| matches!(c, '─' | '-' | '⋯' | '…')) || s == "...")
+}
+
+fn strip_nextest_progress_token(rest: &str) -> (Option<NextestProgressToken>, &str) {
+    let Some(after_open) = rest.strip_prefix('(') else {
+        return (None, rest);
+    };
+    let Some((inner, tail)) = after_open.split_once(')') else {
+        return (None, rest);
+    };
+    let inner_trimmed = inner.trim();
+    if is_retry_placeholder_chars(inner_trimmed) {
+        return (
+            Some(NextestProgressToken::RetryPlaceholder),
+            tail.trim_start(),
+        );
+    }
+    if let Some((a, b)) = inner.split_once('/') {
+        let a = a.trim();
+        let b = b.trim();
+        if !a.is_empty() && !b.is_empty() && b.bytes().all(|c| c.is_ascii_digit()) {
+            if a.bytes().all(|c| c.is_ascii_digit()) {
+                return (Some(NextestProgressToken::Completed), tail.trim_start());
+            }
+            if is_retry_placeholder_chars(a) {
+                return (
+                    Some(NextestProgressToken::RetryPlaceholder),
+                    tail.trim_start(),
+                );
+            }
+        }
+    }
+    (None, rest)
+}
+
 fn parse_nextest_status_line(trimmed: &str) -> Option<NextestStatusLine> {
     let (raw_prefix, after_open) = trimmed.split_once('[')?;
     let (dur, rest) = after_open.split_once(']')?;
@@ -1232,39 +1561,43 @@ fn parse_nextest_status_line(trimmed: &str) -> Option<NextestStatusLine> {
         return None;
     }
     let prefix = raw_prefix.trim();
-    let kind = if prefix.starts_with("TRY ") {
-        NextestStatusKind::Try
+    let (attempt, kind) = if let Some(after_try) = prefix.strip_prefix("TRY ") {
+        let mut parts = after_try.split_whitespace();
+        let attempt_num = parts.next()?.parse::<usize>().ok()?;
+        let status = parts.next()?;
+        if attempt_num == 0 || parts.next().is_some() {
+            return None;
+        }
+        let kind = if is_nextest_failure_status(status) {
+            NextestStatusKind::Failure
+        } else if matches!(status, "PASS" | "LEAK") {
+            NextestStatusKind::Pass
+        } else if matches!(status, "CANCEL" | "CANCELLED" | "TERMINATING") {
+            NextestStatusKind::Cancel
+        } else if matches!(status, "SKIP" | "SLOW" | "START") {
+            NextestStatusKind::Other
+        } else {
+            return None;
+        };
+        (Some(attempt_num), kind)
     } else if prefix == "FLAKY" || prefix.starts_with("FLAKY ") {
-        NextestStatusKind::Flaky
+        (parse_flaky_attempt(prefix), NextestStatusKind::Flaky)
     } else if matches!(prefix, "CANCEL" | "CANCELLED" | "TERMINATING") {
-        NextestStatusKind::Cancel
-    } else if matches!(prefix, "PASS" | "SKIP" | "LEAK" | "SLOW" | "START") {
-        NextestStatusKind::NonFailure
-    } else if matches!(
-        prefix,
-        "FAIL" | "TIMEOUT" | "ABORT" | "EXECFAIL" | "LEAK-FAIL" | "FAIL+LEAK"
-    ) || (prefix.starts_with("SIG")
-        && prefix.len() >= 5
-        && prefix
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
+        (None, NextestStatusKind::Cancel)
+    } else if matches!(prefix, "PASS" | "LEAK") {
+        (None, NextestStatusKind::Pass)
+    } else if matches!(prefix, "SKIP" | "SLOW" | "START")
+        || prefix == "RETRY"
+        || prefix.starts_with("RETRY ")
     {
-        NextestStatusKind::TerminalFailure
+        (None, NextestStatusKind::Other)
+    } else if is_nextest_failure_status(prefix) {
+        (None, NextestStatusKind::Failure)
     } else {
         return None;
     };
 
-    let mut rest = rest.trim();
-    // Skip optional nextest progress token such as `(1/10)`.
-    if let Some(after_paren) = rest.strip_prefix('(')
-        && let Some((counter, tail)) = after_paren.split_once(')')
-        && let Some((a, b)) = counter.split_once('/')
-        && a.bytes().all(|c| c.is_ascii_digit())
-        && b.bytes().all(|c| c.is_ascii_digit())
-    {
-        rest = tail.trim();
-    }
-
+    let (progress, rest) = strip_nextest_progress_token(rest.trim());
     let mut parts = rest.split_whitespace();
     let suite = parts.next()?;
     let test = rest[suite.len()..].trim();
@@ -1273,6 +1606,8 @@ fn parse_nextest_status_line(trimmed: &str) -> Option<NextestStatusLine> {
     }
     Some(NextestStatusLine {
         kind,
+        attempt,
+        progress,
         failure: TerminalFailure {
             suite: Some(suite.to_owned()),
             test: test.to_owned(),
@@ -2036,5 +2371,442 @@ error: test run failed
         let summary = outcome_comparison_summary(&o).unwrap();
         assert!(summary.contains("comparison unknown"), "{summary}");
         assert!(!summary.contains("reproduced"), "{summary}");
+    }
+
+    #[test]
+    fn nextest_retries_all_three_fail_counts_final_try_as_one_terminal_failure() {
+        let raw = "\
+────────────
+ Nextest run ID 6593990a-423f-41f7-a282-c227e83a40bd with nextest profile: default
+    Starting 3510 tests across 20 binaries
+  TRY 1 FAIL [   0.520s] (─────────) magi-cli::daemon_urgent urgent_task_preempts_queue
+  stdout ───
+
+    running 1 test
+    test urgent_task_preempts_queue ... FAILED
+
+    failures:
+
+    failures:
+        urgent_task_preempts_queue
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.51s
+
+  stderr ───
+
+    thread 'urgent_task_preempts_queue' panicked at tests/daemon_urgent.rs:120:9:
+    assertion failed
+
+  TRY 2 FAIL [   0.480s] (─────────) magi-cli::daemon_urgent urgent_task_preempts_queue
+  stdout ───
+
+    running 1 test
+    test urgent_task_preempts_queue ... FAILED
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.47s
+
+  TRY 3 FAIL [   0.490s] ( 475/3510) magi-cli::daemon_urgent urgent_task_preempts_queue
+  stdout ───
+
+    running 1 test
+    test urgent_task_preempts_queue ... FAILED
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.48s
+
+────────────
+     Summary [  95.120s] 3510 tests run: 3509 passed, 1 failed, 0 skipped
+  TRY 3 FAIL [   0.490s] ( 475/3510) magi-cli::daemon_urgent urgent_task_preempts_queue
+error: test run failed
+";
+        let ev = extract_streams(Some(100), false, "", raw);
+        assert_eq!(
+            ev.extraction,
+            FailureExtraction::Confirmed {
+                failures: vec![TerminalFailure {
+                    suite: Some("magi-cli::daemon_urgent".to_owned()),
+                    test: "urgent_task_preempts_queue".to_owned(),
+                }],
+            }
+        );
+        // Only TRY 1 and TRY 2 are intermediate retries; TRY 3 is the terminal failure
+        // and must not be double-counted as an intermediate retry.
+        assert_eq!(ev.intermediate.try_failure_count, 2);
+        assert_eq!(
+            ev.intermediate.try_failures,
+            vec!["magi-cli::daemon_urgent urgent_task_preempts_queue"]
+        );
+        assert_eq!(ev.intermediate.flaky_count, 0);
+
+        // Non-FAIL terminal retry statuses (TIMEOUT / ABORT / SIGSEGV) and ASCII placeholders.
+        let other_statuses = "\
+------------
+    Starting 3 tests across 1 binary
+  TRY 1 TIMEOUT [  60.000s] (---------) pkg::suite test_timeout
+  TRY 2 TIMEOUT [  60.000s] (  1/3) pkg::suite test_timeout
+  TRY 1 ABORT   [   0.200s] (---------) pkg::suite test_abort
+  TRY 2 ABORT   [   0.200s] (  2/3) pkg::suite test_abort
+  TRY 1 SIGSEGV [   0.100s] (---------) pkg::suite test_sigsegv
+  TRY 2 SIGSEGV [   0.100s] (  3/3) pkg::suite test_sigsegv
+------------
+     Summary [ 120.700s] 3 tests run: 0 passed, 3 failed (1 timed out), 0 skipped
+  TRY 2 TIMEOUT [  60.000s] (  1/3) pkg::suite test_timeout
+  TRY 2 ABORT   [   0.200s] (  2/3) pkg::suite test_abort
+  TRY 2 SIGSEGV [   0.100s] (  3/3) pkg::suite test_sigsegv
+error: test run failed
+";
+        let ev_other = extract_combined(Some(100), false, other_statuses);
+        assert_eq!(
+            ev_other.extraction,
+            FailureExtraction::Confirmed {
+                failures: vec![
+                    TerminalFailure {
+                        suite: Some("pkg::suite".to_owned()),
+                        test: "test_abort".to_owned(),
+                    },
+                    TerminalFailure {
+                        suite: Some("pkg::suite".to_owned()),
+                        test: "test_sigsegv".to_owned(),
+                    },
+                    TerminalFailure {
+                        suite: Some("pkg::suite".to_owned()),
+                        test: "test_timeout".to_owned(),
+                    },
+                ],
+            }
+        );
+        assert_eq!(ev_other.intermediate.try_failure_count, 3);
+    }
+
+    #[test]
+    fn nextest_try_1_fail_then_try_2_pass_flaky_has_zero_terminal_failures() {
+        // Standalone FLAKY test: TRY 1 fails, TRY 2 passes -> 0 terminal failures,
+        // TRY 2 PASS is not counted as an intermediate TRY failure.
+        let flaky_only = "\
+────────────
+    Starting 1 test across 1 binary
+  TRY 1 FAIL [   0.040s] (───) magi-cli::web test_flaky
+  stdout ───
+
+    running 1 test
+    test test_flaky ... FAILED
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+  TRY 2 PASS [   0.024s] (1/1) magi-cli::web test_flaky
+────────────
+     Summary [   0.080s] 1 test run: 1 passed (1 flaky), 0 skipped
+   FLAKY 2/3 [   0.024s] (1/1) magi-cli::web test_flaky
+";
+        let ev_flaky_ok = extract_combined(Some(0), false, flaky_only);
+        assert!(matches!(
+            ev_flaky_ok.extraction,
+            FailureExtraction::Unknown { .. }
+        ));
+        assert_eq!(ev_flaky_ok.intermediate.try_failure_count, 1);
+        assert_eq!(ev_flaky_ok.intermediate.flaky_count, 1);
+        assert_eq!(
+            ev_flaky_ok.intermediate.flaky,
+            vec!["magi-cli::web test_flaky"]
+        );
+
+        // Even if the outer command exits non-zero (e.g. a subsequent step fails),
+        // the FLAKY test yields 0 terminal failures.
+        let ev_flaky_nonzero = extract_combined(Some(100), false, flaky_only);
+        assert!(matches!(
+            ev_flaky_nonzero.extraction,
+            FailureExtraction::Unknown { ref reason }
+                if reason.contains("without a complete failing test summary")
+        ));
+        assert_eq!(ev_flaky_nonzero.intermediate.try_failure_count, 1);
+        assert_eq!(ev_flaky_nonzero.intermediate.flaky_count, 1);
+
+        // When paired with an actual terminal TRY 3 FAIL test, only the terminal test
+        // appears in Confirmed failures; the FLAKY test contributes 0 terminal failures.
+        let mixed = "\
+────────────
+    Starting 2 tests across 1 binary
+  TRY 1 FAIL [   0.040s] (───) magi-cli::web test_flaky
+  TRY 1 FAIL [   0.044s] (───) magi-cli::web test_persistent
+  TRY 2 PASS [   0.024s] (1/2) magi-cli::web test_flaky
+  TRY 2 FAIL [   0.027s] (───) magi-cli::web test_persistent
+  TRY 3 FAIL [   0.024s] (2/2) magi-cli::web test_persistent
+────────────
+     Summary [   0.110s] 2 tests run: 1 passed (1 flaky), 1 failed, 0 skipped
+   FLAKY 2/3 [   0.024s] (1/2) magi-cli::web test_flaky
+  TRY 3 FAIL [   0.024s] (2/2) magi-cli::web test_persistent
+error: test run failed
+";
+        let ev_mixed = extract_combined(Some(100), false, mixed);
+        assert_eq!(
+            ev_mixed.extraction,
+            FailureExtraction::Confirmed {
+                failures: vec![TerminalFailure {
+                    suite: Some("magi-cli::web".to_owned()),
+                    test: "test_persistent".to_owned(),
+                }],
+            }
+        );
+        // 1 from test_flaky TRY 1 + 2 from test_persistent TRY 1 and TRY 2.
+        assert_eq!(ev_mixed.intermediate.try_failure_count, 3);
+        assert_eq!(ev_mixed.intermediate.flaky_count, 1);
+    }
+
+    #[test]
+    fn nextest_retries_matching_and_distinct_across_attempts_with_changing_progress() {
+        let make_nextest = |progress: &str, suite: &str, test: &str| {
+            format!(
+                "\
+────────────
+    Starting 3510 tests across 20 binaries
+  TRY 1 FAIL [   0.400s] (─────────) {suite} {test}
+  TRY 2 FAIL [   0.400s] (─────────) {suite} {test}
+  TRY 3 FAIL [   0.410s] ({progress}) {suite} {test}
+────────────
+     Summary [  80.000s] 3510 tests run: 3509 passed, 1 failed, 0 skipped
+  TRY 3 FAIL [   0.410s] ({progress}) {suite} {test}
+error: test run failed
+"
+            )
+        };
+
+        let a1 = outcome(
+            Some(100),
+            &make_nextest(" 475/3510", "magi-cli::daemon_urgent", "test_urgent"),
+            Some("artifacts/e2e-1.out"),
+        );
+        let a2_same = outcome(
+            Some(100),
+            &make_nextest(" 612/3510", "magi-cli::daemon_urgent", "test_urgent"),
+            Some("artifacts/e2e-2.out"),
+        );
+        let a2_diff = outcome(
+            Some(100),
+            &make_nextest(" 510/3510", "magi-cli::daemon_urgent", "test_other"),
+            Some("artifacts/e2e-3.out"),
+        );
+
+        let cmp_match = compare_attempts("deadbeef1234", &a1, &a2_same);
+        assert_eq!(
+            cmp_match.verdict,
+            ComparisonVerdict::Matching {
+                failures: vec![TerminalFailure {
+                    suite: Some("magi-cli::daemon_urgent".to_owned()),
+                    test: "test_urgent".to_owned(),
+                }],
+            }
+        );
+
+        let cmp_distinct = compare_attempts("deadbeef1234", &a1, &a2_diff);
+        assert_eq!(
+            cmp_distinct.verdict,
+            ComparisonVerdict::Distinct {
+                common: vec![],
+                first_only: vec![TerminalFailure {
+                    suite: Some("magi-cli::daemon_urgent".to_owned()),
+                    test: "test_urgent".to_owned(),
+                }],
+                second_only: vec![TerminalFailure {
+                    suite: Some("magi-cli::daemon_urgent".to_owned()),
+                    test: "test_other".to_owned(),
+                }],
+            }
+        );
+    }
+
+    #[test]
+    fn nextest_summary_resolves_multiple_try_lines_and_same_test_name_across_suites() {
+        let raw = "\
+────────────
+    Starting 3 tests across 3 binaries
+  TRY 1 FAIL [   0.200s] (───) pkg::suite_a shared_name
+  TRY 2 FAIL [   0.200s] (───) pkg::suite_a shared_name
+  TRY 3 FAIL [   0.200s] (1/3) pkg::suite_a shared_name
+  TRY 1 FAIL [   0.200s] (───) pkg::suite_b shared_name
+  TRY 2 PASS [   0.150s] (2/3) pkg::suite_b shared_name
+  TRY 1 FAIL [   0.200s] (───) pkg::suite_c shared_name
+  TRY 2 ABORT [  0.200s] (3/3) pkg::suite_c shared_name
+────────────
+     Summary [   1.500s] 3 tests run: 1 passed (1 flaky), 2 failed, 0 skipped
+  TRY 1 FAIL [   0.200s] (───) pkg::suite_a shared_name
+  TRY 2 FAIL [   0.200s] (───) pkg::suite_a shared_name
+  TRY 3 FAIL [   0.200s] (1/3) pkg::suite_a shared_name
+  TRY 1 FAIL [   0.200s] (───) pkg::suite_b shared_name
+   FLAKY 2/3 [   0.150s] (2/3) pkg::suite_b shared_name
+  TRY 2 ABORT [  0.200s] (3/3) pkg::suite_c shared_name
+error: test run failed
+";
+        let ev = extract_combined(Some(100), false, raw);
+        assert_eq!(
+            ev.extraction,
+            FailureExtraction::Confirmed {
+                failures: vec![
+                    TerminalFailure {
+                        suite: Some("pkg::suite_a".to_owned()),
+                        test: "shared_name".to_owned(),
+                    },
+                    TerminalFailure {
+                        suite: Some("pkg::suite_c".to_owned()),
+                        test: "shared_name".to_owned(),
+                    },
+                ],
+            }
+        );
+        // Deduplicated across execution and Summary:
+        // suite_a: TRY 1, TRY 2 (2); suite_b: TRY 1 (1); suite_c: TRY 1 (1) => 4 total.
+        assert_eq!(ev.intermediate.try_failure_count, 4);
+        assert_eq!(ev.intermediate.flaky_count, 1);
+    }
+
+    #[test]
+    fn nextest_incomplete_placeholder_superseded_or_duplicate_try_yields_unknown() {
+        let unicode_placeholder_in_summary = "\
+────────────
+     Summary [   1.000s] 1 test run: 0 passed, 1 failed, 0 skipped
+  TRY 1 FAIL [   0.500s] (───) pkg::bin test_a
+";
+        assert!(matches!(
+            extract_combined(Some(100), false, unicode_placeholder_in_summary).extraction,
+            FailureExtraction::Unknown { .. }
+        ));
+
+        let ascii_placeholder_in_summary = "\
+------------
+     Summary [   1.000s] 1 test run: 0 passed, 1 failed, 0 skipped
+  TRY 1 FAIL [   0.500s] (---) pkg::bin test_a
+";
+        assert!(matches!(
+            extract_combined(Some(100), false, ascii_placeholder_in_summary).extraction,
+            FailureExtraction::Unknown { .. }
+        ));
+
+        let superseded_by_later_attempt = "\
+    Starting 1 test across 1 binary
+  TRY 1 FAIL [   0.500s] pkg::bin test_a
+  TRY 2 FAIL [   0.500s] pkg::bin test_a
+────────────
+     Summary [   1.000s] 1 test run: 0 passed, 1 failed, 0 skipped
+  TRY 1 FAIL [   0.500s] pkg::bin test_a
+";
+        assert!(matches!(
+            extract_combined(Some(100), false, superseded_by_later_attempt).extraction,
+            FailureExtraction::Unknown { .. }
+        ));
+
+        let superseded_by_pass = "\
+    Starting 1 test across 1 binary
+  TRY 1 FAIL [   0.500s] pkg::bin test_a
+  TRY 2 PASS [   0.500s] pkg::bin test_a
+────────────
+     Summary [   1.000s] 1 test run: 0 passed, 1 failed, 0 skipped
+  TRY 1 FAIL [   0.500s] pkg::bin test_a
+";
+        assert!(matches!(
+            extract_combined(Some(100), false, superseded_by_pass).extraction,
+            FailureExtraction::Unknown { .. }
+        ));
+
+        let duplicate_terminal_try = "\
+────────────
+     Summary [   1.000s] 1 test run: 0 passed, 1 failed, 0 skipped
+  TRY 3 FAIL [   0.500s] (1/1) pkg::bin test_a
+  TRY 3 FAIL [   0.500s] (1/1) pkg::bin test_a
+";
+        assert!(matches!(
+            extract_combined(Some(100), false, duplicate_terminal_try).extraction,
+            FailureExtraction::Unknown { .. }
+        ));
+
+        let missing_summary = "\
+    Starting 1 test across 1 binary
+  TRY 1 FAIL [   0.500s] (───) pkg::bin test_a
+  TRY 2 FAIL [   0.500s] (───) pkg::bin test_a
+  TRY 3 FAIL [   0.500s] (1/1) pkg::bin test_a
+";
+        assert!(matches!(
+            extract_combined(Some(100), false, missing_summary).extraction,
+            FailureExtraction::Unknown { ref reason } if reason.contains("final summary")
+        ));
+    }
+
+    #[test]
+    fn nextest_indented_and_unindented_captured_output_cannot_spoof_summary_or_libtest() {
+        let indented = "\
+────────────
+    Starting 1 test across 1 binary
+  TRY 1 FAIL [   0.044s] (───) magi-cli::suite real_fail
+  stdout ───
+
+    running 1 test
+    test inner_spoof ... FAILED
+
+    failures:
+        inner_spoof
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+    ------------
+         Summary [   0.010s] 1 test run: 0 passed, 1 failed, 0 skipped
+            FAIL [   0.010s] fake::bin fake_summary_fail
+
+  stderr ───
+
+    thread 'real_fail' panicked at src/lib.rs:10:9:
+    boom
+
+  TRY 2 FAIL [   0.030s] (───) magi-cli::suite real_fail
+  TRY 3 FAIL [   0.030s] (1/1) magi-cli::suite real_fail
+────────────
+     Summary [   0.150s] 1 test run: 0 passed, 1 failed, 0 skipped
+  TRY 3 FAIL [   0.030s] (1/1) magi-cli::suite real_fail
+error: test run failed
+";
+        let ev = extract_streams(Some(100), false, "", indented);
+        assert_eq!(
+            ev.extraction,
+            FailureExtraction::Confirmed {
+                failures: vec![TerminalFailure {
+                    suite: Some("magi-cli::suite".to_owned()),
+                    test: "real_fail".to_owned(),
+                }],
+            }
+        );
+        assert_eq!(ev.intermediate.try_failure_count, 2);
+
+        // `--no-output-indent` (`── stdout ──` / `── stderr ──`) also isolates captured output.
+        let unindented = "\
+────────────
+    Starting 1 test across 1 binary
+  TRY 1 FAIL [   0.044s] (───) magi-cli::suite real_fail
+── stdout ──
+
+running 1 test
+test inner_spoof ... FAILED
+
+failures:
+    inner_spoof
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+     Summary [   0.010s] 1 test run: 0 passed, 1 failed, 0 skipped
+        FAIL [   0.010s] fake::bin fake_summary_fail
+
+── stderr ──
+
+thread 'real_fail' panicked at src/lib.rs:10:9:
+boom
+
+────────────
+     Summary [   0.150s] 1 test run: 0 passed, 1 failed, 0 skipped
+  TRY 3 FAIL [   0.030s] (1/1) magi-cli::suite real_fail
+error: test run failed
+";
+        let ev_unindented = extract_streams(Some(100), false, "", unindented);
+        assert_eq!(
+            ev_unindented.extraction,
+            FailureExtraction::Confirmed {
+                failures: vec![TerminalFailure {
+                    suite: Some("magi-cli::suite".to_owned()),
+                    test: "real_fail".to_owned(),
+                }],
+            }
+        );
     }
 }

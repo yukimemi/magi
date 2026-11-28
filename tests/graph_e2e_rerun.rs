@@ -448,3 +448,202 @@ async fn a_verification_never_runs_more_than_three_times() {
     assert_eq!(flake_tasks().len(), 1);
 }
 }
+
+common::e2e! {
+async fn nextest_retries_matching_failure_reproduces_with_indented_output_and_changing_progress() {
+    let home = common::home_lock().await;
+    let mut fx = fixture(home, Judges::Unanimous, false);
+    fx.config.disk.min_free_bytes = 0;
+    fx.config.graph.implementers = 1;
+    fx.config.graph.review_rounds = 1;
+    let counter = fx.tmp.path().join("e2e-nextest-match-count");
+    let out1 = fx.tmp.path().join("attempt1.err");
+    let out2 = fx.tmp.path().join("attempt2.err");
+    let make_nextest = |progress: &str| {
+        format!(
+            "\
+────────────
+    Starting 3510 tests across 20 binaries
+  TRY 1 FAIL [   0.300s] (─────────) magi-cli::other test_flaky
+  stdout ───
+
+    running 1 test
+    test test_flaky ... FAILED
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.25s
+
+  TRY 2 PASS [   0.200s] ( 120/3510) magi-cli::other test_flaky
+  TRY 1 FAIL [   0.520s] (─────────) magi-cli::daemon_urgent urgent_task_preempts_queue
+  stdout ───
+
+    running 1 test
+    test urgent_task_preempts_queue ... FAILED
+
+    failures:
+        urgent_task_preempts_queue
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.50s
+
+  stderr ───
+
+    thread 'urgent_task_preempts_queue' panicked at tests/daemon_urgent.rs:120:9:
+    assertion failed
+
+  TRY 2 FAIL [   0.480s] (─────────) magi-cli::daemon_urgent urgent_task_preempts_queue
+  TRY 3 FAIL [   0.490s] ({progress}) magi-cli::daemon_urgent urgent_task_preempts_queue
+────────────
+     Summary [  95.120s] 3510 tests run: 3509 passed (1 flaky), 1 failed, 0 skipped
+   FLAKY 2/3 [   0.200s] ( 120/3510) magi-cli::other test_flaky
+  TRY 3 FAIL [   0.490s] ({progress}) magi-cli::daemon_urgent urgent_task_preempts_queue
+error: test run failed
+"
+        )
+    };
+    std::fs::write(&out1, make_nextest(" 475/3510")).expect("write attempt1");
+    std::fs::write(&out2, make_nextest(" 612/3510")).expect("write attempt2");
+
+    let c = sh(&counter);
+    let f1 = sh(&out1);
+    let f2 = sh(&out2);
+    fx.config.verify.e2e = vec![format!(
+        "n=$(cat {c} 2>/dev/null || echo 0); n=$((n+1)); echo $n > {c}; \
+         if [ $n -eq 1 ]; then cat {f1} >&2; else cat {f2} >&2; fi; exit 100"
+    )];
+
+    let runner = run_once(&fx, fx.config.clone()).await;
+    let state = &runner.state;
+    assert_eq!(state.status, RunStatus::Blocked);
+    assert!(state.merge.is_none());
+    assert_eq!(count(&counter), 2);
+    assert!(state.verify_flakes.is_empty());
+
+    let r1 = &state.reviews[0];
+    let cmp = r1.e2e[0]
+        .rerun_comparison
+        .as_ref()
+        .expect("matching rerun comparison recorded");
+    assert_eq!(
+        cmp.verdict,
+        magi::verify_evidence::ComparisonVerdict::Matching {
+            failures: vec![magi::verify_evidence::TerminalFailure {
+                suite: Some("magi-cli::daemon_urgent".to_owned()),
+                test: "urgent_task_preempts_queue".to_owned(),
+            }],
+        }
+    );
+    assert_eq!(cmp.first.intermediate.try_failure_count, 3);
+    assert_eq!(cmp.first.intermediate.flaky_count, 1);
+    assert_eq!(cmp.second.intermediate.try_failure_count, 3);
+    assert_eq!(cmp.second.intermediate.flaky_count, 1);
+
+    let events = verify_events(state).join("\n");
+    assert!(events.contains("matching terminal failure(s)"), "{events}");
+    assert!(events.contains("the failure reproduced"), "{events}");
+    assert!(events.contains("urgent_task_preempts_queue"), "{events}");
+
+    let cli_report = magi::report::run(state);
+    assert!(cli_report.contains("matching terminal failure(s)"), "{cli_report}");
+    assert!(cli_report.contains("urgent_task_preempts_queue"), "{cli_report}");
+
+    let view = magi::report_view::build(state, magi::run::Liveness::Dead);
+    let view_json = serde_json::to_string(&view).unwrap();
+    assert!(view_json.contains("matching terminal failure(s)"), "{view_json}");
+
+    let home_dir = magi::run::home();
+    let facts = magi::chat_notify::run_facts(&home_dir, &state.id);
+    let ver = facts.verification.as_deref().expect("chat verification fact");
+    assert!(ver.contains("matching terminal failure(s)"), "{ver}");
+    assert!(ver.contains("urgent_task_preempts_queue"), "{ver}");
+
+    let reloaded = RunState::load(&state.id).expect("reload");
+    assert_eq!(reloaded.reviews[0].e2e[0].rerun_comparison.as_ref(), Some(cmp));
+}
+}
+
+common::e2e! {
+async fn nextest_retries_distinct_failures_stay_red_without_claiming_reproduction() {
+    let home = common::home_lock().await;
+    let mut fx = fixture(home, Judges::Unanimous, false);
+    fx.config.disk.min_free_bytes = 0;
+    fx.config.graph.implementers = 1;
+    fx.config.graph.review_rounds = 1;
+    let counter = fx.tmp.path().join("e2e-nextest-distinct-count");
+    let out1 = fx.tmp.path().join("distinct1.err");
+    let out2 = fx.tmp.path().join("distinct2.err");
+    let make_nextest = |progress: &str, test: &str| {
+        format!(
+            "\
+────────────
+    Starting 3510 tests across 20 binaries
+  TRY 1 FAIL [   0.400s] (─────────) magi-cli::daemon_urgent {test}
+  stdout ───
+
+    running 1 test
+    test {test} ... FAILED
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.39s
+
+  TRY 2 FAIL [   0.400s] (─────────) magi-cli::daemon_urgent {test}
+  TRY 3 FAIL [   0.410s] ({progress}) magi-cli::daemon_urgent {test}
+────────────
+     Summary [  82.000s] 3510 tests run: 3509 passed, 1 failed, 0 skipped
+  TRY 3 FAIL [   0.410s] ({progress}) magi-cli::daemon_urgent {test}
+error: test run failed
+"
+        )
+    };
+    std::fs::write(&out1, make_nextest(" 475/3510", "test_alpha")).expect("write distinct1");
+    std::fs::write(&out2, make_nextest(" 612/3510", "test_beta")).expect("write distinct2");
+
+    let c = sh(&counter);
+    let f1 = sh(&out1);
+    let f2 = sh(&out2);
+    fx.config.verify.e2e = vec![format!(
+        "n=$(cat {c} 2>/dev/null || echo 0); n=$((n+1)); echo $n > {c}; \
+         if [ $n -eq 1 ]; then cat {f1} >&2; else cat {f2} >&2; fi; exit 100"
+    )];
+
+    let runner = run_once(&fx, fx.config.clone()).await;
+    let state = &runner.state;
+    assert_eq!(state.status, RunStatus::Blocked);
+    assert!(state.merge.is_none());
+    assert_eq!(count(&counter), 2);
+    assert!(state.verify_flakes.is_empty());
+
+    let r1 = &state.reviews[0];
+    let cmp = r1.e2e[0]
+        .rerun_comparison
+        .as_ref()
+        .expect("distinct rerun comparison recorded");
+    assert_eq!(
+        cmp.verdict,
+        magi::verify_evidence::ComparisonVerdict::Distinct {
+            common: vec![],
+            first_only: vec![magi::verify_evidence::TerminalFailure {
+                suite: Some("magi-cli::daemon_urgent".to_owned()),
+                test: "test_alpha".to_owned(),
+            }],
+            second_only: vec![magi::verify_evidence::TerminalFailure {
+                suite: Some("magi-cli::daemon_urgent".to_owned()),
+                test: "test_beta".to_owned(),
+            }],
+        }
+    );
+    assert_eq!(cmp.first.intermediate.try_failure_count, 2);
+    assert_eq!(cmp.second.intermediate.try_failure_count, 2);
+
+    let events = verify_events(state).join("\n");
+    assert!(events.contains("distinct terminal failure(s)"), "{events}");
+    assert!(!events.contains("the failure reproduced"), "{events}");
+
+    let home_dir = magi::run::home();
+    let facts = magi::chat_notify::run_facts(&home_dir, &state.id);
+    let ver = facts.verification.as_deref().expect("chat verification fact");
+    assert!(ver.contains("distinct terminal failure(s)"), "{ver}");
+    assert!(ver.contains("test_alpha") && ver.contains("test_beta"), "{ver}");
+    assert!(!ver.contains("reproduced"), "{ver}");
+
+    let reloaded = RunState::load(&state.id).expect("reload");
+    assert_eq!(reloaded.reviews[0].e2e[0].rerun_comparison.as_ref(), Some(cmp));
+}
+}
