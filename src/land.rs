@@ -12359,13 +12359,15 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         // Advance origin/main once so landing rebase has real work to replay.
         advance_landing_base(&state).await;
 
-        state.pre_gate = vec![serde_json::from_value(serde_json::json!({
-            "command": "prepare sources",
-            "code": 0,
-            "output_tail": "prepared",
-            "duration_ms": 15
-        }))
-        .unwrap()];
+        state.pre_gate = vec![
+            serde_json::from_value(serde_json::json!({
+                "command": "prepare sources",
+                "code": 0,
+                "output_tail": "prepared",
+                "duration_ms": 15
+            }))
+            .unwrap(),
+        ];
         let pre_gate_commit = git::rev_parse(&state.repo, "HEAD^").await.unwrap();
         assert_ne!(pre_gate_commit, old);
         state.pre_gate_commit = Some(pre_gate_commit.clone());
