@@ -4347,6 +4347,9 @@ impl AdmissionSnapshot {
                         .unwrap_or("current head verify.e2e failed");
                     format!("head e2e hold ({detail})")
                 }
+                Some(crate::queue::MachineHoldCause::AwaitingLanding { reason, .. }) => {
+                    format!("awaiting landing ({reason})")
+                }
                 None if task.hold_source == Some(crate::queue::HoldSource::Machine) => {
                     let detail = task.hold_reason.as_deref().unwrap_or("held by daemon");
                     if let Some(rest) = detail.strip_prefix("[resource] ") {
