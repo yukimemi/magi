@@ -87,17 +87,16 @@ pub async fn retire_closed(
         task_id,
         run_id,
         inquiry_id,
-        async |repo, state, selected| {
-            let lifecycle =
-                land::lifecycle(repo, &state.pr.as_ref().context("missing old PR")?.url).await?;
+        async |task, state, selected| {
+            let lifecycle = land::lifecycle(
+                &task.repo,
+                &state.pr.as_ref().context("missing old PR")?.url,
+            )
+            .await?;
             if matches!(lifecycle, land::PrLifecycle::Closed) {
+                let (remote, base) = replacement_target(task, selected).await?;
                 selected
-                    .verify(
-                        repo,
-                        &state.config.merge.remote,
-                        &state.base_branch,
-                        &selected.head,
-                    )
+                    .verify(&task.repo, &remote, &base, &selected.head)
                     .await?;
             }
             Ok(lifecycle)
@@ -106,13 +105,36 @@ pub async fn retire_closed(
     .await
 }
 
+async fn replacement_target(
+    task: &crate::queue::Task,
+    selected: &Selection,
+) -> Result<(String, String)> {
+    let explicit = task.overrides.as_ref().and_then(|o| o.config.as_deref());
+    let (mut config, _) = Config::discover(&task.repo, explicit)?;
+    if let Some(overrides) = &task.overrides {
+        overrides.apply(&mut config);
+    }
+    selected.configure(&mut config)?;
+    let base = git::merge_base_branch(
+        &task.repo,
+        &config.merge.remote,
+        config.merge.base.as_deref(),
+    )
+    .await?;
+    Ok((config.merge.remote, base))
+}
+
 async fn retire_closed_with(
     queue: &crate::queue::Queue,
     home: &Path,
     task_id: &str,
     run_id: &str,
     inquiry_id: &str,
-    observe: impl AsyncFnOnce(&Path, &crate::run::RunState, &Selection) -> Result<land::PrLifecycle>,
+    observe: impl AsyncFnOnce(
+        &crate::queue::Task,
+        &crate::run::RunState,
+        &Selection,
+    ) -> Result<land::PrLifecycle>,
 ) -> Result<()> {
     use crate::{
         ask::Questions,
@@ -214,15 +236,38 @@ async fn retire_closed_with(
             && !task.decision_effects.contains_key(&question.id),
         "old approval lacks an explicit settled cancellation or has conflicting effect evidence"
     );
-    for other in outbox.list().context("reading the obsolete run's inquiries")? {
+    for other in outbox
+        .list()
+        .context("reading the obsolete run's inquiries")?
+    {
         ensure!(
             other.id == inquiry_id
                 || other.run.as_deref() != Some(run_id)
-                || other.decision.as_ref().is_none_or(|d| {
-                    d.status == crate::task_decision::Status::Resolved
-                }),
+                || other
+                    .decision
+                    .as_ref()
+                    .is_none_or(|d| { d.status == crate::task_decision::Status::Resolved }),
             "inquiry {} of this run still has an unresolved decision; reconcile it first",
             other.id
+        );
+    }
+    let pending = crate::task_chat::migration_pending(home)?;
+    let issues = crate::task_chat::migration_issues(home);
+    ensure!(
+        !issues.iter().any(|issue| issue.id == "migration"),
+        "inquiry migration needs reconciliation"
+    );
+    for id in crate::queue::record_ids(&home.join("questions"), "json")? {
+        let other = questions.read_history(&id)?;
+        if other.run != run_id || id == approval.question {
+            continue;
+        }
+        ensure!(
+            !other.status.open()
+                && !questions.held_reply(&id)
+                && !pending.contains(&id)
+                && !issues.iter().any(|issue| issue.id == id),
+            "legacy question {id} of this run still needs reconciliation"
         );
     }
     let expected_hold =
@@ -255,7 +300,7 @@ async fn retire_closed_with(
             "old run is not a retained public owner"
         );
     }
-    match observe(&task.repo, &state, &selected).await {
+    match observe(&task, &state, &selected).await {
         Ok(land::PrLifecycle::Closed) => {}
         Ok(land::PrLifecycle::Merged) => anyhow::bail!(
             "old PR {} was merged; use merged-PR correction rather than retirement",
@@ -718,6 +763,12 @@ mod tests {
             approved_at: jiff::Timestamp::now(),
         };
         task.pr_recovery = Some(selected.clone());
+        let replacement_config = home.path().join("replacement.toml");
+        std::fs::write(&replacement_config, "[merge]\nremote = 'replacement'\nbase = 'trunk'\n[verify]\ngate = ['gate']\ne2e = ['test']\n").unwrap();
+        task.overrides = Some(crate::queue::RunOverrides {
+            config: Some(replacement_config),
+            ..Default::default()
+        });
         queue.put(&mut task).unwrap();
         let outbox = Outbox::at(home.path());
         let mut decision = Decision::awaiting("merge?".into());
@@ -750,7 +801,14 @@ mod tests {
                 &task.id,
                 &state.id,
                 &question.id,
-                async |_, _, _| lifecycle,
+                async |task, old, selection| {
+                    if matches!(lifecycle, Ok(land::PrLifecycle::Closed)) {
+                        let (remote, base) = replacement_target(task, selection).await?;
+                        assert_eq!((remote.as_str(), base.as_str()), ("replacement", "trunk"));
+                        assert_ne!(base, old.base_branch);
+                    }
+                    lifecycle
+                },
             )
             .await
         };
@@ -763,7 +821,10 @@ mod tests {
         for (lifecycle, diagnostic) in [
             (Ok(land::PrLifecycle::Open), "still open"),
             (Ok(land::PrLifecycle::Merged), "was merged"),
-            (Err(anyhow::anyhow!("unknown")), "cannot verify old PR lifecycle"),
+            (
+                Err(anyhow::anyhow!("unknown")),
+                "cannot verify old PR lifecycle",
+            ),
         ] {
             let error = retire(lifecycle).await.unwrap_err();
             assert!(error.to_string().contains(diagnostic), "{error:#}");
@@ -778,6 +839,40 @@ mod tests {
         outbox
             .update_decision("other-decision", |d| d.settle("no effect needed"))
             .unwrap();
+        let mut legacy = Question::new(
+            state.id.clone(),
+            "ask".into(),
+            "operator".into(),
+            "another question".into(),
+            "still pending".into(),
+            vec![],
+        );
+        questions.put(&mut legacy).unwrap();
+        let error = retire(Ok(land::PrLifecycle::Closed)).await.unwrap_err();
+        assert!(error.to_string().contains(&legacy.id), "{error:#}");
+        legacy.abandon("no effect needed");
+        questions.put(&mut legacy).unwrap();
+        let migration = home.path().join("notifications/task-chat-migration-v1");
+        std::fs::create_dir_all(&migration).unwrap();
+        let journal = migration.join("state.json");
+        std::fs::write(
+            &journal,
+            serde_json::to_vec(&serde_json::json!({
+                "schema": 1, "pending": [&legacy.id], "sources": [&legacy.id]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let error = retire(Ok(land::PrLifecycle::Closed)).await.unwrap_err();
+        assert!(error.to_string().contains(&legacy.id), "{error:#}");
+        std::fs::write(
+            &journal,
+            serde_json::to_vec(&serde_json::json!({
+                "schema": 1, "pending": [], "sources": [&legacy.id]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
         let held = crate::driver::maintenance(home.path(), &state.id).unwrap();
         assert!(retire(Ok(land::PrLifecycle::Closed)).await.is_err());
         drop(held);
