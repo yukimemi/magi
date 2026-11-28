@@ -132,11 +132,10 @@ async fn a_failure_that_reproduces_stands_with_the_second_runs_output() {
     fx.config.graph.implementers = 1;
     fx.config.graph.e2e_every_round = true;
     let runs = fx.tmp.path().join("e2e-runs");
-    // Red with a confirmed libtest terminal failure until the fixer's marker file exists.
+    // Red with exhausted nextest retries until the fixer's marker file exists.
     fx.config.verify.e2e = vec![format!(
         "echo run >> {}; test -f fixed.txt || {{ \
-         printf 'Running unittests src/lib.rs (target/debug/deps/magi-abc)\\n' >&2; \
-         printf 'running 1 test\\ntest web::tests::layout ... FAILED\\n\\nfailures:\\n    web::tests::layout\\n\\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\\n'; \
+         printf 'Starting 2 tests across 2 binaries\\n  TRY 1 FAIL [   0.300s] (---) magi-cli::other test_flaky\\n  stdout ---\\n\\n    running 1 test\\n    test result: FAILED. 0 passed; 1 failed; 0 ignored\\n\\n  TRY 2 PASS [   0.200s] (1/2) magi-cli::other test_flaky\\n  TRY 1 FAIL [   0.100s] (---) magi-cli::lib web::tests::layout\\n  TRY 2 FAIL [   0.100s] (---) magi-cli::lib web::tests::layout\\n  TRY 3 FAIL [   0.100s] (2/2) magi-cli::lib web::tests::layout\\n------------\\n     Summary [   0.800s] 2 tests run: 1 passed (1 flaky), 1 failed, 0 skipped\\n   FLAKY 2/3 [   0.200s] magi-cli::other test_flaky\\n  TRY 3 FAIL [   0.100s] magi-cli::lib web::tests::layout\\nerror: test run failed\\n' >&2; \
          exit 1; }}",
         sh(&runs)
     )];
@@ -160,11 +159,15 @@ async fn a_failure_that_reproduces_stands_with_the_second_runs_output() {
         cmp.verdict,
         magi::verify_evidence::ComparisonVerdict::Matching {
             failures: vec![magi::verify_evidence::TerminalFailure {
-                suite: Some("unittests src/lib.rs (magi-abc)".to_owned()),
+                suite: Some("magi-cli::lib".to_owned()),
                 test: "web::tests::layout".to_owned(),
             }]
         }
     );
+    for attempt in [&cmp.first, &cmp.second] {
+        assert_eq!(attempt.intermediate.try_failure_count, 3);
+        assert_eq!(attempt.intermediate.flaky_count, 1);
+    }
     let art1 = cmp.first.artifact.as_deref().expect("attempt 1 artifact");
     let art2 = cmp.second.artifact.as_deref().expect("attempt 2 artifact");
     assert_ne!(art1, art2);
@@ -188,6 +191,11 @@ async fn a_failure_that_reproduces_stands_with_the_second_runs_output() {
     assert!(events.contains("round 1: rerun `"), "{events}");
     assert!(events.contains("matching terminal failure(s)"), "{events}");
     assert!(events.contains("the failure reproduced"), "{events}");
+    let cli_report = magi::report::run(state);
+    assert!(cli_report.contains("matching terminal failure(s)"), "{cli_report}");
+    let view = magi::report_view::build(state, magi::run::Liveness::Dead);
+    let view_json = serde_json::to_string(&view).unwrap();
+    assert!(view_json.contains("matching terminal failure(s)"), "{view_json}");
     assert!(state.verify_flakes.is_empty(), "a reproduced failure is not a flake");
     assert!(flake_tasks().is_empty());
     // Round 1 ran twice (failure, rerun); round 2 passed on its first run.
@@ -215,7 +223,7 @@ async fn distinct_failures_a_then_b_stay_red_without_claiming_reproduction() {
            exit 101; \
          else \
            printf 'running 2 tests\\ntest ok_test ... ok\\ntest talk::tests::chat_timeout ... ok\\n\\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s\\n'; \
-           printf 'Starting 10 tests across 2 binaries\\n  TRY 1 FAIL [   0.300s] magi-cli::other test_flaky\\n   FLAKY 2/3 [   0.200s] magi-cli::other test_flaky\\nCancelling due to test failure: 2 tests still running\\n      CANCEL [   0.000s] magi-cli::web test_cancelled\\n------------\\n     Summary [   4.500s] 6/10 tests run: 5 passed (1 flaky), 1 failed, 0 skipped\\n        FAIL [   1.200s] magi-cli::isolated_build_cache test_cache\\nerror: test run failed\\n' >&2; \
+           printf 'Starting 10 tests across 2 binaries\\n  TRY 1 FAIL [   0.300s] magi-cli::other test_flaky\\n   FLAKY 2/3 [   0.200s] magi-cli::other test_flaky\\n  TRY 1 FAIL [   1.200s] (---) magi-cli::isolated_build_cache test_cache\\n  TRY 2 FAIL [   1.200s] (---) magi-cli::isolated_build_cache test_cache\\n  TRY 3 FAIL [   1.200s] (6/10) magi-cli::isolated_build_cache test_cache\\nCancelling due to test failure: 2 tests still running\\n      CANCEL [   0.000s] magi-cli::web test_cancelled\\n------------\\n     Summary [   4.500s] 6/10 tests run: 5 passed (1 flaky), 1 failed, 0 skipped\\n  TRY 3 FAIL [   1.200s] magi-cli::isolated_build_cache test_cache\\nerror: test run failed\\n' >&2; \
            exit 100; \
          fi"
     )];
@@ -246,7 +254,7 @@ async fn distinct_failures_a_then_b_stay_red_without_claiming_reproduction() {
             }],
         }
     );
-    assert_eq!(cmp.second.intermediate.try_failure_count, 1);
+    assert_eq!(cmp.second.intermediate.try_failure_count, 3);
     assert_eq!(cmp.second.intermediate.flaky_count, 1);
     assert!(cmp.second.intermediate.cancelled);
     assert_eq!(cmp.second.intermediate.not_run_count, Some(4));
