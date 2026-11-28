@@ -1241,6 +1241,8 @@ async fn stopped_with_pre_gate(
     let request = Request {
         replace_request: None,
         evidence_digest: None,
+        reopen_occurrence: None,
+        confirm_legacy_reopen_hold: None,
         tip: None,
         instruction: None,
         task: task.id.clone(),
