@@ -3688,21 +3688,25 @@ fn chat_has_control_channel() -> bool {
 /// Send a chat seat's task filing or answer through [`magi::chat_control::dispatch`]:
 /// the turn's inherited bridge when it has one, the same authorized local
 /// route otherwise. Only an open standing chat may.
-async fn control_from_chat(operation: magi::chat_control::Operation) -> Result<String> {
-    let talks = magi::talk::Talks::open();
-    let talk = magi::chat_control::authorize(
-        &talks,
-        &std::env::var("MAGI_RUN").unwrap_or_default(),
-        magi::queue::CHAT_NODE,
-    )?;
-    magi::chat_control::dispatch(
-        &Queue::open(),
-        &magi::run::home(),
-        &talks,
-        &talk.id,
-        operation,
-    )
-    .await
+fn control_from_chat(
+    operation: magi::chat_control::Operation,
+) -> std::pin::Pin<Box<dyn Future<Output = Result<String>> + Send>> {
+    Box::pin(async move {
+        let talks = magi::talk::Talks::open();
+        let talk = magi::chat_control::authorize(
+            &talks,
+            &std::env::var("MAGI_RUN").unwrap_or_default(),
+            magi::queue::CHAT_NODE,
+        )?;
+        magi::chat_control::dispatch(
+            &Queue::open(),
+            &magi::run::home(),
+            &talks,
+            &talk.id,
+            operation,
+        )
+        .await
+    })
 }
 
 /// The record of a question that is no longer open: its status, answer and
