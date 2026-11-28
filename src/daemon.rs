@@ -5599,7 +5599,7 @@ async fn resume_owner_lock(home: &Path, id: &str) -> Result<crate::pr_head::Owne
 /// Historical successors do not revoke a still-resumable public owner. Scan
 /// under the same lock as publication/driver claims, and fail closed on unknown
 /// history before spending another attempt.
-async fn public_resume_owner(
+pub(crate) async fn public_resume_owner(
     home: &Path,
     runs: &[String],
     repo: &Path,

@@ -214,6 +214,17 @@ async fn retire_closed_with(
             && !task.decision_effects.contains_key(&question.id),
         "old approval lacks an explicit settled cancellation or has conflicting effect evidence"
     );
+    for other in outbox.list().context("reading the obsolete run's inquiries")? {
+        ensure!(
+            other.id == inquiry_id
+                || other.run.as_deref() != Some(run_id)
+                || other.decision.as_ref().is_none_or(|d| {
+                    d.status == crate::task_decision::Status::Resolved
+                }),
+            "inquiry {} of this run still has an unresolved decision; reconcile it first",
+            other.id
+        );
+    }
     let expected_hold =
         |reason: &str| reason.starts_with(&format!("Existing PR belongs to run {run_id};"));
     ensure!(
@@ -244,13 +255,15 @@ async fn retire_closed_with(
             "old run is not a retained public owner"
         );
     }
-    ensure!(
-        matches!(
-            observe(&task.repo, &state, &selected).await?,
-            land::PrLifecycle::Closed
+    match observe(&task.repo, &state, &selected).await {
+        Ok(land::PrLifecycle::Closed) => {}
+        Ok(land::PrLifecycle::Merged) => anyhow::bail!(
+            "old PR {} was merged; use merged-PR correction rather than retirement",
+            pr.url
         ),
-        "old PR is not confirmed closed unmerged"
-    );
+        Ok(land::PrLifecycle::Open) => anyhow::bail!("old PR {} is still open", pr.url),
+        Err(error) => return Err(error.context("cannot verify old PR lifecycle or replacement")),
+    }
     selected.verify_source_under(&task.repo, home).await?;
     retain_sources(&task, home)?;
     if state.closed_pr_retirement.is_none() {
@@ -747,13 +760,24 @@ mod tests {
                 d.settle_legacy("owner cancelled obsolete approval")
             })
             .unwrap();
-        for lifecycle in [
-            Ok(land::PrLifecycle::Open),
-            Ok(land::PrLifecycle::Merged),
-            Err(anyhow::anyhow!("unknown")),
+        for (lifecycle, diagnostic) in [
+            (Ok(land::PrLifecycle::Open), "still open"),
+            (Ok(land::PrLifecycle::Merged), "was merged"),
+            (Err(anyhow::anyhow!("unknown")), "cannot verify old PR lifecycle"),
         ] {
-            assert!(retire(lifecycle).await.is_err());
+            let error = retire(lifecycle).await.unwrap_err();
+            assert!(error.to_string().contains(diagnostic), "{error:#}");
         }
+        let mut other = outbox.get(&question.id).unwrap();
+        other.id = "other-decision".into();
+        other.key = "question:other-decision".into();
+        other.decision = Some(Decision::awaiting("another decision".into()));
+        outbox.enqueue(other).unwrap();
+        let error = retire(Ok(land::PrLifecycle::Closed)).await.unwrap_err();
+        assert!(error.to_string().contains("other-decision"), "{error:#}");
+        outbox
+            .update_decision("other-decision", |d| d.settle("no effect needed"))
+            .unwrap();
         let held = crate::driver::maintenance(home.path(), &state.id).unwrap();
         assert!(retire(Ok(land::PrLifecycle::Closed)).await.is_err());
         drop(held);
@@ -761,11 +785,22 @@ mod tests {
             RunState::load_under(&state.id, home.path()).unwrap().status,
             RunStatus::Blocked
         );
+        let owner = crate::daemon::public_resume_owner(home.path(), &task.runs, &task.repo)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(owner.id, state.id);
         retire(Ok(land::PrLifecycle::Closed)).await.unwrap();
         let retired = RunState::load_under(&state.id, home.path()).unwrap();
         assert_eq!(retired.status, RunStatus::Superseded);
         assert_eq!(retired.pr.as_ref().unwrap().state, "closed");
         assert!(!crate::handover::landing_checkpoint(&retired));
+        assert!(
+            crate::daemon::public_resume_owner(home.path(), &task.runs, &task.repo)
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(
             questions
                 .read_history(&question.id)
