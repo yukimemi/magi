@@ -12269,6 +12269,14 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         }
     }
 
+    const FIXTURE_PR_PREFIX: &str = "https://github.com/example/landing-sync-";
+
+    /// Tests share a process-wide home, so each recovery fixture needs a unique
+    /// PR URL to prevent another test's `write_pr_state_through` from settling it.
+    fn fixture_pr_url(state: &RunState) -> String {
+        format!("{FIXTURE_PR_PREFIX}{}/pull/42", state.id)
+    }
+
     /// Build a real-shaped legacy landing base-sync exhaustion fixture backed by
     /// an isolated temp Git repo, bare origin, queue task, and open PR metadata.
     async fn legacy_exhausted_landing_fixture() -> (
@@ -12290,7 +12298,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         state.status = RunStatus::Blocked;
         state.driver_exited = true;
         state.pr = Some(crate::run::PrRecord {
-            url: format!("https://github.com/example/landing-sync-{}/pull/42", state.id),
+            url: fixture_pr_url(&state),
             number: 42,
             state: "open".to_owned(),
             checks: "green".to_owned(),
