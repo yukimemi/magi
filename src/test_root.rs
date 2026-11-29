@@ -56,7 +56,7 @@ pub fn default_namespace() -> PathBuf {
 pub struct Owner {
     /// Process id.
     pub pid: u32,
-    /// [`crate::proc::process_started_at`] (epoch seconds).
+    /// Platform-specific process creation time.
     pub started: String,
 }
 
@@ -64,13 +64,103 @@ impl Owner {
     /// The identity of `pid`, or `None` when the platform cannot say.
     #[must_use]
     pub fn of(pid: u32) -> Option<Self> {
-        crate::proc::process_started_at(pid).map(|started| Self { pid, started })
+        process_start(pid)
+            .ok()
+            .flatten()
+            .map(|started| Self { pid, started })
     }
 
     /// The identity of this process.
     #[must_use]
     pub fn current() -> Option<Self> {
         Self::of(std::process::id())
+    }
+}
+
+#[cfg(windows)]
+fn process_start(pid: u32) -> io::Result<Option<String>> {
+    use std::ffi::c_void;
+    type Handle = *mut c_void;
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
+        fn GetProcessTimes(
+            h: Handle,
+            c: *mut FileTime,
+            e: *mut FileTime,
+            k: *mut FileTime,
+            u: *mut FileTime,
+        ) -> i32;
+        fn WaitForSingleObject(h: Handle, millis: u32) -> u32;
+        fn CloseHandle(h: Handle) -> i32;
+    }
+    let h = unsafe { OpenProcess(0x101000, 0, pid) };
+    if h.is_null() {
+        let error = io::Error::last_os_error();
+        return if pid != 0 && error.raw_os_error() == Some(87) {
+            Ok(None)
+        } else {
+            Err(error)
+        };
+    }
+    let result = (|| {
+        match unsafe { WaitForSingleObject(h, 0) } {
+            0 => return Ok(None),
+            258 => (),
+            _ => return Err(io::Error::last_os_error()),
+        }
+        let (mut c, mut e, mut k, mut u) = (
+            FileTime::default(),
+            FileTime::default(),
+            FileTime::default(),
+            FileTime::default(),
+        );
+        if unsafe { GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Some(format!(
+            "ft:{}",
+            (u64::from(c.high) << 32) | u64::from(c.low)
+        )))
+    })();
+    unsafe { CloseHandle(h) };
+    result
+}
+
+#[cfg(target_os = "linux")]
+fn process_start(pid: u32) -> io::Result<Option<String>> {
+    let stat = match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat,
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                && crate::proc::pid_status(pid) == Some(false) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    let ticks: u64 = stat
+        .rsplit_once(')')
+        .and_then(|(_, tail)| tail.split_whitespace().nth(19))
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| io::Error::other("invalid process stat"))?;
+    Ok(Some(format!("ticks:{ticks}")))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn process_start(pid: u32) -> io::Result<Option<String>> {
+    match crate::proc::pid_status(pid) {
+        Some(false) => Ok(None),
+        Some(true) => crate::proc::process_started_at(pid)
+            .map(Some)
+            .ok_or_else(|| io::Error::other("unknown process start")),
+        None => Err(io::Error::other("unknown process status")),
     }
 }
 
@@ -89,14 +179,26 @@ pub enum Liveness {
 /// moment (the pid was reused), is dead. A query that fails is unknown.
 #[must_use]
 pub fn liveness(owner: &Owner) -> Liveness {
-    match crate::proc::pid_status(owner.pid) {
-        Some(false) => Liveness::Dead,
-        None => Liveness::Unknown,
-        Some(true) => match crate::proc::process_started_at(owner.pid) {
-            Some(started) if started == owner.started => Liveness::Alive,
-            Some(_) => Liveness::Dead,
-            None => Liveness::Unknown,
-        },
+    let prefix = if cfg!(windows) {
+        "ft:"
+    } else if cfg!(target_os = "linux") {
+        "ticks:"
+    } else {
+        ""
+    };
+    if owner.pid == 0
+        || !owner
+            .started
+            .strip_prefix(prefix)
+            .is_some_and(|s| s.parse::<u64>().is_ok())
+    {
+        return Liveness::Unknown;
+    }
+    match process_start(owner.pid) {
+        Ok(None) => Liveness::Dead,
+        Ok(Some(started)) if started == owner.started => Liveness::Alive,
+        Ok(Some(_)) => Liveness::Dead,
+        Err(_) => Liveness::Unknown,
     }
 }
 
@@ -154,6 +256,43 @@ fn refuse_link(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn cleanup_lease(namespace: &Path) -> io::Result<fs::File> {
+    refuse_link(namespace)?;
+    let path = namespace.join("cleanup.lock");
+    match fs::symlink_metadata(&path) {
+        Ok(md) if md.is_file() && !is_link(&md) => (),
+        Ok(_) => return Err(io::Error::other("invalid cleanup lock")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e),
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(0).custom_flags(0x00200000);
+        loop {
+            match options.open(&path) {
+                Err(e) if e.raw_os_error() == Some(32) => {
+                    std::thread::sleep(Duration::from_millis(100))
+                }
+                result => return result,
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = options.custom_flags(libc::O_NOFOLLOW).open(path)?;
+        // SAFETY: the descriptor is owned by file until the lease is dropped.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(file)
+    }
+}
+
 /// What a sweep did.
 #[derive(Debug, Default)]
 pub struct Report {
@@ -207,6 +346,13 @@ pub fn sweep(namespace: &Path) -> Report {
         Ok(md) if md.is_dir() && !is_link(&md) => {}
         _ => return report,
     }
+    let _lease = match cleanup_lease(namespace) {
+        Ok(lease) => lease,
+        Err(e) => {
+            report.failed.push((namespace.to_path_buf(), e.to_string()));
+            return report;
+        }
+    };
     let Ok(entries) = fs::read_dir(namespace) else {
         return report;
     };
@@ -245,23 +391,14 @@ pub fn sweep(namespace: &Path) -> Report {
             continue;
         }
         let note = fs::read_to_string(path.join(FAILED_FILE)).ok();
-        // Taking the slot by rename is the exclusive claim: a sweep that loses
-        // the race, or a directory something still holds open, stops here.
-        let claimed = namespace.join(format!(".x{:08x}", crate::rng::entropy() as u32));
-        if let Err(e) = fs::rename(&path, &claimed) {
-            report
-                .kept
-                .push((path, format!("could not be claimed: {e}")));
-            continue;
-        }
-        match remove_slot(&claimed) {
+        match remove_slot(&path) {
             Ok(()) => {
                 if let Some(note) = note {
                     report.earlier_failures.push((path.clone(), note));
                 }
                 report.reclaimed.push(path);
             }
-            Err(e) => report.failed.push((claimed, e.to_string())),
+            Err(e) => report.failed.push((path, e.to_string())),
         }
     }
     report
@@ -353,6 +490,13 @@ pub fn monitor(slot: &Path) -> io::Result<()> {
             "the owner could not be probed; root left for the next run",
         ));
     }
+    let namespace = slot
+        .parent()
+        .ok_or_else(|| io::Error::other("missing namespace"))?;
+    let _lease = cleanup_lease(namespace)?;
+    if !slot.exists() {
+        return Ok(());
+    }
     remove_root(slot, Duration::from_secs(60))?;
     // Unix can delete the running monitor copy; Windows cannot, and leaves the
     // slot (with its owner record) for the next sweep.
@@ -361,9 +505,11 @@ pub fn monitor(slot: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Cwd and executable of every visible process, for "is anything still in
-/// this directory".
-struct ProcessPaths(Vec<PathBuf>);
+/// Process paths and arguments that may refer to the root.
+struct ProcessPaths {
+    paths: Vec<PathBuf>,
+    references: Vec<String>,
+}
 
 fn process_paths() -> ProcessPaths {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
@@ -373,23 +519,39 @@ fn process_paths() -> ProcessPaths {
         true,
         ProcessRefreshKind::nothing()
             .with_cwd(UpdateKind::Always)
-            .with_exe(UpdateKind::Always),
+            .with_exe(UpdateKind::Always)
+            .with_environ(UpdateKind::Always)
+            .with_cmd(UpdateKind::Always),
     );
     let mut paths = Vec::new();
+    let mut references = Vec::new();
     for process in system.processes().values() {
+        if process.pid().as_u32() == std::process::id() {
+            continue;
+        }
         paths.extend(process.cwd().map(Path::to_path_buf));
         paths.extend(process.exe().map(Path::to_path_buf));
+        references.extend(process.environ().iter().chain(process.cmd()).map(|s| {
+            let text = s.to_string_lossy();
+            if cfg!(windows) {
+                text.to_lowercase()
+            } else {
+                text.into_owned()
+            }
+        }));
     }
-    ProcessPaths(paths)
+    ProcessPaths { paths, references }
 }
 
 impl ProcessPaths {
     fn occupant(&self, dir: &Path) -> Option<String> {
         let dir = comparable(dir);
-        self.0
-            .iter()
-            .any(|p| comparable(p).starts_with(&dir))
-            .then(|| "a live process is inside it".to_owned())
+        (self.paths.iter().any(|p| comparable(p).starts_with(&dir))
+            || self
+                .references
+                .iter()
+                .any(|s| s.contains(dir.to_string_lossy().as_ref())))
+        .then(|| "a live process is inside it".to_owned())
     }
 }
 
@@ -572,13 +734,17 @@ mod tests {
     use std::process::{Child, Command, Stdio};
 
     fn sleeper(cwd: Option<&Path>) -> Child {
+        sleeper_for(cwd, 120)
+    }
+
+    fn sleeper_for(cwd: Option<&Path>, seconds: u32) -> Child {
         let mut command = if cfg!(windows) {
             let mut c = Command::new("ping");
-            c.args(["-n", "120", "127.0.0.1"]);
+            c.args(["-n", &(seconds + 1).to_string(), "127.0.0.1"]);
             c
         } else {
             let mut c = Command::new("sleep");
-            c.arg("120");
+            c.arg(seconds.to_string());
             c
         };
         if let Some(cwd) = cwd {
@@ -620,11 +786,15 @@ mod tests {
     #[test]
     fn finishing_a_run_removes_its_root_and_names_nothing_else() {
         let ns = tempfile::tempdir().unwrap();
-        let run = create_run(ns.path(), &Owner::current().unwrap()).unwrap();
+        let mut owner = sleeper_for(None, 2);
+        let run = create_run(ns.path(), &Owner::of(owner.id()).unwrap()).unwrap();
         fs::write(run.root.join("fixture"), b"x").unwrap();
-        remove_root(&run.slot, Duration::ZERO).unwrap();
+        std::thread::scope(|scope| {
+            let watcher = scope.spawn(|| monitor(&run.slot));
+            assert!(owner.wait().unwrap().success());
+            watcher.join().unwrap().unwrap();
+        });
         assert!(!run.root.exists());
-        assert!(run.slot.join(OWNER_FILE).is_file());
     }
 
     #[test]

@@ -252,8 +252,9 @@ Windows machine).
   `remove-failed.txt` in the slot and printed by the next run's sweep; the slot
   stays reclaimable.
 - **Sweep rules.** Owner alive, unknown (query failed), unreadable, missing or
-  corrupt record, a link instead of a directory, or a live process whose cwd or
-  executable is inside the slot: left alone. Only the namespace is examined.
+  corrupt record, a link instead of a directory, or a live process whose cwd,
+  executable, environment or command line references the slot: left alone.
+  A namespace-wide OS lock serializes sweep and monitor cleanup. Only the namespace is examined.
   A concurrent run from another checkout is alive and is left alone. Removal
   never follows a symlink or junction, clears read-only attributes, uses `\\?\`
   paths and keeps the owner record until last.
@@ -267,5 +268,5 @@ Windows machine).
   must pass `TMP`, `TEMP` and `TMPDIR` through, or they fall back to the
   profile's temp directory.
 - **Tests of the mechanism** pass a private namespace explicitly and never sweep
-  the real temp directory. A Unix socket directory still falls back to `/tmp`
-  when `$TMPDIR` is too long for `sun_path`.
+  the real temp directory. Unix socket directories shorten their names when
+  needed for `sun_path`; `/tmp` fallback is disabled under an owned test root.
