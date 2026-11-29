@@ -760,53 +760,13 @@ fn migrate_batch(
 
 /// Classification uses saved state only: importing never executes a reply.
 /// Retirement remains distinct from positive application evidence.
-fn history_reason(home: &Path, q: &Question) -> Option<(String, HistoryResolution)> {
-    // Every abandoned, unanswered source is history, including one forwarded to
-    // a task chat: abandonment is silence, already settled as a hold, and the
-    // owner is shown the task's own hold/block and current questions instead.
+fn history_reason(_home: &Path, q: &Question) -> Option<(String, HistoryResolution)> {
+    // A saved answer is not an application receipt, even when its run merged
+    // or its release watch disappeared. Keep it available for reconciliation.
     if q.answer.is_none() && q.status == crate::ask::QuestionStatus::Abandoned {
         return Some(("Source abandoned: silence already settled as a hold; existing task holds and blocks are unchanged".into(), HistoryResolution::Retired));
     }
-    q.answer.as_ref()?;
-    if q.node == crate::bump::NOTICE_NODE && q.seat == "release-watch" {
-        return crate::release_watch::retired_question(home, q)
-            .ok()
-            .filter(|retired| *retired)
-            .map(|_| {
-                (
-                    "Migration evidence: release PR watch retired after PR completion".into(),
-                    HistoryResolution::Applied,
-                )
-            });
-    }
-    if q.node != crate::land::APPROVAL_NODE && q.merge_target.is_none() {
-        return None;
-    }
-    let run = crate::run::RunState::load_under(&q.run, home).ok()?;
-    if run.status != crate::run::RunStatus::Merged
-        || !run.merge.as_ref().is_some_and(|out| {
-            out.ok
-                && !out.empty
-                && (out.mode == crate::config::MergeMode::Local
-                    || run.pr.as_ref().is_some_and(|pr| pr.state == "merged"))
-        })
-    {
-        return None;
-    }
-    if let Some(target) = &q.merge_target
-        && !run.pr.as_ref().is_some_and(|pr| {
-            pr.url == target.pr && run.pr_merged_head.as_ref() == Some(&target.head)
-        })
-    {
-        return None;
-    }
-    Some((
-        format!(
-            "Migration evidence: run {} durably records a successful merge",
-            q.run
-        ),
-        HistoryResolution::Applied,
-    ))
+    None
 }
 
 /// Task state read directly, never inferred from absence in `Queue::list()`
@@ -1037,13 +997,12 @@ pub fn sweep(queue: &Queue, talks: &Talks, questions: &Questions, home: &Path) {
             }
             // Execution views quarantine imported replies. Receipt projection
             // needs their original payload, without making it executable.
-            match questions.read_history(&q.id) {
-                Ok(source) => sync_effect_receipt_in(home, queue, &source, &ownership),
-                Err(error) => {
-                    tracing::warn!("decision {} source history: {error:#}", q.id);
-                    let _ = outbox.update_decision(&q.id, |d| {
-                        d.fail(&format!("Source history needs reconciliation: {error:#}"))
-                    });
+            if let Ok(_execution) = outbox.execution_claim(&q.id)
+                && let Ok(_claim) = queue.claim(&record.task)
+            {
+                match questions.read_history(&q.id) {
+                    Ok(source) => sync_effect_receipt_in(home, queue, &source, &ownership),
+                    Err(error) => tracing::warn!("decision {} source history: {error:#}", q.id),
                 }
             }
             // Missing ownership is recoverable, but never guessed or routed
@@ -1130,6 +1089,16 @@ pub fn sweep(queue: &Queue, talks: &Talks, questions: &Questions, home: &Path) {
     }
 }
 
+pub(crate) fn source_retired(home: &Path, id: &str) -> bool {
+    crate::task_inquiry::Outbox::at(home)
+        .get(id)
+        .is_ok_and(|record| {
+            record.decision.is_some_and(|d| {
+                d.status == crate::task_decision::Status::Resolved && d.source_retired
+            })
+        })
+}
+
 /// Project only authoritative durable application evidence. Answered, delivered
 /// and read fields are deliberately not treated as effect receipts.
 pub(crate) fn sync_effect_receipt(home: &Path, queue: &Queue, q: &Question) {
@@ -1155,10 +1124,21 @@ fn sync_effect_receipt_in(home: &Path, queue: &Queue, q: &Question, ownership: &
     if decision.status == crate::task_decision::Status::Resolved {
         return;
     }
+    if let Some(request) = &decision.request
+        && (q
+            .resolution()
+            .is_none_or(|reply| request != &format!("decision: {reply}"))
+            || decision
+                .source_answer_at
+                .is_some_and(|at| Some(at) != q.answered_at))
+    {
+        return;
+    }
     let result = match effect_receipt(home, queue, q, Some(&record.task)) {
         Ok(Some(receipt)) => outbox.update_decision(&q.id, |d| d.applied(&receipt)),
         Ok(None) if q.answer.is_some() && decision.request.is_none() => outbox.update_decision(&q.id, |d| d.fail("Saved reply has no confirmed effect receipt. Inspect its outcome; migration did not replay the reply. Discussion without a queued effect can be explicitly settled.")),
         Ok(None) => Ok(()),
+        Err(_) if decision.retry_safe => Ok(()),
         Err(error) => outbox.update_decision(&q.id, |d| d.fail(&format!("Source receipt needs reconciliation: {error:#}"))),
     };
     if let Err(error) = result {
@@ -1506,11 +1486,26 @@ pub(crate) fn effect_receipt(
         && q.resolution().as_deref() == Some(crate::land::APPROVE)
     {
         let run = crate::run::RunState::load_under(&q.run, home)?;
-        if run.pr_merged_head.as_deref() == Some(target.head.as_str())
-            && run
-                .pr
-                .as_ref()
-                .is_some_and(|pr| pr.url == target.pr && pr.state.eq_ignore_ascii_case("merged"))
+        if run
+            .land_approval
+            .as_ref()
+            .is_some_and(|binding| binding.question == q.id && binding.head == target.head)
+            && run.pr_merged_head.as_deref() == Some(target.head.as_str())
+            && run.pr.as_ref().is_some_and(|pr| {
+                pr.url == target.pr
+                    && pr.state.eq_ignore_ascii_case("merged")
+                    && run.merge.as_ref().is_some_and(|merge| {
+                        merge.ok
+                            && !merge.empty
+                            && merge.mode == crate::config::MergeMode::Pr
+                            && merge
+                                .detail
+                                .starts_with(&format!("gh pr merge {} ", pr.number))
+                            && merge
+                                .detail
+                                .ends_with(&format!(" --match-head-commit {}", target.head))
+                    })
+            })
         {
             return Ok(Some(format!(
                 "run {}: merged {} at {}",
@@ -1819,7 +1814,7 @@ mod tests {
         for _ in 0..2 {
             sweep(&queue, &talks, &questions, home);
         }
-        for index in [0, 2, 3] {
+        for index in [2, 3] {
             let record = outbox.get(&sources[index].id).unwrap();
             assert!(record.archived);
             let decision = record.decision.unwrap();
@@ -1829,6 +1824,10 @@ mod tests {
         }
         assert_eq!(
             outbox.get(&sources[1].id).unwrap().decision.unwrap().status,
+            Status::RetryNeeded
+        );
+        assert_eq!(
+            outbox.get(&sources[0].id).unwrap().decision.unwrap().status,
             Status::RetryNeeded
         );
         let triage = questions.read_history(&sources[3].id).unwrap();
@@ -1864,7 +1863,7 @@ mod tests {
             head: "merged-head".into(),
             language: "en".into(),
         });
-        assert!(history_reason(home, &bound).is_some());
+        assert!(history_reason(home, &bound).is_none());
         bound.merge_target.as_mut().unwrap().head = "other-head".into();
         assert!(history_reason(home, &bound).is_none());
     }
@@ -1950,7 +1949,7 @@ mod tests {
         assert!(history_reason(home, &q).is_none());
         let dir = home.join("release-watch");
         std::fs::create_dir(&dir).unwrap();
-        assert!(history_reason(home, &q).is_some());
+        assert!(history_reason(home, &q).is_none());
         let active = dir.join(format!("{}.json", crate::notices::id_of("project/repo#1")));
         // Use the same owner/repository key as the watcher, rather than the URL.
         std::fs::write(&active, b"{}").unwrap();
@@ -2599,7 +2598,9 @@ mod tests {
             let outbox = Outbox::at(home);
             let mut record = history_record(&q, Some(&task));
             let mut decision = Decision::awaiting(q.summary.clone());
-            decision.accept("decision: dismiss").unwrap();
+            decision
+                .accept(&format!("decision: {}", crate::merge_decision::DISMISS))
+                .unwrap();
             record.decision = Some(decision);
             record.archived = false;
             outbox.enqueue(record).unwrap();

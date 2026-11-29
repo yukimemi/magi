@@ -4806,7 +4806,7 @@ async fn start_service(
     let interval = match operation {
         "disk-pressure" => 30,
         "fold" => FOLD_TURN_INTERVAL_SECS,
-        "chat-goals" => 60,
+        "chat-goals" | "decisions" => 60,
         "cache" => CACHE_CHECK_INTERVAL_SECS,
         "fetch" => cfg.map_or(60, |cfg| cfg.repos.fetch_interval.max(1)),
         _ => opts.poll.as_secs().max(1),
@@ -4888,6 +4888,7 @@ async fn start_service(
         "fetch" => {
             cfg.is_some_and(|cfg| cfg.repos.fetch_interval > 0 && !cfg.repos.roots.is_empty())
         }
+        "decisions" => home.join("notifications/task-inquiries").is_dir(),
         "chat-goals" => crate::talk::Talks::at(home.join("talks"))
             .list()
             .iter()
@@ -5030,6 +5031,7 @@ pub async fn run_service_worker(home: &Path, payload: serde_json::Value) -> Resu
     let queue = Queue::at(request.queue);
     let questions = Questions::at(home.join("questions"));
     match request.operation.as_str() {
+        "decisions" => crate::chat_control::retire_obsolete_decisions(&queue, home).await?,
         "chat-goals" => {
             let talks = crate::talk::Talks::at(home.join("talks"));
             crate::chat_goal_runtime::sweep(&talks, false).await;
@@ -5357,6 +5359,7 @@ async fn poll(
             "cache",
             "fetch",
             "chat-goals",
+            "decisions",
         ] {
             // Once an idle --once drain starts settling services, subsequent
             // scans only consume their effects. An expired cadence receipt
@@ -12923,6 +12926,7 @@ mod tests {
             "cache",
             "fetch",
             "chat-goals",
+            "decisions",
         ] {
             std::fs::write(
                 stamps.join(format!("daemon-{operation}")),

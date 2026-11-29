@@ -3279,7 +3279,7 @@ button[aria-busy="true"] {
 .decision-error, .decision-evidence { white-space: pre-wrap; overflow-wrap: anywhere; }
 .decision-card pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--t2); }
 .decision-card details { min-width: 0; }
-.decision-card summary, #decisions-history > summary {
+.decision-card summary, #decisions-history > summary, #decisions-verification > summary {
   display: list-item; min-height: 44px; padding: var(--s3) 0;
   cursor: pointer; color: var(--ink-2); text-decoration: underline; text-underline-offset: .2em;
 }

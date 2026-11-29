@@ -59,6 +59,15 @@ pub struct Inquiry {
     pub archived: bool,
 }
 
+impl Inquiry {
+    pub(crate) fn attention(&self) -> Option<crate::task_decision::Attention> {
+        let release = self.source.split_once(':').is_some_and(|(node, rest)| {
+            node == crate::bump::NOTICE_NODE && rest.starts_with("release-watch:")
+        });
+        self.decision.as_ref().map(|d| d.attention(release))
+    }
+}
+
 /// Why a passive compatibility import no longer needs a decision.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HistoryResolution {
@@ -130,15 +139,19 @@ impl Outbox {
         Ok(self.root.join(format!("{id}.json")))
     }
 
-    fn lock(&self, id: &str) -> Result<File> {
+    fn open_lock(&self, id: &str) -> Result<File> {
         self.path(id)?;
         std::fs::create_dir_all(&self.root)?;
-        let file = OpenOptions::new()
+        Ok(OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(self.root.join(format!("{id}.lock")))?;
+            .open(self.root.join(format!("{id}.lock")))?)
+    }
+
+    fn lock(&self, id: &str) -> Result<File> {
+        let file = self.open_lock(id)?;
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             match crate::pr_head::try_lock_file(&file) {
@@ -557,6 +570,26 @@ impl Outbox {
         change: impl FnOnce(&mut crate::task_decision::Decision) -> Result<bool>,
     ) -> Result<()> {
         let _lock = self.lock(id)?;
+        self.change_decision(id, change)
+    }
+
+    /// Reconciliation holds external ownership fences; yield on delivery
+    /// contention instead of waiting with those fences held.
+    pub(crate) fn try_update_decision(
+        &self,
+        id: &str,
+        change: impl FnOnce(&mut crate::task_decision::Decision) -> Result<bool>,
+    ) -> Result<()> {
+        let lock = self.open_lock(id)?;
+        crate::pr_head::try_lock_file(&lock)?;
+        self.change_decision(id, change)
+    }
+
+    fn change_decision(
+        &self,
+        id: &str,
+        change: impl FnOnce(&mut crate::task_decision::Decision) -> Result<bool>,
+    ) -> Result<()> {
         let mut inquiry = self.get(id)?;
         let decision = inquiry
             .decision

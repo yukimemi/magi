@@ -25,6 +25,8 @@ whole of a run).
   `Questions::update`** (a read-modify-write under a short lock file), never
   `get` + `put`: the answer, the say, the asker's bookkeeping and the
   waiter's would otherwise overwrite each other.
+  Passive reconciliation uses the same `LOCK_STALE` recovery rule, but
+  defers on fresh contention rather than waiting for the question lock.
 - **Never start a fresh consultant.** The waiter resumes the *same seat's*
   session (`agent::has_session`, seat state from the run's `RunState`, or
   `<home>/conduct/seat.json` for the conductor). If the session cannot be

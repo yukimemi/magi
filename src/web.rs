@@ -8465,10 +8465,20 @@ struct DecisionView {
     display: String,
     delivery_error: Option<String>,
     decision: crate::task_decision::Decision,
+    attention: crate::task_decision::Attention,
+    next_step: &'static str,
+    last_observation: Option<String>,
 }
 
 impl DecisionView {
     fn from_inquiry(inquiry: crate::task_inquiry::Inquiry) -> Option<Self> {
+        let attention = inquiry.attention()?;
+        let last_observation = inquiry
+            .decision
+            .as_ref()?
+            .last_observation
+            .as_ref()
+            .map(|o| o.describe());
         Some(Self {
             id: inquiry.id,
             task: inquiry.task,
@@ -8477,6 +8487,28 @@ impl DecisionView {
             display: inquiry.display,
             delivery_error: inquiry.delivery_error,
             decision: inquiry.decision?,
+            attention,
+            next_step: match attention {
+                crate::task_decision::Attention::OwnerChoice => {
+                    "Discuss the choice in the owning chat."
+                }
+                crate::task_decision::Attention::ReceiptCheck => {
+                    "Check durable receipts before retrying; do not replay the request."
+                }
+                crate::task_decision::Attention::InFlight => {
+                    "Wait for the effect or execution-start receipt."
+                }
+                crate::task_decision::Attention::ReleaseFollowup => {
+                    "Inspect the remaining release work independently of the original merge."
+                }
+                crate::task_decision::Attention::StaleTarget => {
+                    "Inspect the changed or closed target; do not approve an old head."
+                }
+                crate::task_decision::Attention::Resolved => {
+                    "Inspect the recorded closure reason in history."
+                }
+            },
+            last_observation,
         })
     }
 }
@@ -9440,6 +9472,7 @@ impl TalkView {
             .iter()
             .filter_map(|key| key.strip_prefix("question:"))
             .filter_map(|id| approvals_store.get(id).ok())
+            .filter(|q| !crate::task_chat::source_retired(home, &q.id))
             .filter(|q| crate::task_chat::approval_offered(&talk, q))
             .filter_map(|q| {
                 Some(ChatApproval {

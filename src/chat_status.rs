@@ -230,19 +230,23 @@ impl Inventory {
                         link: link.clone(),
                     };
                     let ev = inv.evidence(chat);
-                    match decision.status {
-                        DecisionStatus::AwaitingOwner => ev.owner.push(Item {
+                    use crate::task_decision::Attention;
+                    match inquiry.attention().expect("decision exists") {
+                        Attention::OwnerChoice => ev.owner.push(Item {
                             reason: decision.reason.clone(),
                             link,
                         }),
-                        DecisionStatus::Queued => ev.waiting.push(item("decision queued")),
-                        DecisionStatus::InProgress => {
-                            ev.waiting.push(item("decision in progress"));
+                        Attention::InFlight => ev.waiting.push(item("decision effect in flight")),
+                        Attention::ReleaseFollowup => {
+                            ev.waiting.push(item("release follow-up remains"))
                         }
-                        DecisionStatus::RetryNeeded => {
-                            ev.attention.push(item("decision needs reconciliation"));
+                        Attention::ReceiptCheck => ev
+                            .attention
+                            .push(item("decision needs receipt verification")),
+                        Attention::StaleTarget => {
+                            ev.attention.push(item("decision target changed or closed"))
                         }
-                        DecisionStatus::Resolved => {}
+                        Attention::Resolved => {}
                     }
                 }
             }

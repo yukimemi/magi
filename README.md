@@ -2336,6 +2336,25 @@ optional run, exact chat inquiry link, lifecycle status and outcome history.
 Delivery, opening or reading the chat, ordinary replies and newer messages never
 remove an unresolved decision. Informational deliveries do not create items.
 
+The badge counts owner choices only. Queued operations and uncertain results
+appear under Receipt verification; their full history and exact inquiry links
+remain available. The periodic reconciliation service inspects a fixed cursor
+range, at most 32 unresolved inquiries and five distinct PR lookups per pass
+(five seconds each). It records the last observed target and separates receipt
+checks, in-flight effects, release work and changed targets from owner choices.
+Retirement of an unstarted approval requires exact task/run/PR/head ownership
+and an irreversible merged forge observation with no remaining execution, or an
+abandoned old source with an exact active successor bound to the newly observed
+head. A closed but unmerged PR can reopen: it remains unresolved under receipt
+verification until further evidence is available.
+Neither a completed task nor a changed or unreadable open PR alone establishes
+obsolescence. Saved legacy replies remain immutable; only quarantined
+unaccepted merge replies can be retired this way. The service never replays a
+reply, merges a PR, or retires an accepted uncertain operation. Release decisions
+are independent.
+Resolved history distinguishes confirmed effect receipts, obsolete targets and
+explicit owner settlement; older records retain their original history.
+
 Task-scoped `magi ask --summary ... --detail ...` files a native durable inquiry
 and exits. Each CLI invocation creates an independent inquiry, even with identical
 wording. Use `--request <stable-occurrence-id>` to retry the same post after an

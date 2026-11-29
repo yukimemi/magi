@@ -24,6 +24,7 @@ function fixture(getJson = async () => { throw new Error('offline'); }) {
   const nodes = new Map();
   const get = id => { if (!nodes.has(id)) nodes.set(id, new Node()); return nodes.get(id); };
   get('decisions-history').append(new Node('summary'));
+  get('decisions-verification').append(new Node('summary'));
   const api = runInNewContext(`${source.slice(source.indexOf('function el('), source.indexOf('/* Where a task'))}
     ${section}
     ({ decisionCard, decisionGuidance, decisionPhase, renderDecisions, loadDecisions, loadInquiry, decisionState })`, {
@@ -37,6 +38,7 @@ function fixture(getJson = async () => { throw new Error('offline'); }) {
   return { ...api, get };
 }
 const item = (status, extra = {}) => ({ id: status, task: 'task', chat: 'chat', display: '',
+  attention: ({ awaiting_owner: 'owner_choice', queued: 'in_flight', in_progress: 'in_flight', retry_needed: 'receipt_check', resolved: 'resolved' })[status],
   decision: { reason: 'Review outcome', status, request: null, history: [], ...extra } });
 
 test('all phases explain progress and preserve unresolved saved replies', () => {
@@ -45,9 +47,11 @@ test('all phases explain progress and preserve unresolved saved replies', () => 
   f.decisionState.loaded = true;
   f.decisionState.items = statuses.map(s => item(s));
   f.renderDecisions();
-  assert.equal(f.get('decisions-count').textContent, '4 unresolved · 1 resolved (history)');
+  assert.equal(f.get('decisions-count').textContent, '1 owner choices · 3 receipt verification · 1 resolved (history)');
   assert.equal(f.get('decisions-history').querySelector('summary').textContent, 'Resolved history (1)');
-  assert.equal(f.get('decisions-list').children.length, 4);
+  assert.equal(f.get('decisions-list').children.length, 1);
+  assert.equal(f.get('decisions-checks').children.length, 3);
+  assert.equal(f.get('decision-badge-rail').textContent, '1');
   for (const [i, label] of ['Awaiting owner', 'Queued', 'In progress', 'Result check needed', 'Resolved'].entries()) {
     assert.ok(f.decisionCard(item(statuses[i])).textContent.includes(label));
     assert.doesNotMatch(f.decisionCard(item(statuses[i])).textContent, /[\u3040-\u30ff\u3400-\u9fff]/u);
@@ -88,14 +92,14 @@ test('partial loads and failed refreshes cannot claim complete current counts', 
   assert.match(f.get('decisions-count').textContent, /partial list/);
   assert.match(f.get('decisions-error').textContent, /2 records.*excluded/);
   assert.match(f.get('decisions-error').textContent, /only loaded inquiries/);
-  const card = f.get('decisions-list').children[0];
+  const card = f.get('decisions-checks').children[0];
   f.renderDecisions();
-  assert.equal(f.get('decisions-list').children[0], card, 'unchanged cards retain DOM identity');
+  assert.equal(f.get('decisions-checks').children[0], card, 'unchanged cards retain DOM identity');
   await f.loadDecisions();
-  assert.match(f.get('decisions-count').textContent, /Refresh failed · last loaded: 1 unresolved/);
+  assert.match(f.get('decisions-count').textContent, /Refresh failed · last loaded: 0 owner choices · 1 receipt verification/);
   assert.match(f.get('decisions-error').textContent, /out of date/);
   assert.match(f.get('decisions-error').textContent, /Retry loading/);
-  assert.equal(f.get('decisions-list').children.length, 1);
+  assert.equal(f.get('decisions-checks').children.length, 1);
   assert.equal(f.get('decisions-empty').hidden, true);
   const fresh = fixture();
   await fresh.loadDecisions();
