@@ -2711,6 +2711,9 @@ pub struct RunState {
     /// Operator-selected source and original public lease, distinct from repaired HEAD.
     #[serde(default)]
     pub pr_recovery: Option<crate::pr_recovery::Selection>,
+    /// Explicitly cancelled delivery ownership; retained sources are not retired.
+    #[serde(default)]
+    pub closed_pr_retirement: Option<crate::pr_recovery::ClosedRetirement>,
     /// Actual ordered load inputs (remote-layer paths contain their source commit).
     /// The resolved commands are retained in `config`, without re-rendering provenance.
     #[serde(default)]
@@ -3334,6 +3337,7 @@ impl RunState {
             foreign_checkout: None,
             pr_head: None,
             pr_recovery: None,
+            closed_pr_retirement: None,
             recovery_config: None,
             pr_pushed_head: None,
             pr_merged_head: None,
