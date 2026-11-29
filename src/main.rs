@@ -4156,16 +4156,23 @@ async fn task_cmd_inner(command: TaskCmd, q: Queue) -> Result<()> {
             let admission = magi::daemon::AdmissionSnapshot::capture(&home, jiff::Timestamp::now())
                 .evaluate(&t, &q, inv.as_ref(), &home);
             let (mode, source) = task_build_cache(&t);
+            let stale_pr_attention = t.stale_pr_attention(&home);
             if json {
                 let mut view = serde_json::to_value(&t)?;
                 view["effective_build_cache"] =
                     serde_json::json!({ "mode": mode, "source": source });
                 view["admission"] = serde_json::to_value(&admission)?;
+                if let Some(detail) = &stale_pr_attention {
+                    view["attention"] = serde_json::Value::String(detail.clone());
+                }
                 println!("{}", serde_json::to_string_pretty(&view)?);
                 return Ok(());
             }
             println!("{}  {}", t.id, t.title);
             println!("status    {}", t.status.as_str());
+            if let Some(detail) = stale_pr_attention {
+                println!("attention {detail}");
+            }
             println!("source    {}", t.source.label());
             println!("repo      {}", t.repo.display());
             println!("priority  {}", t.priority);

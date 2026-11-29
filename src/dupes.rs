@@ -399,6 +399,18 @@ struct RunView {
     pr_head: Option<String>,
     #[serde(default)]
     pr_taken_over_by: Option<String>,
+    #[serde(default)]
+    stale_public_pr: Option<crate::run::StalePublicPr>,
+    #[serde(default)]
+    origin: Option<OriginView>,
+    #[serde(default)]
+    pr_pushed_head: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OriginView {
+    #[serde(default)]
+    task: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -880,7 +892,23 @@ fn run_claims(
         .filter(|p| live_pr && p.state == "open" && p.number > 0)
         .map(|p| (p.number, p.url.clone()));
     let via_pr = |extra: &str| match &pr {
-        Some((n, _)) => format!("{via} (PR #{n} open){extra}"),
+        Some((n, url)) => {
+            let task_id = task
+                .map(|(id, _)| id)
+                .or_else(|| view.origin.as_ref()?.task.as_deref());
+            let head = view
+                .stale_public_pr
+                .as_ref()
+                .map(|p| p.head.as_str())
+                .or(view.pr_pushed_head.as_deref());
+            let recovery = match (task_id, head) {
+                (Some(task), Some(head)) if view.status == "ready" => format!(
+                    "; recover with `magi task recover-pr {task} --pr {url} --head {head} --disposition land`"
+                ),
+                _ => String::new(),
+            };
+            format!("{via} (PR #{n} open){extra}{recovery}")
+        }
         None => format!("{via}{extra}"),
     };
     let mut out: Vec<Claim> = view
@@ -933,6 +961,20 @@ fn run_claims(
         });
     }
     out
+}
+
+#[test]
+fn stale_ready_owner_claim_names_recovery_control() {
+    let view: RunView = serde_json::from_value(serde_json::json!({
+        "status": "ready",
+        "pr": {"url": "https://github.com/o/r/pull/4", "number": 4, "state": "open"},
+        "origin": {"task": "task-id"},
+        "stale_public_pr": {"head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "state": "conflicting"}
+    }))
+    .unwrap();
+    let claims = run_claims(&view, Owner::Run, None, "existing run", true, ("", ""));
+    let claim = claims.iter().find(|claim| claim.pr.is_some()).unwrap();
+    assert!(claim.via.contains("magi task recover-pr task-id --pr https://github.com/o/r/pull/4 --head aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --disposition land"));
 }
 
 /// Repository identity: the canonical git common dir, so two worktrees of one

@@ -316,7 +316,12 @@ impl Inventory {
             let ev = inv.evidence(chat);
             ev.tasks += 1;
             match task.status {
-                TaskStatus::Done => ev.tasks_done += 1,
+                TaskStatus::Done => {
+                    ev.tasks_done += 1;
+                    if let Some(detail) = task.stale_pr_attention(home) {
+                        ev.attention.push(reason(&detail));
+                    }
+                }
                 TaskStatus::Running => {
                     use crate::run::{Liveness, RunState, RunStatus};
                     match task

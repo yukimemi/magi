@@ -126,6 +126,17 @@ findings, contested hand-off, approval, and armed head. None is copied from the
 predecessor. Checks start unknown and land awaits the newly pushed SHA before
 deciding. Follow-ups are filed only after this run confirms merge; the old
 run's deputy tasks naming this PR remain held with a `[superseded]` reason.
+
+**A stopped `Ready` owner remains terminal.** The bounded PR observation
+pass reports a `DIRTY` or `BEHIND` open PR independently of the old run's
+base-sync budget. Recover its task with `magi task recover-pr <task> --pr
+<url> --head <public-full-sha> --disposition land`. The successor selects
+the public implementation by lease, rebases locally, and verifies before
+updating the same PR. A content conflict stops with the exact head and
+base tip for `magi task grant-repair --kind base-conflict`; it is not an
+automatic fixer dispatch. Fresh landing approval is mandatory. Unknown
+forge observations neither authorize recovery nor erase the stale marker.
+
 Legacy PR heads (`magi/<run>/<label>`) are not migrated or automatically closed
 by task-head publication; existing evidence-based closure rules still apply.
 

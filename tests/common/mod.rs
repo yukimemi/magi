@@ -266,9 +266,13 @@ fi
 # Owner-approved merge repair leaves metadata to the launcher.
 if has "Resolve the owner-authorized retained base merge conflict"; then
   echo "$seat" >> "$artifacts/base-conflict.log"
-  has "Choose 7200 and preserve history" || exit 9
+  has "Keep both notes" || has "Choose 7200 and preserve history" || exit 9
   if [ -n "$MOCK_BASE_CONFLICT_NOOP" ]; then exit 0; fi
-  printf 'timeout = 7200\n' > README.md
+  if has "Keep both notes"; then
+    { git show :2:note.txt; git show :3:note.txt; } > note.txt
+  else
+    printf 'timeout = 7200\n' > README.md
+  fi
   if [ -n "$MOCK_BASE_CONFLICT_STRAY" ]; then echo unauthorized > stray.txt; fi
   printf '{"addressed":[],"rejected":[],"notes":"resolved approved timeout"}\n'
   exit 0

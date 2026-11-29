@@ -7128,7 +7128,7 @@ async fn janitor(repo: &Path, opts: &Opts, home: &Path, worktrees_root: &Path) {
     }
     if out.stale_pr_states_repaired > 0 {
         tracing::info!(
-            "housekeep: rewrote {} run record(s) whose pull request had already settled",
+            "housekeep: updated {} run record(s) from the current pull request state",
             out.stale_pr_states_repaired
         );
     }

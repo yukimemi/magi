@@ -3011,22 +3011,84 @@ pub(crate) fn apply_pr_states(home: &Path, known: &BTreeMap<String, PrLifecycle>
     })
 }
 
-/// One-time (and idempotent) repair of records that froze an `open` pull
-/// request: ask the forge about each distinct pull request that a terminal run
-/// still calls open - at most `max_lookups` of them - and rewrite the merged
-/// and closed ones. A genuinely open pull request is left alone, and a lookup
-/// that fails is "unknown, change nothing". Returns `(records rewritten,
-/// lookups that failed)`.
+/// Observe terminal records' open pull requests, with a bounded rotating scan.
+/// Rewrite settled PRs and record conclusive stale-base observations separately
+/// from the synchronization budget. Unknown answers leave evidence unchanged.
 pub async fn repair_stale_pr_states(home: &Path, max_lookups: usize) -> (usize, usize) {
     let mut known = BTreeMap::new();
     let mut failed = 0;
-    let mut seen = BTreeSet::new();
-    for (_, repo, url) in stale_open_prs(home) {
-        if known.len() + failed >= max_lookups || !seen.insert(url.clone()) {
-            continue;
-        }
-        match lifecycle(&repo, &url).await {
-            Ok(state) => {
+    let mut observed = 0;
+    let mut groups = BTreeMap::<String, (PathBuf, Vec<String>)>::new();
+    for (id, repo, url) in stale_open_prs(home) {
+        groups
+            .entry(url)
+            .or_insert_with(|| (repo, Vec::new()))
+            .1
+            .push(id);
+    }
+    let mut groups = groups.into_iter().collect::<Vec<_>>();
+    static CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if !groups.is_empty() {
+        let offset =
+            CURSOR.fetch_add(max_lookups, std::sync::atomic::Ordering::Relaxed) % groups.len();
+        groups.rotate_left(offset);
+    }
+    for (url, (repo, ids)) in groups.into_iter().take(max_lookups) {
+        let view = gh(
+            &repo,
+            &[
+                "pr".into(),
+                "view".into(),
+                url.clone(),
+                "--json".into(),
+                "state,mergeStateStatus,headRefOid,baseRefName".into(),
+            ],
+        )
+        .await
+        .and_then(|out| {
+            anyhow::ensure!(out.ok, "gh pr view: {}", out.combined());
+            let raw: GhPr = serde_json::from_str(&out.stdout)?;
+            let state = match raw.state.to_ascii_uppercase().as_str() {
+                "OPEN" => PrLifecycle::Open,
+                "MERGED" => PrLifecycle::Merged,
+                "CLOSED" => PrLifecycle::Closed,
+                other => bail!("unknown pull request state `{other}`"),
+            };
+            Ok((state, raw))
+        });
+        match view {
+            Ok((state, raw)) => {
+                for id in ids {
+                    if state == PrLifecycle::Open
+                        && let Ok(_lock) = crate::pr_head::owner_lock(home, &id)
+                        && let Ok(mut run) = RunState::load_under(&id, home)
+                        && run.status == RunStatus::Ready
+                        && run.pr_taken_over_by.is_none()
+                        && run.retired_to.is_none()
+                        && !run.released()
+                        && run
+                            .pr
+                            .as_ref()
+                            .is_some_and(|p| p.url == url && p.state == "open")
+                        && run.liveness_under(
+                            home,
+                            crate::daemon::is_working_on(home, &id, Timestamp::now()),
+                        ) == crate::run::Liveness::Dead
+                        && raw.base_ref_name == run.base_branch
+                        && !raw.head_ref_oid.is_empty()
+                    {
+                        let next = stale_public_pr(&raw, run.stale_public_pr.as_ref());
+                        if run.stale_public_pr != next {
+                            run.stale_public_pr = next;
+                            match run.save_under(home) {
+                                Ok(()) => observed += 1,
+                                Err(e) => tracing::warn!(
+                                    "record PR synchronization state for {id}: {e:#}"
+                                ),
+                            }
+                        }
+                    }
+                }
                 known.insert(url, state);
             }
             Err(e) => {
@@ -3035,7 +3097,50 @@ pub async fn repair_stale_pr_states(home: &Path, max_lookups: usize) -> (usize, 
             }
         }
     }
-    (apply_pr_states(home, &known), failed)
+    (apply_pr_states(home, &known) + observed, failed)
+}
+
+fn stale_public_pr(
+    raw: &GhPr,
+    previous: Option<&crate::run::StalePublicPr>,
+) -> Option<crate::run::StalePublicPr> {
+    use crate::run::{PublicBaseState, StalePublicPr};
+    let state = match raw.merge_state_status.as_str() {
+        "DIRTY" => PublicBaseState::Conflicting,
+        "BEHIND" => PublicBaseState::Behind,
+        "CLEAN" | "UNSTABLE" => return None,
+        _ => return previous.cloned(),
+    };
+    if raw.head_ref_oid.len() != 40 || !raw.head_ref_oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return previous.cloned();
+    }
+    Some(StalePublicPr {
+        head: raw.head_ref_oid.clone(),
+        state,
+    })
+}
+
+#[test]
+fn stale_public_pr_retains_conflict_until_conclusive_observation() {
+    use crate::run::PublicBaseState;
+    let raw = |status: &str| -> GhPr {
+        serde_json::from_value(serde_json::json!({
+            "mergeStateStatus": status,
+            "headRefOid": "a".repeat(40)
+        }))
+        .unwrap()
+    };
+    let conflict = stale_public_pr(&raw("DIRTY"), None).unwrap();
+    assert_eq!(conflict.state, PublicBaseState::Conflicting);
+    assert_eq!(
+        stale_public_pr(&raw("UNKNOWN"), Some(&conflict)),
+        Some(conflict.clone())
+    );
+    assert_eq!(stale_public_pr(&raw("CLEAN"), Some(&conflict)), None);
+    assert_eq!(
+        stale_public_pr(&raw("BEHIND"), None).unwrap().state,
+        PublicBaseState::Behind
+    );
 }
 
 async fn correct_merge(state: &mut RunState, url: &str) -> Result<(RunStatus, RunStatus)> {

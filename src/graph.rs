@@ -1044,6 +1044,28 @@ impl Runner {
         state.set_origin(crate::run::Origin::queue(task))?;
         state.pr_head = Some(selection.branch.clone());
         state.pr_recovery = Some(selection.clone());
+        state.stale_pr_recovery = selection.disposition
+            == Some(crate::pr_recovery::Disposition::Land)
+            && !git::is_ancestor(repo, &base_commit, &selection.head).await
+            && crate::queue::Queue::open().get(task).is_ok_and(|task| {
+                task.execution_runs().iter().any(|id| {
+                    RunState::load(id).is_ok_and(|old| {
+                        old.status == RunStatus::Ready
+                            && !old.released()
+                            && old.retired_to.is_none()
+                            && old.pr_taken_over_by.is_none()
+                            && task.assignment_accepts(&old)
+                            && old.pr_head.as_deref() == Some(selection.branch.as_str())
+                            && old
+                                .pr
+                                .as_ref()
+                                .is_some_and(|pr| pr.state == "open" && pr.url == selection.url)
+                    })
+                })
+            });
+        if state.stale_pr_recovery {
+            state.event("recovery", "stale public PR: a content conflict requires an explicit base-conflict repair grant");
+        }
         Self::open_selected(repo, state, roles, max_parallel, base_commit, selection).await
     }
 

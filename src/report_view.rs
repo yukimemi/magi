@@ -1607,6 +1607,8 @@ pub fn build_with(
                 },
                 Tone::Fail,
             )
+        } else if state.stale_pr().is_some() {
+            ("stale", Tone::Warn)
         } else if bs.behind == 0 {
             ("in_sync", Tone::Ok)
         } else {
@@ -1622,7 +1624,9 @@ pub fn build_with(
                 attempts: bs.attempts,
                 episode_used: state.base_episode_used(),
                 episode_limit: crate::graph::BASE_SYNC_ROUNDS,
-                next_action: state.base_sync_next_action(),
+                next_action: state
+                    .stale_pr_cause()
+                    .unwrap_or_else(|| state.base_sync_next_action()),
                 conflict: bs.conflict.clone(),
                 already_in: bs
                     .already_in
