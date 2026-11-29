@@ -271,8 +271,8 @@ fn format_stall_diagnostic(
     )
 }
 
-fn done(_: usize, task: &Task) -> PollOutcome {
-    task_completion_outcome(task, |t| t.status == TaskStatus::Done)
+fn awaiting_landing(_: usize, task: &Task) -> PollOutcome {
+    task_completion_outcome(task, Task::has_awaiting_landing_cause)
 }
 
 common::e2e! {
@@ -373,7 +373,7 @@ async fn multiple_immediate_tasks_dispatch_while_ordinary_and_urgent_lanes_are_s
     let all_tasks = [&ordinary_1, &urgent_1, &ordinary_2, &urgent_2, &imm_1, &imm_2];
     poll_while_running(
         &mut serve,
-        progress_check(&magi_home, &queue, &all_tasks, Duration::from_secs(180), done),
+        progress_check(&magi_home, &queue, &all_tasks, Duration::from_secs(180), awaiting_landing),
         "task failed after release",
     )
     .await;
@@ -387,7 +387,7 @@ async fn multiple_immediate_tasks_dispatch_while_ordinary_and_urgent_lanes_are_s
 
     for t in all_tasks {
         let saved = queue.get(&t.id).unwrap();
-        assert_eq!(saved.status, TaskStatus::Done, "{saved:?}");
+        assert!(saved.has_awaiting_landing_cause(), "{saved:?}");
         assert_eq!(saved.runs.len(), 1, "no duplicate runs for {}", t.title);
     }
 }
@@ -522,10 +522,10 @@ async fn interrupt_rescans_after_first_ordinary_reservation() {
         Duration::from_secs(90),
         |i, task| {
             if i == 1 {
-                return done(i, task);
+                return awaiting_landing(i, task);
             }
             match task.status {
-                TaskStatus::Done => PollOutcome::Ready,
+                _ if task.has_awaiting_landing_cause() => PollOutcome::Ready,
                 TaskStatus::Running | TaskStatus::Queued | TaskStatus::Parked => {
                     PollOutcome::Pending
                 }
@@ -656,7 +656,7 @@ async fn scheduler_restart_preserves_immediate_and_ordinary_lanes_without_duplic
     let tasks = [&ordinary, &imm_1, &ordinary_after, &imm_2];
     wait_for_scheduler(
         &mut new,
-        progress_check(&magi_home, &queue, &tasks, Duration::from_secs(90), done),
+        progress_check(&magi_home, &queue, &tasks, Duration::from_secs(90), awaiting_landing),
         "all tasks to finish cleanly after restart",
     )
     .await;
