@@ -96,6 +96,9 @@ pub(crate) fn destination_checked(
         let id = associated.unwrap_or_else(|| format!("task-{}", task.id));
         let changed = task.chat.as_ref() != Some(&id);
         task.chat = Some(id.clone());
+        if changed {
+            task.chat_destination_ready = Some(false);
+        }
         reserved = Some((task.clone(), id));
         changed
     })?;
@@ -104,6 +107,16 @@ pub(crate) fn destination_checked(
     }
     let (task, id) = reserved.context("task chat destination was not reserved")?;
     let chat = destination_in(talks, &task.repo, &id)?;
+    if task.chat_destination_ready == Some(false) {
+        queue.modify(task_id, |task| {
+            if task.chat.as_deref() == Some(&id) && task.chat_destination_ready == Some(false) {
+                task.chat_destination_ready = Some(true);
+                true
+            } else {
+                false
+            }
+        })?;
+    }
     Ok((task, chat))
 }
 

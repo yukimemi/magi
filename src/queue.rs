@@ -567,6 +567,10 @@ pub struct Task {
     /// Durable destination for task decision messages (including tasks filed outside chat).
     #[serde(default)]
     pub chat: Option<String>,
+    /// None for existing links; false while a new destination is reserved but
+    /// not yet created; true once creation has succeeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) chat_destination_ready: Option<bool>,
     /// Higher runs first; ties break oldest-first so nothing starves.
     #[serde(default)]
     pub priority: i32,
@@ -1278,6 +1282,7 @@ impl Task {
             source,
             issue: None,
             chat: None,
+            chat_destination_ready: None,
             priority: 0,
             solo: false,
             status: TaskStatus::Queued,
@@ -3744,6 +3749,9 @@ impl Queue {
             if task.issue.is_none() {
                 task.issue = stored.issue.clone();
             }
+            task.chat_destination_ready = task
+                .chat_destination_ready
+                .max(stored.chat_destination_ready);
             append_missing(&mut task.chat_notices, stored.chat_notices);
             for failure in stored.startup_failures {
                 task.record_startup_failure(failure);

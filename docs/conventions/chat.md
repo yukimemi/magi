@@ -217,7 +217,10 @@ own turn machinery runs it. No new seat, no new waiter, never a fresh agent.
   blocked human tasks stay with `notice_delivery`. Recipients are the filing
   chat and `Task::chat`, deduplicated. A task with neither first reserves the
   canonical `task-<id>` chat through `task_chat::destination` (outside the task
-  lock). Delivery to every recipient must succeed before the key is recorded;
+  lock). A persisted destination reservation is pending until creation succeeds;
+  completion delivery retries pending reservations rather than treating them
+  as deleted chats. Established links retain the closed/deleted policy.
+  Delivery to every recipient must succeed before the key is recorded;
   each talk's own `Talk::notified` key makes a retry or restart a no-op for a
   recipient already holding the report. `collect_outcome` accepts the filing
   chat or the linked `Task::chat`.

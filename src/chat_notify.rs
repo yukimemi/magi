@@ -815,8 +815,9 @@ pub fn sweep(queue: &Queue, talks: &Talks, home: &Path) -> Vec<String> {
             continue;
         }
         // The destination takes the task lock, so reserve it before modify.
-        if task.filed_by_chat().is_none()
-            && task.chat.is_none()
+        if task.status == TaskStatus::Done
+            && (task.chat_destination_ready == Some(false)
+                || (task.filed_by_chat().is_none() && task.chat.is_none()))
             && let Err(e) = crate::task_chat::destination(queue, talks, &task.id)
         {
             tracing::warn!(
@@ -833,6 +834,9 @@ pub fn sweep(queue: &Queue, talks: &Talks, home: &Path) -> Vec<String> {
             else {
                 return false;
             };
+            if t.status == TaskStatus::Done && t.chat_destination_ready == Some(false) {
+                return false;
+            }
             let targets = recipients(t, &key);
             if targets.is_empty() {
                 return false;
@@ -1039,6 +1043,128 @@ mod tests {
         assert_eq!(sweep(&queue, &talks, home.path()), vec![canonical.clone()]);
         assert_eq!(queue.get(&t.id).unwrap().chat, Some(canonical.clone()));
         assert_eq!(notices_in(&talks, &canonical), 1);
+    }
+
+    #[test]
+    fn interrupted_destination_creation_retries_without_acknowledging() {
+        let home = tempfile::tempdir().unwrap();
+        let queue = Queue::at(home.path().join("queue"));
+        let root = home.path().join("talks");
+        std::fs::write(&root, "unavailable store").unwrap();
+        let talks = Talks::at(root.clone());
+        let mut t = done_task(Source::Human);
+        queue.put(&mut t).unwrap();
+        let canonical = format!("task-{}", t.id);
+        assert!(sweep(&queue, &talks, home.path()).is_empty());
+        let stored = queue.get(&t.id).unwrap();
+        assert_eq!(stored.chat.as_deref(), Some(canonical.as_str()));
+        assert!(stored.chat_notice_due().is_some());
+        assert!(sweep(&queue, &talks, home.path()).is_empty());
+        assert!(queue.get(&t.id).unwrap().chat_notice_due().is_some());
+        std::fs::remove_file(root).unwrap();
+        seed_chat(&talks, home.path(), &canonical);
+        let restarted = Queue::at(home.path().join("queue"));
+        assert_eq!(
+            sweep(&restarted, &talks, home.path()),
+            vec![canonical.clone()]
+        );
+        assert!(queue.get(&t.id).unwrap().chat_notice_due().is_none());
+        assert_eq!(notices_in(&talks, &canonical), 1);
+        talks.remove(&canonical).unwrap();
+        let mut stored = queue.get(&t.id).unwrap();
+        let mut context = crate::queue::CompletionContext::new(
+            crate::queue::CompletionActor::Cli,
+            None,
+            home.path(),
+            &stored,
+        );
+        context.reason = Some("retry".into());
+        stored.reopen(context).unwrap();
+        stored.release_operator("test", None);
+        stored.start("run-2".into());
+        stored.succeed(crate::queue::CompletionContext::new(
+            crate::queue::CompletionActor::DaemonSettle,
+            None,
+            home.path(),
+            &stored,
+        ));
+        queue.put(&mut stored).unwrap();
+        assert!(sweep(&queue, &talks, home.path()).is_empty());
+        assert!(!talks.path_of(&canonical).exists());
+        assert!(queue.get(&t.id).unwrap().chat_notice_due().is_none());
+    }
+
+    #[test]
+    fn human_task_recompletion_notifies_even_with_paused_goal() {
+        use crate::chat_goal::{Completion, Condition, Goal, State};
+        let home = tempfile::tempdir().unwrap();
+        let queue = Queue::at(home.path().join("queue"));
+        let talks = Talks::at(home.path().join("talks"));
+        let mut t = done_task(Source::Human);
+        t.chat = Some("task-linked".into());
+        let mut chat = talk::seeded_for_test("task-linked", home.path().to_path_buf());
+        chat.goals.push(Goal {
+            id: "goal".into(),
+            rev: 0,
+            repo: None,
+            purpose: "ship".into(),
+            scope: "this task".into(),
+            condition: Condition {
+                description: "task complete".into(),
+                kind: Completion::TasksDone,
+            },
+            state: State::Paused,
+            step: "paused".into(),
+            source_turn: 0,
+            owner_input: "ship".into(),
+            tasks: vec![t.id.clone()],
+            runs: vec![],
+            watches: vec![],
+            launch_turns: None,
+            evidence: String::new(),
+            wake: 0,
+            handled: 0,
+            started: None,
+            wakes: 0,
+            rechecks: 0,
+            last_checked: None,
+            fingerprint: String::new(),
+            history: vec![],
+        });
+        talks.put(&mut chat).unwrap();
+        queue.put(&mut t).unwrap();
+        assert_eq!(sweep(&queue, &talks, home.path()), vec!["task-linked"]);
+        let mut t = queue.get(&t.id).unwrap();
+        let first = t.chat_notice.as_ref().unwrap().key.clone();
+        let mut context = crate::queue::CompletionContext::new(
+            crate::queue::CompletionActor::Cli,
+            None,
+            home.path(),
+            &t,
+        );
+        context.reason = Some("retry".into());
+        t.reopen(context).unwrap();
+        t.release_operator("test", None);
+        t.start("run-2".into());
+        queue.put(&mut t).unwrap();
+        assert!(sweep(&queue, &talks, home.path()).is_empty());
+        t.succeed(crate::queue::CompletionContext::new(
+            crate::queue::CompletionActor::DaemonSettle,
+            None,
+            home.path(),
+            &t,
+        ));
+        queue.put(&mut t).unwrap();
+        assert_eq!(sweep(&queue, &talks, home.path()), vec!["task-linked"]);
+        assert_eq!(notices_in(&talks, "task-linked"), 2);
+        let stored = queue.get(&t.id).unwrap();
+        assert_ne!(stored.chat_notice.unwrap().key, first);
+        assert_eq!(stored.chat_notices.len(), 2);
+        assert_eq!(
+            talks.get("task-linked").unwrap().goals[0].state,
+            State::Paused
+        );
+        assert!(sweep(&queue, &talks, home.path()).is_empty());
     }
 
     #[test]
