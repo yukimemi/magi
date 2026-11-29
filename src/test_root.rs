@@ -222,7 +222,15 @@ pub fn create_run(namespace: &Path, owner: &Owner) -> io::Result<Run> {
     for _ in 0..64 {
         let id = format!("{:08x}", crate::rng::entropy() as u32);
         let staged = namespace.join(format!(".s{id}"));
-        match fs::create_dir(&staged) {
+        let builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = builder;
+            builder.mode(0o700);
+            builder
+        };
+        match builder.create(&staged) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
@@ -529,6 +537,7 @@ pub fn monitor(slot: &Path) -> io::Result<()> {
 struct ProcessPaths {
     paths: Vec<PathBuf>,
     references: Vec<String>,
+    inspection_error: Option<String>,
 }
 
 fn process_paths() -> ProcessPaths {
@@ -545,14 +554,18 @@ fn process_paths() -> ProcessPaths {
     );
     let mut paths = Vec::new();
     let mut references = Vec::new();
+    #[cfg(target_os = "linux")]
+    let inspection_error = linux_open_paths(&mut paths).err().map(|e| e.to_string());
+    #[cfg(target_os = "macos")]
+    let inspection_error = macos_open_paths(&mut paths).err().map(|e| e.to_string());
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let inspection_error = None;
     for process in system.processes().values() {
         if process.pid().as_u32() == std::process::id() {
             continue;
         }
         paths.extend(process.cwd().map(Path::to_path_buf));
         paths.extend(process.exe().map(Path::to_path_buf));
-        #[cfg(target_os = "linux")]
-        linux_open_paths(process.pid().as_u32(), &mut paths);
         references.extend(process.environ().iter().chain(process.cmd()).map(|s| {
             let text = s.to_string_lossy();
             if cfg!(windows) {
@@ -562,61 +575,127 @@ fn process_paths() -> ProcessPaths {
             }
         }));
     }
-    #[cfg(target_os = "macos")]
-    if let Ok(output) = std::process::Command::new("lsof")
-        .args(["-nP", "-Fn"])
-        .output()
-    {
-        paths.extend(
-            String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .filter_map(|line| {
-                    let name = line.strip_prefix('n')?;
-                    name.starts_with('/').then(|| PathBuf::from(name))
-                }),
-        );
+    ProcessPaths {
+        paths,
+        references,
+        inspection_error,
     }
-    ProcessPaths { paths, references }
 }
 
 #[cfg(target_os = "linux")]
-fn linux_open_paths(pid: u32, paths: &mut Vec<PathBuf>) {
-    let proc = PathBuf::from(format!("/proc/{pid}"));
-    if let Ok(entries) = fs::read_dir(proc.join("fd")) {
-        paths.extend(
-            entries
-                .flatten()
-                .filter_map(|entry| fs::read_link(entry.path()).ok()),
-        );
+fn linux_open_paths(paths: &mut Vec<PathBuf>) -> io::Result<()> {
+    // SAFETY: geteuid has no arguments or memory requirements.
+    let uid = unsafe { libc::geteuid() };
+    for entry in fs::read_dir("/proc")? {
+        let entry = entry?;
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if pid == std::process::id() {
+            continue;
+        }
+        let proc = entry.path();
+        let mut inspect = || -> io::Result<()> {
+            let status = fs::read_to_string(proc.join("status"))?;
+            let users = status
+                .lines()
+                .find_map(|line| line.strip_prefix("Uid:"))
+                .ok_or_else(|| io::Error::other("missing process uid"))?;
+            // Slots are private to the test user. Other unprivileged users
+            // cannot open fixtures inside them.
+            if !users
+                .split_whitespace()
+                .any(|user| user.parse::<u32>() == Ok(uid))
+            {
+                return Ok(());
+            }
+            for fd in fs::read_dir(proc.join("fd"))? {
+                let fd = fd?;
+                match fs::read_link(fd.path()) {
+                    Ok(path) => paths.push(path),
+                    // This descriptor closed while we enumerated it.
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            // A mapped file can remain in use after its descriptor closes.
+            let maps = fs::read_to_string(proc.join("maps"))?;
+            paths.extend(maps.lines().filter_map(|line| {
+                let name = line.get(line.find('/')?..)?;
+                Some(PathBuf::from(name))
+            }));
+            Ok(())
+        };
+        if let Err(e) = inspect()
+            && crate::proc::pid_status(pid) != Some(false)
+        {
+            return Err(io::Error::other(format!(
+                "cannot inspect open files of pid {pid}: {e}"
+            )));
+        }
     }
-    // A mapped file can remain in use after its descriptor has been closed.
-    if let Ok(maps) = fs::read_to_string(proc.join("maps")) {
-        paths.extend(maps.lines().filter_map(|line| {
-            let name = line.get(line.find('/')?..)?;
-            Some(PathBuf::from(name))
-        }));
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn macos_open_paths(paths: &mut Vec<PathBuf>) -> io::Result<()> {
+    // SAFETY: geteuid has no arguments or memory requirements.
+    let uid = unsafe { libc::geteuid() }.to_string();
+    let output = std::process::Command::new("lsof")
+        .args(["-nP", "-u", &uid, "-F0n"])
+        .output()?;
+    if !output.status.success() || !output.stderr.is_empty() {
+        return Err(io::Error::other(format!(
+            "lsof inspection failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
     }
+    use std::os::unix::ffi::OsStrExt;
+    paths.extend(output.stdout.split(|&b| b == 0).filter_map(|field| {
+        let name = field.strip_prefix(b"n")?;
+        name.starts_with(b"/")
+            .then(|| PathBuf::from(std::ffi::OsStr::from_bytes(name)))
+    }));
+    Ok(())
 }
 
 impl ProcessPaths {
     fn occupant(&self, dir: &Path) -> Option<String> {
-        let dir = comparable(dir);
-        (self.paths.iter().any(|p| comparable(p).starts_with(&dir))
-            || self
-                .references
-                .iter()
-                .any(|s| s.contains(dir.to_string_lossy().as_ref())))
-        .then(|| "a live process is inside it".to_owned())
+        match fs::symlink_metadata(dir) {
+            Ok(md) if is_link(&md) => return Some("cleanup path is a link".into()),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+            Err(e) => return Some(format!("cannot inspect cleanup path: {e}")),
+        }
+        let original = comparable(dir);
+        let resolved = match fs::canonicalize(dir) {
+            Ok(path) => comparable(&path),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+            Err(e) => return Some(format!("cannot resolve cleanup path: {e}")),
+        };
+        if self.paths.iter().any(|p| {
+            let p = comparable(p);
+            p.starts_with(&original) || p.starts_with(&resolved)
+        }) || self.references.iter().any(|s| {
+            s.contains(original.to_string_lossy().as_ref())
+                || s.contains(resolved.to_string_lossy().as_ref())
+        }) {
+            return Some("a live process is inside it".to_owned());
+        }
+        self.inspection_error
+            .as_ref()
+            .map(|e| format!("open-file inspection incomplete: {e}"))
     }
 }
 
 fn comparable(path: &Path) -> PathBuf {
-    let text = path.to_string_lossy();
-    let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
     if cfg!(windows) {
+        let text = path.to_string_lossy();
+        let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
         PathBuf::from(text.to_lowercase())
     } else {
-        PathBuf::from(text)
+        path.to_path_buf()
     }
 }
 
@@ -941,7 +1020,11 @@ mod tests {
     #[test]
     fn a_live_process_with_only_an_open_file_prevents_removal() {
         let ns = tempfile::tempdir().unwrap();
-        let run = create_run(ns.path(), &dead_owner()).unwrap();
+        let real = ns.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let alias = ns.path().join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let run = create_run(&alias.join("namespace"), &dead_owner()).unwrap();
         let file = run.root.join("held");
         fs::write(&file, b"x").unwrap();
         let mut child = Command::new("sleep")
@@ -951,12 +1034,29 @@ mod tests {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let report = sweep(ns.path());
+        let report = sweep(&alias.join("namespace"));
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(file.exists(), "{report:?}");
         assert_eq!(report.kept.len(), 1);
+        assert_eq!(report.kept[0].1, "a live process is inside it");
         assert!(remove_root(&run.slot, Duration::ZERO).is_ok());
+    }
+
+    #[test]
+    fn incomplete_open_file_inspection_is_not_evidence_of_absence() {
+        let ns = tempfile::tempdir().unwrap();
+        let table = ProcessPaths {
+            paths: Vec::new(),
+            references: Vec::new(),
+            inspection_error: Some("permission denied".into()),
+        };
+        assert!(
+            table
+                .occupant(ns.path())
+                .unwrap()
+                .contains("permission denied")
+        );
     }
 
     #[test]
