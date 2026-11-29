@@ -903,7 +903,8 @@ fn run_claims(
                 .or(view.pr_pushed_head.as_deref());
             let recovery = match (task_id, head) {
                 (Some(task), Some(head)) if view.status == "ready" => format!(
-                    "; recover with `magi task recover-pr {task} --pr {url} --head {head} --disposition land`"
+                    "; recover with `{}`",
+                    crate::land::stale_pr_recovery_command(task, url, head)
                 ),
                 _ => String::new(),
             };

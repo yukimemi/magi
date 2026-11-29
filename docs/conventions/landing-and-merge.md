@@ -128,8 +128,10 @@ deciding. Follow-ups are filed only after this run confirms merge; the old
 run's deputy tasks naming this PR remain held with a `[superseded]` reason.
 
 **A stopped `Ready` owner remains terminal.** The bounded PR observation
-pass reports a `DIRTY` or `BEHIND` open PR independently of the old run's
-base-sync budget. Recover its task with `magi task recover-pr <task> --pr
+pass compares the recorded base SHA with a freshly fetched base tip and
+requires a `DIRTY` or `BEHIND` open PR. Both SHAs appear in the attention
+detail and the `stale-pr:<run>` warning notice, independently of the old
+run's base-sync budget. Recover its task with `magi task recover-pr <task> --pr
 <url> --head <public-full-sha> --disposition land`. The successor selects
 the public implementation by lease, rebases locally, and verifies before
 updating the same PR. A content conflict stops with the exact head and

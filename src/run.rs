@@ -2572,6 +2572,12 @@ pub struct StalePublicPr {
     pub head: String,
     /// Conclusive forge base state.
     pub state: PublicBaseState,
+    /// Base SHA recorded at the last synchronization.
+    #[serde(default)]
+    pub recorded_base: String,
+    /// Fetched remote base SHA at the time of observation.
+    #[serde(default)]
+    pub base_tip: String,
 }
 
 /// What the post-merge release-bump step did, and whether it needs a human.
@@ -3813,10 +3819,16 @@ impl RunState {
             PublicBaseState::Conflicting => "conflicting with its base",
         };
         let mut detail = format!("Open PR {} is {relation}; synchronization is stale", pr.url);
+        if !stale.recorded_base.is_empty() && !stale.base_tip.is_empty() {
+            detail.push_str(&format!(
+                " ({} moved from {} to {})",
+                self.base_branch, stale.recorded_base, stale.base_tip
+            ));
+        }
         if let Some(task) = self.origin.as_ref().and_then(|o| o.task.as_ref()) {
             detail.push_str(&format!(
-                "; run `magi task recover-pr {task} --pr {} --head {} --disposition land`",
-                pr.url, stale.head
+                "; run `{}`",
+                crate::land::stale_pr_recovery_command(task, &pr.url, &stale.head)
             ));
         }
         Some(detail)

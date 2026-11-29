@@ -3077,11 +3077,51 @@ pub async fn repair_stale_pr_states(home: &Path, max_lookups: usize) -> (usize, 
                         && raw.base_ref_name == run.base_branch
                         && !raw.head_ref_oid.is_empty()
                     {
-                        let next = stale_public_pr(&raw, run.stale_public_pr.as_ref());
+                        let recorded = run
+                            .base_sync
+                            .as_ref()
+                            .map_or(run.base_commit.as_str(), |bs| bs.tip.as_str());
+                        let tip = if matches!(
+                            Blocking::of(&raw.merge_state_status),
+                            Blocking::Conflict | Blocking::Behind
+                        ) {
+                            let remote = &run.config.merge.remote;
+                            let base = &run.base_branch;
+                            match git::fetch(&run.repo, remote, base).await {
+                                Ok(out) if out.ok() => git::rev_parse(
+                                    &run.repo,
+                                    &format!("refs/remotes/{remote}/{base}"),
+                                )
+                                .await
+                                .ok(),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        let next = stale_public_pr(
+                            &raw,
+                            recorded,
+                            tip.as_deref(),
+                            run.stale_public_pr.as_ref(),
+                        );
                         if run.stale_public_pr != next {
                             run.stale_public_pr = next;
                             match run.save_under(home) {
-                                Ok(()) => observed += 1,
+                                Ok(()) => {
+                                    observed += 1;
+                                    if let Some(detail) = run.stale_pr_cause() {
+                                        crate::notices::raise_in(
+                                            home,
+                                            crate::notices::Notice::warn(
+                                                &format!("stale-pr:{id}"),
+                                                detail,
+                                            )
+                                            .link(crate::notices::Link::Run { id: id.clone() })
+                                            .about([id.clone()]),
+                                        );
+                                    }
+                                }
                                 Err(e) => tracing::warn!(
                                     "record PR synchronization state for {id}: {e:#}"
                                 ),
@@ -3100,8 +3140,27 @@ pub async fn repair_stale_pr_states(home: &Path, max_lookups: usize) -> (usize, 
     (apply_pr_states(home, &known) + observed, failed)
 }
 
+pub(crate) fn stale_pr_recovery_command(task: &str, url: &str, head: &str) -> String {
+    format!("magi task recover-pr {task} --pr {url} --head {head} --disposition land")
+}
+
+fn pr_went_stale(
+    recorded_base: &str,
+    base_tip: &str,
+    state: PrLifecycle,
+    blocking: Blocking,
+) -> bool {
+    state == PrLifecycle::Open
+        && !recorded_base.is_empty()
+        && !base_tip.is_empty()
+        && recorded_base != base_tip
+        && matches!(blocking, Blocking::Conflict | Blocking::Behind)
+}
+
 fn stale_public_pr(
     raw: &GhPr,
+    recorded_base: &str,
+    base_tip: Option<&str>,
     previous: Option<&crate::run::StalePublicPr>,
 ) -> Option<crate::run::StalePublicPr> {
     use crate::run::{PublicBaseState, StalePublicPr};
@@ -3114,10 +3173,37 @@ fn stale_public_pr(
     if raw.head_ref_oid.len() != 40 || !raw.head_ref_oid.bytes().all(|b| b.is_ascii_hexdigit()) {
         return previous.cloned();
     }
+    let Some(base_tip) = base_tip.filter(|tip| !tip.is_empty() && !recorded_base.is_empty()) else {
+        return previous.cloned();
+    };
+    if !pr_went_stale(
+        recorded_base,
+        base_tip,
+        PrLifecycle::Open,
+        Blocking::of(&raw.merge_state_status),
+    ) {
+        return None;
+    }
     Some(StalePublicPr {
         head: raw.head_ref_oid.clone(),
         state,
+        recorded_base: recorded_base.into(),
+        base_tip: base_tip.into(),
     })
+}
+
+#[test]
+fn stale_pr_needs_moved_base_and_forge_evidence() {
+    use PrLifecycle::{Closed, Merged, Open};
+    assert!(pr_went_stale("a", "b", Open, Blocking::Conflict));
+    assert!(pr_went_stale("a", "b", Open, Blocking::Behind));
+    assert!(!pr_went_stale("a", "a", Open, Blocking::Conflict));
+    assert!(!pr_went_stale("a", "b", Open, Blocking::No));
+    assert!(!pr_went_stale("a", "b", Open, Blocking::Unsaid));
+    assert!(!pr_went_stale("a", "b", Merged, Blocking::Conflict));
+    assert!(!pr_went_stale("a", "b", Closed, Blocking::Conflict));
+    assert!(!pr_went_stale("a", "", Open, Blocking::Conflict));
+    assert!(!pr_went_stale("", "b", Open, Blocking::Conflict));
 }
 
 #[test]
@@ -3130,15 +3216,25 @@ fn stale_public_pr_retains_conflict_until_conclusive_observation() {
         }))
         .unwrap()
     };
-    let conflict = stale_public_pr(&raw("DIRTY"), None).unwrap();
+    let conflict = stale_public_pr(&raw("DIRTY"), "a", Some("b"), None).unwrap();
     assert_eq!(conflict.state, PublicBaseState::Conflicting);
     assert_eq!(
-        stale_public_pr(&raw("UNKNOWN"), Some(&conflict)),
+        stale_public_pr(&raw("UNKNOWN"), "a", Some("b"), Some(&conflict)),
         Some(conflict.clone())
     );
-    assert_eq!(stale_public_pr(&raw("CLEAN"), Some(&conflict)), None);
     assert_eq!(
-        stale_public_pr(&raw("BEHIND"), None).unwrap().state,
+        stale_public_pr(&raw("DIRTY"), "a", None, Some(&conflict)),
+        Some(conflict.clone())
+    );
+    assert_eq!(stale_public_pr(&raw("DIRTY"), "a", Some("a"), None), None);
+    assert_eq!(
+        stale_public_pr(&raw("CLEAN"), "a", None, Some(&conflict)),
+        None
+    );
+    assert_eq!(
+        stale_public_pr(&raw("BEHIND"), "a", Some("b"), None)
+            .unwrap()
+            .state,
         PublicBaseState::Behind
     );
 }

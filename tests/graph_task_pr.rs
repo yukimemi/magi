@@ -489,6 +489,25 @@ async fn stale_ready_recovery(conflicting: bool) {
     magi::land::repair_stale_pr_states(&magi::run::home(), 5).await;
     let stale = RunState::load(&old_id).unwrap();
     assert!(stale.needs_attention());
+    let evidence = stale.stale_public_pr.as_ref().unwrap();
+    assert_eq!(evidence.base_tip, base);
+    assert_eq!(
+        evidence.recorded_base,
+        old.base_sync
+            .as_ref()
+            .map_or(&old.base_commit, |bs| &bs.tip)
+            .as_str()
+    );
+    let notice = magi::notices::Notices::at(magi::run::home().join("notifications"))
+        .get(&magi::notices::id_of(&format!("stale-pr:{old_id}")))
+        .unwrap();
+    assert_eq!(notice.severity, magi::notices::Severity::Warn);
+    assert!(notice.message.contains(&base));
+    assert!(notice.message.contains(&evidence.recorded_base));
+    assert!(notice.message.contains(&format!(
+        "magi task recover-pr {} --pr {} --head {} --disposition land",
+        task.id, selected.url, selected.head
+    )));
     assert!(
         stale
             .verification_blocking_cause()
