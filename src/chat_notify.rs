@@ -1198,7 +1198,10 @@ mod tests {
         seed_chat(&talks, home.path(), "task-old");
         let mut old = done_task(Source::Human);
         old.schema = 26;
-        old.completion_history.last_mut().unwrap().linked_chat_notice = false;
+        old.completion_history
+            .last_mut()
+            .unwrap()
+            .linked_chat_notice = false;
         old.chat = Some("task-old".into());
         old.decision_effects
             .insert("decision".into(), "applied".into());
