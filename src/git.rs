@@ -1225,7 +1225,7 @@ pub async fn release_worktree_config(repo: &Path) -> Result<()> {
 /// the operator's own hooks untouched in the primary worktree, and the setting
 /// disappears together with the worktree.
 pub async fn set_worktree_hooks_path(worktree: &Path, hooks_dir: &Path) -> Result<()> {
-    let dir = hooks_dir.to_string_lossy().replace('\\', "/");
+    let dir = path_arg(hooks_dir);
     git(worktree, &["config", "--worktree", "core.hooksPath", &dir])
         .await
         .map(|_| ())
@@ -2982,6 +2982,47 @@ done
         assert!(
             !in_primary.ok(),
             "primary worktree must keep its own hooks: {in_primary:?}"
+        );
+
+        disable_worktree_config(&repo).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn worktree_hooks_run_when_the_hooks_dir_is_canonical() {
+        let (guard, repo) = scratch().await;
+        let base = rev_parse(&repo, "HEAD").await.unwrap();
+        let wt = guard.path().join("wt-canon");
+        worktree_add_branch(&repo, &wt, "magi/test/canon", &base)
+            .await
+            .unwrap();
+        let hooks = guard.path().join("hooks-canon");
+        tokio::fs::create_dir_all(&hooks).await.unwrap();
+        tokio::fs::write(
+            hooks.join("commit-msg"),
+            "#!/bin/sh\nprintf 'hooked\\n' > \"$1\"\n",
+        )
+        .await
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(
+                hooks.join("commit-msg"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+
+        assert!(enable_worktree_config(&repo).await.unwrap());
+        set_worktree_hooks_path(&wt, &hooks.canonicalize().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(wt.join("hooked.txt"), "x").await.unwrap();
+        git(&wt, &["add", "-A"]).await.unwrap();
+        git(&wt, &["commit", "-q", "-m", "original"]).await.unwrap();
+        assert_eq!(
+            git(&wt, &["log", "-1", "--format=%s"]).await.unwrap(),
+            "hooked"
         );
 
         disable_worktree_config(&repo).await.unwrap();

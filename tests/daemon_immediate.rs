@@ -291,34 +291,73 @@ async fn interrupt_rescans_after_first_ordinary_reservation() {
         worktrees_root: Some(fx.tmp.path().join("wt")),
         ..Opts::default()
     };
-    let serve = tokio::spawn(daemon::serve_until(opts, stop.clone()));
+    let mut serve = tokio::spawn(daemon::serve_until(opts, stop.clone()));
     let interrupt_state = magi_home.join("scheduler-interrupt.json");
-    let marked_key = format!("task:{}", marked.id);
-    wait_for(
-        || {
-            interrupt_state.exists()
-                || magi::worker::active(&magi_home)
-                    .unwrap()
-                    .iter()
-                    .any(|job| job.key == marked_key)
-        },
-        "interrupt sequence or premature interrupt dispatch",
+    let ordinary_key = format!("task:{}", ordinary.id);
+    let park_requested = || {
+        // Publication precedes delivery. A fast worker may already have
+        // consumed its control and settled the parked pass.
+        let control = magi::worker::control(&magi_home, &ordinary_key).unwrap();
+        if control == Some(magi::worker::Control::Park)
+            || queue.get(&ordinary.id).unwrap().status == TaskStatus::Parked
+        {
+            PollOutcome::Ready
+        } else if !interrupt_state.exists()
+            && queue.get(&marked.id).unwrap().status == TaskStatus::Running
+        {
+            PollOutcome::Failed("interrupt dispatched without parking ordinary".into())
+        } else {
+            PollOutcome::Pending
+        }
+    };
+    tokio::time::timeout(
+        Duration::from_secs(90),
+        poll_while_running(&mut serve, park_requested, "ordinary park request"),
     )
-    .await;
+    .await
+    .expect("ordinary was not asked to park");
     assert!(interrupt_state.exists(), "interrupt dispatched without a park sequence");
     block.release();
-    wait_for(
-        || [&ordinary, &marked].iter().all(|t| queue.get(&t.id).unwrap().status == TaskStatus::Done),
-        "interrupt and resumed ordinary task to finish",
+    let completion = || {
+        let task = queue.get(&ordinary.id).unwrap();
+        let ordinary = match task.status {
+            TaskStatus::Done => PollOutcome::Ready,
+            TaskStatus::Running | TaskStatus::Queued | TaskStatus::Parked => PollOutcome::Pending,
+            status => PollOutcome::Failed(format!("ordinary: {status:?}: {:?}", task.last_error)),
+        };
+        ordinary.and(poll_task_completion(&queue, &marked.id, |t| t.status == TaskStatus::Done))
+    };
+    tokio::time::timeout(
+        Duration::from_secs(90),
+        poll_while_running(&mut serve, completion, "interrupt completion and ordinary resume"),
     )
-    .await;
+    .await
+    .unwrap_or_else(|_| panic!(
+        "completion timeout: ordinary={:?}, interrupt={:?}",
+        queue.get(&ordinary.id), queue.get(&marked.id),
+    ));
     stop.stop();
     tokio::time::timeout(Duration::from_secs(60), serve)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
-    assert_eq!(queue.get(&ordinary.id).unwrap().runs.len(), 1);
+    let ordinary = queue.get(&ordinary.id).unwrap();
+    let marked = queue.get(&marked.id).unwrap();
+    assert_eq!((ordinary.attempts, marked.attempts), (1, 1));
+    assert_eq!((ordinary.runs.len(), marked.runs.len()), (1, 1));
+    let [park, resume] = ordinary.passes.as_slice() else {
+        panic!("unexpected ordinary passes: {:?}", ordinary.passes);
+    };
+    let [interrupt] = marked.passes.as_slice() else {
+        panic!("unexpected interrupt passes: {:?}", marked.passes);
+    };
+    assert_eq!(park.run, ordinary.runs[0]);
+    assert_eq!(resume.run, park.run);
+    assert!(matches!(park.parked, Some(magi::run::ParkCause::Interrupt { .. })));
+    assert_eq!(park.attempts_after, 0);
+    assert!(park.settled_at <= interrupt.started_at.unwrap());
+    assert!(interrupt.settled_at <= resume.started_at.unwrap());
 }
 }
 
