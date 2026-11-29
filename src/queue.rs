@@ -7701,15 +7701,29 @@ mod tests {
     }
 
     #[test]
-    fn a_chat_notice_needs_a_chat_source_and_a_current_schema() {
+    fn a_chat_notice_needs_a_chat_source_or_a_current_schema_completion() {
         let mut human = task("h");
         human.succeed(completion(&human));
-        assert_eq!(human.chat_notice_due(), None);
-        // A follow-up only inherits the chat; it did not file the task.
-        let mut inherited = task("i");
-        inherited.origin_chat = Some("20260902-000000-beef".to_owned());
-        inherited.succeed(completion(&inherited));
-        assert_eq!(inherited.chat_notice_due(), None);
+        assert!(human.chat_notice_due().is_some(), "owed to the task chat");
+        let mut historical = task("o");
+        historical.succeed(completion(&historical));
+        historical.schema = SCHEMA - 1;
+        assert_eq!(
+            historical.chat_notice_due(),
+            None,
+            "history is not replayed"
+        );
+        let mut agent = task("a");
+        agent.source = Source::Agent {
+            run: "r".into(),
+            node: "implement".into(),
+        };
+        agent.succeed(completion(&agent));
+        assert_eq!(
+            agent.chat_notice_due(),
+            None,
+            "a run's task is not chat-owed"
+        );
         let mut old = chat_task();
         old.schema = 12;
         old.status = TaskStatus::Done;
