@@ -228,3 +228,44 @@ comparison; it does not justify a unit-test thread cap.
 The baseline `cargo test --locked --lib` log ended before its summary.
 Running the preserved baseline libtest executable directly completed in
 29m37.995s (2,734 passed, 7 ignored; excludes Cargo startup and build time).
+
+## Test temp directories live under one owned root per run
+
+Issue #1275: fixtures kept `.tmpXXXXXX` directories in the system temp directory
+and relied on destructors, so killed runs left thousands of them (59 GB on one
+Windows machine).
+
+- **Layout.** `<system temp>/mt/<slot>/` holds `owner.json` (pid **and** process
+  start time; a pid alone is reused on Windows), `tmp/` (the root) and
+  `monitor/` (a private copy of the monitor executable, so a rebuild of
+  `examples/test_root.rs` never collides with a running monitor).
+  `src/test_root.rs` is the mechanism, `examples/test_root.rs` the entry point.
+- **nextest.** `.config/nextest.toml` runs `cargo run --example test_root -- setup`
+  as a setup script (`[profile.default]` and `[profile.ci]`; the feature is
+  `experimental = ["setup-scripts"]`). Before any test it removes slots whose owner is
+  *proven* dead, owns a new slot by the nextest process, starts a detached
+  monitor and exports the root as `TMP`, `TEMP`, `TMPDIR` and `MAGI_TEST_ROOT`
+  to every test process, so `tempfile`, git, cargo, the `magi` binary under test,
+  Chromium and `run::test_home` all land inside it. All the processes of one run
+  share the root. nextest has no end-of-run hook, so the monitor waits for the
+  owner to die and removes `tmp/`. A failed removal is written to
+  `remove-failed.txt` in the slot and printed by the next run's sweep; the slot
+  stays reclaimable.
+- **Sweep rules.** Owner alive, unknown (query failed), unreadable, missing or
+  corrupt record, a link instead of a directory, or a live process whose cwd or
+  executable is inside the slot: left alone. Only the namespace is examined.
+  A concurrent run from another checkout is alive and is left alone. Removal
+  never follows a symlink or junction, clears read-only attributes, uses `\\?\`
+  paths and keeps the owner record until last.
+- **Raw `cargo test` is not covered.** Without the setup script there is no
+  owner to record, so the process keeps the ambient temp directory and its own
+  destructors. `run::test_home` and `tests/common` fixtures print one line saying
+  so (`test_root::note_if_ambient`). The same holds for
+  `cargo test --examples --benches` and `--doc`, which `cargo make test` runs
+  after nextest, and for a `cargo nextest run` that does not read this config.
+- **Children that clear their environment** (`env_clear` fixtures running cargo)
+  must pass `TMP`, `TEMP` and `TMPDIR` through, or they fall back to the
+  profile's temp directory.
+- **Tests of the mechanism** pass a private namespace explicitly and never sweep
+  the real temp directory. A Unix socket directory still falls back to `/tmp`
+  when `$TMPDIR` is too long for `sun_path`.

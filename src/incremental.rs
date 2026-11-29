@@ -974,7 +974,7 @@ pub(crate) mod tests {
             "PATH",
             crate::build_target::command::standalone_fixture_path().unwrap(),
         );
-        for key in ["HOME", "RUSTUP_HOME"] {
+        for key in ["HOME", "RUSTUP_HOME", "TMP", "TEMP", "TMPDIR"] {
             if let Some(value) = std::env::var_os(key) {
                 command.env(key, value);
             }

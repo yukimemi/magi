@@ -4904,7 +4904,9 @@ pub(crate) fn test_home() -> PathBuf {
         if let Some((owner, path)) = DIR.get()
             && *owner == std::process::id()
         {
-            let _ = std::fs::remove_dir_all(path);
+            if let Err(error) = std::fs::remove_dir_all(path) {
+                eprintln!("unit-test home {} not removed: {error}", path.display());
+            }
         }
     }
 
@@ -4913,6 +4915,7 @@ pub(crate) fn test_home() -> PathBuf {
     }
 
     DIR.get_or_init(|| {
+        crate::test_root::note_if_ambient("unit-test home");
         let dir = tempfile::Builder::new()
             .prefix("magi-unit-home-")
             .tempdir()

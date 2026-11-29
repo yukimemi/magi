@@ -1,0 +1,729 @@
+//! An owned per-run temporary root for the test suite, and its reclamation.
+//!
+//! Test fixtures keep their directories in the system temp directory and rely
+//! on destructors to remove them. A killed test process never runs one, and a
+//! destructor that does run can fail quietly on Windows, so the directories
+//! piled up by the thousand. Instead one **root per test run** lives inside a
+//! dedicated namespace directory (`<system temp>/mt`):
+//!
+//! ```text
+//! <namespace>/<slot>/owner.json   who owns the run: pid and process start time
+//! <namespace>/<slot>/tmp/         the root: TMP / TEMP / TMPDIR for every test process
+//! <namespace>/<slot>/monitor/     a private copy of the monitor executable
+//! ```
+//!
+//! `examples/test_root.rs` is the entry point. The nextest setup script
+//! (`.config/nextest.toml`) runs its `setup` command once per run, before any
+//! test starts: it reclaims slots whose owner is *proven* dead, creates this
+//! run's slot owned by the nextest process, starts a detached monitor and
+//! exports the root as `TMP`, `TEMP`, `TMPDIR` and [`ENV_ROOT`] through
+//! `NEXTEST_ENV`. nextest has no end-of-run hook, so the monitor waits for the
+//! owner to die and then removes the root; a root it cannot remove is reported
+//! and left for the next run's sweep.
+//!
+//! Every function here takes the namespace explicitly. Nothing outside it is
+//! examined or removed.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+/// Set (next to `TMP`) for the processes of a run that has an owned root.
+pub const ENV_ROOT: &str = "MAGI_TEST_ROOT";
+
+const OWNER_FILE: &str = "owner.json";
+const FAILED_FILE: &str = "remove-failed.txt";
+/// Directory name of the root inside a slot.
+pub const ROOT_DIR: &str = "tmp";
+/// Directory name of the monitor copy inside a slot.
+pub const MONITOR_DIR: &str = "monitor";
+/// An owner record is a few dozen bytes; anything larger is corrupt.
+const OWNER_LIMIT: u64 = 4096;
+
+/// The namespace under the *system* temp directory. Short on purpose:
+/// fixtures nest git worktrees and cargo targets inside the root, and Windows
+/// paths are limited to 260 characters by many tools.
+#[must_use]
+pub fn default_namespace() -> PathBuf {
+    std::env::temp_dir().join("mt")
+}
+
+/// Process identity: pid *and* start time, because a pid alone is reused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Owner {
+    /// Process id.
+    pub pid: u32,
+    /// [`crate::proc::process_started_at`] (epoch seconds).
+    pub started: String,
+}
+
+impl Owner {
+    /// The identity of `pid`, or `None` when the platform cannot say.
+    #[must_use]
+    pub fn of(pid: u32) -> Option<Self> {
+        crate::proc::process_started_at(pid).map(|started| Self { pid, started })
+    }
+
+    /// The identity of this process.
+    #[must_use]
+    pub fn current() -> Option<Self> {
+        Self::of(std::process::id())
+    }
+}
+
+/// What is known about an owner. Only [`Liveness::Dead`] allows reclaiming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Liveness {
+    /// The recorded process is running.
+    Alive,
+    /// No such process, or the pid now belongs to another process.
+    Dead,
+    /// The platform could not say.
+    Unknown,
+}
+
+/// A pid with no process, or a pid held by a process that started at another
+/// moment (the pid was reused), is dead. A query that fails is unknown.
+#[must_use]
+pub fn liveness(owner: &Owner) -> Liveness {
+    match crate::proc::pid_status(owner.pid) {
+        Some(false) => Liveness::Dead,
+        None => Liveness::Unknown,
+        Some(true) => match crate::proc::process_started_at(owner.pid) {
+            Some(started) if started == owner.started => Liveness::Alive,
+            Some(_) => Liveness::Dead,
+            None => Liveness::Unknown,
+        },
+    }
+}
+
+/// A run's slot: the directory holding the owner record, and the root inside.
+#[derive(Debug, Clone)]
+pub struct Run {
+    /// The directory holding the owner record.
+    pub slot: PathBuf,
+    /// The temp root inside the slot.
+    pub root: PathBuf,
+}
+
+/// Create a slot for `owner` in `namespace`. The slot is staged with its
+/// owner record and root already inside and published by one rename, so a
+/// slot another run can see always has a record.
+pub fn create_run(namespace: &Path, owner: &Owner) -> io::Result<Run> {
+    fs::create_dir_all(namespace)?;
+    refuse_link(namespace)?;
+    let record = serde_json::to_vec(owner).map_err(io::Error::other)?;
+    for _ in 0..64 {
+        let id = format!("{:08x}", crate::rng::entropy() as u32);
+        let staged = namespace.join(format!(".s{id}"));
+        match fs::create_dir(&staged) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+        let slot = namespace.join(format!("r{id}"));
+        let staged_ok = (|| {
+            fs::create_dir(staged.join(ROOT_DIR))?;
+            fs::write(staged.join(OWNER_FILE), &record)?;
+            fs::rename(&staged, &slot)
+        })();
+        if let Err(e) = staged_ok {
+            let _ = remove_tree(&staged);
+            if slot.exists() {
+                continue;
+            }
+            return Err(e);
+        }
+        let root = slot.join(ROOT_DIR);
+        return Ok(Run { slot, root });
+    }
+    Err(io::Error::other("no free slot name"))
+}
+
+fn refuse_link(path: &Path) -> io::Result<()> {
+    let md = fs::symlink_metadata(path)?;
+    if is_link(&md) || !md.is_dir() {
+        return Err(io::Error::other(format!(
+            "{} is not a plain directory",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// What a sweep did.
+#[derive(Debug, Default)]
+pub struct Report {
+    /// Slots removed.
+    pub reclaimed: Vec<PathBuf>,
+    /// Slots left alone, and why.
+    pub kept: Vec<(PathBuf, String)>,
+    /// Slots whose removal failed; they stay for the next sweep.
+    pub failed: Vec<(PathBuf, String)>,
+    /// Failure notes a monitor left behind in a slot that was then reclaimed.
+    pub earlier_failures: Vec<(PathBuf, String)>,
+}
+
+impl Report {
+    /// One line per notable outcome, for the setup script's stderr.
+    #[must_use]
+    pub fn lines(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.reclaimed.is_empty() {
+            out.push(format!(
+                "test root: reclaimed {} root(s) of finished runs",
+                self.reclaimed.len()
+            ));
+        }
+        for (p, note) in &self.earlier_failures {
+            out.push(format!(
+                "test root: {} could not be removed at the end of its run: {}",
+                p.display(),
+                note.trim()
+            ));
+        }
+        for (p, why) in &self.failed {
+            out.push(format!(
+                "test root: could not remove {}: {why}; left for the next run",
+                p.display()
+            ));
+        }
+        out
+    }
+}
+
+/// Remove every slot in `namespace` whose owner is proven dead.
+///
+/// Left alone: owner alive or unknown, record missing, unreadable or corrupt,
+/// anything that is not a plain directory (a link is never entered), and any
+/// slot with a live process inside it. A namespace that is itself a link, or
+/// is missing, is not swept.
+pub fn sweep(namespace: &Path) -> Report {
+    let mut report = Report::default();
+    match fs::symlink_metadata(namespace) {
+        Ok(md) if md.is_dir() && !is_link(&md) => {}
+        _ => return report,
+    }
+    let Ok(entries) = fs::read_dir(namespace) else {
+        return report;
+    };
+    let mut inside = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(md) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !md.is_dir() || is_link(&md) {
+            continue;
+        }
+        let owner = match read_owner(&path) {
+            Ok(owner) => owner,
+            Err(why) => {
+                report.kept.push((path, why));
+                continue;
+            }
+        };
+        match liveness(&owner) {
+            Liveness::Dead => {}
+            Liveness::Alive => {
+                report.kept.push((path, "its owner is alive".into()));
+                continue;
+            }
+            Liveness::Unknown => {
+                report
+                    .kept
+                    .push((path, "its owner could not be probed".into()));
+                continue;
+            }
+        }
+        let table = inside.get_or_insert_with(process_paths);
+        if let Some(why) = table.occupant(&path) {
+            report.kept.push((path, why));
+            continue;
+        }
+        let note = fs::read_to_string(path.join(FAILED_FILE)).ok();
+        // Taking the slot by rename is the exclusive claim: a sweep that loses
+        // the race, or a directory something still holds open, stops here.
+        let claimed = namespace.join(format!(".x{:08x}", crate::rng::entropy() as u32));
+        if let Err(e) = fs::rename(&path, &claimed) {
+            report
+                .kept
+                .push((path, format!("could not be claimed: {e}")));
+            continue;
+        }
+        match remove_slot(&claimed) {
+            Ok(()) => {
+                if let Some(note) = note {
+                    report.earlier_failures.push((path.clone(), note));
+                }
+                report.reclaimed.push(path);
+            }
+            Err(e) => report.failed.push((claimed, e.to_string())),
+        }
+    }
+    report
+}
+
+fn read_owner(slot: &Path) -> Result<Owner, String> {
+    let file = slot.join(OWNER_FILE);
+    let md = fs::symlink_metadata(&file).map_err(|e| format!("owner record unreadable: {e}"))?;
+    if !md.is_file() || is_link(&md) || md.len() > OWNER_LIMIT {
+        return Err("owner record is not a plain small file".into());
+    }
+    let bytes = fs::read(&file).map_err(|e| format!("owner record unreadable: {e}"))?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("owner record is corrupt: {e}"))
+}
+
+/// Remove a slot, the owner record last: a slot whose removal stops half way
+/// still names its (dead) owner and is reclaimed by the next sweep.
+fn remove_slot(slot: &Path) -> io::Result<()> {
+    let mut first = None;
+    for entry in fs::read_dir(extended(slot))? {
+        let entry = entry?;
+        if entry.file_name() == OWNER_FILE {
+            continue;
+        }
+        if let Err(e) = remove_tree(&entry.path()) {
+            first.get_or_insert(e);
+        }
+    }
+    if let Some(e) = first {
+        return Err(e);
+    }
+    remove_tree(&slot.join(OWNER_FILE))?;
+    remove_tree(slot)
+}
+
+/// End-of-run removal of a slot's root, as the monitor does it.
+///
+/// Waits (up to `patience`) for processes still inside the root and retries a
+/// failing removal. On failure the reason is written to the slot for the next
+/// sweep to report, and returned. The owner record stays, so the slot remains
+/// reclaimable.
+pub fn remove_root(slot: &Path, patience: Duration) -> io::Result<()> {
+    let root = slot.join(ROOT_DIR);
+    let deadline = Instant::now() + patience;
+    let result = loop {
+        let occupied = process_paths().occupant(&root);
+        let attempt = match occupied {
+            Some(why) => Err(io::Error::other(why)),
+            None => remove_tree(&root),
+        };
+        match attempt {
+            Ok(()) => break Ok(()),
+            Err(e) if Instant::now() >= deadline => break Err(e),
+            Err(_) => std::thread::sleep(Duration::from_millis(500)),
+        }
+    };
+    if let Err(e) = &result {
+        let _ = fs::write(slot.join(FAILED_FILE), format!("{}: {e}", root.display()));
+    }
+    result
+}
+
+/// Block until `owner` is dead. `Unknown` for longer than `give_up` returns
+/// `false`: the root is then left for a sweep that can prove the death.
+#[must_use]
+pub fn wait_for_death(owner: &Owner, poll: Duration, give_up: Duration) -> bool {
+    let mut unknown_since = None;
+    loop {
+        match liveness(owner) {
+            Liveness::Dead => return true,
+            Liveness::Alive => unknown_since = None,
+            Liveness::Unknown => {
+                let since = *unknown_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= give_up {
+                    return false;
+                }
+            }
+        }
+        std::thread::sleep(poll);
+    }
+}
+
+/// The monitor's whole job: wait for the owner, then remove the root.
+/// Returns the removal error to report, if any.
+pub fn monitor(slot: &Path) -> io::Result<()> {
+    let owner = read_owner(slot).map_err(io::Error::other)?;
+    if !wait_for_death(&owner, Duration::from_secs(1), Duration::from_secs(600)) {
+        return Err(io::Error::other(
+            "the owner could not be probed; root left for the next run",
+        ));
+    }
+    remove_root(slot, Duration::from_secs(60))?;
+    // Unix can delete the running monitor copy; Windows cannot, and leaves the
+    // slot (with its owner record) for the next sweep.
+    #[cfg(unix)]
+    let _ = remove_slot(slot);
+    Ok(())
+}
+
+/// Cwd and executable of every visible process, for "is anything still in
+/// this directory".
+struct ProcessPaths(Vec<PathBuf>);
+
+fn process_paths() -> ProcessPaths {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing()
+            .with_cwd(UpdateKind::Always)
+            .with_exe(UpdateKind::Always),
+    );
+    let mut paths = Vec::new();
+    for process in system.processes().values() {
+        paths.extend(process.cwd().map(Path::to_path_buf));
+        paths.extend(process.exe().map(Path::to_path_buf));
+    }
+    ProcessPaths(paths)
+}
+
+impl ProcessPaths {
+    fn occupant(&self, dir: &Path) -> Option<String> {
+        let dir = comparable(dir);
+        self.0
+            .iter()
+            .any(|p| comparable(p).starts_with(&dir))
+            .then(|| "a live process is inside it".to_owned())
+    }
+}
+
+fn comparable(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    if cfg!(windows) {
+        PathBuf::from(text.to_lowercase())
+    } else {
+        PathBuf::from(text)
+    }
+}
+
+/// A symlink, a junction or any other reparse point: never entered.
+fn is_link(md: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const REPARSE_POINT: u32 = 0x400;
+        md.file_type().is_symlink() || md.file_attributes() & REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        md.file_type().is_symlink()
+    }
+}
+
+/// The `\\?\` form of an absolute Windows path, which lifts the 260-character
+/// limit. Other platforms, and paths that cannot be converted, pass through.
+#[must_use]
+pub fn extended(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::ffi::OsString;
+        let Ok(absolute) = std::path::absolute(path) else {
+            return path.to_path_buf();
+        };
+        let clean: PathBuf = absolute.components().collect();
+        let Some(text) = clean.to_str() else {
+            return absolute;
+        };
+        if text.starts_with(r"\\?\") {
+            return clean;
+        }
+        let mut out = OsString::new();
+        match text.strip_prefix(r"\\") {
+            Some(unc) => {
+                out.push(r"\\?\UNC\");
+                out.push(unc);
+            }
+            None => {
+                out.push(r"\\?\");
+                out.push(text);
+            }
+        }
+        PathBuf::from(out)
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
+/// Remove `path` and everything below it.
+///
+/// A link (symlink, junction, any reparse point) is removed itself and never
+/// followed. Read-only files and directories are made writable first, paths
+/// past 260 characters use the extended form, and a missing path is success.
+/// Every entry is attempted; the first error is returned.
+pub fn remove_tree(path: &Path) -> io::Result<()> {
+    remove_node(&extended(path))
+}
+
+fn remove_node(path: &Path) -> io::Result<()> {
+    let md = match fs::symlink_metadata(path) {
+        Ok(md) => md,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if is_link(&md) {
+        // A directory link needs `remove_dir`, a file link `remove_file`;
+        // neither touches the target.
+        return fs::remove_file(path).or_else(|_| fs::remove_dir(path));
+    }
+    if !md.is_dir() {
+        return retry_writable(path, &md, || fs::remove_file(path));
+    }
+    make_writable(path, &md);
+    let mut first = None;
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        if let Err(e) = remove_node(&entry.path()) {
+            first.get_or_insert(e);
+        }
+    }
+    if let Some(e) = first {
+        return Err(e);
+    }
+    retry_writable(path, &md, || fs::remove_dir(path))
+}
+
+fn retry_writable(
+    path: &Path,
+    md: &fs::Metadata,
+    op: impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
+    match op() {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            make_writable(path, md);
+            op()
+        }
+        other => other,
+    }
+}
+
+fn make_writable(path: &Path, md: &fs::Metadata) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = md.permissions().mode();
+        if mode & 0o700 != 0o700 {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let mut permissions = md.permissions();
+        if permissions.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+            let _ = fs::set_permissions(path, permissions);
+        }
+    }
+}
+
+/// Which case this process is in: it has an owned root, or not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ownership {
+    /// The owned root.
+    Owned(PathBuf),
+    /// Why there is no owned root.
+    Ambient(&'static str),
+}
+
+/// Whether this process's temp directory is the root of an owned run.
+#[must_use]
+pub fn ownership() -> Ownership {
+    let Some(root) = std::env::var_os(ENV_ROOT).map(PathBuf::from) else {
+        return Ownership::Ambient(
+            "not started by the nextest setup script (plain `cargo test`, or nextest without \
+             `.config/nextest.toml`)",
+        );
+    };
+    if comparable(&root) != comparable(&std::env::temp_dir()) {
+        return Ownership::Ambient("TMP/TEMP/TMPDIR do not point at the owned root");
+    }
+    if !root.is_dir() {
+        return Ownership::Ambient("the owned root no longer exists");
+    }
+    Ownership::Owned(root)
+}
+
+/// Say once per process, on stderr, that the temp directory is the ambient
+/// one and fixtures rely on their own cleanup. Silent for an owned root.
+pub fn note_if_ambient(who: &str) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if let Ownership::Ambient(why) = ownership() {
+        ONCE.call_once(|| {
+            eprintln!(
+                "{who}: temp directories are in the ambient temp directory ({why}); \
+                 leftovers from a killed run are not reclaimed"
+            );
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::{Child, Command, Stdio};
+
+    fn sleeper(cwd: Option<&Path>) -> Child {
+        let mut command = if cfg!(windows) {
+            let mut c = Command::new("ping");
+            c.args(["-n", "120", "127.0.0.1"]);
+            c
+        } else {
+            let mut c = Command::new("sleep");
+            c.arg("120");
+            c
+        };
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
+        }
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    fn dead_owner() -> Owner {
+        let mut child = sleeper(None);
+        let owner = Owner::of(child.id()).expect("child identity");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        owner
+    }
+
+    fn make_link(link: &Path, target: &Path) {
+        #[cfg(windows)]
+        {
+            let out = Command::new("cmd")
+                .arg("/C")
+                .arg("mklink")
+                .arg("/J")
+                .arg(link)
+                .arg(target)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "mklink: {out:?}");
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    #[test]
+    fn finishing_a_run_removes_its_root_and_names_nothing_else() {
+        let ns = tempfile::tempdir().unwrap();
+        let run = create_run(ns.path(), &Owner::current().unwrap()).unwrap();
+        fs::write(run.root.join("fixture"), b"x").unwrap();
+        remove_root(&run.slot, Duration::ZERO).unwrap();
+        assert!(!run.root.exists());
+        assert!(run.slot.join(OWNER_FILE).is_file());
+    }
+
+    #[test]
+    fn a_killed_owner_is_reclaimed_and_a_live_or_reused_one_is_not() {
+        let ns = tempfile::tempdir().unwrap();
+        let me = Owner::current().unwrap();
+        let alive = create_run(ns.path(), &me).unwrap();
+        let reused = create_run(
+            ns.path(),
+            &Owner {
+                pid: me.pid,
+                started: format!("{}0", me.started),
+            },
+        )
+        .unwrap();
+        let killed = create_run(ns.path(), &dead_owner()).unwrap();
+        fs::write(killed.root.join("leftover"), b"x").unwrap();
+        let report = sweep(ns.path());
+        assert!(!killed.slot.exists(), "{report:?}");
+        assert!(alive.slot.exists(), "{report:?}");
+        assert!(
+            !reused.slot.exists(),
+            "same pid, other start time: {report:?}"
+        );
+        assert_eq!(report.reclaimed.len(), 2);
+    }
+
+    #[test]
+    fn a_missing_or_corrupt_record_leaves_the_root_alone() {
+        let ns = tempfile::tempdir().unwrap();
+        let me = Owner::current().unwrap();
+        let missing = create_run(ns.path(), &me).unwrap();
+        fs::remove_file(missing.slot.join(OWNER_FILE)).unwrap();
+        let corrupt = create_run(ns.path(), &me).unwrap();
+        fs::write(corrupt.slot.join(OWNER_FILE), b"{not json").unwrap();
+        let huge = create_run(ns.path(), &me).unwrap();
+        fs::write(huge.slot.join(OWNER_FILE), vec![b' '; 10_000]).unwrap();
+        let unrelated = ns.path().join("somebody-elses-directory");
+        fs::create_dir(&unrelated).unwrap();
+        sweep(ns.path());
+        for slot in [&missing.slot, &corrupt.slot, &huge.slot, &unrelated] {
+            assert!(slot.exists(), "{}", slot.display());
+        }
+    }
+
+    #[test]
+    fn a_slot_with_a_live_process_inside_is_left() {
+        let ns = tempfile::tempdir().unwrap();
+        let run = create_run(ns.path(), &dead_owner()).unwrap();
+        let mut inside = sleeper(Some(&run.root));
+        std::thread::sleep(Duration::from_millis(500));
+        let report = sweep(ns.path());
+        inside.kill().unwrap();
+        inside.wait().unwrap();
+        assert!(run.slot.exists(), "{report:?}");
+        assert_eq!(report.kept.len(), 1);
+        assert!(remove_root(&run.slot, Duration::from_secs(5)).is_ok());
+    }
+
+    #[test]
+    fn removal_handles_readonly_long_and_non_ascii_without_following_a_link() {
+        let ns = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let sentinel = outside.path().join("sentinel");
+        fs::write(&sentinel, b"keep").unwrap();
+        let run = create_run(ns.path(), &dead_owner()).unwrap();
+
+        let mut deep = run.root.clone();
+        for i in 0..6 {
+            deep.push(format!("{i}{}", "d".repeat(60)));
+        }
+        fs::create_dir_all(extended(&deep)).unwrap();
+        assert!(deep.as_os_str().len() > 300);
+        let readonly = deep.join("objects-ro");
+        fs::write(extended(&readonly), b"x").unwrap();
+        let mut permissions = fs::metadata(extended(&readonly)).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        {
+            permissions.set_readonly(true);
+        }
+        fs::set_permissions(extended(&readonly), permissions).unwrap();
+        fs::write(extended(&deep.join("日本語-ファイル.txt")), b"x").unwrap();
+        make_link(&run.root.join("escape"), outside.path());
+
+        let report = sweep(ns.path());
+        assert!(report.failed.is_empty(), "{report:?}");
+        assert!(!run.slot.exists(), "{report:?}");
+        assert_eq!(fs::read(&sentinel).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn a_linked_namespace_is_never_swept() {
+        let outside = tempfile::tempdir().unwrap();
+        let victim = create_run(outside.path(), &dead_owner()).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let link = home.path().join("ns");
+        make_link(&link, outside.path());
+        let report = sweep(&link);
+        assert!(victim.slot.exists(), "{report:?}");
+        assert!(create_run(&link, &Owner::current().unwrap()).is_err());
+    }
+}
