@@ -2915,7 +2915,10 @@ fn rewrite_open_prs(
         };
         if !snapshot.status.done()
             || snapshot.pr.as_ref().is_none_or(|p| p.state != "open")
-            || !matches!(decide(&snapshot), Some(PrLifecycle::Merged | PrLifecycle::Closed))
+            || !matches!(
+                decide(&snapshot),
+                Some(PrLifecycle::Merged | PrLifecycle::Closed)
+            )
         {
             continue;
         }
@@ -12396,8 +12399,13 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
                 assert_eq!(candidate.id, state.id);
                 let _owner = crate::pr_head::owner_lock(home.path(), &candidate.id)
                     .expect("unrelated PR scan must not hold the recovery owner lock");
-                names_same_pr(candidate, &source.pr.as_ref().unwrap().url, 42, &source.repo)
-                    .then_some(PrLifecycle::Merged)
+                names_same_pr(
+                    candidate,
+                    &source.pr.as_ref().unwrap().url,
+                    42,
+                    &source.repo,
+                )
+                .then_some(PrLifecycle::Merged)
             }),
             0
         );
