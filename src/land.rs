@@ -2903,14 +2903,26 @@ fn rewrite_open_prs(
     let now = Timestamp::now();
     let mut changed = 0;
     for id in crate::run::list_ids_in(&home.join("runs")) {
+        let path = home.join("runs").join(&id).join("run.json");
+        let read = || {
+            let body = std::fs::read_to_string(&path).ok()?;
+            serde_json::from_str::<RunState>(&body).ok()
+        };
+        // Do not contend with recovery of unrelated runs. This first read is
+        // only a filter; every write still uses the record read under its lock.
+        let Some(snapshot) = read() else {
+            continue;
+        };
+        if !snapshot.status.done()
+            || snapshot.pr.as_ref().is_none_or(|p| p.state != "open")
+            || !matches!(decide(&snapshot), Some(PrLifecycle::Merged | PrLifecycle::Closed))
+        {
+            continue;
+        }
         let Ok(_owner) = crate::pr_head::owner_lock(home, &id) else {
             continue;
         };
-        let path = home.join("runs").join(&id).join("run.json");
-        let Ok(body) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(mut state) = serde_json::from_str::<RunState>(&body) else {
+        let Some(mut state) = read() else {
             continue;
         };
         if !state.status.done()
@@ -12376,6 +12388,17 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         source.pr.as_mut().unwrap().url = green_pr().url;
         assert_eq!(
             write_pr_state_through_in(home.path(), &source, PrLifecycle::Merged),
+            0
+        );
+        // The unrelated record must not be locked even during selection.
+        assert_eq!(
+            rewrite_open_prs(home.path(), &mut |candidate| {
+                assert_eq!(candidate.id, state.id);
+                let _owner = crate::pr_head::owner_lock(home.path(), &candidate.id)
+                    .expect("unrelated PR scan must not hold the recovery owner lock");
+                names_same_pr(candidate, &source.pr.as_ref().unwrap().url, 42, &source.repo)
+                    .then_some(PrLifecycle::Merged)
+            }),
             0
         );
         let saved = RunState::load_under(&state.id, home.path()).unwrap();
