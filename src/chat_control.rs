@@ -1925,7 +1925,6 @@ fn obsolete_pr_reason(
     let outcome = match state {
         "MERGED" if head == target.head => "merged at the requested head",
         "MERGED" => "merged at a different head",
-        "CLOSED" => "closed without merging",
         _ => return None,
     };
     Some(format!(
@@ -1954,11 +1953,7 @@ fn obsolete_pr_requires_terminal_forge_state() {
             .unwrap()
             .contains("different head")
     );
-    assert!(
-        obsolete_pr_reason("CLOSED", "old-head", &target)
-            .unwrap()
-            .contains("without merging")
-    );
+    assert!(obsolete_pr_reason("CLOSED", "old-head", &target).is_none());
 }
 
 #[cfg(test)]
@@ -2033,6 +2028,28 @@ async fn obsolete_approval_needs_original_run_and_unaccepted_source() {
         crate::task_decision::Attention::ReceiptCheck
     );
     assert_ne!(observed.status, crate::task_decision::Status::Resolved);
+    retire_obsolete_with(&queue, home, |_, _| async {
+        Some(("CLOSED".into(), "old-head".into()))
+    })
+    .await
+    .unwrap();
+    let closed = outbox.get(&id).unwrap().decision.unwrap();
+    assert_eq!(
+        closed.attention(false),
+        crate::task_decision::Attention::StaleTarget
+    );
+    assert!(!closed.source_retired);
+    retire_obsolete_with(&queue, home, |_, _| async {
+        Some(("OPEN".into(), "old-head".into()))
+    })
+    .await
+    .unwrap();
+    let reopened = outbox.get(&id).unwrap().decision.unwrap();
+    assert_eq!(
+        reopened.attention(false),
+        crate::task_decision::Attention::OwnerChoice
+    );
+    assert!(!reopened.source_retired);
     retire_obsolete_with(&queue, home, |_, _| async {
         Some(("OPEN".into(), "new-head".into()))
     })
@@ -2217,11 +2234,33 @@ pub fn reconcile_decisions(queue: &Queue, home: &Path) -> Result<()> {
     }
     for inquiry in inquiries {
         let id = inquiry.id.clone();
+        let task_id = inquiry.task.clone();
+        let before = inquiry.decision.clone();
         if let Err(error) = reconcile_inquiry(queue, home, &outbox, inquiry) {
             let message = format!(
                 "Decision receipt reconciliation failed: {error:#}. Inspect this inquiry's receipt before retrying."
             );
             tracing::warn!("decision {id}: {message}");
+            // Reacquire the consumer fence and compare the entire lifecycle:
+            // an intervening retry, receipt or settlement owns its new state.
+            if let Ok(_execution) = outbox.execution_claim(&id)
+                && let Ok(_claim) = queue.claim(&task_id)
+                && let Err(error) = outbox.try_update_decision(&id, |d| {
+                    if before.as_ref() != Some(d)
+                        || d.status == crate::task_decision::Status::Resolved
+                    {
+                        return Ok(false);
+                    }
+                    if d.retry_safe {
+                        return d.fail_before_effect(&message);
+                    }
+                    d.fail(&message)
+                })
+            {
+                tracing::warn!(
+                    "decision {id} reconciliation error persistence deferred: {error:#}"
+                );
+            }
             errors.push(format!("{id}: {message}"));
         }
     }
@@ -2950,6 +2989,48 @@ mod tests {
         assert_eq!(std::fs::read(questions.path_of(&q.id)).unwrap(), source);
         assert!(queue.list().is_empty());
         assert!(talks.list().is_empty());
+    }
+
+    #[test]
+    fn receipt_reconciliation_error_is_visible_after_restart() {
+        use crate::task_decision::{Attention, Status};
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let queue = Queue::at(home.join("queue"));
+        let task = filed(&queue, "talk-a", "work");
+        let outbox = crate::task_inquiry::Outbox::at(home);
+        let inquiry = outbox
+            .file(&task, None, "merge".into(), "Merge?", "")
+            .unwrap();
+        let request = serde_json::to_string(&Operation::MergePr {
+            repo: "example/project".into(),
+            number: 42,
+            head: "head".into(),
+            request: "request-a".into(),
+        })
+        .unwrap();
+        outbox
+            .update_decision(&inquiry.id, |d| {
+                d.accept(&request)?;
+                d.start()
+            })
+            .unwrap();
+        // No delivered chat: receipt ownership cannot be established.
+        assert!(reconcile_decisions(&queue, home).is_err());
+        let failed = outbox.get(&inquiry.id).unwrap().decision.unwrap();
+        assert_eq!(failed.status, Status::RetryNeeded);
+        assert_eq!(failed.attention(false), Attention::ReceiptCheck);
+        assert!(
+            failed
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("merge decision has no chat")
+        );
+        assert_eq!(failed.request.as_deref(), Some(request.as_str()));
+        assert!(!failed.retry_safe);
+        assert!(reconcile_decisions(&queue, home).is_err());
+        assert_eq!(outbox.get(&inquiry.id).unwrap().decision.unwrap(), failed);
     }
 
     #[test]
