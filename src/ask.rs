@@ -1244,6 +1244,14 @@ impl Drop for QuestionUnlock {
     }
 }
 
+fn question_lock_stale(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age > LOCK_STALE)
+}
+
 impl Questions {
     /// The operator's questions, `<home>/questions`.
     pub fn open() -> Self {
@@ -1506,12 +1514,7 @@ impl Questions {
             match retry.create(&lock) {
                 Ok(_) => break,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let stale = std::fs::metadata(&lock)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.elapsed().ok())
-                        .is_some_and(|age| age > LOCK_STALE);
-                    if stale {
+                    if question_lock_stale(&lock) {
                         let _ = std::fs::remove_file(&lock);
                     } else if started.elapsed() > LOCK_STALE {
                         bail!("could not lock question {id}");
@@ -1655,7 +1658,18 @@ impl Questions {
     ) -> Result<T> {
         let q = self.read_history(id)?;
         let lock = self.root.join(format!("{}.lock", q.id));
-        crate::lock_file::Retry::new(None).create(&lock)?;
+        let retry = crate::lock_file::Retry::new(None);
+        match retry.create(&lock) {
+            Ok(_) => {}
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AlreadyExists
+                    && question_lock_stale(&lock) =>
+            {
+                let _ = std::fs::remove_file(&lock);
+                retry.create(&lock)?;
+            }
+            Err(error) => return Err(error.into()),
+        }
         let _guard = QuestionUnlock(lock);
         inspect()
     }

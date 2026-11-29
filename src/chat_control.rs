@@ -2069,7 +2069,19 @@ async fn obsolete_approval_needs_original_run_and_unaccepted_source() {
     .unwrap();
     assert_eq!(outbox.get(&id).unwrap().decision.unwrap(), observed);
     drop(claim);
+    let question_lock = home.join("questions").join(format!("{id}.lock"));
+    let leftover = std::fs::File::create(&question_lock).unwrap();
     retire_obsolete_with(&queue, home, |_, _| async {
+        Some(("MERGED".into(), "new-head".into()))
+    })
+    .await
+    .unwrap();
+    assert_eq!(outbox.get(&id).unwrap().decision.unwrap(), observed);
+    leftover
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))
+        .unwrap();
+    drop(leftover);
+    retire_obsolete_with(&Queue::at(home.join("queue")), home, |_, _| async {
         Some(("MERGED".into(), "new-head".into()))
     })
     .await
@@ -2080,6 +2092,7 @@ async fn obsolete_approval_needs_original_run_and_unaccepted_source() {
         Some(crate::task_decision::Closure::Obsolete)
     );
     assert!(retired.source_retired);
+    assert!(!question_lock.exists());
     assert!(
         Questions::at(home.join("questions"))
             .read_history(&q.id)
