@@ -268,13 +268,18 @@ Windows machine).
   to every test process, so `tempfile`, git, cargo, the `magi` binary under test,
   Chromium and `run::test_home` all land inside it. All the processes of one run
   share the root. nextest has no end-of-run hook, so the monitor waits for the
-  owner to die and removes `tmp/`. A failed removal is written to
-  `remove-failed.txt` in the slot and printed by the next run's sweep; the slot
-  stays reclaimable.
+  owner to die and removes `tmp/`. The monitor's stderr is opened as
+  `remove-failed.txt` before detaching; the next sweep reports errors even
+  for slots it cannot reclaim, and reports a missing cleanup confirmation
+  if the root remains and the diagnostic stream is empty.
 - **Sweep rules.** Owner alive, unknown (query failed), unreadable, missing or
   corrupt record, a link instead of a directory, or a live process whose cwd,
   executable, environment or command line references the slot: left alone.
-  A namespace-wide OS lock serializes sweep and monitor cleanup. Only the namespace is examined.
+  Linux also checks open descriptors and mapped files via `/proc`, and macOS
+  checks open paths reported by `lsof`. Process inspection is limited by OS
+  permissions; Windows also relies on the filesystem refusing deletion of
+  files held open without delete sharing.
+  A namespace-wide OS lock serializes sweep and monitor cleanup. Only the namespace is examined for removal.
   A concurrent run from another checkout is alive and is left alone. Removal
   never follows a symlink or junction, clears read-only attributes, uses `\\?\`
   paths and keeps the owner record until last.

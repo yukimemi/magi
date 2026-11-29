@@ -83,9 +83,10 @@ fn nextest_ancestor() -> Option<Owner> {
     None
 }
 
-/// Start the monitor with no stdio (nextest waits for the script's pipes to
+/// Start the monitor without nextest's stdio pipes (nextest waits for them to
 /// close) and, on Windows, outside nextest's job object and console.
 fn spawn_detached(exe: &Path, slot: &Path, cwd: &Path) -> std::io::Result<()> {
+    let diagnostics = std::fs::File::create(slot.join(test_root::FAILED_FILE))?;
     let build = || {
         let mut command = Command::new(exe);
         command
@@ -94,8 +95,8 @@ fn spawn_detached(exe: &Path, slot: &Path, cwd: &Path) -> std::io::Result<()> {
             .current_dir(cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        command
+            .stderr(diagnostics.try_clone()?);
+        Ok::<_, std::io::Error>(command)
     };
     #[cfg(windows)]
     {
@@ -106,19 +107,19 @@ fn spawn_detached(exe: &Path, slot: &Path, cwd: &Path) -> std::io::Result<()> {
         let flags = DETACHED_PROCESS | NEW_PROCESS_GROUP;
         // A job that forbids breakaway refuses the flag; the monitor then
         // lives only as long as the job allows and the next sweep covers it.
-        if build()
+        if build()?
             .creation_flags(flags | BREAKAWAY_FROM_JOB)
             .spawn()
             .is_ok()
         {
             return Ok(());
         }
-        build().creation_flags(flags).spawn().map(drop)
+        build()?.creation_flags(flags).spawn().map(drop)
     }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        build().process_group(0).spawn().map(drop)
+        build()?.process_group(0).spawn().map(drop)
     }
 }
 
