@@ -2345,6 +2345,21 @@ async fn queue_row_click_previews_task_in_split_pane() {
             .open_page(&format!("{base}#/queue"), width, 900, false)
             .await
             .expect("open");
+        browser
+            .wait_for(
+                &page,
+                "!!document.querySelector('#queue-state-chips [data-key=all]')",
+                w,
+            )
+            .await
+            .expect("queue toolbar");
+        browser
+            .eval(
+                &page,
+                "document.querySelector('#queue-state-chips [data-key=all]').click()",
+            )
+            .await
+            .expect("show done rows too");
         let all = ids
             .iter()
             .map(|id| format!("!!document.querySelector('a[href=\"#/queue/{id}\"]')"))
@@ -5426,11 +5441,14 @@ async fn queue_compact_controls_and_edit_save_fit_and_preserve_drafts() {
           card.querySelector('.task-action-menu').open = true;
           card.querySelector('.task-done-box button').click();
           assert(card.querySelector('.task-done-box .stakes-confirm'), 'done asks for confirmation');
-          await clickUntil(card.querySelectorAll('.task-done-box button')[1],
-            () => taskCard()?.querySelector('.chip')?.textContent.toLowerCase().includes('done'));
+          await clickUntil(card.querySelectorAll('.task-done-box button')[1], () => !taskCard());
           await deck.loadQueue();
           const done = await (await fetch(`/api/queue/${{id}}`)).json();
           assert(done.status_str === 'done', 'done keeps task record');
+          assert(!taskCard(), 'Active hides done tasks');
+          document.querySelector('#queue-state-chips [data-key=all]').click();
+          assert(taskCard()?.querySelector('.chip')?.textContent.toLowerCase().includes('done'),
+            'All reveals done tasks');
           card = document.querySelector(`#queue-sections li.card[data-task-id="${{id}}"]`);
           card.querySelector('.task-action-menu').open = true;
           card.querySelector('.task-delete-box button').click();
