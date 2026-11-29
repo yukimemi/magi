@@ -150,7 +150,15 @@ use crate::id_reserve::{IdSource, path_exists};
 ///
 /// 26: typed conclusive `head_e2e` machine hold cause.
 /// 27: issue provenance independent of filing attribution.
-pub const SCHEMA: u32 = 27;
+///
+/// 28: a completed task that no chat filed (a person's, an issue's) owes its
+/// completion report to its linked task chat. Only a completion this build
+/// recorded (schema 28 on the record) is eligible, so an upgrade never replays
+/// historical completions into chats; a load or save alone does not stamp it.
+pub const SCHEMA: u32 = 28;
+
+/// First schema whose completion of a non-chat-filed task is reported.
+const LINKED_DONE_NOTICE_SCHEMA: u32 = 28;
 
 const RECOVERY_HOLD_SCHEMA: u32 = 24;
 
@@ -1624,8 +1632,16 @@ impl Task {
     }
 
     /// A chat-filed task owes each material final outcome at most one notice.
+    /// A completed task filed by a person or an issue owes its completion to
+    /// the task chat (see [`LINKED_DONE_NOTICE_SCHEMA`]).
     pub fn chat_notice_due(&self) -> Option<String> {
-        self.filed_by_chat()?;
+        if self.filed_by_chat().is_none()
+            && !(self.status == TaskStatus::Done
+                && self.schema >= LINKED_DONE_NOTICE_SCHEMA
+                && !matches!(self.source, Source::Agent { .. }))
+        {
+            return None;
+        }
         if self.schema < 13 {
             return None;
         }

@@ -210,6 +210,17 @@ own turn machinery runs it. No new seat, no new waiter, never a fresh agent.
   does not clear it; a new hold or block cause has a new key.
   `Queue::put_unlocked` never rewinds a newer record. Records below schema 13
   are not notified, so an upgrade does not replay history.
+- **Completion of a task no chat filed.** A `Done` task whose source is not
+  `Source::Agent` (a person, an issue) is also due, independent of any goal or
+  watch, from `queue::SCHEMA` 27. Only a completion this build recorded is
+  eligible, so an upgrade never replays historical completions; held and
+  blocked human tasks stay with `notice_delivery`. Recipients are the filing
+  chat and `Task::chat`, deduplicated. A task with neither first reserves the
+  canonical `task-<id>` chat through `task_chat::destination` (outside the task
+  lock). Delivery to every recipient must succeed before the key is recorded;
+  each talk's own `Talk::notified` key makes a retry or restart a no-op for a
+  recipient already holding the report. `collect_outcome` accepts the filing
+  chat or the linked `Task::chat`.
 - **Two writes, one idempotent.** Lock order is task, then talk: `sweep` runs
   inside `Queue::modify`, calls `talk::queue_once_matching`, which saves the
   draft and the key in `Talk::notified` in one write, then the task record is
