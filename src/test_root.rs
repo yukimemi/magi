@@ -35,7 +35,8 @@ use serde::{Deserialize, Serialize};
 pub const ENV_ROOT: &str = "MAGI_TEST_ROOT";
 
 const OWNER_FILE: &str = "owner.json";
-const FAILED_FILE: &str = "remove-failed.txt";
+/// Pre-opened diagnostic stream of the detached monitor.
+pub const FAILED_FILE: &str = "remove-failed.txt";
 /// Directory name of the root inside a slot.
 pub const ROOT_DIR: &str = "tmp";
 /// Directory name of the monitor copy inside a slot.
@@ -302,7 +303,7 @@ pub struct Report {
     pub kept: Vec<(PathBuf, String)>,
     /// Slots whose removal failed; they stay for the next sweep.
     pub failed: Vec<(PathBuf, String)>,
-    /// Failure notes a monitor left behind in a slot that was then reclaimed.
+    /// Diagnostic notes left by monitors, whether or not reclamation succeeded.
     pub earlier_failures: Vec<(PathBuf, String)>,
 }
 
@@ -365,6 +366,20 @@ pub fn sweep(namespace: &Path) -> Report {
         if !md.is_dir() || is_link(&md) {
             continue;
         }
+        let pending = match monitor_diagnostic(&path) {
+            Ok(note) if note.trim().is_empty() => true,
+            Ok(note) => {
+                report.earlier_failures.push((path.clone(), note));
+                false
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => {
+                report
+                    .earlier_failures
+                    .push((path.clone(), format!("diagnostic unreadable: {e}")));
+                false
+            }
+        };
         let owner = match read_owner(&path) {
             Ok(owner) => owner,
             Err(why) => {
@@ -385,23 +400,33 @@ pub fn sweep(namespace: &Path) -> Report {
                 continue;
             }
         }
+        if pending && path.join(ROOT_DIR).exists() {
+            report
+                .earlier_failures
+                .push((path.clone(), "monitor has not confirmed cleanup".into()));
+        }
         let table = inside.get_or_insert_with(process_paths);
         if let Some(why) = table.occupant(&path) {
             report.kept.push((path, why));
             continue;
         }
-        let note = fs::read_to_string(path.join(FAILED_FILE)).ok();
         match remove_slot(&path) {
             Ok(()) => {
-                if let Some(note) = note {
-                    report.earlier_failures.push((path.clone(), note));
-                }
                 report.reclaimed.push(path);
             }
             Err(e) => report.failed.push((path, e.to_string())),
         }
     }
     report
+}
+
+fn monitor_diagnostic(slot: &Path) -> io::Result<String> {
+    let path = slot.join(FAILED_FILE);
+    let md = fs::symlink_metadata(&path)?;
+    if !md.is_file() || is_link(&md) || md.len() > OWNER_LIMIT {
+        return Err(io::Error::other("invalid monitor diagnostic"));
+    }
+    fs::read_to_string(path)
 }
 
 fn read_owner(slot: &Path) -> Result<Owner, String> {
@@ -437,28 +462,23 @@ fn remove_slot(slot: &Path) -> io::Result<()> {
 /// End-of-run removal of a slot's root, as the monitor does it.
 ///
 /// Waits (up to `patience`) for processes still inside the root and retries a
-/// failing removal. On failure the reason is written to the slot for the next
-/// sweep to report, and returned. The owner record stays, so the slot remains
-/// reclaimable.
+/// failing removal. The caller reports any error; the owner record stays,
+/// so the slot remains reclaimable.
 pub fn remove_root(slot: &Path, patience: Duration) -> io::Result<()> {
     let root = slot.join(ROOT_DIR);
     let deadline = Instant::now() + patience;
-    let result = loop {
+    loop {
         let occupied = process_paths().occupant(&root);
         let attempt = match occupied {
             Some(why) => Err(io::Error::other(why)),
             None => remove_tree(&root),
         };
         match attempt {
-            Ok(()) => break Ok(()),
-            Err(e) if Instant::now() >= deadline => break Err(e),
+            Ok(()) => return Ok(()),
+            Err(e) if Instant::now() >= deadline => return Err(e),
             Err(_) => std::thread::sleep(Duration::from_millis(500)),
         }
-    };
-    if let Err(e) = &result {
-        let _ = fs::write(slot.join(FAILED_FILE), format!("{}: {e}", root.display()));
     }
-    result
 }
 
 /// Block until `owner` is dead. `Unknown` for longer than `give_up` returns
@@ -501,7 +521,7 @@ pub fn monitor(slot: &Path) -> io::Result<()> {
     // Unix can delete the running monitor copy; Windows cannot, and leaves the
     // slot (with its owner record) for the next sweep.
     #[cfg(unix)]
-    let _ = remove_slot(slot);
+    remove_slot(slot)?;
     Ok(())
 }
 
@@ -531,6 +551,8 @@ fn process_paths() -> ProcessPaths {
         }
         paths.extend(process.cwd().map(Path::to_path_buf));
         paths.extend(process.exe().map(Path::to_path_buf));
+        #[cfg(target_os = "linux")]
+        linux_open_paths(process.pid().as_u32(), &mut paths);
         references.extend(process.environ().iter().chain(process.cmd()).map(|s| {
             let text = s.to_string_lossy();
             if cfg!(windows) {
@@ -540,7 +562,40 @@ fn process_paths() -> ProcessPaths {
             }
         }));
     }
+    #[cfg(target_os = "macos")]
+    if let Ok(output) = std::process::Command::new("lsof")
+        .args(["-nP", "-Fn"])
+        .output()
+    {
+        paths.extend(
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter_map(|line| {
+                    let name = line.strip_prefix('n')?;
+                    name.starts_with('/').then(|| PathBuf::from(name))
+                }),
+        );
+    }
     ProcessPaths { paths, references }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_open_paths(pid: u32, paths: &mut Vec<PathBuf>) {
+    let proc = PathBuf::from(format!("/proc/{pid}"));
+    if let Ok(entries) = fs::read_dir(proc.join("fd")) {
+        paths.extend(
+            entries
+                .flatten()
+                .filter_map(|entry| fs::read_link(entry.path()).ok()),
+        );
+    }
+    // A mapped file can remain in use after its descriptor has been closed.
+    if let Ok(maps) = fs::read_to_string(proc.join("maps")) {
+        paths.extend(maps.lines().filter_map(|line| {
+            let name = line.get(line.find('/')?..)?;
+            Some(PathBuf::from(name))
+        }));
+    }
 }
 
 impl ProcessPaths {
@@ -852,6 +907,56 @@ mod tests {
         assert!(run.slot.exists(), "{report:?}");
         assert_eq!(report.kept.len(), 1);
         assert!(remove_root(&run.slot, Duration::from_secs(5)).is_ok());
+    }
+
+    #[test]
+    fn monitor_diagnostics_are_reported_even_when_the_slot_is_kept() {
+        let ns = tempfile::tempdir().unwrap();
+        let run = create_run(ns.path(), &dead_owner()).unwrap();
+        let diagnostic = run.slot.join(FAILED_FILE);
+        fs::write(&diagnostic, b"").unwrap();
+        let mut child = sleeper(Some(&run.root));
+        std::thread::sleep(Duration::from_millis(500));
+        let pending = sweep(ns.path());
+        fs::write(&diagnostic, b"cleanup lease failed").unwrap();
+        let failed = sweep(ns.path());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(run.root.exists());
+        assert!(
+            pending
+                .lines()
+                .iter()
+                .any(|line| line.contains("not confirmed"))
+        );
+        assert!(
+            failed
+                .lines()
+                .iter()
+                .any(|line| line.contains("cleanup lease failed"))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_live_process_with_only_an_open_file_prevents_removal() {
+        let ns = tempfile::tempdir().unwrap();
+        let run = create_run(ns.path(), &dead_owner()).unwrap();
+        let file = run.root.join("held");
+        fs::write(&file, b"x").unwrap();
+        let mut child = Command::new("sleep")
+            .arg("120")
+            .stdin(fs::File::open(&file).unwrap())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let report = sweep(ns.path());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(file.exists(), "{report:?}");
+        assert_eq!(report.kept.len(), 1);
+        assert!(remove_root(&run.slot, Duration::ZERO).is_ok());
     }
 
     #[test]
