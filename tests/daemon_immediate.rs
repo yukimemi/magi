@@ -30,11 +30,7 @@ fn write_config(dir: &Path, config: &magi::config::Config) -> std::path::PathBuf
 fn daemon_config(fx: &common::Fixture) -> magi::config::Config {
     let mut config = fx.config.clone();
     config.graph.implementers = 1;
-    // These solo tasks exercise worker admission and settlement, not panel
-    // review. Keep the real implementation and gate, without preparing
-    // unused judge worktrees or running a review for every reservation.
-    config.graph.judges = 0;
-    config.graph.review_rounds = 0;
+    config.graph.reviewers = 1;
     config.disk.min_free_bytes = 0;
     config.disk.auto_fold = false;
     config.disk.cache_limit_bytes = 0;
