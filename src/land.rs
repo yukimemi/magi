@@ -2903,14 +2903,29 @@ fn rewrite_open_prs(
     let now = Timestamp::now();
     let mut changed = 0;
     for id in crate::run::list_ids_in(&home.join("runs")) {
+        let path = home.join("runs").join(&id).join("run.json");
+        let read = || {
+            let body = std::fs::read_to_string(&path).ok()?;
+            serde_json::from_str::<RunState>(&body).ok()
+        };
+        // Do not contend with recovery of unrelated runs. This first read is
+        // only a filter; every write still uses the record read under its lock.
+        let Some(snapshot) = read() else {
+            continue;
+        };
+        if !snapshot.status.done()
+            || snapshot.pr.as_ref().is_none_or(|p| p.state != "open")
+            || !matches!(
+                decide(&snapshot),
+                Some(PrLifecycle::Merged | PrLifecycle::Closed)
+            )
+        {
+            continue;
+        }
         let Ok(_owner) = crate::pr_head::owner_lock(home, &id) else {
             continue;
         };
-        let path = home.join("runs").join(&id).join("run.json");
-        let Ok(body) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(mut state) = serde_json::from_str::<RunState>(&body) else {
+        let Some(mut state) = read() else {
             continue;
         };
         if !state.status.done()
@@ -10589,6 +10604,12 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
                 clock: Mutex::new(1_000),
             }
         }
+        fn for_pr(url: &str, mut views: Vec<Seen>) -> Self {
+            for view in &mut views {
+                view.pr.url = url.to_owned();
+            }
+            Self::new(views, vec![])
+        }
         fn argvs(&self) -> Vec<Vec<String>> {
             self.argvs.lock().unwrap().clone()
         }
@@ -12263,6 +12284,14 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         }
     }
 
+    const FIXTURE_PR_PREFIX: &str = "https://github.com/example/landing-sync-";
+
+    /// Tests share a process-wide home, so each recovery fixture needs a unique
+    /// PR URL to prevent another test's `write_pr_state_through` from settling it.
+    fn fixture_pr_url(state: &RunState) -> String {
+        format!("{FIXTURE_PR_PREFIX}{}/pull/42", state.id)
+    }
+
     /// Build a real-shaped legacy landing base-sync exhaustion fixture backed by
     /// an isolated temp Git repo, bare origin, queue task, and open PR metadata.
     async fn legacy_exhausted_landing_fixture() -> (
@@ -12284,7 +12313,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         state.status = RunStatus::Blocked;
         state.driver_exited = true;
         state.pr = Some(crate::run::PrRecord {
-            url: green_pr().url,
+            url: fixture_pr_url(&state),
             number: 42,
             state: "open".to_owned(),
             checks: "green".to_owned(),
@@ -12352,6 +12381,40 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
     }
 
     #[tokio::test]
+    async fn land_sync_recovery_isolated_from_unrelated_pr_settlement() {
+        let (_tmp, _home, _queue, _task, mut state, _old) =
+            legacy_exhausted_landing_fixture().await;
+        let home = tempfile::tempdir().unwrap();
+        state.save_under(home.path()).unwrap();
+        let mut source = run_state();
+        source.pr = state.pr.clone();
+        source.pr.as_mut().unwrap().url = green_pr().url;
+        assert_eq!(
+            write_pr_state_through_in(home.path(), &source, PrLifecycle::Merged),
+            0
+        );
+        // The unrelated record must not be locked even during selection.
+        assert_eq!(
+            rewrite_open_prs(home.path(), &mut |candidate| {
+                assert_eq!(candidate.id, state.id);
+                let _owner = crate::pr_head::owner_lock(home.path(), &candidate.id)
+                    .expect("unrelated PR scan must not hold the recovery owner lock");
+                names_same_pr(
+                    candidate,
+                    &source.pr.as_ref().unwrap().url,
+                    42,
+                    &source.repo,
+                )
+                .then_some(PrLifecycle::Merged)
+            }),
+            0
+        );
+        let saved = RunState::load_under(&state.id, home.path()).unwrap();
+        assert_eq!(saved.pr.as_ref().unwrap().state, "open");
+        assert!(saved.land_sync_exhausted());
+    }
+
+    #[tokio::test]
     async fn land_sync_recovery_continues_legacy_real_shaped_stop_on_existing_pr() {
         let (_tmp, home, queue, task, mut state, old) = legacy_exhausted_landing_fixture().await;
         let home = home.as_path();
@@ -12389,8 +12452,9 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         assert!(crate::base_sync_recovery::ensure_generic_release(&queue, &task).is_err());
 
         // Ordinary land_with without authorization refuses without refilling budget.
-        let pr_url = green_pr().url;
-        let blocked_forge = Scripted::new(vec![seen(&old, Checks::Green, "BEHIND", false)], vec![]);
+        let pr_url = state.pr.as_ref().unwrap().url.clone();
+        let blocked_forge =
+            Scripted::for_pr(&pr_url, vec![seen(&old, Checks::Green, "BEHIND", false)]);
         let err = land_with(&mut state, &pr_url, &blocked_forge)
             .await
             .unwrap_err();
@@ -12473,13 +12537,13 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         // Execute continuation on the existing PR using real rebase + fresh gate + fresh E2E.
         let mut run = RunState::load_under(&state.id, home).unwrap();
         assert!(run.land_sync_recovery_pending());
-        let mut forge = Scripted::new(
+        let mut forge = Scripted::for_pr(
+            &pr_url,
             vec![
                 seen(&old, Checks::Green, "BEHIND", false),
                 seen(&old, Checks::Green, "BEHIND", false),
                 seen("@published", Checks::Green, "CLEAN", false),
             ],
-            vec![],
         );
         forge.public_repo = Some(run.repo.clone());
         let pr = land_with(&mut run, &pr_url, &forge).await.unwrap();
@@ -12551,12 +12615,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
     async fn land_sync_recovery_observes_external_merge_without_grant() {
         let (_tmp, home, queue, mut task, mut state, old) =
             legacy_exhausted_landing_fixture().await;
-        let pr_url = format!(
-            "https://github.com/example/landing-merge-{}/pull/42",
-            state.id
-        );
-        state.pr.as_mut().unwrap().url.clone_from(&pr_url);
-        state.save_under(&home).unwrap();
+        let pr_url = state.pr.as_ref().unwrap().url.clone();
         task.resume_override = Some(crate::queue::OperatorResume {
             question_id: String::new(),
             at: jiff::Timestamp::now(),
@@ -12575,9 +12634,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
             crate::land_sync_recovery::dispatch_check_with(&queue, &home, &task, &observer).await,
             crate::land_sync_recovery::DispatchDecision::Proceed
         ));
-        let mut merged = merged_view(&old);
-        merged.pr.url = pr_url.clone();
-        let forge = Scripted::new(vec![merged], vec![]);
+        let forge = Scripted::for_pr(&pr_url, vec![merged_view(&old)]);
         land_with(&mut state, &pr_url, &forge).await.unwrap();
         assert_eq!(state.status, RunStatus::Merged);
         assert_eq!(state.land_sync_attempts, 4);
@@ -12621,7 +12678,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         });
         state.save_under(home).unwrap();
 
-        let pr_url = green_pr().url;
+        let pr_url = state.pr.as_ref().unwrap().url.clone();
         let observer = StaticPrObserver(crate::land_sync_recovery::ObservedPr {
             url: pr_url.clone(),
             number: 42,
@@ -12644,13 +12701,13 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         .unwrap();
 
         let mut run = RunState::load_under(&state.id, home).unwrap();
-        let mut forge = Scripted::new(
+        let mut forge = Scripted::for_pr(
+            &pr_url,
             vec![
                 seen(&old, Checks::Green, "CLEAN", false),
                 seen(&old, Checks::Green, "CLEAN", false),
                 seen(&old, Checks::Green, "CLEAN", false),
             ],
-            vec![],
         );
         forge.public_repo = Some(run.repo.clone());
         land_with(&mut run, &pr_url, &forge).await.unwrap();
@@ -12680,7 +12737,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         state.config.verify.gate =
             vec!["grep -q fixed change || { echo 'change needs repair'; exit 1; }".into()];
         state.save_under(&home).unwrap();
-        let pr_url = green_pr().url;
+        let pr_url = state.pr.as_ref().unwrap().url.clone();
         let observer = StaticPrObserver(crate::land_sync_recovery::ObservedPr {
             url: pr_url.clone(),
             number: 42,
@@ -12702,7 +12759,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         .await
         .unwrap();
         let mut run = RunState::load_under(&state.id, &home).unwrap();
-        let forge = Scripted::new(vec![seen(&old, Checks::Green, "CLEAN", false)], vec![]);
+        let forge = Scripted::for_pr(&pr_url, vec![seen(&old, Checks::Green, "CLEAN", false)]);
         assert!(matches!(
             prepare_land_sync_recovery(&mut run, &pr_url, &forge)
                 .await
@@ -12710,9 +12767,9 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
             LandSyncPrep::Continue(Some(_))
         ));
         // Interrupt at the publication check, after the real gate fixer commits.
-        let changed = Scripted::new(
+        let changed = Scripted::for_pr(
+            &pr_url,
             vec![seen("different", Checks::Green, "CLEAN", false)],
-            vec![],
         );
         let error = resume_landing_head(&mut run, &old, &pr_url, &changed, None)
             .await
@@ -12775,7 +12832,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         state.config.graph.land_approval = false;
         state.save_under(home).unwrap();
 
-        let pr_url = green_pr().url;
+        let pr_url = state.pr.as_ref().unwrap().url.clone();
         let mut base_step = 0usize;
         let advance_step = |repo: PathBuf, step: usize| async move {
             git::git(&repo, &["checkout", "main"]).await.unwrap();
@@ -12813,13 +12870,13 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
 
             // Simulate execution consuming grant, spending the 1 attempt, and hitting exhaustion again.
             state = RunState::load_under(&state.id, home).unwrap();
-            let mut forge = Scripted::new(
+            let mut forge = Scripted::for_pr(
+                &pr_url,
                 vec![
                     seen(&head, Checks::Green, "BEHIND", false),
                     seen(&head, Checks::Green, "BEHIND", false),
                     seen("@published", Checks::Green, "BEHIND", false),
                 ],
-                vec![],
             );
             forge.public_repo = Some(state.repo.clone());
             let prep = prepare_land_sync_recovery(&mut state, &pr_url, &forge)
@@ -12883,10 +12940,10 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
 
     #[tokio::test]
     async fn land_sync_recovery_execution_revalidation_refuses_stale_pr_head_and_rewritten_base() {
-        let pr_url = green_pr().url;
         // Case A: PR head moves externally between admission and execution.
         {
             let (_tmp, home, queue, _task, state, old) = legacy_exhausted_landing_fixture().await;
+            let pr_url = state.pr.as_ref().unwrap().url.clone();
             let home = home.as_path();
             advance_landing_base(&state).await;
             let observer = StaticPrObserver(crate::land_sync_recovery::ObservedPr {
@@ -12912,9 +12969,9 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
 
             let mut run = RunState::load_under(&state.id, home).unwrap();
             let foreign_head = "f".repeat(40);
-            let forge = Scripted::new(
+            let forge = Scripted::for_pr(
+                &pr_url,
                 vec![seen(&foreign_head, Checks::Green, "BEHIND", false)],
-                vec![],
             );
             land_with(&mut run, &pr_url, &forge).await.unwrap();
             assert_eq!(run.status, RunStatus::Blocked);
@@ -12935,6 +12992,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         // Case B: origin/main rewritten (non-fast-forward) between admission and execution.
         {
             let (_tmp, home, queue, _task, state, old) = legacy_exhausted_landing_fixture().await;
+            let pr_url = state.pr.as_ref().unwrap().url.clone();
             let home = home.as_path();
             advance_landing_base(&state).await;
             let observer = StaticPrObserver(crate::land_sync_recovery::ObservedPr {
@@ -12961,7 +13019,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
             // Persist consumption before the rewrite, as if the driver crashed
             // between granting the attempt and starting the rebase.
             let mut consumed = RunState::load_under(&state.id, home).unwrap();
-            let forge = Scripted::new(vec![seen(&old, Checks::Green, "BEHIND", false)], vec![]);
+            let forge = Scripted::for_pr(&pr_url, vec![seen(&old, Checks::Green, "BEHIND", false)]);
             assert!(matches!(
                 prepare_land_sync_recovery(&mut consumed, &pr_url, &forge)
                     .await
@@ -12985,7 +13043,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
                 .unwrap();
 
             let mut run = RunState::load_under(&state.id, home).unwrap();
-            let forge = Scripted::new(vec![seen(&old, Checks::Green, "BEHIND", false)], vec![]);
+            let forge = Scripted::for_pr(&pr_url, vec![seen(&old, Checks::Green, "BEHIND", false)]);
             land_with(&mut run, &pr_url, &forge).await.unwrap();
             assert_eq!(run.status, RunStatus::Blocked);
             assert_eq!(run.land_sync_recovery.extra_attempts, 1);
@@ -13023,7 +13081,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
             .await
             .unwrap();
             let mut resumed = RunState::load_under(&run.id, home).unwrap();
-            let forge = Scripted::new(vec![seen(&old, Checks::Green, "BEHIND", false)], vec![]);
+            let forge = Scripted::for_pr(&pr_url, vec![seen(&old, Checks::Green, "BEHIND", false)]);
             assert!(matches!(
                 prepare_land_sync_recovery(&mut resumed, &pr_url, &forge)
                     .await
@@ -13045,7 +13103,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
     async fn land_sync_recovery_restart_after_consume_continues_without_double_grant() {
         let (_tmp, home, queue, _task, state, old) = legacy_exhausted_landing_fixture().await;
         let home = home.as_path();
-        let pr_url = green_pr().url;
+        let pr_url = state.pr.as_ref().unwrap().url.clone();
         advance_landing_base(&state).await;
         let observer = StaticPrObserver(crate::land_sync_recovery::ObservedPr {
             url: pr_url.clone(),
@@ -13070,7 +13128,8 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
 
         // Simulate consuming the authorization and crashing right before rebase starts.
         let mut crashed = RunState::load_under(&state.id, home).unwrap();
-        let initial_forge = Scripted::new(vec![seen(&old, Checks::Green, "BEHIND", false)], vec![]);
+        let initial_forge =
+            Scripted::for_pr(&pr_url, vec![seen(&old, Checks::Green, "BEHIND", false)]);
         let prep = prepare_land_sync_recovery(&mut crashed, &pr_url, &initial_forge)
             .await
             .unwrap();
@@ -13090,7 +13149,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         .await
         .unwrap();
         let mut interrupted = RunState::load_under(&state.id, home).unwrap();
-        let forge = Scripted::new(vec![seen(&old, Checks::Green, "BEHIND", false)], vec![]);
+        let forge = Scripted::for_pr(&pr_url, vec![seen(&old, Checks::Green, "BEHIND", false)]);
         assert!(matches!(
             prepare_land_sync_recovery(&mut interrupted, &pr_url, &forge)
                 .await
@@ -13115,20 +13174,21 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         queue.put(&mut held).unwrap();
         assert!(crate::resume::pin_queued(&queue, &state.id, None, None).unwrap());
         let queued = queue.get(&held.id).unwrap();
-        assert!(matches!(
-            crate::land_sync_recovery::dispatch_check_with(&queue, home, &queued, &observer).await,
-            crate::land_sync_recovery::DispatchDecision::Proceed
-        ));
+        if let crate::land_sync_recovery::DispatchDecision::Hold { reason, .. } =
+            crate::land_sync_recovery::dispatch_check_with(&queue, home, &queued, &observer).await
+        {
+            panic!("dispatch refused recovery: {reason}");
+        }
 
         // Reload after restart and run land_with: uses the 1 already-granted attempt, never double-grants.
         let mut restarted = RunState::load_under(&state.id, home).unwrap();
-        let mut forge = Scripted::new(
+        let mut forge = Scripted::for_pr(
+            &pr_url,
             vec![
                 seen(&old, Checks::Green, "BEHIND", false),
                 seen(&old, Checks::Green, "BEHIND", false),
                 seen("@published", Checks::Green, "CLEAN", false),
             ],
-            vec![],
         );
         forge.public_repo = Some(restarted.repo.clone());
         land_with(&mut restarted, &pr_url, &forge).await.unwrap();
@@ -13143,7 +13203,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         // 1. Without authorization, dispatch holds without spending budget.
         let (_tmp, home, queue, task, state, old) = legacy_exhausted_landing_fixture().await;
         let home = home.as_path();
-        let pr_url = green_pr().url;
+        let pr_url = state.pr.as_ref().unwrap().url.clone();
         let observer = StaticPrObserver(crate::land_sync_recovery::ObservedPr {
             url: pr_url,
             number: 42,
