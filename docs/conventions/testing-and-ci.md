@@ -255,11 +255,16 @@ Windows machine).
 - **Sweep rules.** Owner alive, unknown (query failed), unreadable, missing or
   corrupt record, a link instead of a directory, or a live process whose cwd,
   executable, environment or command line references the slot: left alone.
-  Linux also checks open descriptors and mapped files via `/proc`, and macOS
-  checks open paths reported by `lsof`. Process inspection is limited by OS
-  permissions; Windows also relies on the filesystem refusing deletion of
-  files held open without delete sharing.
-  A namespace-wide OS lock serializes sweep and monitor cleanup. Only the namespace is examined for removal.
+  The cleanup path is compared both as supplied and after resolving aliases
+  (including macOS `/var` versus `/private/var`). Unix slots are private
+  (`0700`): Linux checks the test user's open descriptors and mapped files via
+  `/proc`, and macOS checks that user's open paths via `lsof`. A failed
+  inspection of a still-live process or a failed `lsof` invocation defers
+  cleanup rather than assuming the root is unused. Privileged processes and
+  races between inspection and deletion remain outside this protection.
+  Windows also relies on the filesystem refusing deletion of files held open
+  without delete sharing. A namespace-wide OS lock serializes sweep and
+  monitor cleanup. Only the namespace is examined for removal.
   A concurrent run from another checkout is alive and is left alone. Removal
   never follows a symlink or junction, clears read-only attributes, uses `\\?\`
   paths and keeps the owner record until last.
