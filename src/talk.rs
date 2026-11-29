@@ -968,6 +968,20 @@ impl Talks {
         read_path(&self.path_of(&resolved))
     }
 
+    /// Load a full persisted identity, distinguishing absence from read errors.
+    pub(crate) fn get_exact(&self, id: &str) -> Result<Option<Talk>> {
+        match read_path(&self.path_of(id)) {
+            Ok(talk) => Ok(Some(talk)),
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Every conversation on disk: open first, then newest first, so what the
     /// operator is still using belongs above what they are done with.
     pub fn list(&self) -> Vec<Talk> {
@@ -2108,7 +2122,7 @@ fn queue_keyed(
     }
     let _guard = store.guard()?;
     let mut fresh = store
-        .get(&talk.id)
+        .get_exact(&talk.id)?
         .with_context(|| format!("talk {} was deleted", talk.short()))?;
     let automatic = key.as_ref().is_some_and(|k| k.2.is_some());
     if !fresh.status.open() && !automatic {

@@ -152,13 +152,9 @@ use crate::id_reserve::{IdSource, path_exists};
 /// 27: issue provenance independent of filing attribution.
 ///
 /// 28: a completed task that no chat filed (a person's, an issue's) owes its
-/// completion report to its linked task chat. Only a completion this build
-/// recorded (schema 28 on the record) is eligible, so an upgrade never replays
-/// historical completions into chats; a load or save alone does not stamp it.
+/// completion report to its linked task chat. Eligibility belongs to the
+/// completion event, not the mutable task schema.
 pub const SCHEMA: u32 = 28;
-
-/// First schema whose completion of a non-chat-filed task is reported.
-const LINKED_DONE_NOTICE_SCHEMA: u32 = 28;
 
 const RECOVERY_HOLD_SCHEMA: u32 = 24;
 
@@ -513,6 +509,9 @@ pub struct CompletionEvent {
     pub occurrence: String,
     /// Kind of transition.
     pub action: CompletionAction,
+    /// This completion occurred with linked task chat reporting enabled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) linked_chat_notice: bool,
     /// Decision origin.
     pub actor: CompletionActor,
     /// Explanation retained verbatim.
@@ -1638,11 +1637,16 @@ impl Task {
 
     /// A chat-filed task owes each material final outcome at most one notice.
     /// A completed task filed by a person or an issue owes its completion to
-    /// the task chat (see [`LINKED_DONE_NOTICE_SCHEMA`]).
+    /// the task chat if the completion event opted into linked reporting.
     pub fn chat_notice_due(&self) -> Option<String> {
         if self.filed_by_chat().is_none()
             && !(self.status == TaskStatus::Done
-                && self.schema >= LINKED_DONE_NOTICE_SCHEMA
+                && self
+                    .completion_history
+                    .iter()
+                    .rev()
+                    .find(|event| event.action == CompletionAction::Complete)
+                    .is_some_and(|event| event.linked_chat_notice)
                 && !matches!(self.source, Source::Agent { .. }))
         {
             return None;
@@ -1815,6 +1819,7 @@ impl Task {
                 crate::rng::entropy()
             ),
             action,
+            linked_chat_notice: action == CompletionAction::Complete,
             actor: context.actor,
             reason: context.reason,
             discard: context.discard,
@@ -7709,13 +7714,18 @@ mod tests {
     }
 
     #[test]
-    fn a_chat_notice_needs_a_chat_source_or_a_current_schema_completion() {
+    fn a_chat_notice_needs_a_chat_source_or_an_eligible_completion() {
         let mut human = task("h");
         human.succeed(completion(&human));
         assert!(human.chat_notice_due().is_some(), "owed to the task chat");
         let mut historical = task("o");
         historical.succeed(completion(&historical));
         historical.schema = SCHEMA - 1;
+        historical
+            .completion_history
+            .last_mut()
+            .unwrap()
+            .linked_chat_notice = false;
         assert_eq!(
             historical.chat_notice_due(),
             None,

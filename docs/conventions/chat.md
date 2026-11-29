@@ -212,9 +212,9 @@ own turn machinery runs it. No new seat, no new waiter, never a fresh agent.
   are not notified, so an upgrade does not replay history.
 - **Completion of a task no chat filed.** A `Done` task whose source is not
   `Source::Agent` (a person, an issue) is also due, independent of any goal or
-  watch, from `queue::SCHEMA` 27. Only a completion this build recorded is
-  eligible, so an upgrade never replays historical completions; held and
-  blocked human tasks stay with `notice_delivery`. Recipients are the filing
+  watch. Only a completion event carrying the linked-report eligibility flag
+  is eligible; unrelated schema updates never replay historical completions.
+  Held and blocked human tasks stay with `notice_delivery`. Recipients are the filing
   chat and `Task::chat`, deduplicated. A task with neither first reserves the
   canonical `task-<id>` chat through `task_chat::destination` (outside the task
   lock). A persisted destination reservation is pending until creation succeeds;

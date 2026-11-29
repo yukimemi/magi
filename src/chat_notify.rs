@@ -705,11 +705,8 @@ fn deliver(
     talk_id: &str,
     key: &str,
 ) -> Result<(ChatNoticeOutcome, bool)> {
-    let gone = || !talks.list().iter().any(|t| t.id == talk_id);
-    let mut talk = match talks.get(talk_id) {
-        Ok(t) => t,
-        Err(_) if gone() => return Ok((ChatNoticeOutcome::Skipped, false)),
-        Err(e) => return Err(e),
+    let Some(mut talk) = talks.get_exact(talk_id)? else {
+        return Ok((ChatNoticeOutcome::Skipped, false));
     };
     if !talk.status.open() {
         return Ok((ChatNoticeOutcome::Skipped, false));
@@ -760,10 +757,9 @@ fn deliver(
         display,
     ) {
         Ok(added) => Ok((ChatNoticeOutcome::Posted, added)),
-        Err(e) => match talks.get(talk_id) {
-            Ok(t) if t.status.open() => Err(e),
+        Err(e) => match talks.get_exact(talk_id) {
+            Ok(Some(t)) if t.status.open() => Err(e),
             Ok(_) => Ok((ChatNoticeOutcome::Skipped, false)),
-            Err(_) if gone() => Ok((ChatNoticeOutcome::Skipped, false)),
             Err(_) => Err(e),
         },
     }
@@ -1202,11 +1198,46 @@ mod tests {
         seed_chat(&talks, home.path(), "task-old");
         let mut old = done_task(Source::Human);
         old.schema = 26;
+        old.completion_history.last_mut().unwrap().linked_chat_notice = false;
         old.chat = Some("task-old".into());
+        old.decision_effects
+            .insert("decision".into(), "applied".into());
         queue.put(&mut old).unwrap();
         assert!(old.chat_notice_due().is_none());
         assert!(sweep(&queue, &talks, home.path()).is_empty());
         assert_eq!(notices_in(&talks, "task-old"), 0);
+        queue
+            .modify(&old.id, |task| {
+                task.priority += 1;
+                true
+            })
+            .unwrap();
+        let stored = queue.get(&old.id).unwrap();
+        assert_eq!(stored.schema, crate::queue::SCHEMA);
+        assert!(stored.chat_notice_due().is_none());
+        assert!(sweep(&queue, &talks, home.path()).is_empty());
+        assert_eq!(notices_in(&talks, "task-old"), 0);
+
+        let mut stored = stored;
+        let mut context = crate::queue::CompletionContext::new(
+            crate::queue::CompletionActor::Cli,
+            None,
+            home.path(),
+            &stored,
+        );
+        context.reason = Some("retry historical task".into());
+        stored.reopen(context).unwrap();
+        stored.release_operator("test", None);
+        stored.start("run-2".into());
+        stored.succeed(crate::queue::CompletionContext::new(
+            crate::queue::CompletionActor::DaemonSettle,
+            None,
+            home.path(),
+            &stored,
+        ));
+        queue.put(&mut stored).unwrap();
+        assert_eq!(sweep(&queue, &talks, home.path()), vec!["task-old"]);
+        assert_eq!(notices_in(&talks, "task-old"), 1);
 
         seed_chat(&talks, home.path(), "task-closed");
         let mut chat = talks.get("task-closed").unwrap();
@@ -1220,6 +1251,30 @@ mod tests {
         assert!(stored.chat_notice_due().is_none(), "skipped is final");
         assert_eq!(notices_in(&talks, "task-closed"), 0);
         assert!(!talks.get("task-closed").unwrap().status.open());
+    }
+
+    #[test]
+    fn unreadable_linked_chat_does_not_consume_completion_receipt() {
+        let home = tempfile::tempdir().unwrap();
+        let queue = Queue::at(home.path().join("queue"));
+        let talks = Talks::at(home.path().join("talks"));
+        let mut t = done_task(Source::Human);
+        let id = "task-linked";
+        t.chat = Some(id.into());
+        queue.put(&mut t).unwrap();
+        seed_chat(&talks, home.path(), id);
+        let path = talks.path_of(id);
+        let original = std::fs::read(&path).unwrap();
+        std::fs::write(&path, "invalid JSON").unwrap();
+        assert!(sweep(&queue, &talks, home.path()).is_empty());
+        let stored = queue.get(&t.id).unwrap();
+        assert!(stored.chat_notices.is_empty());
+        assert!(stored.chat_notice_due().is_some());
+        std::fs::write(&path, original).unwrap();
+        assert_eq!(sweep(&queue, &talks, home.path()), vec![id]);
+        assert_eq!(notices_in(&talks, id), 1);
+        assert!(queue.get(&t.id).unwrap().chat_notice_due().is_none());
+        assert!(sweep(&queue, &talks, home.path()).is_empty());
     }
 
     fn outcome_task() -> Task {
