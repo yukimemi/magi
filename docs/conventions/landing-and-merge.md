@@ -61,6 +61,10 @@ target branch instead of guessing that a queued merge cannot fire. Resolve
 the outstanding forge merge or explicitly close that PR before retrying;
 do not delete the ledger to bypass an uncertain submission.
 
+`magi land-queue` displays the target lanes, current lock holders, ticket
+order, eligibility and unresolved merge submissions. An unlocked historical
+holder is not an active reservation. Unreadable ledgers are reported as held.
+
 **CI failures are attributed before spending a fix round.** A red check with
 unreadable (`UNKNOWN`) merge state waits up to three minutes per head, persisted
 across resumes; rerunning CI does not extend that deadline. If a red check would

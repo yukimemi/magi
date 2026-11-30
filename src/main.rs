@@ -403,6 +403,8 @@ enum Command {
         #[arg(long)]
         all: bool,
     },
+    /// Show landing holders, ticket order, and eligibility by target branch.
+    LandQueue,
     /// Remove a run's worktrees and branches.
     Fold {
         /// Run id. Plain cleanup defaults to the most recent run. An explicit
@@ -1556,6 +1558,7 @@ fn external_chat_read_only(command: &Command) -> bool {
         Command::List { .. }
             | Command::Show { .. }
             | Command::Stats { .. }
+            | Command::LandQueue
             | Command::Repos { .. }
             | Command::Doctor { .. }
             | Command::Completion { .. }
@@ -2135,6 +2138,11 @@ async fn dispatch(command: Command) -> Result<()> {
         // a terminal, and `--no-color` / NO_COLOR turned it off there. The
         // report pane parses those same ANSI codes back into ratatui spans.
         Command::Tui => tui::run(),
+
+        Command::LandQueue => {
+            print!("{}", magi::land::show_landing_queue(&magi::run::home())?);
+            Ok(())
+        }
 
         Command::Stats { repo, all } => {
             let states = stats::load_all();
