@@ -167,7 +167,7 @@ trait Forge {
         _home: &Path,
         _cwd: &Path,
         _url: &str,
-    ) -> Result<Option<crate::pr_head::OwnerLock>> {
+    ) -> Result<Option<crate::land::LandingTurn>> {
         Ok(None)
     }
     async fn merge(&self, cwd: &Path, url: &str, head: &str, title: &str)
@@ -218,7 +218,7 @@ impl Forge for Gh {
         home: &Path,
         cwd: &Path,
         url: &str,
-    ) -> Result<Option<crate::pr_head::OwnerLock>> {
+    ) -> Result<Option<crate::land::LandingTurn>> {
         crate::land::auxiliary_landing_turn(home, cwd, url)
             .await
             .map(Some)
@@ -388,6 +388,9 @@ async fn merge_admitted_with(
             .landing_turn(home, &admission.repo, &url)
             .await
             .map_err(BeforeMergeWrite)?;
+        if let Some(turn) = &_turn {
+            turn.ensure_current().map_err(BeforeMergeWrite)?;
+        }
         let mut rec = Receipt {
             action,
             status: "started".into(),

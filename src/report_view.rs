@@ -643,7 +643,7 @@ pub struct ReleaseBumpView {
     pub version: Option<String>,
     /// Pull request.
     pub pr_url: Option<String>,
-    /// `enabled`, `merged_directly`, `local`, `failed`, `skipped` or `not_enabled`.
+    /// `enabled`, `merged_directly`, `queued`, `local`, `failed`, `skipped` or `not_enabled`.
     pub automerge: &'static str,
     /// Why no bump was made; a skipped bump is not a release.
     pub skipped: Option<String>,
@@ -1772,6 +1772,8 @@ pub fn build_with(
             "enabled"
         } else if b.merged_directly {
             "merged_directly"
+        } else if b.landing_queued {
+            "queued"
         } else if b.local {
             "local"
         } else if b.problem.is_some() {

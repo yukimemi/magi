@@ -37,13 +37,14 @@ budget, including when GitHub describes the PR as CLEAN. The fresh base is
 checked before approval and again before the final merge. The normal owner,
 HEAD and check safeguards still apply.
 
-Standing-chat direct merges and local release merges use an idle turn and
-cannot overtake eligible run tickets. The ticket order is local to one magi
-home. Other merge clients, legacy workers, and forge-side auto-merge
-reservations are not fenced by this turn; their base updates can still
-require bounded recovery. Do not remove lock
-files to recover a live worker. Stop or resume the worker through the
-existing execution controls instead.
+Standing-chat direct merges and release merges use an idle turn and cannot
+overtake eligible run tickets. New Actions release bumps are watched until
+green CI instead of arming forge auto-merge. Before integration, recorded
+release reservations are disarmed and confirmed or the turn stops.
+The ticket order is local to one magi home. Other merge clients, legacy
+workers, and unrecorded forge-side reservations can still cause external
+base updates. Do not remove lock files to recover a live worker. Stop or
+resume the worker through the existing execution controls instead.
 
 **CI failures are attributed before spending a fix round.** A red check with
 unreadable (`UNKNOWN`) merge state waits up to three minutes per head, persisted

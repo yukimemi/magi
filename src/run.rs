@@ -2603,6 +2603,9 @@ pub struct ReleaseBump {
     /// from `automerge_enabled`, which stays the plain fact it says it is.
     #[serde(default)]
     pub merged_directly: bool,
+    /// The release watcher will merge after CI and landing admission.
+    #[serde(default)]
+    pub landing_queued: bool,
     /// `[release] mode = "local"`: no automerge was armed; the pull request is
     /// merged on the owner's approval and released by `magi serve`
     /// ([`crate::release_local`]).

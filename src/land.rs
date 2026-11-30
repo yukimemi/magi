@@ -3479,12 +3479,62 @@ fn repo_merge_lock(repo: &Path) -> Arc<tokio::sync::Mutex<()>> {
 
 /// A final integration turn spans synchronization, verification and merge
 /// confirmation, rather than only the writes.
-type LandingTurn = crate::pr_head::OwnerLock;
+pub(crate) struct LandingTurn {
+    _lease: crate::pr_head::OwnerLock,
+    ledger: PathBuf,
+    generation: u64,
+}
+
+impl LandingTurn {
+    fn record(
+        lease: crate::pr_head::OwnerLock,
+        ledger: PathBuf,
+        tickets: &mut LandingTickets,
+        owner: String,
+    ) -> Result<Self> {
+        let generation = tickets
+            .holder
+            .as_ref()
+            .map_or(0, |holder| holder.generation)
+            .checked_add(1)
+            .context("landing generation overflow")?;
+        tickets.holder = Some(LandingHolder {
+            owner,
+            generation,
+            since: Timestamp::now().as_second(),
+        });
+        crate::fold_evidence::atomic_write(&ledger, &serde_json::to_vec(tickets)?)?;
+        Ok(Self {
+            _lease: lease,
+            ledger,
+            generation,
+        })
+    }
+
+    pub(crate) fn ensure_current(&self) -> Result<()> {
+        anyhow::ensure!(
+            read_tickets(&self.ledger)?
+                .holder
+                .is_some_and(|holder| holder.generation == self.generation),
+            "landing turn generation has changed"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct LandingHolder {
+    owner: String,
+    generation: u64,
+    since: i64,
+}
 
 #[derive(Default, Serialize, Deserialize)]
 struct LandingTickets {
     next: u64,
     tickets: BTreeMap<String, u64>,
+    #[serde(default)]
+    holder: Option<LandingHolder>,
 }
 
 fn landing_turn_path(home: &Path, url: &str, base: &str) -> Result<PathBuf> {
@@ -3502,7 +3552,7 @@ fn landing_turn_path(home: &Path, url: &str, base: &str) -> Result<PathBuf> {
     Ok(home.join("landing-turns").join(encoded))
 }
 
-fn turn_file(path: &Path) -> Result<Option<LandingTurn>> {
+fn turn_file(path: &Path) -> Result<Option<crate::pr_head::OwnerLock>> {
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -3589,7 +3639,7 @@ pub(crate) async fn auxiliary_landing_turn(
     home: &Path,
     repo: &Path,
     url: &str,
-) -> Result<crate::pr_head::OwnerLock> {
+) -> Result<LandingTurn> {
     let out = gh(
         repo,
         &[
@@ -3616,17 +3666,109 @@ pub(crate) async fn auxiliary_landing_turn(
         .context("missing PR target branch")?;
     let path = landing_turn_path(home, target, base)?;
     std::fs::create_dir_all(path.parent().context("landing lock directory")?)?;
-    let _metadata = turn_file(&path.with_extension("ledger-lock"))?
+    let metadata = turn_file(&path.with_extension("ledger-lock"))?
         .context("landing queue is busy; retry later")?;
-    let tickets = read_tickets(&path.with_extension("json"))?;
+    let ledger = path.with_extension("json");
+    let mut tickets = read_tickets(&ledger)?;
     anyhow::ensure!(
         !tickets.tickets.keys().any(|id| eligible_ticket(home, id)),
         "landing queue has an eligible run; retry after its turn"
     );
-    turn_file(&path)?.context("landing integration turn is busy; retry later")
+    let lease = turn_file(&path)?.context("landing integration turn is busy; retry later")?;
+    let turn = LandingTurn::record(lease, ledger, &mut tickets, target.to_owned())?;
+    drop(metadata);
+    reconcile_release_arms(home, repo, target, base).await?;
+    Ok(turn)
 }
 
-async fn landing_turn(state: &mut RunState, url: &str) -> Result<Option<LandingTurn>> {
+/// Only recorded release bumps are ours to disarm. Register the replacement
+/// watcher before taking back the old forge-side reservation; a crash between
+/// the two is reconciled by the next turn.
+async fn reconcile_release_arms(home: &Path, repo: &Path, url: &str, base: &str) -> Result<()> {
+    let key = landing_turn_path(home, url, base)?;
+    let markers = match std::fs::read_dir(home.join("bump")) {
+        Ok(markers) => markers,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for marker in markers {
+        let path = marker?.path();
+        if path.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        let Some(marker) = crate::bump::read_marker(&path) else {
+            continue;
+        };
+        if landing_turn_path(home, &marker.pr_url, base).ok().as_ref() != Some(&key) {
+            continue;
+        }
+        if !release_arm_present(repo, &marker.pr_url, base).await? {
+            continue;
+        }
+        anyhow::ensure!(
+            crate::release_watch::register_actions(home, repo, &marker.pr_url),
+            "cannot register replacement release landing watcher"
+        );
+        let out = gh(
+            repo,
+            &[
+                "pr".into(),
+                "merge".into(),
+                marker.pr_url.clone(),
+                "--disable-auto".into(),
+            ],
+        )
+        .await?;
+        anyhow::ensure!(
+            !release_arm_present(repo, &marker.pr_url, base).await?,
+            "cannot disarm recorded release merge: {}",
+            out.combined()
+        );
+    }
+    Ok(())
+}
+
+async fn release_arm_present(repo: &Path, url: &str, base: &str) -> Result<bool> {
+    let out = gh(
+        repo,
+        &[
+            "pr".into(),
+            "view".into(),
+            url.into(),
+            "--json".into(),
+            "url,state,baseRefName,autoMergeRequest".into(),
+        ],
+    )
+    .await?;
+    anyhow::ensure!(out.ok, "cannot reconcile release merge: {}", out.combined());
+    let pr: serde_json::Value = serde_json::from_str(&out.stdout)?;
+    anyhow::ensure!(
+        pr["url"]
+            .as_str()
+            .is_some_and(|observed| observed.eq_ignore_ascii_case(url)),
+        "release merge observation names another PR"
+    );
+    match pr["state"].as_str() {
+        Some("MERGED" | "CLOSED") => Ok(false),
+        Some("OPEN") => {
+            let target = pr["baseRefName"]
+                .as_str()
+                .context("missing release target")?;
+            Ok(target == base
+                && !pr
+                    .get("autoMergeRequest")
+                    .context("missing release auto-merge observation")?
+                    .is_null())
+        }
+        _ => bail!("unknown release merge lifecycle"),
+    }
+}
+
+async fn landing_turn<F: Forge>(
+    state: &mut RunState,
+    url: &str,
+    forge: &F,
+) -> Result<Option<LandingTurn>> {
     let home = crate::run::home();
     let path = landing_turn_path(&home, url, &state.base_branch)?;
     std::fs::create_dir_all(path.parent().context("landing lock directory")?)?;
@@ -3651,6 +3793,8 @@ async fn landing_turn(state: &mut RunState, url: &str) -> Result<Option<LandingT
             if oldest_eligible(&home, &tickets, &state.id)
                 && let Some(turn) = turn_file(&path)?
             {
+                let turn =
+                    LandingTurn::record(turn, ledger.clone(), &mut tickets, state.id.clone())?;
                 state.land_turn_waiting = false;
                 state.event(
                     "land",
@@ -3660,11 +3804,35 @@ async fn landing_turn(state: &mut RunState, url: &str) -> Result<Option<LandingT
                     ),
                 );
                 state.save()?;
+                drop(metadata);
+                forge.prepare_turn(state, url).await?;
                 return Ok(Some(turn));
             }
             if managed {
+                let blocker = tickets
+                    .tickets
+                    .iter()
+                    .filter(|(id, order)| {
+                        **order < tickets.tickets[&state.id] && eligible_ticket(&home, id)
+                    })
+                    .min_by_key(|(_, order)| *order)
+                    .map(|(id, order)| format!("eligible ticket {order} ({id})"))
+                    .or_else(|| {
+                        tickets.holder.as_ref().map(|holder| {
+                            format!(
+                                "holder {} (generation {}, {}s)",
+                                holder.owner,
+                                holder.generation,
+                                Timestamp::now()
+                                    .as_second()
+                                    .saturating_sub(holder.since)
+                                    .max(0)
+                            )
+                        })
+                    })
+                    .unwrap_or_else(|| "another worker holds the turn".into());
                 let reason = format!(
-                    "waiting for integration ticket {} on {}",
+                    "waiting for integration ticket {} on {}: {blocker}",
                     tickets.tickets[&state.id], state.base_branch
                 );
                 state.end_pass_parked(crate::run::ParkCause::Interrupt {
@@ -3767,6 +3935,9 @@ trait Forge {
         None
     }
     async fn view(&self, repo: &Path, pr_url: &str) -> Result<Seen>;
+    async fn prepare_turn(&self, _state: &RunState, _url: &str) -> Result<()> {
+        Ok(())
+    }
     async fn base_moved(&self, _state: &RunState, _seen: &Seen) -> Result<bool> {
         Ok(false)
     }
@@ -3799,6 +3970,9 @@ impl Forge for GhForge {
     }
     async fn view(&self, repo: &Path, pr_url: &str) -> Result<Seen> {
         observe(repo, pr_url).await
+    }
+    async fn prepare_turn(&self, state: &RunState, url: &str) -> Result<()> {
+        reconcile_release_arms(&crate::run::home(), &state.repo, url, &state.base_branch).await
     }
     async fn base_moved(&self, state: &RunState, seen: &Seen) -> Result<bool> {
         anyhow::ensure!(
@@ -4951,7 +5125,7 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
 
         if state.land_sync_pending && pr.state == PrLifecycle::Open {
             if turn.is_none() {
-                turn = landing_turn(state, pr_url).await?;
+                turn = landing_turn(state, pr_url, forge).await?;
                 if turn.is_none() {
                     return Ok(pr);
                 }
@@ -5010,7 +5184,7 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
             && bound_head(&seen.head, &seen.head, awaiting_head.as_deref()).is_some()
         {
             if turn.is_none() {
-                turn = landing_turn(state, pr_url).await?;
+                turn = landing_turn(state, pr_url, forge).await?;
                 if turn.is_none() {
                     return Ok(pr);
                 }
@@ -5309,7 +5483,7 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
             }
             Step::Merge => {
                 if turn.is_none() {
-                    turn = landing_turn(state, pr_url).await?;
+                    turn = landing_turn(state, pr_url, forge).await?;
                     if turn.is_none() {
                         return Ok(pr);
                     }
@@ -5504,6 +5678,9 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
                             );
                         }
                     }
+                    turn.as_ref()
+                        .context("merge has no integration turn")?
+                        .ensure_current()?;
                     forge.merge(&repo, &argv).await?
                 };
                 if out.0 {
@@ -5636,7 +5813,7 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
             }
             Step::Rebase => {
                 if turn.is_none() {
-                    turn = landing_turn(state, pr_url).await?;
+                    turn = landing_turn(state, pr_url, forge).await?;
                     if turn.is_none() {
                         return Ok(pr);
                     }
@@ -9729,12 +9906,15 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         second.status = RunStatus::Landing;
         second.land_turn_waiting = true;
         second.save_under(home.path()).unwrap();
+        // A task's durable position survives a restart and eligibility changes.
         let tickets = LandingTickets {
             next: 2,
             tickets: BTreeMap::from([(first.id.clone(), 1), (second.id.clone(), 2)]),
+            holder: None,
         };
         let ledger = home.path().join("tickets.json");
-        crate::fold_evidence::atomic_write(&ledger, &serde_json::to_vec(&tickets).unwrap()).unwrap();
+        crate::fold_evidence::atomic_write(&ledger, &serde_json::to_vec(&tickets).unwrap())
+            .unwrap();
         assert!(!oldest_eligible(
             home.path(),
             &read_tickets(&ledger).unwrap(),
@@ -9769,10 +9949,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
             first,
             path("https://github.com/team/project/pull/2", "Main")
         );
-        assert_ne!(
-            first,
-            path("https://github.com/team/other/pull/2", "main")
-        );
+        assert_ne!(first, path("https://github.com/team/other/pull/2", "main"));
         std::fs::create_dir_all(first.parent().unwrap()).unwrap();
         let open = || {
             std::fs::OpenOptions::new()
@@ -9786,6 +9963,38 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         assert!(crate::pr_head::OwnerLock::acquire(open()).is_err());
         drop(held);
         assert!(crate::pr_head::OwnerLock::acquire(open()).is_ok());
+    }
+
+    #[test]
+    fn integration_turn_generation_survives_release_and_reacquisition() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("turn");
+        let ledger = path.with_extension("json");
+        let mut tickets = LandingTickets::default();
+        let first = LandingTurn::record(
+            turn_file(&path).unwrap().unwrap(),
+            ledger.clone(),
+            &mut tickets,
+            "first".into(),
+        )
+        .unwrap();
+        first.ensure_current().unwrap();
+        assert!(turn_file(&path).unwrap().is_none());
+        drop(first);
+        let mut tickets = read_tickets(&ledger).unwrap();
+        let second = LandingTurn::record(
+            turn_file(&path).unwrap().unwrap(),
+            ledger.clone(),
+            &mut tickets,
+            "second".into(),
+        )
+        .unwrap();
+        assert_eq!(second.generation, 2);
+        second.ensure_current().unwrap();
+        tickets.holder.as_mut().unwrap().generation += 1;
+        crate::fold_evidence::atomic_write(&ledger, &serde_json::to_vec(&tickets).unwrap())
+            .unwrap();
+        assert!(second.ensure_current().is_err());
     }
 
     #[tokio::test]
@@ -11167,6 +11376,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         rerun_fails: Mutex<bool>,
         /// Unix seconds; every poll moves it on by `POLL`.
         clock: Mutex<i64>,
+        base_moved: Mutex<std::collections::VecDeque<bool>>,
     }
 
     impl Scripted {
@@ -11191,6 +11401,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
                 reruns: Mutex::new(Vec::new()),
                 rerun_fails: Mutex::new(false),
                 clock: Mutex::new(1_000),
+                base_moved: Mutex::new(Default::default()),
             }
         }
         fn for_pr(url: &str, mut views: Vec<Seen>) -> Self {
@@ -11210,6 +11421,9 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
     impl Forge for Scripted {
         async fn attribution(&self, _state: &RunState, _seen: &Seen) -> Option<CiEvidence> {
             self.evidence.lock().unwrap().clone()
+        }
+        async fn base_moved(&self, _: &RunState, _: &Seen) -> Result<bool> {
+            Ok(self.base_moved.lock().unwrap().pop_front().unwrap_or(false))
         }
         async fn view(&self, _repo: &Path, _url: &str) -> Result<Seen> {
             self.log.lock().unwrap().push("view");
@@ -11315,6 +11529,79 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         state
     }
 
+    #[tokio::test]
+    async fn integration_turn_waits_without_charging_and_resumes_oldest_first() {
+        let mut first = landing_state();
+        let mut second = landing_state();
+        let mut other = landing_state();
+        first.config.graph.land_approval = true;
+        let queue = crate::queue::Queue::open();
+        for run in [&mut first, &mut second, &mut other] {
+            let mut task = crate::queue::Task::new(
+                format!("integration {}", run.id),
+                run.instruction.clone(),
+                run.repo.clone(),
+                crate::queue::Source::Human,
+            );
+            task.link_run(&run.id);
+            queue.put(&mut task).unwrap();
+            run.origin = Some(crate::run::Origin::queue(&task.id));
+        }
+        let repo = format!("https://github.com/team/integration-{}", first.id);
+        let first_url = format!("{repo}/pull/1");
+        let second_url = format!("{repo}/pull/2");
+        let other_url = format!("{repo}-other/pull/1");
+        let green = |url: &str, number, head| {
+            let mut view = seen(head, Checks::Green, "CLEAN", false);
+            view.pr.url = url.to_owned();
+            view.pr.number = number;
+            view
+        };
+        let forge = Scripted::new(vec![green(&first_url, 1, "first")], vec![]);
+        land_with(&mut first, &first_url, &forge).await.unwrap();
+        assert!(first.parked);
+        assert!(first.land_approval.is_some());
+        let forge = Scripted::new(vec![green(&second_url, 2, "second")], vec![]);
+        land_with(&mut second, &second_url, &forge).await.unwrap();
+        assert!(second.parked && second.land_turn_waiting);
+        assert_eq!(second.land_sync_attempts, 0);
+        assert!(forge.argvs().is_empty());
+        let forge = Scripted::new(vec![green(&other_url, 1, "other")], vec![(true, "")]);
+        land_with(&mut other, &other_url, &forge).await.unwrap();
+        assert_eq!(other.status, RunStatus::Merged);
+        assert!(!landing_turn_ready(&crate::run::home(), &second).unwrap());
+        // An unanswered approval cannot reserve the branch indefinitely.
+        first.land_turn_approval.as_mut().unwrap().1 = 0;
+        first.save().unwrap();
+        assert!(landing_turn_ready(&crate::run::home(), &second).unwrap());
+
+        // Reload the oldest parked run as a new worker would after restart.
+        let mut first = RunState::load(&first.id).unwrap();
+        let binding = first.land_approval.as_ref().unwrap();
+        let store = ask::Questions::open();
+        let mut question = store.get(&binding.question).unwrap();
+        question
+            .answer(ask::Answer::Choice(APPROVE.to_owned()))
+            .unwrap();
+        store.put(&mut question).unwrap();
+        assert!(!landing_turn_ready(&crate::run::home(), &second).unwrap());
+        first.parked = false;
+        let forge = Scripted::new(vec![green(&first_url, 1, "first")], vec![(true, "")]);
+        land_with(&mut first, &first_url, &forge).await.unwrap();
+        assert_eq!(first.status, RunStatus::Merged);
+        assert_eq!(
+            value_of(&forge.argvs()[0], "--match-head-commit"),
+            Some("first")
+        );
+        let mut second = RunState::load(&second.id).unwrap();
+        assert!(landing_turn_ready(&crate::run::home(), &second).unwrap());
+        second.parked = false;
+        let forge = Scripted::new(vec![green(&second_url, 2, "second")], vec![(true, "")]);
+        land_with(&mut second, &second_url, &forge).await.unwrap();
+        assert_eq!(second.status, RunStatus::Merged);
+        assert_eq!(second.land_sync_attempts, 0);
+    }
+
     #[test]
     fn a_pushed_head_is_awaited_case_insensitively_and_an_unreadable_one_is_not_a_match() {
         assert!(!awaiting_new_head(None, "aaa"));
@@ -11404,7 +11691,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
 
     #[tokio::test]
     async fn behind_at_each_landing_boundary_syncs_and_requires_new_head_approval() {
-        for boundary in ["initial", "premerge", "refusal"] {
+        for boundary in ["initial", "premerge", "refusal", "clean"] {
             let (_tmp, mut state, old) = landing_git_fixture().await;
             state.land_sync_pending = false;
             advance_landing_base(&state).await;
@@ -11427,9 +11714,11 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
             if boundary == "refusal" {
                 views.push(seen(&old, Checks::Green, "CLEAN", false));
             }
-            let mut behind = seen(&old, Checks::Pending, "BEHIND", false);
-            behind.rollup_head = "old-ci-head".into();
-            views.push(behind);
+            if boundary != "clean" {
+                let mut behind = seen(&old, Checks::Pending, "BEHIND", false);
+                behind.rollup_head = "old-ci-head".into();
+                views.push(behind);
+            }
             // Publication checks the PR lease while verification has completed.
             views.push(seen(&old, Checks::Green, "CLEAN", false));
             views.push(seen("@published", Checks::Pending, "CLEAN", false));
@@ -11441,6 +11730,9 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
             };
             let mut forge = Scripted::new(views, merges);
             forge.public_repo = Some(state.repo.clone());
+            if boundary == "clean" {
+                forge.base_moved.lock().unwrap().push_back(true);
+            }
             let run = state.id.clone();
             land_with(&mut state, URL, &forge).await.unwrap();
             let head = state.pr_pushed_head.clone().unwrap();

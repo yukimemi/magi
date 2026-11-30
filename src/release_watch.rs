@@ -1,10 +1,8 @@
 //! Watches every open release-bump pull request until it lands.
 //!
-//! [`crate::bump`] opens a `chore/release-vX.Y.Z` pull request with auto-merge
-//! armed and then stops looking. A required check that goes red (a flaky
-//! windows or browser job) leaves auto-merge waiting forever, and nothing
-//! pages anybody because the notices there only fire when the pull request
-//! cannot be *opened*. This module is the part that keeps looking.
+//! New release bumps are registered for a direct merge after checks and
+//! landing admission. Older records may still have a forge-side auto-merge
+//! request; landing takes back recorded reservations before integration.
 //!
 //! It runs inside `magi serve` as its own task, like [`crate::waiter`], and is
 //! tied to no run: a pending bump is coalesced across runs and outlives the
@@ -21,10 +19,9 @@
 //!   never reruns twice; if the call then fails, the cost is one escalation to
 //!   a human, never a rerun loop.
 //! - **Escalation is a notice plus a question** ([`crate::bump::NOTICE_NODE`],
-//!   no `cwd`, no run). Nothing is ever merged, closed or pushed: the watcher
-//!   only reruns jobs. Silence is a hold. The owner's choice is applied by the
-//!   watcher itself on its next lap, recorded in `WatchState::applied` so an
-//!   answer is applied once.
+//!   no `cwd`, no run). Silence is a hold. The owner's choice is applied by
+//!   the watcher itself on its next lap, recorded in `WatchState::applied`
+//!   so an answer is applied once.
 //! - **`[release] mode = "local"` replaces all of the above for that
 //!   repository's release pull requests.** No check is awaited, reran or
 //!   stalled on. The watcher asks the owner (`merge` / `hold`, bound to the
@@ -131,6 +128,10 @@ pub(crate) struct WatchState {
     /// Set when this pull request was last seen as a local-mode release, so a
     /// lap that cannot read the config does not fall back to Actions rules.
     pub local: bool,
+    /// Actions-mode release created for direct, coordinated landing.
+    pub landing_queued: bool,
+    /// Head for which a direct Actions merge was started; never replay it.
+    pub landing_attempt_head: Option<String>,
 }
 
 impl WatchState {
@@ -400,6 +401,19 @@ pub(crate) fn register(home: &Path, repo: &Path, url: &str, run: &str) {
     w.save(&pr, &st);
 }
 
+/// Register an Actions release without leaving a forge-side auto-merge arm.
+pub(crate) fn register_actions(home: &Path, repo: &Path, url: &str) -> bool {
+    let Some(pr) = pr_key(url) else {
+        return false;
+    };
+    let w = Watcher::new(Box::new(GhForge), home.to_path_buf());
+    let mut st = w.load(&pr);
+    st.repo = repo.to_string_lossy().into_owned();
+    st.url = url.to_owned();
+    st.landing_queued = true;
+    w.save(&pr, &st)
+}
+
 /// Saved explicit ownership links, loaded only for batches with watch questions.
 pub(crate) fn states_for_questions(home: &Path, questions: &[Question]) -> Vec<WatchState> {
     if !questions
@@ -580,7 +594,7 @@ pub(crate) trait ReleaseForge: Send + Sync {
         _home: &'a Path,
         _repo: &'a Path,
         _url: &'a str,
-    ) -> Fut<'a, Result<Option<crate::pr_head::OwnerLock>>> {
+    ) -> Fut<'a, Result<Option<land::LandingTurn>>> {
         Box::pin(async { Ok(None) })
     }
     /// Merge `url` (squash, delete branch) pinned to `head`. `Ok(true)` once
@@ -701,8 +715,12 @@ impl ReleaseForge for GhForge {
         home: &'a Path,
         repo: &'a Path,
         url: &'a str,
-    ) -> Fut<'a, Result<Option<crate::pr_head::OwnerLock>>> {
-        Box::pin(async move { land::auxiliary_landing_turn(home, repo, url).await.map(Some) })
+    ) -> Fut<'a, Result<Option<land::LandingTurn>>> {
+        Box::pin(async move {
+            land::auxiliary_landing_turn(home, repo, url)
+                .await
+                .map(Some)
+        })
     }
 
     fn merge<'a>(&'a self, repo: &'a Path, url: &'a str, head: &'a str) -> Fut<'a, Result<bool>> {
@@ -723,15 +741,17 @@ impl ReleaseForge for GhForge {
             argv.push("--match-head-commit".to_owned());
             argv.push(head.to_owned());
             let out = land::gh(repo, &argv).await?;
-            if out.ok {
-                return Ok(true);
-            }
             let diag = out.combined();
             // jj keeps HEAD detached, so `--delete-branch` exits non-zero after
             // the merge happened: the forge decides.
-            let after = land::lifecycle(repo, url).await.ok();
-            if land::merged_after_all(&argv, &diag, after).is_some() {
+            let after = self.snapshot(repo, url).await.ok();
+            if after.is_some_and(|pr| {
+                pr.state == PrLifecycle::Merged && pr.head.eq_ignore_ascii_case(head)
+            }) {
                 return Ok(true);
+            }
+            if out.ok {
+                return Ok(false);
             }
             bail!("gh pr merge {url}: {diag}")
         })
@@ -915,7 +935,9 @@ impl Watcher {
                 None
             }
         };
-        match self.forge.config(repo).await {
+        let config = self.forge.config(repo).await;
+        let config_readable = config.is_ok();
+        match config {
             Ok(cfg) if cfg.release.is_local() => {
                 st.local = true;
                 self.watch_local(repo, &pr, st, snap, Some(&cfg)).await;
@@ -955,6 +977,52 @@ impl Watcher {
             self.save(&pr, &st);
         } else {
             observe(&mut st, &snap, now);
+        }
+
+        if st.landing_queued
+            && config_readable
+            && !st.ignored
+            && st.held.as_deref() != Some(st.fingerprint.as_str())
+            && !snap.head.is_empty()
+            && !snap.checks.is_empty()
+            && snap.checks.iter().all(|c| c.verdict == Verdict::Pass)
+        {
+            if st.landing_attempt_head.as_deref() == Some(&snap.head) || halt() {
+                return;
+            }
+            let turn = match self.forge.landing_turn(&self.home, repo, url).await {
+                Ok(turn) => turn,
+                Err(error) => {
+                    tracing::debug!("release waiting for landing turn: {error:#}");
+                    self.save(&pr, &st);
+                    return;
+                }
+            };
+            if let Some(turn) = &turn
+                && let Err(error) = turn.ensure_current()
+            {
+                tracing::warn!("release lost landing turn: {error:#}");
+                return;
+            }
+            st.landing_attempt_head = Some(snap.head.clone());
+            if !self.save(&pr, &st) {
+                return;
+            }
+            let result = self.forge.merge(repo, url, &snap.head).await;
+            drop(turn);
+            match result {
+                Ok(true) => self.finish(&pr, &st),
+                other => {
+                    self.raise(
+                        &pr,
+                        url,
+                        format!("merge-failed:{}", snap.head),
+                        format!("Release PR {pr}: merge not confirmed; inspect it before retrying"),
+                    );
+                    tracing::warn!("release merge outcome for {pr}: {other:?}");
+                }
+            }
+            return;
         }
 
         match decide(Some(&snap), &st, now, stall_secs) {
@@ -1134,7 +1202,8 @@ impl Watcher {
                         }
                     }
                     LocalStep::Merge(head) => {
-                        let turn = match self.forge.landing_turn(&self.home, repo, &snap.url).await {
+                        let turn = match self.forge.landing_turn(&self.home, repo, &snap.url).await
+                        {
                             Ok(turn) => turn,
                             Err(error) => {
                                 tracing::debug!("release waiting for landing turn: {error:#}");
@@ -1142,6 +1211,12 @@ impl Watcher {
                                 return;
                             }
                         };
+                        if let Some(turn) = &turn
+                            && let Err(error) = turn.ensure_current()
+                        {
+                            tracing::warn!("release lost landing turn: {error:#}");
+                            return;
+                        }
                         let result = self.forge.merge(repo, &snap.url, &head).await;
                         drop(turn);
                         match result {
@@ -1875,6 +1950,24 @@ mod tests {
 
     fn red() -> RollupView {
         open(vec![check("win", Verdict::Fail, Some("11"))])
+    }
+
+    #[tokio::test]
+    async fn queued_actions_release_only_merges_green_head_once() {
+        let (dir, fake, w) = rig();
+        let repo = PathBuf::from("/nowhere");
+        assert!(register_actions(dir.path(), &repo, URL));
+        *fake.snap.lock().unwrap() = Some(open(vec![check("ci", Verdict::Pending, Some("11"))]));
+        w.lap(std::slice::from_ref(&repo), 3600, 1000, &|| false)
+            .await;
+        assert!(fake.merges.lock().unwrap().is_empty());
+        *fake.snap.lock().unwrap() = Some(open(vec![check("ci", Verdict::Pass, Some("11"))]));
+        *fake.merge_fails.lock().unwrap() = true;
+        w.lap(std::slice::from_ref(&repo), 3600, 1001, &|| false)
+            .await;
+        let restarted = Watcher::new(Box::new(fake.clone()), dir.path().to_path_buf());
+        restarted.lap(&[repo], 3600, 1002, &|| false).await;
+        assert_eq!(*fake.merges.lock().unwrap(), vec!["h1".to_owned()]);
     }
 
     #[tokio::test]

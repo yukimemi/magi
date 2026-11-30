@@ -1369,6 +1369,8 @@ pub fn run_with_liveness(state: &RunState, liveness: Option<&LivenessAssessment>
                     green("enabled")
                 } else if b.merged_directly {
                     green("not needed (CI was already green; merged directly)")
+                } else if b.landing_queued {
+                    dim("not used (queued for a direct merge after CI)")
                 } else if b.local {
                     dim(
                         "not used (release.mode = local: merged on your approval, released by magi serve)",
