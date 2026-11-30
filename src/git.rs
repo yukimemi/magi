@@ -2156,7 +2156,11 @@ mod tests {
             assert!(!super::same_checkout(&first, &second).unwrap());
             assert!(super::same_checkout(&first, &plain).is_err());
             assert!(super::same_checkout(&first, &first.join("src")).unwrap());
-            assert!(super::toplevel(&root.join("bounded/src/nested")).await.is_err());
+            assert!(
+                super::toplevel(&root.join("bounded/src/nested"))
+                    .await
+                    .is_err()
+            );
             return;
         }
         let fixture = tempfile::tempdir().unwrap();
