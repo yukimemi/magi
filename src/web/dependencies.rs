@@ -562,6 +562,53 @@ fn tarjan_sccs(nodes: &[String], out_edges: &BTreeMap<String, Vec<String>>) -> V
     st.out
 }
 
+/// Compute the auxiliary stuck indicator on the condensed graph. Tarjan emits
+/// prerequisites before their dependents, so each component is evaluated once.
+fn stuck_components(
+    sccs: &[Vec<String>],
+    out_edges: &BTreeMap<String, Vec<String>>,
+    drafts: &BTreeMap<String, NodeDraft>,
+    cycle_of: &BTreeMap<String, String>,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let mut stuck: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for members in sccs {
+        let first = &members[0];
+        if drafts[first].kind != "task" || drafts[first].status != "blocked" {
+            continue;
+        }
+        let mut roots = BTreeSet::new();
+        if cycle_of.contains_key(first) {
+            roots.insert(first.clone());
+        }
+        let mut moving = false;
+        for key in members {
+            for target in &out_edges[key] {
+                if members.binary_search(target).is_ok() {
+                    continue;
+                }
+                let dep = &drafts[target];
+                match (dep.kind, dep.status.as_str()) {
+                    ("task", "done") | ("question", "answered") => {}
+                    ("task", "held") => {
+                        roots.insert(dep.id.clone());
+                    }
+                    ("task", "blocked") => match stuck.get(target) {
+                        Some(upstream) => roots.extend(upstream.iter().cloned()),
+                        None => moving = true,
+                    },
+                    _ => moving = true,
+                }
+            }
+        }
+        if !moving && !roots.is_empty() {
+            for key in members {
+                stuck.insert(key.clone(), roots.clone());
+            }
+        }
+    }
+    stuck
+}
+
 fn reachable_excluding_start(start: &str, adj: &BTreeMap<String, Vec<String>>) -> BTreeSet<String> {
     let mut visited = BTreeSet::new();
     let mut queue = VecDeque::new();
@@ -726,7 +773,7 @@ pub(crate) fn build_from_inventory(
     let sccs = tarjan_sccs(&node_keys, &out_edges);
     let mut cycle_of: BTreeMap<String, String> = BTreeMap::new();
     let mut cycle_members_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for comp in sccs {
+    for comp in &sccs {
         let is_cycle = comp.len() > 1
             || (comp.len() == 1
                 && out_edges
@@ -736,10 +783,10 @@ pub(crate) fn build_from_inventory(
             continue;
         }
         let cycle_key = format!("cycle:{}", comp[0]);
-        for member in &comp {
+        for member in comp {
             cycle_of.insert(member.clone(), cycle_key.clone());
         }
-        cycle_members_map.insert(cycle_key, comp);
+        cycle_members_map.insert(cycle_key, comp.clone());
     }
 
     // Update cycle member task guidance so `next` accurately names the cycle.
@@ -809,8 +856,8 @@ pub(crate) fn build_from_inventory(
         }
     }
 
-    // 3. Server-side stuck map (auxiliary indicator, never hides active/other roots).
-    let stuck_map = inv.stuck();
+    // 3. Auxiliary stuck indicator, without enumerating paths into cycles.
+    let stuck_map = stuck_components(&sccs, &out_edges, &drafts, &cycle_of);
 
     // 4. Build CycleSummary and cycle RootBlockerViews.
     let mut cycles: Vec<CycleSummary> = Vec::new();
@@ -1061,7 +1108,7 @@ pub(crate) fn build_from_inventory(
         let upstream_count = reachable_excluding_start(&key, &out_edges).len();
         let downstream_count = reachable_excluding_start(&key, &in_edges).len();
         let stuck_roots: Vec<String> = stuck_map
-            .get(&draft.id)
+            .get(&key)
             .map(|set| set.iter().cloned().collect())
             .unwrap_or_default();
         let is_stuck = !stuck_roots.is_empty();
@@ -1314,6 +1361,45 @@ mod tests {
                 .iter()
                 .any(|r| r.key == "cycle:2026-self" && r.bucket == "action")
         );
+    }
+
+    #[test]
+    fn shared_chains_into_cycles_are_bounded_and_keep_external_waits() {
+        let mut tasks = vec![make_task(
+            "cycle",
+            "/work/app",
+            "Self cycle",
+            TaskStatus::Blocked,
+            &["2026-cycle"],
+        )];
+        let mut previous = vec![tasks[0].id.clone()];
+        for level in 0..25 {
+            let refs: Vec<_> = previous.iter().map(String::as_str).collect();
+            let pair = ["a", "b"].map(|side| {
+                make_task(
+                    &format!("{level}-{side}"),
+                    "/work/app",
+                    "Shared chain",
+                    TaskStatus::Blocked,
+                    &refs,
+                )
+            });
+            previous = pair.iter().map(|task| task.id.clone()).collect();
+            tasks.extend(pair);
+        }
+        let view = build_from_inventory(&Inventory::new(tasks.clone(), &[]), None, String::new());
+        assert_eq!(view.nodes.len(), 51);
+        assert!(
+            view.nodes
+                .iter()
+                .all(|node| node.is_stuck && node.stuck_roots == ["2026-cycle"])
+        );
+        assert_eq!(view.roots[0].stuck_affected, 51);
+
+        tasks[0].blocked_by.push("2026-missing".into());
+        let view = build_from_inventory(&Inventory::new(tasks, &[]), None, String::new());
+        assert_eq!(view.summary.cycle_count, 1);
+        assert!(view.nodes.iter().all(|node| !node.is_stuck));
     }
 
     #[test]
