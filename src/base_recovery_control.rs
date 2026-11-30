@@ -84,7 +84,7 @@ pub(crate) async fn recover(queue: &Queue, home: &Path, request: Request) -> Res
         .create(true)
         .truncate(false)
         .open(dir.join(format!("{}.lock", request.request)))?;
-    crate::pr_head::try_lock_file(&lock)?;
+    let _lock = crate::pr_head::OwnerLock::acquire(lock)?;
     let path = dir.join(format!("{}.json", request.request));
     let receipt: Option<Receipt> = if path.exists() {
         Some(serde_json::from_slice(&std::fs::read(&path)?)?)

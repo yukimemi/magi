@@ -634,16 +634,29 @@ async fn stale_ready_recovery(conflicting: bool) {
     assert!(new.parked);
 }
 
-common::e2e! {
-async fn stale_ready_pr_recovery_rebases_and_updates_the_same_pr() {
-    Box::pin(stale_ready_recovery(false)).await;
-}
+fn stale_ready_scene(name: &'static str, conflicting: bool) {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || common::isolated(name, || stale_ready_recovery(conflicting)))
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
-common::e2e! {
-async fn stale_ready_pr_recovery_requires_owner_grant_for_conflicts() {
-    Box::pin(stale_ready_recovery(true)).await;
+#[test]
+fn stale_ready_pr_recovery_rebases_and_updates_the_same_pr() {
+    stale_ready_scene(
+        "stale_ready_pr_recovery_rebases_and_updates_the_same_pr",
+        false,
+    );
 }
+
+#[test]
+fn stale_ready_pr_recovery_requires_owner_grant_for_conflicts() {
+    stale_ready_scene(
+        "stale_ready_pr_recovery_requires_owner_grant_for_conflicts",
+        true,
+    );
 }
 
 common::e2e! {

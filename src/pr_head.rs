@@ -58,6 +58,13 @@ pub(crate) struct OwnerLock {
     _file: std::fs::File,
 }
 
+impl OwnerLock {
+    pub(crate) fn acquire(file: std::fs::File) -> std::io::Result<Self> {
+        try_lock_file(&file)?;
+        Ok(Self { _file: file })
+    }
+}
+
 #[cfg(unix)]
 impl Drop for OwnerLock {
     fn drop(&mut self) {
