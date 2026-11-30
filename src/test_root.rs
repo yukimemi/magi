@@ -350,6 +350,10 @@ impl Report {
 /// slot with a live process inside it. A namespace that is itself a link, or
 /// is missing, is not swept.
 pub fn sweep(namespace: &Path) -> Report {
+    sweep_with(namespace, process_paths)
+}
+
+fn sweep_with(namespace: &Path, inspect: impl Fn() -> ProcessPaths) -> Report {
     let mut report = Report::default();
     match fs::symlink_metadata(namespace) {
         Ok(md) if md.is_dir() && !is_link(&md) => {}
@@ -413,7 +417,7 @@ pub fn sweep(namespace: &Path) -> Report {
                 .earlier_failures
                 .push((path.clone(), "monitor has not confirmed cleanup".into()));
         }
-        let table = inside.get_or_insert_with(process_paths);
+        let table = inside.get_or_insert_with(&inspect);
         if let Some(why) = table.occupant(&path) {
             report.kept.push((path, why));
             continue;
@@ -473,10 +477,18 @@ fn remove_slot(slot: &Path) -> io::Result<()> {
 /// failing removal. The caller reports any error; the owner record stays,
 /// so the slot remains reclaimable.
 pub fn remove_root(slot: &Path, patience: Duration) -> io::Result<()> {
+    remove_root_with(slot, patience, process_paths)
+}
+
+fn remove_root_with(
+    slot: &Path,
+    patience: Duration,
+    inspect: impl Fn() -> ProcessPaths,
+) -> io::Result<()> {
     let root = slot.join(ROOT_DIR);
     let deadline = Instant::now() + patience;
     loop {
-        let occupied = process_paths().occupant(&root);
+        let occupied = inspect().occupant(&root);
         let attempt = match occupied {
             Some(why) => Err(io::Error::other(why)),
             None => remove_tree(&root),
@@ -512,6 +524,10 @@ pub fn wait_for_death(owner: &Owner, poll: Duration, give_up: Duration) -> bool 
 /// The monitor's whole job: wait for the owner, then remove the root.
 /// Returns the removal error to report, if any.
 pub fn monitor(slot: &Path) -> io::Result<()> {
+    monitor_with(slot, process_paths)
+}
+
+fn monitor_with(slot: &Path, inspect: impl Fn() -> ProcessPaths) -> io::Result<()> {
     let owner = read_owner(slot).map_err(io::Error::other)?;
     if !wait_for_death(&owner, Duration::from_secs(1), Duration::from_secs(600)) {
         return Err(io::Error::other(
@@ -525,7 +541,7 @@ pub fn monitor(slot: &Path) -> io::Result<()> {
     if !slot.exists() {
         return Ok(());
     }
-    remove_root(slot, Duration::from_secs(60))?;
+    remove_root_with(slot, Duration::from_secs(60), inspect)?;
     // Unix can delete the running monitor copy; Windows cannot, and leaves the
     // slot (with its owner record) for the next sweep.
     #[cfg(unix)]
@@ -541,6 +557,10 @@ struct ProcessPaths {
 }
 
 fn process_paths() -> ProcessPaths {
+    process_paths_with(None)
+}
+
+fn process_paths_with(pids: Option<&[u32]>) -> ProcessPaths {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
     let mut system = System::new();
     system.refresh_processes_specifics(
@@ -555,12 +575,17 @@ fn process_paths() -> ProcessPaths {
     let mut paths = Vec::new();
     let mut references = Vec::new();
     #[cfg(target_os = "linux")]
-    let inspection_error = linux_open_paths(&mut paths).err().map(|e| e.to_string());
+    let inspection_error = linux_open_paths(&mut paths, pids)
+        .err()
+        .map(|e| e.to_string());
     #[cfg(target_os = "macos")]
     let inspection_error = macos_open_paths(&mut paths).err().map(|e| e.to_string());
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let inspection_error = None;
     for process in system.processes().values() {
+        if pids.is_some_and(|pids| !pids.contains(&process.pid().as_u32())) {
+            continue;
+        }
         if process.pid().as_u32() == std::process::id() {
             continue;
         }
@@ -583,15 +608,16 @@ fn process_paths() -> ProcessPaths {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_open_paths(paths: &mut Vec<PathBuf>) -> io::Result<()> {
+fn linux_open_paths(paths: &mut Vec<PathBuf>, pids: Option<&[u32]>) -> io::Result<()> {
     // SAFETY: geteuid has no arguments or memory requirements.
     let uid = unsafe { libc::geteuid() };
+    let mut first_error = None;
     for entry in fs::read_dir("/proc")? {
         let entry = entry?;
         let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
             continue;
         };
-        if pid == std::process::id() {
+        if pid == std::process::id() || pids.is_some_and(|pids| !pids.contains(&pid)) {
             continue;
         }
         let proc = entry.path();
@@ -601,12 +627,14 @@ fn linux_open_paths(paths: &mut Vec<PathBuf>) -> io::Result<()> {
                 .lines()
                 .find_map(|line| line.strip_prefix("Uid:"))
                 .ok_or_else(|| io::Error::other("missing process uid"))?;
-            // Slots are private to the test user. Other unprivileged users
-            // cannot open fixtures inside them.
-            if !users
+            // The filesystem UID governs access to the private slot, not
+            // the real UID retained by a privileged launcher such as sudo.
+            let fsuid = users
                 .split_whitespace()
-                .any(|user| user.parse::<u32>() == Ok(uid))
-            {
+                .nth(3)
+                .and_then(|user| user.parse::<u32>().ok())
+                .ok_or_else(|| io::Error::other("missing filesystem uid"))?;
+            if fsuid != uid {
                 return Ok(());
             }
             for fd in fs::read_dir(proc.join("fd"))? {
@@ -629,12 +657,12 @@ fn linux_open_paths(paths: &mut Vec<PathBuf>) -> io::Result<()> {
         if let Err(e) = inspect()
             && crate::proc::pid_status(pid) != Some(false)
         {
-            return Err(io::Error::other(format!(
-                "cannot inspect open files of pid {pid}: {e}"
-            )));
+            first_error.get_or_insert_with(|| {
+                io::Error::other(format!("cannot inspect open files of pid {pid}: {e}"))
+            });
         }
     }
-    Ok(())
+    first_error.map_or(Ok(()), Err)
 }
 
 #[cfg(target_os = "macos")]
@@ -917,6 +945,19 @@ mod tests {
         std::os::unix::fs::symlink(target, link).unwrap();
     }
 
+    // Private namespace tests control every potential occupant. Inspect
+    // those real child processes, not unrelated host daemons whose open
+    // files may be inaccessible. Production always scans without a filter.
+    fn private_paths(pids: &[u32]) -> ProcessPaths {
+        #[cfg(target_os = "linux")]
+        return process_paths_with(Some(pids));
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = pids;
+            process_paths()
+        }
+    }
+
     #[test]
     fn finishing_a_run_removes_its_root_and_names_nothing_else() {
         let ns = tempfile::tempdir().unwrap();
@@ -924,7 +965,9 @@ mod tests {
         let run = create_run(ns.path(), &Owner::of(owner.id()).unwrap()).unwrap();
         fs::write(run.root.join("fixture"), b"x").unwrap();
         std::thread::scope(|scope| {
-            let watcher = scope.spawn(|| monitor(&run.slot));
+            let pid = owner.id();
+            let slot = &run.slot;
+            let watcher = scope.spawn(move || monitor_with(slot, || private_paths(&[pid])));
             assert!(owner.wait().unwrap().success());
             watcher.join().unwrap().unwrap();
         });
@@ -946,7 +989,7 @@ mod tests {
         .unwrap();
         let killed = create_run(ns.path(), &dead_owner()).unwrap();
         fs::write(killed.root.join("leftover"), b"x").unwrap();
-        let report = sweep(ns.path());
+        let report = sweep_with(ns.path(), || private_paths(&[]));
         assert!(!killed.slot.exists(), "{report:?}");
         assert!(alive.slot.exists(), "{report:?}");
         assert!(
@@ -980,12 +1023,17 @@ mod tests {
         let run = create_run(ns.path(), &dead_owner()).unwrap();
         let mut inside = sleeper(Some(&run.root));
         std::thread::sleep(Duration::from_millis(500));
-        let report = sweep(ns.path());
+        let report = sweep_with(ns.path(), || private_paths(&[inside.id()]));
         inside.kill().unwrap();
         inside.wait().unwrap();
         assert!(run.slot.exists(), "{report:?}");
         assert_eq!(report.kept.len(), 1);
-        assert!(remove_root(&run.slot, Duration::from_secs(5)).is_ok());
+        assert!(
+            remove_root_with(&run.slot, Duration::from_secs(5), || private_paths(&[
+                inside.id()
+            ]))
+            .is_ok()
+        );
     }
 
     #[test]
@@ -996,9 +1044,9 @@ mod tests {
         fs::write(&diagnostic, b"").unwrap();
         let mut child = sleeper(Some(&run.root));
         std::thread::sleep(Duration::from_millis(500));
-        let pending = sweep(ns.path());
+        let pending = sweep_with(ns.path(), || private_paths(&[child.id()]));
         fs::write(&diagnostic, b"cleanup lease failed").unwrap();
-        let failed = sweep(ns.path());
+        let failed = sweep_with(ns.path(), || private_paths(&[child.id()]));
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(run.root.exists());
@@ -1034,29 +1082,31 @@ mod tests {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let report = sweep(&alias.join("namespace"));
+        let report = sweep_with(&alias.join("namespace"), || private_paths(&[child.id()]));
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(file.exists(), "{report:?}");
         assert_eq!(report.kept.len(), 1);
         assert_eq!(report.kept[0].1, "a live process is inside it");
-        assert!(remove_root(&run.slot, Duration::ZERO).is_ok());
+        assert!(
+            remove_root_with(&run.slot, Duration::ZERO, || private_paths(&[child.id()])).is_ok()
+        );
     }
 
     #[test]
     fn incomplete_open_file_inspection_is_not_evidence_of_absence() {
         let ns = tempfile::tempdir().unwrap();
-        let table = ProcessPaths {
+        let run = create_run(ns.path(), &dead_owner()).unwrap();
+        let inspect = || ProcessPaths {
             paths: Vec::new(),
             references: Vec::new(),
             inspection_error: Some("permission denied".into()),
         };
-        assert!(
-            table
-                .occupant(ns.path())
-                .unwrap()
-                .contains("permission denied")
-        );
+        let report = sweep_with(ns.path(), inspect);
+        assert_eq!(report.kept.len(), 1);
+        assert!(report.kept[0].1.contains("permission denied"));
+        assert!(remove_root_with(&run.slot, Duration::ZERO, inspect).is_err());
+        assert!(run.root.exists());
     }
 
     #[test]
@@ -1084,7 +1134,7 @@ mod tests {
         fs::write(extended(&deep.join("日本語-ファイル.txt")), b"x").unwrap();
         make_link(&run.root.join("escape"), outside.path());
 
-        let report = sweep(ns.path());
+        let report = sweep_with(ns.path(), || private_paths(&[]));
         assert!(report.failed.is_empty(), "{report:?}");
         assert!(!run.slot.exists(), "{report:?}");
         assert_eq!(fs::read(&sentinel).unwrap(), b"keep");
