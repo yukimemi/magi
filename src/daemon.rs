@@ -5273,7 +5273,10 @@ async fn poll(
     while !stop.stopped() {
         let active = crate::worker::active(home)?;
         let settling_queue_service = opts.once && active.iter().any(once_queue_service);
-        let jobs: Vec<_> = active.into_iter().filter(|job| job.kind == "task").collect();
+        let jobs: Vec<_> = active
+            .into_iter()
+            .filter(|job| job.kind == "task")
+            .collect();
         let requests: Vec<_> = jobs
             .iter()
             .map(|job| {
