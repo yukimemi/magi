@@ -948,11 +948,7 @@ mod projection_tests {
             ["blocker", "progress", "unknown", "monitoring_paused"],
             "{s:?}"
         );
-        assert!(
-            s.link
-                .as_ref()
-                .is_some_and(|l| l.kind == "decision")
-        );
+        assert!(s.link.as_ref().is_some_and(|l| l.kind == "decision"));
         assert!(s.details[1].text.contains("queued"));
         assert_eq!(s.details[0].text, "PR ownership unresolved");
         assert!(s.details[2].text.contains("unverified"));
@@ -1033,7 +1029,8 @@ mod projection_tests {
             "tasks":[],"runs":["run"],"watches":[],"evidence":"","wake":0,"handled":0,
             "started":null,"wakes":0,"last_checked":null,"fingerprint":"",
             "rechecks":crate::chat_goal::RECHECK_BUDGET
-        })).unwrap();
+        }))
+        .unwrap();
         let g = Goals::of(std::slice::from_ref(&goal));
         let waiting = Evidence {
             waiting: vec![Item {
