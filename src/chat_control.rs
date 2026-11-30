@@ -187,7 +187,7 @@ pub enum Operation {
     RecoverLandSync {
         /// Exact retained run ID.
         run: String,
-        /// Full 40-character HEAD SHA verified on both the retained worktree and open PR.
+        /// Full 40-character retained worktree HEAD SHA; the published PR head is bound separately.
         head: String,
         /// Durable idempotency key; reuse only for identical arguments.
         request: String,

@@ -29,6 +29,88 @@ pub const MAX_GRANTS: usize = 4;
 /// Canonical diagnostic written when landing base synchronization exhausts its budget.
 pub const EXHAUSTED_DETAIL: &str = "landing base synchronization budget exhausted";
 
+/// Exact result of a launcher-completed landing rebase, not an observed stop.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Checkpoint {
+    /// Last successfully published PR head, unchanged throughout the rebase.
+    pub published: String,
+    /// Exact source of the rebase.
+    pub from: String,
+    /// Pinned target base of the rebase.
+    pub base: String,
+    /// Restored winner head after the launcher completed the rebase.
+    pub head: String,
+    /// Charged landing synchronization attempt.
+    pub attempt: usize,
+    /// Time the launcher obtained the completed result.
+    pub at: Timestamp,
+    /// Earlier launcher result when this rebase started from an unpublished head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<Box<Checkpoint>>,
+}
+
+/// Validate the separate local and public bindings before admitting recovery.
+pub(crate) async fn validate_heads(
+    state: &RunState,
+    stop: Option<&Stop>,
+    local: &str,
+    published: &str,
+) -> anyhow::Result<()> {
+    if let Some(stop) = stop {
+        anyhow::ensure!(
+            stop.head == local && stop.pr_head == published,
+            "retained or published HEAD differs from the recorded stop"
+        );
+    }
+    if local == published {
+        return Ok(());
+    }
+    let stop = stop.ok_or_else(|| {
+        anyhow::anyhow!(
+            "retained HEAD differs from published PR head without a recorded checkpoint stop"
+        )
+    })?;
+    let checkpoint = state
+        .land_sync_checkpoint
+        .as_ref()
+        .filter(|c| stop.checkpoint.as_ref() == Some(*c))
+        .ok_or_else(|| anyhow::anyhow!("retained HEAD differs from published PR head without launcher checkpoint provenance"))?;
+    anyhow::ensure!(
+        checkpoint.head == local
+            && checkpoint.attempt == state.land_sync_attempts
+            && state.land_rebase_from.is_none()
+            && state.land_sync_target.is_none(),
+        "retained HEAD does not match launcher checkpoint provenance"
+    );
+    let mut current = checkpoint;
+    loop {
+        anyhow::ensure!(
+            current.published == published
+                && current.attempt > 0
+                && git::ancestry(&state.repo, &current.base, &current.head).await?
+                && git::ancestry(&state.repo, &current.base, &stop.tip).await?,
+            "retained HEAD does not match launcher checkpoint provenance"
+        );
+        match current.previous.as_deref() {
+            Some(previous) => {
+                anyhow::ensure!(
+                    previous.head == current.from && previous.attempt < current.attempt,
+                    "landing checkpoint source does not match the previous launcher result"
+                );
+                current = previous;
+            }
+            None => {
+                anyhow::ensure!(
+                    current.from == published,
+                    "landing checkpoint source does not match the published head"
+                );
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Immutable snapshot of a landing base-sync exhaustion stop.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stop {
@@ -40,6 +122,9 @@ pub struct Stop {
     pub head: String,
     /// Published PR HEAD observed and recorded at the stop.
     pub pr_head: String,
+    /// Launcher checkpoint bound to this stop, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<Checkpoint>,
     /// Existing pull request URL.
     pub pr_url: String,
     /// Existing pull request number.
@@ -382,6 +467,15 @@ impl RunState {
             .map(|s| s.head.as_str())
             .or(self.pr_pushed_head.as_deref())
             .unwrap_or("<full-head-sha>");
+        if let Some(stop) = &self.land_sync_recovery.stop
+            && stop.head != stop.pr_head
+            && (stop.checkpoint != self.land_sync_checkpoint
+                || stop.checkpoint.as_ref().is_none_or(|c| {
+                    c.head != stop.head || c.published != stop.pr_head || c.attempt != stop.attempts
+                }))
+        {
+            return "Retained HEAD differs from the published PR head without matching launcher checkpoint provenance; inspect the retained branch and PR".into();
+        }
         if let Some(reason) = self
             .land_sync_recovery
             .authorizations
@@ -426,6 +520,7 @@ impl RunState {
                 && s.limit == limit
                 && s.head.eq_ignore_ascii_case(head)
                 && s.pr_head.eq_ignore_ascii_case(pr_head)
+                && s.checkpoint == self.land_sync_checkpoint
                 && s.pr_url == pr.url
                 && s.pr_number == pr.number
                 && s.detail == EXHAUSTED_DETAIL
@@ -438,6 +533,7 @@ impl RunState {
             limit,
             head: head.to_ascii_lowercase(),
             pr_head: pr_head.to_ascii_lowercase(),
+            checkpoint: self.land_sync_checkpoint.clone(),
             pr_url: pr.url.clone(),
             pr_number: pr.number,
             tip: tip.to_ascii_lowercase(),
@@ -797,18 +893,16 @@ pub(crate) async fn validate_pending_authorization<O: PrObserver>(
         )
         .into());
     }
-    if !state
+    let published = state
         .pr_pushed_head
         .as_deref()
-        .is_some_and(|h| h.eq_ignore_ascii_case(&local_head))
-    {
-        return Err("saved pr_pushed_head no longer matches the retained HEAD".into());
+        .ok_or_else(|| "missing saved pr_pushed_head".to_owned())?;
+    if auth.scope.pr_head != published {
+        return Err("authorized PR head does not match saved pr_pushed_head".into());
     }
-    if !auth.stop.pr_head.eq_ignore_ascii_case(&local_head)
-        || !auth.scope.pr_head.eq_ignore_ascii_case(&local_head)
-    {
-        return Err("authorized PR head does not match the retained HEAD".into());
-    }
+    validate_heads(state, Some(&auth.stop), &local_head, published)
+        .await
+        .map_err(|e| ValidationFailure::from(e.to_string()))?;
     if !state.pr.as_ref().is_some_and(|pr| {
         pr.state == "open" && pr.url == auth.scope.pr_url && pr.number == auth.scope.pr_number
     }) {
@@ -841,7 +935,7 @@ pub(crate) async fn validate_pending_authorization<O: PrObserver>(
             "observed pull request head is unreadable".into(),
         ));
     }
-    if !observed.head.eq_ignore_ascii_case(&local_head) {
+    if !observed.head.eq_ignore_ascii_case(published) {
         return Err(format!(
             "published PR head changed from {} to {}",
             auth.scope.pr_head, observed.head

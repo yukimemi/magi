@@ -888,7 +888,7 @@ enum ControlCmd {
         /// Unique request ID; repeat the same ID and arguments after interruption.
         #[arg(long)]
         request: String,
-        /// Full 40-character HEAD SHA verified on both the retained worktree and open PR.
+        /// Full 40-character retained worktree HEAD SHA; the published PR head is bound separately.
         #[arg(long)]
         head: String,
     },

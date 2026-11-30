@@ -418,6 +418,7 @@ pub(crate) async fn publish(
     }
     state.pr_head = Some(head.clone());
     state.pr_pushed_head = Some(tip.clone());
+    state.land_sync_checkpoint = None;
     // Durable before metadata calls: an interrupted publication can retry its own lease.
     state.save()?;
     let url = match found {

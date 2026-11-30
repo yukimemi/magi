@@ -10478,6 +10478,7 @@ impl Runner {
                 } else {
                     if self.state.foreign_checkout.is_some() {
                         self.state.pr_pushed_head = Some(delivery_head.clone());
+                        self.state.land_sync_checkpoint = None;
                     }
                     // A retry or resume of a run whose branch already has an
                     // open pull request adopts it rather than failing on a
@@ -10873,6 +10874,7 @@ impl Runner {
             }
         }
         self.state.pr_pushed_head = Some(after);
+        self.state.land_sync_checkpoint = None;
         self.state.merge_repairs[i].phase = Phase::Complete;
         self.state.status = RunStatus::Landing;
         self.state.event(
