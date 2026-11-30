@@ -198,9 +198,9 @@ impl Inventory {
     /// navigation as dependencies, with triage's exact pending predicate.
     pub(crate) fn recovery_views(
         task: &Task,
-        questions: &crate::ask::Questions,
+        recovery: &crate::triage::RecoveryIndex,
     ) -> Vec<BlockerView> {
-        crate::triage::pending_recovery_questions(questions, task).iter().map(|q| {
+        recovery.pending(task).iter().map(|q| {
             let mut view = decision_view(&DecisionRecord::from(q));
             view.kind = "recovery decision";
             view.next = if q.status.open() {

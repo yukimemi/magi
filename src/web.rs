@@ -5187,7 +5187,8 @@ impl TaskView {
 
     fn with_recovery_decisions(mut self, questions: &ask::Questions) -> Self {
         if matches!(self.task.status, TaskStatus::Held | TaskStatus::Blocked) {
-            let pending = crate::blockers::Inventory::recovery_views(&self.task, questions);
+            let recovery = crate::triage::RecoveryIndex::load(questions);
+            let pending = crate::blockers::Inventory::recovery_views(&self.task, &recovery);
             if !pending.is_empty() {
                 self.recovery = Some(format!(
                     "Recovery decisions are pending. Resolve or apply them through the existing controls below before triage can reconsider recovery. Disk recovery alone will not resume this task. {}",
@@ -22107,8 +22108,9 @@ mod tests {
         // Tabs are hash routes; the run id alone decides a reload.
         assert!(body("function parseRoute").contains("RUN_TABS.includes(parts[2])"));
         assert!(
-            body("function applyRoute")
-                .contains("route.name !== state.route.name || route.id !== state.route.id")
+            body("function applyRoute").contains("const prevRoute = state.route;")
+                && body("function applyRoute")
+                    .contains("route.name !== prevRoute.name || route.id !== prevRoute.id")
         );
         // The decorative diagram is gone, the strip and its guards stay.
         assert!(!APP_JS.contains("adviseConvergeDiagram"));

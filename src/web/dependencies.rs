@@ -12,6 +12,7 @@ use super::*;
 use crate::ask::QuestionStatus;
 use crate::blockers::{BlockerView, Inventory, ResolvedBlocker};
 use crate::queue::{HoldSource, Task, TaskStatus};
+use crate::triage::RecoveryIndex;
 
 #[derive(Debug, Serialize)]
 pub(super) struct DependenciesView {
@@ -301,15 +302,15 @@ fn task_next(task: &Task, in_cycle: bool) -> (bool, String) {
 
 fn recovery_decisions_for(
     task: &Task,
-    questions: Option<&ask::Questions>,
+    recovery: Option<&RecoveryIndex>,
 ) -> Vec<RecoveryDecisionView> {
-    let Some(qs) = questions else {
+    let Some(recovery) = recovery else {
         return Vec::new();
     };
     if !matches!(task.status, TaskStatus::Held | TaskStatus::Blocked) {
         return Vec::new();
     }
-    Inventory::recovery_views(task, qs)
+    Inventory::recovery_views(task, recovery)
         .into_iter()
         .map(|view| RecoveryDecisionView {
             short_id: short_id(&view.id),
@@ -325,7 +326,7 @@ fn recovery_decisions_for(
         .collect()
 }
 
-fn make_task_draft(task: &Task, questions: Option<&ask::Questions>) -> NodeDraft {
+fn make_task_draft(task: &Task, recovery: Option<&RecoveryIndex>) -> NodeDraft {
     let (resolves_itself, next) = task_next(task, false);
     NodeDraft {
         key: task.id.clone(),
@@ -342,7 +343,7 @@ fn make_task_draft(task: &Task, questions: Option<&ask::Questions>) -> NodeDraft
         resolves_itself,
         destination: destination_view(Some(("tasks", task.id.clone()))),
         question_routing: None,
-        recovery_decisions: recovery_decisions_for(task, questions),
+        recovery_decisions: recovery_decisions_for(task, recovery),
     }
 }
 
@@ -631,6 +632,7 @@ pub(crate) fn build_from_inventory(
     questions: Option<&ask::Questions>,
     generated_at: String,
 ) -> DependenciesView {
+    let recovery = questions.map(RecoveryIndex::load);
     let mut drafts: BTreeMap<String, NodeDraft> = BTreeMap::new();
     let mut edge_map: BTreeMap<(String, String), String> = BTreeMap::new();
 
@@ -642,13 +644,13 @@ pub(crate) fn build_from_inventory(
         }
         drafts
             .entry(task.id.clone())
-            .or_insert_with(|| make_task_draft(task, questions));
+            .or_insert_with(|| make_task_draft(task, recovery.as_ref()));
         for raw_ref in &task.blocked_by {
             let target_key = match inv.resolve_blocker(raw_ref) {
                 ResolvedBlocker::Task(dep) => {
                     drafts
                         .entry(dep.id.clone())
-                        .or_insert_with(|| make_task_draft(dep, questions));
+                        .or_insert_with(|| make_task_draft(dep, recovery.as_ref()));
                     dep.id.clone()
                 }
                 ResolvedBlocker::Decision(d) => {
