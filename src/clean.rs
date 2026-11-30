@@ -21,6 +21,9 @@
 //! injected with numbers, so nothing here has to ask the operating system to
 //! be testable. The only I/O is the removal itself.
 
+mod hooks;
+pub(crate) use hooks::clear_shared_run_hooks;
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -67,6 +70,8 @@ pub struct Housekeeping {
     /// Run records updated from the forge's current PR state (see
     /// [`crate::land::repair_stale_pr_states`]).
     pub stale_pr_states_repaired: usize,
+    /// Stale run hook settings removed from shared or linked Git config.
+    pub stale_hooks_repaired: usize,
 }
 
 /// Run the janitor: fold due runs, reclaim orphaned worktrees, prune stale
@@ -85,6 +90,7 @@ pub async fn housekeep(
 ) -> Housekeeping {
     let mut out = Housekeeping::default();
     crate::retention::sweep(home, &cfg.disk, now).await;
+    out.stale_hooks_repaired = hooks::repair(cfg, home, repo, now).await;
     if cfg.disk.auto_fold {
         let runs = home.join("runs");
         match fold_due(&runs, home, worktrees_root, &cfg.disk, now).await {
@@ -464,10 +470,8 @@ async fn fold_recorded_merge(
 /// and is left to the ordinary paths. A pending worktree-config release is work,
 /// so it is not skipped either. This spares a run that was folded long ago the
 /// fold budget every cycle; the idle pass never skips.
-fn settled(state: &RunState, drop_winner: bool, bay: std::io::Result<bool>) -> bool {
-    state.fold_settled_at.is_some()
-        && !(state.enabled_worktree_config && drop_winner)
-        && matches!(bay, Ok(false))
+fn settled(state: &RunState, bay: std::io::Result<bool>) -> bool {
+    state.fold_settled_at.is_some() && !state.enabled_worktree_config && matches!(bay, Ok(false))
 }
 
 /// Judge one run and, when [`eligibility`] allows it, fold it.
@@ -520,10 +524,9 @@ async fn fold_one(
         }
     };
     let decide = |state: &RunState| eligibility(state, home, disk, now);
-    let drop_winner = match decide(&state) {
-        Ok(drop_winner) => drop_winner,
-        Err(refusal) => return refused(&refusal),
-    };
+    if let Err(refusal) = decide(&state) {
+        return refused(&refusal);
+    }
     if state.schema != SCHEMA {
         tracing::info!(
             "housekeep: run {id} was written by schema {} (this build speaks {SCHEMA}); \
@@ -531,7 +534,7 @@ async fn fold_one(
             state.schema
         );
     }
-    if skip_finished && settled(&state, drop_winner, state.worktree_root().try_exists()) {
+    if skip_finished && settled(&state, state.worktree_root().try_exists()) {
         return FoldOutcome::AlreadyFolded.into();
     }
     // The window a handover can fall into: after the read above, before the
@@ -4889,18 +4892,17 @@ pub(crate) mod tests {
             "fixture".to_owned(),
             crate::config::Config::default(),
         );
-        assert!(!settled(&state, true, Ok(false)), "no mark: unknown");
+        assert!(!settled(&state, Ok(false)), "no mark: unknown");
         state.fold_settled_at = Some(Timestamp::now());
-        assert!(settled(&state, true, Ok(false)));
-        assert!(!settled(&state, true, Ok(true)), "a bay on disk is work");
+        assert!(settled(&state, Ok(false)));
+        assert!(!settled(&state, Ok(true)), "a bay on disk is work");
         let failed = Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
-        assert!(!settled(&state, true, failed), "an unanswered check is not");
+        assert!(!settled(&state, failed), "an unanswered check is not");
         state.enabled_worktree_config = true;
         assert!(
-            !settled(&state, true, Ok(false)),
+            !settled(&state, Ok(false)),
             "a pending worktree-config release is work"
         );
-        assert!(settled(&state, false, Ok(false)));
     }
 
     /// A run deleted between the first read and the fold's locks is refused and

@@ -8591,7 +8591,9 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
     async fn landing_restores_isolated_setup_in_a_linked_checkout() {
         let (tmp, mut state, head) = landing_git_fixture().await;
         git::git(&state.repo, &["checkout", "main"]).await.unwrap();
-        git::acquire_worktree_config(&state.repo).await.unwrap();
+        git::acquire_worktree_config(&state.repo, &state.dir())
+            .await
+            .unwrap();
         let winner = tmp.path().join("landing");
         git::worktree_add_existing(&state.repo, &winner, "winner", false)
             .await

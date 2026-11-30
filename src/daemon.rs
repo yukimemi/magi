@@ -3344,36 +3344,10 @@ pub(crate) fn release_watch_settings_from_config(
     repo: &Path,
     cfg: &Config,
 ) -> (Vec<PathBuf>, u64) {
-    let mut paths: Vec<PathBuf> = crate::repos::scan(&cfg.repos.roots)
-        .into_iter()
-        .map(|r| r.path)
-        .collect();
-    // Repositories the daemon has worked in, wherever they live: a task may
-    // name one outside `[repos] roots`, and its release PR must be watched too.
-    let mut known: Vec<PathBuf> = Queue::at(home.join("queue"))
-        .list()
-        .into_iter()
-        .map(|t| t.repo)
-        .collect();
-    let runs = home.join("runs");
-    for id in crate::run::list_ids_in(&runs) {
-        let repo = std::fs::read_to_string(runs.join(&id).join("run.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-            .and_then(|v| v.get("repo")?.as_str().map(PathBuf::from));
-        known.extend(repo);
-    }
-    for k in known {
-        let k = k.canonicalize().unwrap_or(k);
-        if k.join(".git").exists() && !paths.contains(&k) {
-            paths.push(k);
-        }
-    }
-    let own = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
-    if !paths.contains(&own) {
-        paths.push(own);
-    }
-    (paths, cfg.daemon.release_stall_minutes)
+    (
+        crate::repos::known(home, repo, cfg),
+        cfg.daemon.release_stall_minutes,
+    )
 }
 
 /// Per-repo bound on one `git fetch`, so a dead remote cannot stall the pass.
@@ -7130,6 +7104,12 @@ async fn janitor(repo: &Path, opts: &Opts, home: &Path, worktrees_root: &Path) {
         tracing::info!(
             "housekeep: updated {} run record(s) from the current pull request state",
             out.stale_pr_states_repaired
+        );
+    }
+    if out.stale_hooks_repaired > 0 {
+        tracing::info!(
+            "housekeep: repaired {} stale run hook setting(s)",
+            out.stale_hooks_repaired
         );
     }
     if out.cache_files > 0 {
