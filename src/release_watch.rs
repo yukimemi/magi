@@ -745,15 +745,16 @@ impl ReleaseForge for GhForge {
             // jj keeps HEAD detached, so `--delete-branch` exits non-zero after
             // the merge happened: the forge decides.
             let after = self.snapshot(repo, url).await.ok();
-            if after.is_some_and(|pr| {
-                pr.state == PrLifecycle::Merged && pr.head.eq_ignore_ascii_case(head)
-            }) {
-                return Ok(true);
+            match after {
+                Some(pr)
+                    if pr.state == PrLifecycle::Merged && pr.head.eq_ignore_ascii_case(head) =>
+                {
+                    Ok(true)
+                }
+                Some(pr) if pr.state == PrLifecycle::Closed => Ok(false),
+                Some(pr) if pr.state == PrLifecycle::Open && !out.ok => Ok(false),
+                _ => bail!("gh pr merge {url}: unconfirmed outcome: {diag}"),
             }
-            if out.ok {
-                return Ok(false);
-            }
-            bail!("gh pr merge {url}: {diag}")
         })
     }
 }
@@ -999,16 +1000,28 @@ impl Watcher {
                 }
             };
             if let Some(turn) = &turn
-                && let Err(error) = turn.ensure_current()
+                && let Err(error) = turn.begin_submission(url, &snap.head).await
             {
                 tracing::warn!("release lost landing turn: {error:#}");
                 return;
             }
             st.landing_attempt_head = Some(snap.head.clone());
             if !self.save(&pr, &st) {
+                if let Some(turn) = &turn
+                    && let Err(error) = turn.settle_submission(url, &snap.head).await
+                {
+                    tracing::warn!("could not retire unstarted release submission: {error:#}");
+                }
                 return;
             }
             let result = self.forge.merge(repo, url, &snap.head).await;
+            if result.is_ok()
+                && let Some(turn) = &turn
+                && let Err(error) = turn.settle_submission(url, &snap.head).await
+            {
+                tracing::warn!("could not settle release submission: {error:#}");
+                return;
+            }
             drop(turn);
             match result {
                 Ok(true) => self.finish(&pr, &st),
@@ -1212,12 +1225,19 @@ impl Watcher {
                             }
                         };
                         if let Some(turn) = &turn
-                            && let Err(error) = turn.ensure_current()
+                            && let Err(error) = turn.begin_submission(&snap.url, &head).await
                         {
                             tracing::warn!("release lost landing turn: {error:#}");
                             return;
                         }
                         let result = self.forge.merge(repo, &snap.url, &head).await;
+                        if result.is_ok()
+                            && let Some(turn) = &turn
+                            && let Err(error) = turn.settle_submission(&snap.url, &head).await
+                        {
+                            tracing::warn!("could not settle release submission: {error:#}");
+                            return;
+                        }
                         drop(turn);
                         match result {
                             Ok(true) => {

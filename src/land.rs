@@ -3520,6 +3520,97 @@ impl LandingTurn {
         );
         Ok(())
     }
+
+    async fn change_submission(
+        &self,
+        change: impl FnOnce(&mut Option<LandingSubmission>) -> Result<()>,
+    ) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let _metadata = loop {
+            if let Some(lock) = turn_file(&self.ledger.with_extension("ledger-lock"))? {
+                break lock;
+            }
+            anyhow::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "landing ledger remained busy"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        self.ensure_current()?;
+        let mut tickets = read_tickets(&self.ledger)?;
+        change(&mut tickets.submission)?;
+        crate::fold_evidence::atomic_write(&self.ledger, &serde_json::to_vec(&tickets)?)
+    }
+
+    /// Persist the potentially irreversible call before invoking the forge.
+    pub(crate) async fn begin_submission(&self, url: &str, head: &str) -> Result<()> {
+        self.change_submission(|pending| {
+            anyhow::ensure!(pending.is_none(), "a merge submission is still unresolved");
+            *pending = Some(LandingSubmission {
+                url: url.to_owned(),
+                head: head.to_owned(),
+            });
+            Ok(())
+        })
+        .await
+    }
+
+    pub(crate) async fn settle_submission(&self, url: &str, head: &str) -> Result<()> {
+        self.change_submission(|pending| {
+            anyhow::ensure!(
+                pending.as_ref().is_some_and(|submission| {
+                    submission.url.eq_ignore_ascii_case(url)
+                        && submission.head.eq_ignore_ascii_case(head)
+                }),
+                "merge submission no longer matches the retained head"
+            );
+            *pending = None;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn reconcile_submission(&self, repo: &Path) -> Result<()> {
+        let Some(submission) = read_tickets(&self.ledger)?.submission else {
+            return Ok(());
+        };
+        let out = gh(
+            repo,
+            &[
+                "pr".into(),
+                "view".into(),
+                submission.url.clone(),
+                "--json".into(),
+                "url,state,headRefOid".into(),
+            ],
+        )
+        .await?;
+        anyhow::ensure!(out.ok, "cannot reconcile prior merge: {}", out.combined());
+        let pr: serde_json::Value = serde_json::from_str(&out.stdout)?;
+        anyhow::ensure!(
+            pr["url"]
+                .as_str()
+                .is_some_and(|url| url.eq_ignore_ascii_case(&submission.url)),
+            "prior merge observation names another PR"
+        );
+        match pr["state"].as_str() {
+            Some("CLOSED") => {}
+            Some("MERGED") => anyhow::ensure!(
+                pr["headRefOid"]
+                    .as_str()
+                    .is_some_and(|head| head.eq_ignore_ascii_case(&submission.head)),
+                "prior merge landed a different head; inspect {}",
+                submission.url
+            ),
+            _ => bail!(
+                "previous merge submission for {} at {} is unresolved; confirm its merge or close it before retrying this target",
+                submission.url,
+                submission.head
+            ),
+        }
+        self.settle_submission(&submission.url, &submission.head)
+            .await
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -3529,12 +3620,20 @@ struct LandingHolder {
     since: i64,
 }
 
+#[derive(Serialize, Deserialize)]
+struct LandingSubmission {
+    url: String,
+    head: String,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct LandingTickets {
     next: u64,
     tickets: BTreeMap<String, u64>,
     #[serde(default)]
     holder: Option<LandingHolder>,
+    #[serde(default)]
+    submission: Option<LandingSubmission>,
 }
 
 fn landing_turn_path(home: &Path, url: &str, base: &str) -> Result<PathBuf> {
@@ -3677,6 +3776,7 @@ pub(crate) async fn auxiliary_landing_turn(
     let lease = turn_file(&path)?.context("landing integration turn is busy; retry later")?;
     let turn = LandingTurn::record(lease, ledger, &mut tickets, target.to_owned())?;
     drop(metadata);
+    turn.reconcile_submission(repo).await?;
     reconcile_release_arms(home, repo, target, base).await?;
     Ok(turn)
 }
@@ -3805,7 +3905,7 @@ async fn landing_turn<F: Forge>(
                 );
                 state.save()?;
                 drop(metadata);
-                forge.prepare_turn(state, url).await?;
+                forge.prepare_turn(state, url, &turn).await?;
                 return Ok(Some(turn));
             }
             if managed {
@@ -3935,8 +4035,11 @@ trait Forge {
         None
     }
     async fn view(&self, repo: &Path, pr_url: &str) -> Result<Seen>;
-    async fn prepare_turn(&self, _state: &RunState, _url: &str) -> Result<()> {
+    async fn prepare_turn(&self, _state: &RunState, _url: &str, _turn: &LandingTurn) -> Result<()> {
         Ok(())
+    }
+    fn tracks_submission(&self) -> bool {
+        false
     }
     async fn base_moved(&self, _state: &RunState, _seen: &Seen) -> Result<bool> {
         Ok(false)
@@ -3971,8 +4074,12 @@ impl Forge for GhForge {
     async fn view(&self, repo: &Path, pr_url: &str) -> Result<Seen> {
         observe(repo, pr_url).await
     }
-    async fn prepare_turn(&self, state: &RunState, url: &str) -> Result<()> {
+    async fn prepare_turn(&self, state: &RunState, url: &str, turn: &LandingTurn) -> Result<()> {
+        turn.reconcile_submission(&state.repo).await?;
         reconcile_release_arms(&crate::run::home(), &state.repo, url, &state.base_branch).await
+    }
+    fn tracks_submission(&self) -> bool {
+        true
     }
     async fn base_moved(&self, state: &RunState, seen: &Seen) -> Result<bool> {
         anyhow::ensure!(
@@ -5028,7 +5135,8 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
     // the forge (the record is written before the call). It is taken back on
     // the first observation, where a pull request is known to stop with.
     let mut resumed_armed = state.land_armed_head.is_some();
-    let mut turn = None;
+    let mut turn: Option<LandingTurn> = None;
+    let mut submitted_head: Option<String> = None;
 
     'landing: loop {
         let seen = match initial_seen.take() {
@@ -5086,6 +5194,28 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
         }
         if owner_stop(state, &mut pr, forge).await? {
             return Ok(pr);
+        }
+        if let Some(head) = submitted_head.as_deref() {
+            if pr.state == PrLifecycle::Open {
+                if waited >= WAIT_CEILING {
+                    stop(state, &repo, &pr, "merge submission is still unresolved").await?;
+                    return Ok(pr);
+                }
+                waited += POLL;
+                forge.poll().await;
+                continue;
+            }
+            anyhow::ensure!(
+                pr.state != PrLifecycle::Merged || seen.head.eq_ignore_ascii_case(head),
+                "merge submission landed a different head"
+            );
+            if forge.tracks_submission() {
+                turn.as_ref()
+                    .context("submission has no integration turn")?
+                    .settle_submission(pr_url, head)
+                    .await?;
+            }
+            submitted_head = None;
         }
 
         if std::mem::take(&mut resumed_armed) && pr.state == PrLifecycle::Open {
@@ -5645,42 +5775,53 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
                 let out = {
                     let merge_lock = repo_merge_lock(&repo);
                     let _merge_slot = merge_lock.lock().await;
-                    crate::pr_head::ensure_owner(state)?;
-                    if let Some(task_id) = state
-                        .origin
-                        .as_ref()
-                        .and_then(|origin| origin.task.as_ref())
-                    {
-                        let task = crate::queue::Queue::open()
-                            .get(task_id)
-                            .context("cannot verify the task owner immediately before merge")?;
-                        if task.execution_runs().last() != Some(&state.id)
-                            || task.operator_held()
-                            || task.status == crate::queue::TaskStatus::Done
+                    let check_authority = || -> Result<()> {
+                        crate::pr_head::ensure_owner(state)?;
+                        if let Some(task_id) = state
+                            .origin
+                            .as_ref()
+                            .and_then(|origin| origin.task.as_ref())
                         {
-                            bail!(
-                                "task ownership or an operator hold superseded this merge approval"
-                            );
+                            let task = crate::queue::Queue::open()
+                                .get(task_id)
+                                .context("cannot verify the task owner immediately before merge")?;
+                            if task.execution_runs().last() != Some(&state.id)
+                                || task.operator_held()
+                                || task.status == crate::queue::TaskStatus::Done
+                            {
+                                bail!(
+                                    "task ownership or an operator hold superseded this merge approval"
+                                );
+                            }
+                        }
+                        if let Some(binding) = &state.land_approval {
+                            let current =
+                                ask::Questions::open().get_for_effects(&binding.question)?;
+                            if merge_consent_superseded(state, &current)?
+                                || current.run != state.id
+                                || !binding.head.eq_ignore_ascii_case(&observed_head)
+                                || approval(current.resolution().as_deref()) != Approval::Merge
+                                || current.merge_target.as_ref().is_some_and(|t| {
+                                    t.pr != pr.url || !t.head.eq_ignore_ascii_case(&observed_head)
+                                })
+                            {
+                                bail!(
+                                    "merge decision is stale or no longer authorizes the reviewed head"
+                                );
+                            }
+                        }
+                        Ok(())
+                    };
+                    let turn = turn.as_ref().context("merge has no integration turn")?;
+                    check_authority()?;
+                    if forge.tracks_submission() {
+                        turn.begin_submission(pr_url, &observed_head).await?;
+                        if let Err(error) = check_authority() {
+                            turn.settle_submission(pr_url, &observed_head).await?;
+                            return Err(error);
                         }
                     }
-                    if let Some(binding) = &state.land_approval {
-                        let current = ask::Questions::open().get_for_effects(&binding.question)?;
-                        if merge_consent_superseded(state, &current)?
-                            || current.run != state.id
-                            || !binding.head.eq_ignore_ascii_case(&observed_head)
-                            || approval(current.resolution().as_deref()) != Approval::Merge
-                            || current.merge_target.as_ref().is_some_and(|t| {
-                                t.pr != pr.url || !t.head.eq_ignore_ascii_case(&observed_head)
-                            })
-                        {
-                            bail!(
-                                "merge decision is stale or no longer authorizes the reviewed head"
-                            );
-                        }
-                    }
-                    turn.as_ref()
-                        .context("merge has no integration turn")?
-                        .ensure_current()?;
+                    turn.ensure_current()?;
                     forge.merge(&repo, &argv).await?
                 };
                 if out.0 {
@@ -5689,15 +5830,21 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
                     // and succeeds while it is still open. Ask the forge; an
                     // unreadable answer is not a confirmation either, so it
                     // is looked at again rather than recorded as merged.
-                    let confirmed = forge.view(&repo, pr_url).await.is_ok_and(|c| {
-                        if c.pr.state == PrLifecycle::Merged {
-                            state.pr_merged_head = (!c.head.is_empty()).then_some(c.head);
-                            true
-                        } else {
-                            false
-                        }
-                    });
+                    let confirmed = forge.view(&repo, pr_url).await.ok();
+                    let confirmed = if let Some(current) = confirmed
+                        && current.pr.state == PrLifecycle::Merged
+                    {
+                        anyhow::ensure!(
+                            current.head.eq_ignore_ascii_case(&observed_head),
+                            "merge submission landed a different head"
+                        );
+                        state.pr_merged_head = Some(current.head);
+                        true
+                    } else {
+                        false
+                    };
                     if !confirmed {
+                        submitted_head = Some(observed_head.clone());
                         if waited >= WAIT_CEILING {
                             let why = "the merge request succeeded but the pull request \
                                        could not be confirmed merged after waiting";
@@ -5712,6 +5859,12 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
                         waited += POLL;
                         forge.poll().await;
                         continue;
+                    }
+                    if forge.tracks_submission() {
+                        turn.as_ref()
+                            .context("merge has no integration turn")?
+                            .settle_submission(pr_url, &observed_head)
+                            .await?;
                     }
                     pr.state = PrLifecycle::Merged;
                     state.status = RunStatus::Merged;
@@ -5736,6 +5889,23 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
                 }
                 let after_seen = forge.view(&repo, pr_url).await.ok();
                 let after = after_seen.as_ref().map(|s| s.pr.state);
+                if forge.tracks_submission() {
+                    anyhow::ensure!(
+                        after_seen.is_some(),
+                        "merge refusal could not be confirmed; landing reservation retained"
+                    );
+                    anyhow::ensure!(
+                        !after_seen.as_ref().is_some_and(|current| {
+                            current.pr.state == PrLifecycle::Merged
+                                && !current.head.eq_ignore_ascii_case(&observed_head)
+                        }),
+                        "merge submission landed a different head"
+                    );
+                    turn.as_ref()
+                        .context("merge has no integration turn")?
+                        .settle_submission(pr_url, &observed_head)
+                        .await?;
+                }
                 if let Some(outcome) = merged_after_all(&argv, &out.1, after) {
                     state.pr_merged_head = after_seen
                         .as_ref()
@@ -9911,6 +10081,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
             next: 2,
             tickets: BTreeMap::from([(first.id.clone(), 1), (second.id.clone(), 2)]),
             holder: None,
+            submission: None,
         };
         let ledger = home.path().join("tickets.json");
         crate::fold_evidence::atomic_write(&ledger, &serde_json::to_vec(&tickets).unwrap())
@@ -9995,6 +10166,42 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         crate::fold_evidence::atomic_write(&ledger, &serde_json::to_vec(&tickets).unwrap())
             .unwrap();
         assert!(second.ensure_current().is_err());
+    }
+
+    #[tokio::test]
+    async fn integration_turn_unresolved_submission_survives_owner_exit() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("turn");
+        let ledger = path.with_extension("json");
+        let mut tickets = LandingTickets::default();
+        let turn = LandingTurn::record(
+            turn_file(&path).unwrap().unwrap(),
+            ledger.clone(),
+            &mut tickets,
+            "first".into(),
+        )
+        .unwrap();
+        turn.begin_submission("https://github.com/test/project/pull/1", "old")
+            .await
+            .unwrap();
+        drop(turn);
+        let mut tickets = read_tickets(&ledger).unwrap();
+        let turn = LandingTurn::record(
+            turn_file(&path).unwrap().unwrap(),
+            ledger.clone(),
+            &mut tickets,
+            "second".into(),
+        )
+        .unwrap();
+        let url = "https://github.com/test/project/pull/1";
+        assert!(turn.begin_submission(url, "new").await.is_err());
+        assert!(turn.settle_submission(url, "new").await.is_err());
+        turn.settle_submission(url, "old").await.unwrap();
+        turn.begin_submission(url, "new").await.unwrap();
+        assert_eq!(
+            read_tickets(&ledger).unwrap().submission.unwrap().head,
+            "new"
+        );
     }
 
     #[tokio::test]

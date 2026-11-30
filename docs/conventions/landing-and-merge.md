@@ -46,6 +46,14 @@ workers, and unrecorded forge-side reservations can still cause external
 base updates. Do not remove lock files to recover a live worker. Stop or
 resume the worker through the existing execution controls instead.
 
+The ledger also retains the exact PR and HEAD before each merge submission.
+A process exit releases its OS lock, not that reservation. A later turn
+checks the forge for a terminal lifecycle and the submitted HEAD before
+retiring it. An unreadable, still-open or mismatched outcome stops the
+target branch instead of guessing that a queued merge cannot fire. Resolve
+the outstanding forge merge or explicitly close that PR before retrying;
+do not delete the ledger to bypass an uncertain submission.
+
 **CI failures are attributed before spending a fix round.** A red check with
 unreadable (`UNKNOWN`) merge state waits up to three minutes per head, persisted
 across resumes; rerunning CI does not extend that deadline. If a red check would
