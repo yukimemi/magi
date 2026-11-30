@@ -726,7 +726,10 @@ async fn admission_replays_unpublished_checkpoint_without_spending_grant() {
     assert!(saved.land_sync_recovery_pending());
     assert_eq!(git(&fx.repo, &["rev-parse", "HEAD"]), retained);
     assert_eq!(
-        git(&home.join("origin.git"), &["rev-parse", "refs/heads/task-head"]),
+        git(
+            &home.join("origin.git"),
+            &["rev-parse", "refs/heads/task-head"]
+        ),
         fx.head
     );
 }
