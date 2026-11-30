@@ -45,6 +45,9 @@ indefinitely if its caller never retries. New Actions release bumps are
 watched until green CI instead of arming forge auto-merge. Before
 integration, recorded release reservations are disarmed and confirmed or
 the turn stops.
+Another run's recorded legacy auto-merge arm is not disarmed on its behalf:
+resume its existing owner or confirm that its forge reservation is disabled.
+The target remains stopped while that arm is present.
 The ticket order is local to one magi home. Other merge clients, legacy
 workers, and unrecorded forge-side reservations can still cause external
 base updates. Do not remove lock files to recover a live worker. Stop or

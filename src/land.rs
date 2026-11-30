@@ -41,7 +41,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
@@ -3448,35 +3447,6 @@ fn drop_spans(s: &str, open: &str, close: &str) -> String {
     out
 }
 
-/// The lock that keeps at most one run per repository actually moving the
-/// base branch at a time: a rebase push, or `gh pr merge`.
-///
-/// Deliberately narrow. Everything else in [`land`]'s loop - watching CI,
-/// running a fix round in the winner's own worktree, waiting on the owner's
-/// approval - touches nothing a *different* run in the same repository could
-/// collide with, and holding a lock across any of that would serialise one
-/// run's CI wait (up to [`WAIT_CEILING`]) against another run's land-approval
-/// resume, which is precisely the "must not wait on another task" property
-/// the daemon's slot-freeing exists to give a resume. Only the two moments
-/// that actually write to the shared base branch need mutual exclusion, and
-/// both are brief.
-///
-/// One entry per repository, each its own `tokio::sync::Mutex`, so two
-/// different repositories' runs never wait on each other. The outer
-/// `std::sync::Mutex` guards only the map itself, held long enough to find or
-/// insert an entry and clone its `Arc`, never across an `.await`.
-fn repo_merge_lock(repo: &Path) -> Arc<tokio::sync::Mutex<()>> {
-    static LOCKS: std::sync::LazyLock<
-        std::sync::Mutex<BTreeMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
-    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(BTreeMap::new()));
-    LOCKS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .entry(repo.to_path_buf())
-        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-        .clone()
-}
-
 /// A final integration turn spans synchronization, verification and merge
 /// confirmation, rather than only the writes.
 pub(crate) struct LandingTurn {
@@ -3836,21 +3806,21 @@ pub(crate) async fn auxiliary_landing_turn(
     let turn = LandingTurn::record(lease, ledger, &mut tickets, target.to_owned())?;
     drop(metadata);
     turn.reconcile_submission(repo).await?;
-    reconcile_release_arms(home, repo, target, base).await?;
+    reconcile_legacy_arms(home, repo, target, base).await?;
     Ok(turn)
 }
 
 /// Only recorded release bumps are ours to disarm. Register the replacement
 /// watcher before taking back the old forge-side reservation; a crash between
 /// the two is reconciled by the next turn.
-async fn reconcile_release_arms(home: &Path, repo: &Path, url: &str, base: &str) -> Result<()> {
+async fn reconcile_legacy_arms(home: &Path, repo: &Path, url: &str, base: &str) -> Result<()> {
     let key = landing_turn_path(home, url, base)?;
     let markers = match std::fs::read_dir(home.join("bump")) {
-        Ok(markers) => markers,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Ok(markers) => Some(markers),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
     };
-    for marker in markers {
+    for marker in markers.into_iter().flatten() {
         let path = marker?.path();
         if path.extension().is_none_or(|ext| ext != "json") {
             continue;
@@ -3883,6 +3853,24 @@ async fn reconcile_release_arms(home: &Path, repo: &Path, url: &str, base: &str)
             "cannot disarm recorded release merge: {}",
             out.combined()
         );
+    }
+    // Another run owns its own old auto-merge arm. Do not change its state
+    // or guess that a stopped worker means its forge reservation is gone.
+    for id in crate::run::list_ids_in(&home.join("runs")) {
+        let Ok(run) = RunState::load_under(&id, home) else {
+            continue;
+        };
+        let Some(pr) = run.pr.as_ref().filter(|_| run.land_armed_head.is_some()) else {
+            continue;
+        };
+        if landing_turn_path(home, &pr.url, base).ok().as_ref() == Some(&key)
+            && release_arm_present(repo, &pr.url, base).await?
+        {
+            bail!(
+                "legacy run {id} has an armed merge for {}; resume that run or confirm disarm before retrying this target",
+                pr.url
+            );
+        }
     }
     Ok(())
 }
@@ -4134,7 +4122,7 @@ impl Forge for GhForge {
     }
     async fn prepare_turn(&self, state: &RunState, url: &str, turn: &LandingTurn) -> Result<()> {
         turn.reconcile_submission(&state.repo).await?;
-        reconcile_release_arms(&crate::run::home(), &state.repo, url, &state.base_branch).await
+        reconcile_legacy_arms(&crate::run::home(), &state.repo, url, &state.base_branch).await
     }
     fn tracks_submission(&self) -> bool {
         true
@@ -4388,11 +4376,7 @@ async fn disarm<F: Forge>(
     number: u64,
 ) -> std::result::Result<(), String> {
     let argv = disable_automerge_argv(number);
-    let out = {
-        let merge_lock = repo_merge_lock(repo);
-        let _merge_slot = merge_lock.lock().await;
-        forge.merge(repo, &argv).await
-    };
+    let out = forge.merge(repo, &argv).await;
     match out {
         Ok((true, _)) => {
             state.land_armed_head = None;
@@ -4733,6 +4717,10 @@ async fn publish_landing_head<F: Forge>(
         "PR closed or merged while gating; nothing published"
     );
     anyhow::ensure!(
+        current.base == state.base_branch,
+        "PR target changed while gating; nothing published"
+    );
+    anyhow::ensure!(
         current.head == observed || current.head == checked,
         "PR head changed while gating; nothing published"
     );
@@ -4743,8 +4731,6 @@ async fn publish_landing_head<F: Forge>(
     let public = state.pr_branch().unwrap_or(&winner.branch).to_owned();
     let lease = format!("--force-with-lease=refs/heads/{public}:{observed}");
     let refspec = format!("{checked}:refs/heads/{public}");
-    let lock = repo_merge_lock(&state.repo);
-    let _slot = lock.lock().await;
     let pushed = git::git_raw(
         &winner.worktree,
         &["push", &lease, &state.config.merge.remote, &refspec],
@@ -5215,6 +5201,20 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
         state.save()?;
 
         if pr.state == PrLifecycle::Open {
+            anyhow::ensure!(
+                seen.base == state.base_branch,
+                "pull request targets {}, expected {}",
+                seen.base,
+                state.base_branch
+            );
+            if let Some(turn) = &turn {
+                anyhow::ensure!(
+                    turn.ledger
+                        == landing_turn_path(&crate::run::home(), &pr.url, &seen.base)?
+                            .with_extension("json"),
+                    "pull request repository changed during integration"
+                );
+            }
             state.observe_branch_owner_holds(&seen.head).await;
             state.save()?;
         }
@@ -5270,7 +5270,7 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
             if forge.tracks_submission() {
                 turn.as_ref()
                     .context("submission has no integration turn")?
-                    .settle_submission(pr_url, head)
+                    .settle_submission(&pr.url, head)
                     .await?;
             }
             submitted_head = None;
@@ -5313,7 +5313,7 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
 
         if state.land_sync_pending && pr.state == PrLifecycle::Open {
             if turn.is_none() {
-                turn = landing_turn(state, pr_url, forge).await?;
+                turn = landing_turn(state, &pr.url, forge).await?;
                 if turn.is_none() {
                     return Ok(pr);
                 }
@@ -5372,7 +5372,7 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
             && bound_head(&seen.head, &seen.head, awaiting_head.as_deref()).is_some()
         {
             if turn.is_none() {
-                turn = landing_turn(state, pr_url, forge).await?;
+                turn = landing_turn(state, &pr.url, forge).await?;
                 if turn.is_none() {
                     return Ok(pr);
                 }
@@ -5440,6 +5440,19 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
             waited
         };
         let proposed = decide_with(&pr, round, budget, decision_wait, ci);
+        if turn.is_some()
+            && pr.checks == Checks::Red
+            && matches!(
+                proposed,
+                Step::Wait | Step::Fix { .. } | Step::GiveUp { .. }
+            )
+        {
+            state.land_turn_waiting = false;
+            state.land_turn_approval = None;
+            state.event("land", "released integration turn while checks are failing");
+            state.save()?;
+            drop(turn.take());
+        }
         if pr.checks == Checks::Red && pr.blocking == Blocking::Unsaid && proposed == Step::Wait {
             if waited >= WAIT_CEILING {
                 stop_disarmed(
@@ -5671,7 +5684,7 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
             }
             Step::Merge => {
                 if turn.is_none() {
-                    turn = landing_turn(state, pr_url, forge).await?;
+                    turn = landing_turn(state, &pr.url, forge).await?;
                     if turn.is_none() {
                         return Ok(pr);
                     }
@@ -5773,6 +5786,13 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
                 // above can be a moment old.
                 {
                     let fresh = forge.view(&repo, pr_url).await.ok();
+                    if let Some(current) = &fresh {
+                        anyhow::ensure!(
+                            current.pr.url.eq_ignore_ascii_case(&pr.url)
+                                && current.base == state.base_branch,
+                            "pull request target changed before merging"
+                        );
+                    }
                     if fresh.as_ref().is_some_and(|current| {
                         current.pr.state == PrLifecycle::Open
                             && current.head.eq_ignore_ascii_case(&observed_head)
@@ -5831,8 +5851,6 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
                 }
                 let argv = merge_argv_at(pr.number, &subject, &observed_head);
                 let out = {
-                    let merge_lock = repo_merge_lock(&repo);
-                    let _merge_slot = merge_lock.lock().await;
                     let check_authority = || -> Result<()> {
                         crate::pr_head::ensure_owner(state)?;
                         if let Some(task_id) = state
@@ -5873,9 +5891,9 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
                     let turn = turn.as_ref().context("merge has no integration turn")?;
                     check_authority()?;
                     if forge.tracks_submission() {
-                        turn.begin_submission(pr_url, &observed_head).await?;
+                        turn.begin_submission(&pr.url, &observed_head).await?;
                         if let Err(error) = check_authority() {
-                            turn.settle_submission(pr_url, &observed_head).await?;
+                            turn.settle_submission(&pr.url, &observed_head).await?;
                             return Err(error);
                         }
                     }
@@ -5921,7 +5939,7 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
                     if forge.tracks_submission() {
                         turn.as_ref()
                             .context("merge has no integration turn")?
-                            .settle_submission(pr_url, &observed_head)
+                            .settle_submission(&pr.url, &observed_head)
                             .await?;
                     }
                     pr.state = PrLifecycle::Merged;
@@ -5961,7 +5979,7 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
                     );
                     turn.as_ref()
                         .context("merge has no integration turn")?
-                        .settle_submission(pr_url, &observed_head)
+                        .settle_submission(&pr.url, &observed_head)
                         .await?;
                 }
                 if let Some(outcome) = merged_after_all(&argv, &out.1, after) {
@@ -6041,7 +6059,7 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
             }
             Step::Rebase => {
                 if turn.is_none() {
-                    turn = landing_turn(state, pr_url, forge).await?;
+                    turn = landing_turn(state, &pr.url, forge).await?;
                     if turn.is_none() {
                         return Ok(pr);
                     }
@@ -10191,6 +10209,16 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         };
         let held = crate::pr_head::OwnerLock::acquire(open()).unwrap();
         assert!(crate::pr_head::OwnerLock::acquire(open()).is_err());
+        assert!(
+            turn_file(&path("https://github.com/team/project/pull/2", "Main"))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            turn_file(&path("https://github.com/team/other/pull/2", "main"))
+                .unwrap()
+                .is_some()
+        );
         drop(held);
         assert!(crate::pr_head::OwnerLock::acquire(open()).is_ok());
     }
@@ -10290,35 +10318,6 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         assert_eq!(
             earlier_eligible(home.path(), &tickets, 2, 201),
             Some((1, url))
-        );
-    }
-
-    #[tokio::test]
-    async fn the_merge_lock_serialises_one_repository_but_never_a_different_one() {
-        let a = std::path::PathBuf::from("/repo/a");
-        let b = std::path::PathBuf::from("/repo/b");
-
-        let held = repo_merge_lock(&a).lock_owned().await;
-
-        // A second, concurrent land run against the *same* repository must
-        // wait - `try_lock` fails while `held` is alive.
-        assert!(
-            repo_merge_lock(&a).try_lock().is_err(),
-            "a second merge into the same repository must not proceed concurrently"
-        );
-
-        // A run against a *different* repository must not be blocked by it -
-        // this is what keeps a slow rebase or `gh pr merge` in one
-        // repository from also stalling a land-approval resume in another.
-        assert!(
-            repo_merge_lock(&b).try_lock().is_ok(),
-            "a different repository's merge lock must be independent"
-        );
-
-        drop(held);
-        assert!(
-            repo_merge_lock(&a).try_lock().is_ok(),
-            "the lock is released once the holder is done"
         );
     }
 
@@ -11826,6 +11825,18 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
     }
 
     #[tokio::test]
+    async fn integration_turn_refuses_a_retargeted_pull_request() {
+        let mut state = landing_state();
+        let mut moved = seen("old", Checks::Green, "BEHIND", false);
+        moved.base = "different".into();
+        let forge = Scripted::new(vec![moved], vec![]);
+        let error = land_with(&mut state, URL, &forge).await.unwrap_err();
+        assert!(error.to_string().contains("pull request targets different"));
+        assert_eq!(state.land_sync_attempts, 0);
+        assert!(forge.argvs().is_empty());
+    }
+
+    #[tokio::test]
     async fn integration_turn_waits_without_charging_and_resumes_oldest_first() {
         let mut first = landing_state();
         let mut second = landing_state();
@@ -13001,6 +13012,36 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
     }
 
     const RERUN_PR: &str = "https://github.com/o/r/pull/42";
+
+    #[tokio::test]
+    async fn integration_turn_yields_failed_checks_and_reuses_the_ticket() {
+        let mut state = landing_state();
+        let forge = Scripted::new(
+            vec![
+                seen("a", Checks::Green, "CLEAN", false),
+                red("a", Some("7")),
+                red("a", Some("7")),
+                seen("a", Checks::Pending, "BLOCKED", false),
+                seen("a", Checks::Green, "CLEAN", false),
+            ],
+            vec![(true, "")],
+        );
+        land_with(&mut state, RERUN_PR, &forge).await.unwrap();
+        assert_eq!(state.status, RunStatus::Merged);
+        assert_eq!(state.land_sync_attempts, 0);
+        assert_eq!(*forge.reruns.lock().unwrap(), ["7"]);
+        let acquired: Vec<_> = state
+            .events
+            .iter()
+            .filter(|e| e.message.starts_with("acquired integration ticket"))
+            .map(|e| &e.message)
+            .collect();
+        assert_eq!(acquired.len(), 2);
+        assert_eq!(acquired[0], acquired[1]);
+        assert!(state.events.iter().any(|event| {
+            event.message == "released integration turn while checks are failing"
+        }));
+    }
 
     #[tokio::test]
     async fn a_flaky_red_check_is_rerun_without_a_fix_round_and_then_merges() {
