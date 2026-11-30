@@ -152,7 +152,7 @@ async fn retire_closed_with(
         .pr_recovery
         .clone()
         .context("no saved replacement selection")?;
-    selected.check_task_assignment(&task.id, &task.instruction, task.reassignments.len())?;
+    selected.check_retained_task(&task, home)?;
     ensure!(
         selected.disposition == Some(Disposition::Land),
         "replacement must be selected for delivery"
@@ -412,6 +412,30 @@ pub(crate) fn explicit_sources_retained(home: &Path, id: &str) -> bool {
         .unwrap_or(true)
 }
 
+/// Resolve the public branch from an existing task's retained PR history.
+/// Older runs published their winner directly instead of a task-scoped head.
+pub fn recovery_branch(task: &crate::queue::Task, home: &Path, url: &str) -> String {
+    task.execution_runs()
+        .iter()
+        .rev()
+        .find_map(|id| {
+            let run = crate::run::RunState::load_under(id, home).ok()?;
+            if !task.assignment_accepts(&run)
+                || run.origin.as_ref()?.task.as_deref() != Some(task.id.as_str())
+                || run.pr.as_ref()?.url != url
+                || run.pr.as_ref()?.state != "open"
+                || (run.status != crate::run::RunStatus::Ready && run.pr_recovery.is_none())
+            {
+                return None;
+            }
+            if run.pr_taken_over_by.is_some() || run.retired_to.is_some() {
+                return None;
+            }
+            run.pr_branch().map(str::to_owned)
+        })
+        .unwrap_or_else(|| task.publication_branch())
+}
+
 impl Selection {
     /// Immutable implementation commit, distinct from the public update lease.
     pub fn source(&self) -> &str {
@@ -523,6 +547,25 @@ impl Selection {
             self.branch == crate::run::task_pr_branch_name(task, assignment),
             "recovery head belongs to another task or repository assignment"
         );
+        self.check_criteria(instruction)
+    }
+
+    /// Validate a selection against the current task assignment and retained PR.
+    pub fn check_retained_task(&self, task: &crate::queue::Task, home: &Path) -> Result<()> {
+        ensure!(
+            self.branch == recovery_branch(task, home, &self.url),
+            "recovery head belongs to another task or repository assignment"
+        );
+        ensure!(
+            self.source_run
+                .as_ref()
+                .is_none_or(|id| task.execution_run(id)),
+            "source-run belongs to another task or repository assignment"
+        );
+        self.check_criteria(&task.instruction)
+    }
+
+    fn check_criteria(&self, instruction: &str) -> Result<()> {
         ensure!(
             self.instruction == instruction,
             "recovery criteria changed; select the public head again"
@@ -663,6 +706,68 @@ fn validate_view(raw: &str, branch: &str, base: &str, lease: &str) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_ready_pr_recovery_keeps_original_public_branch() {
+        use crate::{
+            queue::{Source, Task},
+            run::{Origin, PrRecord, RunState, RunStatus},
+        };
+        let home = tempfile::tempdir().unwrap();
+        let mut task = Task::new(
+            "recover".into(),
+            "criteria".into(),
+            home.path().into(),
+            Source::Human,
+        );
+        let mut run = RunState::new(
+            task.repo.clone(),
+            "main".into(),
+            "a".repeat(40),
+            task.instruction.clone(),
+            Config::default(),
+        );
+        run.origin = Some(Origin::queue(&task.id));
+        run.status = RunStatus::Ready;
+        let branch = run.branch_for('A');
+        run.pr_head = Some(branch.clone());
+        let url = "https://github.com/example/repo/pull/4";
+        run.pr = Some(PrRecord {
+            url: url.into(),
+            number: 4,
+            state: "open".into(),
+            checks: "unknown".into(),
+            round: 0,
+            rounds: 1,
+            red_at_merge: vec![],
+        });
+        run.save_under(home.path()).unwrap();
+        task.runs.push(run.id.clone());
+        assert_eq!(recovery_branch(&task, home.path(), url), branch);
+        let selected = Selection {
+            url: url.into(),
+            branch: branch.clone(),
+            head: "b".repeat(40),
+            source_head: None,
+            source_run: None,
+            source_proof: None,
+            disposition: Some(Disposition::Land),
+            instruction: task.instruction.clone(),
+            approved_at: jiff::Timestamp::now(),
+        };
+        selected.check_retained_task(&task, home.path()).unwrap();
+        let mut successor = RunState::new(
+            task.repo.clone(),
+            "main".into(),
+            "c".repeat(40),
+            task.instruction.clone(),
+            Config::default(),
+        );
+        successor.pr_recovery = Some(selected.clone());
+        assert_eq!(successor.task_pr_branch().as_deref(), Some(branch.as_str()));
+        task.runs.clear();
+        assert!(selected.check_retained_task(&task, home.path()).is_err());
+    }
 
     #[tokio::test]
     async fn cancelled_closed_owner_retires_only_after_exact_selection_and_stopped_driver() {

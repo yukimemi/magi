@@ -1009,7 +1009,10 @@ impl Runner {
     ) -> Result<Self> {
         selection.configure(&mut config)?;
         let assignment = crate::run::task_assignment_for(task)?;
-        selection.check_task_assignment(task, &selection.instruction, assignment)?;
+        match crate::queue::Queue::open().get(task) {
+            Ok(owner) => selection.check_retained_task(&owner, &crate::run::home())?,
+            Err(_) => selection.check_task_assignment(task, &selection.instruction, assignment)?,
+        }
         let base_branch =
             git::merge_base_branch(repo, &config.merge.remote, config.merge.base.as_deref())
                 .await?;
@@ -1055,7 +1058,7 @@ impl Runner {
                             && old.retired_to.is_none()
                             && old.pr_taken_over_by.is_none()
                             && task.assignment_accepts(&old)
-                            && old.pr_head.as_deref() == Some(selection.branch.as_str())
+                            && old.pr_branch() == Some(selection.branch.as_str())
                             && old
                                 .pr
                                 .as_ref()

@@ -3500,6 +3500,9 @@ impl RunState {
     /// Public head for a queue competition. Review-only and standalone runs
     /// keep their existing branch. Invalid task ids cannot become git refs.
     pub fn task_pr_branch(&self) -> Option<String> {
+        if let Some(selection) = &self.pr_recovery {
+            return Some(selection.branch.clone());
+        }
         if self.reviewed_commits.is_some()
             || self
                 .candidates

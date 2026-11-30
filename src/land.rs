@@ -3059,9 +3059,40 @@ pub async fn repair_stale_pr_states(home: &Path, max_lookups: usize) -> (usize, 
         match view {
             Ok((state, raw)) => {
                 for id in ids {
-                    if state == PrLifecycle::Open
-                        && let Ok(_lock) = crate::pr_head::owner_lock(home, &id)
+                    if state != PrLifecycle::Open {
+                        continue;
+                    }
+                    let Ok(snapshot) = RunState::load_under(&id, home) else {
+                        continue;
+                    };
+                    if snapshot.status != RunStatus::Ready || snapshot.pr_taken_over_by.is_some() {
+                        continue;
+                    }
+                    let tip = if matches!(
+                        Blocking::of(&raw.merge_state_status),
+                        Blocking::Conflict | Blocking::Behind
+                    ) {
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(15),
+                            git::remote_head(
+                                &snapshot.repo,
+                                &snapshot.config.merge.remote,
+                                &snapshot.base_branch,
+                            ),
+                        )
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .flatten()
+                    } else {
+                        None
+                    };
+                    if let Ok(_lock) = crate::pr_head::owner_lock(home, &id)
                         && let Ok(mut run) = RunState::load_under(&id, home)
+                        && run.repo == snapshot.repo
+                        && run.config.merge.remote == snapshot.config.merge.remote
+                        && run.base_branch == snapshot.base_branch
+                        && run.updated_at == snapshot.updated_at
                         && run.status == RunStatus::Ready
                         && run.pr_taken_over_by.is_none()
                         && run.retired_to.is_none()
@@ -3081,24 +3112,6 @@ pub async fn repair_stale_pr_states(home: &Path, max_lookups: usize) -> (usize, 
                             .base_sync
                             .as_ref()
                             .map_or(run.base_commit.as_str(), |bs| bs.tip.as_str());
-                        let tip = if matches!(
-                            Blocking::of(&raw.merge_state_status),
-                            Blocking::Conflict | Blocking::Behind
-                        ) {
-                            let remote = &run.config.merge.remote;
-                            let base = &run.base_branch;
-                            match git::fetch(&run.repo, remote, base).await {
-                                Ok(out) if out.ok() => git::rev_parse(
-                                    &run.repo,
-                                    &format!("refs/remotes/{remote}/{base}"),
-                                )
-                                .await
-                                .ok(),
-                                _ => None,
-                            }
-                        } else {
-                            None
-                        };
                         let next = stale_public_pr(
                             &raw,
                             recorded,
