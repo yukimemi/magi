@@ -7533,8 +7533,10 @@ function createTalkCard() {
     el("div", { class: "card-top" }, chipSlot, thinking, whenSlot, unread),
     title, meta, state, last, snippet,
   );
-  const row = el("li", {}, card, stateLink);
-  row.refs = { card, chipSlot, thinking, whenSlot, unread, title, agent, turns, tasks, context, last, snippet, state, stateIcon, stateLabel, stateReason, stateLink };
+  /* Supporting lines live beside the card, never inside it: they carry their own links. */
+  const details = el("ul", { class: "talk-state-details" });
+  const row = el("li", {}, card, stateLink, details);
+  row.refs = { card, chipSlot, thinking, whenSlot, unread, title, agent, turns, tasks, context, last, snippet, state, stateIcon, stateLabel, stateReason, stateLink, details };
   return row;
 }
 
@@ -7563,6 +7565,31 @@ function talkStateHref(link) {
   if (link.kind === "run") return `#/runs/${id}`;
   return null;
 }
+const TALK_DETAIL_LABEL = {
+  deferred_decision: "Decision deferred",
+  blocker: "Blocked by",
+  progress: "Progress",
+  monitoring_paused: "Monitoring paused",
+  unknown: "Unknown",
+};
+/* Older or partial payloads carry no details or deferred count: render what is there. */
+function renderTalkDetails(list, st) {
+  if (!list) return;
+  const rows = Array.isArray(st.details) ? st.details.filter(d => d && typeof d.text === "string") : [];
+  const items = rows.map(d => {
+    const href = talkStateHref(d.link);
+    const li = el("li", { class: "talk-detail", "data-role": TALK_DETAIL_LABEL[d.role] ? d.role : "unknown" },
+      el("span", { class: "talk-detail-label" }, TALK_DETAIL_LABEL[d.role] || "Unknown"),
+      el("span", { class: "talk-detail-text" }, d.text));
+    if (href) {
+      li.appendChild(el("a", { class: "talk-detail-link", href },
+        d.link.kind === "decision" ? "Open pending decisions" : `Open ${d.link.kind}`));
+    }
+    return li;
+  });
+  list.replaceChildren(...items);
+  show(list, items.length > 0);
+}
 function renderTalkState(r, talk) {
   const st = talkState(talk);
   const count = st.kind === "needs_owner" && st.owner_count > 1 ? ` (${st.owner_count})` : "";
@@ -7579,6 +7606,7 @@ function renderTalkState(r, talk) {
     setAttr(r.stateLink, "href", href);
     setText(r.stateLink, st.link.kind === "decision" ? "Open pending decisions" : `Open ${st.link.kind}`);
   }
+  renderTalkDetails(r.details, st);
   setAttr(r.row, "data-talk-state", st.kind);
 }
 

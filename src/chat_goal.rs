@@ -10,6 +10,8 @@ use crate::talk::{Sender, Talk, Talks};
 
 /// Hard lifetime bound on automatic turns for one owner authorization.
 pub const MAX_WAKES: u32 = 32;
+/// Independent evidence probes a goal may use before observation pauses.
+pub const RECHECK_BUDGET: u32 = 240;
 
 /// Machine-observable completion predicate, chosen to match the owner's request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]

@@ -49,20 +49,45 @@ pub struct Link {
     pub id: String,
 }
 
+/// One supporting line under a row's status: why it is in that state or what
+/// else is still open. Never grants authority and never replaces the state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Detail {
+    /// `deferred_decision`, `blocker`, `progress`, `monitoring_paused` or `unknown`.
+    pub role: &'static str,
+    /// Human-readable reason.
+    pub text: String,
+    /// Where this particular line can be examined.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link: Option<Link>,
+}
+
+/// Most supporting lines one row carries.
+const MAX_DETAILS: usize = 6;
+
 /// The wire projection of one row's status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ChatStatus {
     /// Coarse state.
     pub kind: Kind,
     /// Short phrase, empty when the label says it all.
-    /// Short phrase, empty when the label says it all.
     pub reason: String,
-    /// Distinct unresolved owner decisions (`needs_owner` only).
-    /// Number of unresolved owner decisions.
+    /// Number of actionable unresolved owner decisions (`needs_owner` only).
     pub owner_count: usize,
+    /// Unresolved decisions parked behind a verified blocker. They stay open
+    /// and discoverable but are not what the owner has to do now.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub deferred_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     /// Where to look further, when there is a single obvious place.
     pub link: Option<Link>,
+    /// Supporting lines: deferred decisions, blocker, linked progress.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub details: Vec<Detail>,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// Per-conversation goal facts, counted from the saved goals.
@@ -78,6 +103,9 @@ pub struct Goals {
     pub completed: usize,
     /// Waiting goals: no activity is inferred from them.
     pub waiting: usize,
+    /// Paused goals whose only reason is an exhausted evidence-recheck budget:
+    /// observation stopped, nothing was interrupted. Not counted in `paused`.
+    pub monitoring_paused: usize,
 }
 
 impl Goals {
@@ -89,6 +117,9 @@ impl Goals {
             match goal.state {
                 State::Owner => out.owner += 1,
                 State::Runnable => out.runnable += 1,
+                State::Paused if goal.rechecks >= crate::chat_goal::RECHECK_BUDGET => {
+                    out.monitoring_paused += 1
+                }
                 State::Paused => out.paused += 1,
                 State::Completed => out.completed += 1,
                 State::Waiting => out.waiting += 1,
@@ -108,7 +139,12 @@ struct Item {
 /// Everything durable that points at one conversation.
 #[derive(Debug, Clone, Default)]
 pub struct Evidence {
+    /// Actionable owner decisions.
     owner: Vec<Item>,
+    /// Open decisions deferred behind a verified blocker.
+    deferred: Vec<Item>,
+    /// Blocker / progress / unknown lines gathered from decisions' tasks.
+    details: Vec<Detail>,
     attention: Vec<Item>,
     working: Vec<Item>,
     waiting: Vec<Item>,
@@ -137,11 +173,21 @@ fn short(id: &str) -> &str {
 }
 
 impl Inventory {
-    /// Chats with an unresolved owner decision, whatever their open state.
+    /// Chats with an actionable owner decision, whatever their open state.
     pub fn needs_owner(&self) -> HashSet<&str> {
         self.chats
             .iter()
             .filter(|(_, e)| !e.owner.is_empty())
+            .map(|(id, _)| id.as_str())
+            .collect()
+    }
+
+    /// Chats with any unresolved decision, actionable or deferred: what a
+    /// closed conversation must still be listed for so none goes unseen.
+    pub fn open_decisions(&self) -> HashSet<&str> {
+        self.chats
+            .iter()
+            .filter(|(_, e)| !e.owner.is_empty() || !e.deferred.is_empty())
             .map(|(id, _)| id.as_str())
             .collect()
     }
@@ -241,10 +287,28 @@ impl Inventory {
                     let ev = inv.evidence(chat);
                     use crate::task_decision::Attention;
                     match inquiry.attention().expect("decision exists") {
-                        Attention::OwnerChoice => ev.owner.push(Item {
-                            reason: decision.reason.clone(),
-                            link,
-                        }),
+                        Attention::OwnerChoice => {
+                            let owner = Item {
+                                reason: decision.reason.clone(),
+                                link,
+                            };
+                            let own = [
+                                inquiry.id.as_str(),
+                                inquiry.key.strip_prefix("question:").unwrap_or(""),
+                            ];
+                            let class = task.map(|t| classify(t, own, tasks, &by_id));
+                            let deferred = class.as_ref().is_some_and(|c| c.deferred);
+                            for detail in class.into_iter().flat_map(|c| c.details) {
+                                if !ev.details.contains(&detail) {
+                                    ev.details.push(detail);
+                                }
+                            }
+                            if deferred {
+                                ev.deferred.push(owner);
+                            } else {
+                                ev.owner.push(owner);
+                            }
+                        }
                         Attention::InFlight => ev.waiting.push(item("decision effect in flight")),
                         Attention::ReleaseFollowup => {
                             ev.waiting.push(item("release follow-up remains"))
@@ -385,6 +449,107 @@ impl Inventory {
     }
 }
 
+struct Class {
+    deferred: bool,
+    details: Vec<Detail>,
+}
+
+fn status_word(status: TaskStatus) -> &'static str {
+    match status {
+        TaskStatus::Done => "done",
+        TaskStatus::Running => "running",
+        TaskStatus::Queued => "queued",
+        TaskStatus::Parked => "parked",
+        TaskStatus::Blocked => "blocked",
+        TaskStatus::Failed => "failed",
+        TaskStatus::Held => "held",
+    }
+}
+
+fn task_detail(role: &'static str, label: &str, task: &Task) -> Detail {
+    Detail {
+        role,
+        text: format!("{label} {}: {}", short(&task.id), status_word(task.status)),
+        link: Some(Link {
+            kind: "task",
+            id: task.id.clone(),
+        }),
+    }
+}
+
+/// Whether a decision is actionable now or parked behind a verified blocker.
+/// Deferred needs the decision's own task to be waiting on something that is
+/// still live and is not this decision: a dependency task, or a machine hold
+/// with a repair task linked to it. Anything unverifiable stays actionable and
+/// is reported as unknown; nothing here settles or hides a decision.
+fn classify(task: &Task, own: [&str; 2], tasks: &[Task], by_id: &HashMap<&str, &Task>) -> Class {
+    let live = |t: &Task| !matches!(t.status, TaskStatus::Done | TaskStatus::Failed);
+    let mut details = Vec::new();
+    let mut verified = false;
+    match task.status {
+        TaskStatus::Blocked => {
+            if task.blocked_by.iter().any(|b| own.contains(&b.as_str())) {
+                return Class {
+                    deferred: false,
+                    details,
+                };
+            }
+            let reason = task
+                .block_reason
+                .as_deref()
+                .filter(|r| !r.trim().is_empty())
+                .unwrap_or("waiting on a dependency");
+            details.push(Detail {
+                role: "blocker",
+                text: reason.to_owned(),
+                link: Some(Link {
+                    kind: "task",
+                    id: task.id.clone(),
+                }),
+            });
+            for dep in &task.blocked_by {
+                if let Some(dep) = by_id.get(dep.as_str()) {
+                    details.push(task_detail("progress", "dependency task", dep));
+                    verified |= live(dep);
+                }
+            }
+        }
+        TaskStatus::Held if !task.operator_held() => {
+            let reason = task
+                .hold_reason
+                .as_deref()
+                .filter(|r| !r.trim().is_empty())
+                .unwrap_or("machine hold");
+            details.push(Detail {
+                role: "blocker",
+                text: reason.to_owned(),
+                link: Some(Link {
+                    kind: "task",
+                    id: task.id.clone(),
+                }),
+            });
+            for repair in tasks.iter().filter(|t| {
+                t.followup.as_ref().and_then(|f| f.origin_task.as_deref()) == Some(task.id.as_str())
+            }) {
+                details.push(task_detail("progress", "repair task", repair));
+                verified |= live(repair);
+            }
+        }
+        _ => {}
+    }
+    if !verified && task.status == TaskStatus::Blocked {
+        details.push(Detail {
+            role: "unknown",
+            text: "blocker could not be verified".into(),
+            link: None,
+        });
+    }
+    Class {
+        deferred: verified,
+        details,
+    }
+}
+
 fn pick(items: &[Item], label: &str) -> (String, Option<Link>) {
     let first = items.first();
     let reason = match items.len() {
@@ -395,9 +560,50 @@ fn pick(items: &[Item], label: &str) -> (String, Option<Link>) {
     (reason, first.and_then(|i| i.link.clone()))
 }
 
-/// Pure status decision. Precedence: needs owner, attention / unknown,
-/// working, waiting, closed, completed, idle.
+/// Pure status decision. Precedence: needs owner (actionable decisions only),
+/// attention / unknown, working, waiting, closed, completed, idle. Deferred
+/// decisions, blockers, linked progress and paused monitoring ride along as
+/// [`ChatStatus::details`].
 pub fn derive(
+    open: bool,
+    ev: Option<&Evidence>,
+    goals: Goals,
+    thinking: bool,
+    unattributed_unreadable: bool,
+) -> ChatStatus {
+    let mut status = primary(open, ev, goals, thinking, unattributed_unreadable);
+    let mut details = Vec::new();
+    if let Some(ev) = ev {
+        status.deferred_count = ev.deferred.len();
+        for d in &ev.deferred {
+            details.push(Detail {
+                role: "deferred_decision",
+                text: d.reason.clone(),
+                link: d.link.clone(),
+            });
+        }
+        details.extend(ev.details.iter().cloned());
+    }
+    if goals.monitoring_paused > 0 {
+        details.push(Detail {
+            role: "monitoring_paused",
+            text: "goal monitoring paused: evidence recheck budget used".into(),
+            link: None,
+        });
+    }
+    if unattributed_unreadable && status.kind != Kind::Unknown {
+        details.push(Detail {
+            role: "unknown",
+            text: "some status records are unreadable".into(),
+            link: None,
+        });
+    }
+    details.truncate(MAX_DETAILS);
+    status.details = details;
+    status
+}
+
+fn primary(
     open: bool,
     ev: Option<&Evidence>,
     goals: Goals,
@@ -410,7 +616,9 @@ pub fn derive(
         kind,
         reason,
         owner_count,
+        deferred_count: 0,
         link,
+        details: Vec::new(),
     };
 
     let owner = ev.owner.len() + goals.owner;
@@ -427,9 +635,16 @@ pub fn derive(
         };
         return status(Kind::NeedsOwner, reason, owner, link);
     }
-    if !ev.attention.is_empty() || goals.paused > 0 {
+    let only_monitoring =
+        goals.monitoring_paused > 0 && ev.working.is_empty() && ev.waiting.is_empty() && !thinking;
+    if !ev.attention.is_empty() || goals.paused > 0 || only_monitoring {
         let (reason, link) = if ev.attention.is_empty() {
-            ("goal paused".to_owned(), None)
+            let why = if goals.paused > 0 {
+                "goal paused"
+            } else {
+                "goal monitoring paused"
+            };
+            (why.to_owned(), None)
         } else {
             pick(&ev.attention, "need attention")
         };
@@ -477,7 +692,9 @@ impl ChatStatus {
             kind: Kind::Idle,
             reason: String::new(),
             owner_count: 0,
+            deferred_count: 0,
             link: None,
+            details: Vec::new(),
         }
     }
 }
@@ -718,5 +935,182 @@ mod tests {
             inv.status_of("any", true, Goals::default(), false).kind,
             Kind::Unknown
         );
+    }
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+
+    fn task(chat: &str, status: TaskStatus) -> Task {
+        let mut t = Task::new(
+            format!("work {chat} {status:?}"),
+            "text".into(),
+            "/repo".into(),
+            crate::queue::Source::Human,
+        );
+        t.chat = Some(chat.into());
+        t.status = status;
+        t
+    }
+
+    fn repair_of(origin: &Task, status: TaskStatus) -> Task {
+        let mut t = task("chat", status);
+        t.followup = Some(crate::queue::FollowUp {
+            run: "run".into(),
+            origin_task: Some(origin.id.clone()),
+            pr: "pr".into(),
+            findings: vec![],
+            generation: 1,
+        });
+        t
+    }
+
+    fn held_original() -> Task {
+        let mut t = task("chat", TaskStatus::Queued);
+        t.hold_machine(Some("PR ownership unresolved".into()));
+        t
+    }
+
+    fn roles(s: &ChatStatus) -> Vec<&'static str> {
+        s.details.iter().map(|d| d.role).collect()
+    }
+
+    fn collect(tasks: &[Task]) -> Inventory {
+        let home = tempfile::TempDir::new().unwrap();
+        let outbox = Outbox::at(home.path());
+        outbox
+            .file(&tasks[0], None, "s".into(), "Ctrl-Break policy", "d")
+            .unwrap();
+        Inventory::collect(home.path(), tasks, &[])
+    }
+
+    #[test]
+    fn decision_behind_machine_hold_with_queued_repair_is_deferred() {
+        let original = held_original();
+        let repair = repair_of(&original, TaskStatus::Queued);
+        let inv = collect(&[original, repair]);
+        let s = inv.status_of("chat", true, Goals::default(), false);
+        assert_eq!(
+            (s.kind, s.owner_count, s.deferred_count),
+            (Kind::NeedsAttention, 0, 1)
+        );
+        assert_eq!(
+            roles(&s),
+            ["deferred_decision", "blocker", "progress"],
+            "{s:?}"
+        );
+        assert!(
+            s.details[0]
+                .link
+                .as_ref()
+                .is_some_and(|l| l.kind == "decision")
+        );
+        assert!(s.details[2].text.contains("queued"));
+        assert!(inv.needs_owner().is_empty());
+        assert!(inv.open_decisions().contains("chat"));
+    }
+
+    #[test]
+    fn finished_or_failed_repair_returns_decision_to_owner() {
+        for end in [TaskStatus::Done, TaskStatus::Failed] {
+            let original = held_original();
+            let repair = repair_of(&original, end);
+            let inv = collect(&[original, repair]);
+            let s = inv.status_of("chat", true, Goals::default(), false);
+            assert_eq!(
+                (s.kind, s.owner_count, s.deferred_count),
+                (Kind::NeedsOwner, 1, 0)
+            );
+            assert!(inv.needs_owner().contains("chat"));
+        }
+    }
+
+    #[test]
+    fn machine_hold_without_linked_repair_stays_actionable() {
+        let inv = collect(&[held_original()]);
+        let s = inv.status_of("chat", true, Goals::default(), false);
+        assert_eq!(
+            (s.kind, s.owner_count, s.deferred_count),
+            (Kind::NeedsOwner, 1, 0)
+        );
+        assert_eq!(roles(&s), ["blocker"]);
+    }
+
+    #[test]
+    fn independent_decision_beside_running_work_stays_needs_owner() {
+        let mut asking = task("chat", TaskStatus::Running);
+        asking.runs.clear();
+        let inv = collect(&[asking]);
+        let s = inv.status_of("chat", true, Goals::default(), false);
+        assert_eq!(
+            (s.kind, s.owner_count, s.deferred_count),
+            (Kind::NeedsOwner, 1, 0)
+        );
+        assert!(s.details.is_empty(), "{s:?}");
+    }
+
+    #[test]
+    fn blocked_on_the_decision_itself_or_unverifiable_blocker_is_not_deferred() {
+        let mut waits = task("chat", TaskStatus::Queued);
+        waits.blocked_by = vec!["missing-task".into()];
+        waits.status = TaskStatus::Blocked;
+        let inv = collect(&[waits]);
+        let s = inv.status_of("chat", true, Goals::default(), false);
+        assert_eq!((s.kind, s.deferred_count), (Kind::NeedsOwner, 0));
+        assert!(roles(&s).contains(&"unknown"), "{s:?}");
+
+        let home = tempfile::TempDir::new().unwrap();
+        let mut own = task("chat", TaskStatus::Queued);
+        let other = task("chat", TaskStatus::Queued);
+        let inquiry = Outbox::at(home.path())
+            .file(&own, None, "s".into(), "q", "d")
+            .unwrap();
+        own.status = TaskStatus::Blocked;
+        own.blocked_by = vec![inquiry.id.clone(), other.id.clone()];
+        let inv = Inventory::collect(home.path(), &[own, other], &[]);
+        let s = inv.status_of("chat", true, Goals::default(), false);
+        assert_eq!((s.kind, s.deferred_count), (Kind::NeedsOwner, 0));
+    }
+
+    #[test]
+    fn budget_paused_goal_is_monitoring_not_owner_and_stays_visible() {
+        let g = Goals {
+            monitoring_paused: 1,
+            ..Goals::default()
+        };
+        let waiting = Evidence {
+            waiting: vec![Item {
+                reason: "queued".into(),
+                link: None,
+            }],
+            ..Evidence::default()
+        };
+        let s = derive(true, Some(&waiting), g, false, false);
+        assert_eq!(s.kind, Kind::Waiting);
+        assert_eq!(roles(&s), ["monitoring_paused"]);
+        let alone = derive(true, None, g, false, false);
+        assert_eq!(alone.kind, Kind::NeedsAttention);
+        assert_eq!(alone.reason, "goal monitoring paused");
+    }
+
+    #[test]
+    fn unreadable_records_are_listed_beside_an_actionable_decision() {
+        let ev = Evidence {
+            owner: vec![Item {
+                reason: "approve".into(),
+                link: None,
+            }],
+            ..Evidence::default()
+        };
+        let s = derive(true, Some(&ev), Goals::default(), false, true);
+        assert_eq!(s.kind, Kind::NeedsOwner);
+        assert_eq!(roles(&s), ["unknown"]);
+    }
+
+    #[test]
+    fn wire_shape_omits_empty_detail_fields() {
+        let json = serde_json::to_value(ChatStatus::placeholder()).unwrap();
+        assert!(json.get("details").is_none() && json.get("deferred_count").is_none());
     }
 }
