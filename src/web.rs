@@ -22106,7 +22106,9 @@ mod tests {
         );
         assert!(land.contains("append(box, ["));
         // Tabs are hash routes; the run id alone decides a reload.
-        assert!(body("function parseRoute").contains("RUN_TABS.includes(parts[2])"));
+        let parse_route = APP_JS.split_once("function parseRoute").unwrap().1;
+        let parse_route = parse_route.split_once("/* ---- two-pane layout").unwrap().0;
+        assert!(parse_route.contains("RUN_TABS.includes(parts[2])"));
         assert!(
             body("function applyRoute").contains("const prevRoute = state.route;")
                 && body("function applyRoute")
