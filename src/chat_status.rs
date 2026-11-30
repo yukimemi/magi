@@ -53,7 +53,7 @@ pub struct Link {
 /// else is still open. Never grants authority and never replaces the state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Detail {
-    /// `deferred_decision`, `blocker`, `progress`, `monitoring_paused` or `unknown`.
+    /// `blocker`, `progress`, `monitoring_paused` or `unknown`.
     pub role: &'static str,
     /// Human-readable reason.
     pub text: String,
@@ -74,20 +74,12 @@ pub struct ChatStatus {
     pub reason: String,
     /// Number of actionable unresolved owner decisions (`needs_owner` only).
     pub owner_count: usize,
-    /// Unresolved decisions parked behind a verified blocker. They stay open
-    /// and discoverable but are not what the owner has to do now.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub deferred_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     /// Where to look further, when there is a single obvious place.
     pub link: Option<Link>,
-    /// Supporting lines: deferred decisions, blocker, linked progress.
+    /// Supporting lines: blockers, linked progress and uncertain evidence.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub details: Vec<Detail>,
-}
-
-fn is_zero(n: &usize) -> bool {
-    *n == 0
 }
 
 /// Per-conversation goal facts, counted from the saved goals.
@@ -144,8 +136,6 @@ struct Item {
 pub struct Evidence {
     /// Actionable owner decisions.
     owner: Vec<Item>,
-    /// Open decisions deferred behind a verified blocker.
-    deferred: Vec<Item>,
     /// Blocker / progress / unknown lines gathered from decisions' tasks.
     details: Vec<Detail>,
     attention: Vec<Item>,
@@ -181,16 +171,6 @@ impl Inventory {
         self.chats
             .iter()
             .filter(|(_, e)| !e.owner.is_empty())
-            .map(|(id, _)| id.as_str())
-            .collect()
-    }
-
-    /// Chats with any unresolved decision, actionable or deferred: what a
-    /// closed conversation must still be listed for so none goes unseen.
-    pub fn open_decisions(&self) -> HashSet<&str> {
-        self.chats
-            .iter()
-            .filter(|(_, e)| !e.owner.is_empty() || !e.deferred.is_empty())
             .map(|(id, _)| id.as_str())
             .collect()
     }
@@ -547,10 +527,9 @@ fn pick(items: &[Item], label: &str) -> (String, Option<Link>) {
     (reason, first.and_then(|i| i.link.clone()))
 }
 
-/// Pure status decision. Precedence: needs owner (actionable decisions only),
-/// attention / unknown, working, waiting, closed, completed, idle. Deferred
-/// decisions, blockers, linked progress and paused monitoring ride along as
-/// [`ChatStatus::details`].
+/// Pure status decision. Precedence: needs owner, attention / unknown, working,
+/// waiting, closed, completed, idle. Blockers, linked progress, uncertain
+/// decision timing and paused monitoring ride along as [`ChatStatus::details`].
 pub fn derive(
     open: bool,
     ev: Option<&Evidence>,
@@ -561,14 +540,6 @@ pub fn derive(
     let mut status = primary(open, ev, goals, thinking, unattributed_unreadable);
     let mut details = Vec::new();
     if let Some(ev) = ev {
-        status.deferred_count = ev.deferred.len();
-        for d in &ev.deferred {
-            details.push(Detail {
-                role: "deferred_decision",
-                text: d.reason.clone(),
-                link: d.link.clone(),
-            });
-        }
         details.extend(ev.details.iter().cloned());
     }
     if goals.monitoring_paused > 0 {
@@ -603,7 +574,6 @@ fn primary(
         kind,
         reason,
         owner_count,
-        deferred_count: 0,
         link,
         details: Vec::new(),
     };
@@ -679,7 +649,6 @@ impl ChatStatus {
             kind: Kind::Idle,
             reason: String::new(),
             owner_count: 0,
-            deferred_count: 0,
             link: None,
             details: Vec::new(),
         }
@@ -977,14 +946,15 @@ mod projection_tests {
         let original = held_original();
         let repair = repair_of(&original, TaskStatus::Queued);
         let inv = collect(&[original, repair]);
-        let s = inv.status_of("chat", true, Goals::default(), false);
-        assert_eq!(
-            (s.kind, s.owner_count, s.deferred_count),
-            (Kind::NeedsOwner, 1, 0)
-        );
+        let goals = Goals {
+            monitoring_paused: 1,
+            ..Goals::default()
+        };
+        let s = inv.status_of("chat", false, goals, false);
+        assert_eq!((s.kind, s.owner_count), (Kind::NeedsOwner, 1));
         assert_eq!(
             roles(&s),
-            ["blocker", "progress", "unknown"],
+            ["blocker", "progress", "unknown", "monitoring_paused"],
             "{s:?}"
         );
         assert!(
@@ -993,8 +963,9 @@ mod projection_tests {
                 .is_some_and(|l| l.kind == "decision")
         );
         assert!(s.details[1].text.contains("queued"));
+        assert_eq!(s.details[0].text, "PR ownership unresolved");
+        assert!(s.details[2].text.contains("unverified"));
         assert!(inv.needs_owner().contains("chat"));
-        assert!(inv.open_decisions().contains("chat"));
     }
 
     #[test]
@@ -1004,10 +975,7 @@ mod projection_tests {
             let repair = repair_of(&original, end);
             let inv = collect(&[original, repair]);
             let s = inv.status_of("chat", true, Goals::default(), false);
-            assert_eq!(
-                (s.kind, s.owner_count, s.deferred_count),
-                (Kind::NeedsOwner, 1, 0)
-            );
+            assert_eq!((s.kind, s.owner_count), (Kind::NeedsOwner, 1));
             assert!(inv.needs_owner().contains("chat"));
         }
     }
@@ -1016,10 +984,7 @@ mod projection_tests {
     fn machine_hold_without_linked_repair_stays_actionable() {
         let inv = collect(&[held_original()]);
         let s = inv.status_of("chat", true, Goals::default(), false);
-        assert_eq!(
-            (s.kind, s.owner_count, s.deferred_count),
-            (Kind::NeedsOwner, 1, 0)
-        );
+        assert_eq!((s.kind, s.owner_count), (Kind::NeedsOwner, 1));
         assert_eq!(roles(&s), ["blocker", "unknown"]);
     }
 
@@ -1029,10 +994,7 @@ mod projection_tests {
         asking.runs.clear();
         let inv = collect(&[asking]);
         let s = inv.status_of("chat", true, Goals::default(), false);
-        assert_eq!(
-            (s.kind, s.owner_count, s.deferred_count),
-            (Kind::NeedsOwner, 1, 0)
-        );
+        assert_eq!((s.kind, s.owner_count), (Kind::NeedsOwner, 1));
         assert!(s.details.is_empty(), "{s:?}");
     }
 
@@ -1043,7 +1005,7 @@ mod projection_tests {
         waits.status = TaskStatus::Blocked;
         let inv = collect(&[waits]);
         let s = inv.status_of("chat", true, Goals::default(), false);
-        assert_eq!((s.kind, s.deferred_count), (Kind::NeedsOwner, 0));
+        assert_eq!((s.kind, s.owner_count), (Kind::NeedsOwner, 1));
         assert!(roles(&s).contains(&"unknown"), "{s:?}");
 
         let home = tempfile::TempDir::new().unwrap();
@@ -1056,7 +1018,7 @@ mod projection_tests {
         own.blocked_by = vec![inquiry.id.clone(), other.id.clone()];
         let inv = Inventory::collect(home.path(), &[own, other], &[]);
         let s = inv.status_of("chat", true, Goals::default(), false);
-        assert_eq!((s.kind, s.deferred_count), (Kind::NeedsOwner, 0));
+        assert_eq!((s.kind, s.owner_count), (Kind::NeedsOwner, 1));
 
         // Even a live prerequisite does not establish the purpose of a
         // separate approval on the blocked task.
@@ -1065,10 +1027,7 @@ mod projection_tests {
         waiting.blocked_by = vec![dependency.id.clone()];
         let inv = collect(&[waiting, dependency]);
         let s = inv.status_of("chat", true, Goals::default(), false);
-        assert_eq!(
-            (s.kind, s.owner_count, s.deferred_count),
-            (Kind::NeedsOwner, 1, 0)
-        );
+        assert_eq!((s.kind, s.owner_count), (Kind::NeedsOwner, 1));
         assert_eq!(roles(&s), ["blocker", "progress", "unknown"]);
         assert!(inv.needs_owner().contains("chat"));
     }
@@ -1124,6 +1083,6 @@ mod projection_tests {
     #[test]
     fn wire_shape_omits_empty_detail_fields() {
         let json = serde_json::to_value(ChatStatus::placeholder()).unwrap();
-        assert!(json.get("details").is_none() && json.get("deferred_count").is_none());
+        assert!(json.get("details").is_none());
     }
 }

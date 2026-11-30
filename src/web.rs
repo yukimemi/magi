@@ -5513,7 +5513,7 @@ fn page_ids(ui: &Ui, talks: bool, q: PageQuery) -> ApiResult<(Vec<String>, Optio
         // walking closed history.
         let mut open = open_talk_ids(ui, ids);
         let inventory = chat_inventory(ui);
-        let owing = inventory.open_decisions();
+        let owing = inventory.needs_owner();
         open.extend(ids.iter().filter(|id| owing.contains(id.as_str())).cloned());
         let mut goals = ui
             .monitor
