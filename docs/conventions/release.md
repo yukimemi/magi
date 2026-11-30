@@ -59,6 +59,9 @@ PR's checks never report, so nothing merges it and `auto-tag.yml` /
 **The default `mode = "actions"` waits for green checks in the release watcher
 and lands through the repository integration turn.** It does not arm forge
 auto-merge; the release workflows still run from the resulting tag.
+Standalone runs drive the same watcher in the foreground for up to the
+ordinary landing wait budget; if still pending, the registration survives
+for `magi serve`. Daemon workers leave monitoring to the maintenance watcher.
 
 ```toml
 [release]

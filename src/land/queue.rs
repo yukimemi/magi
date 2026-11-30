@@ -46,6 +46,45 @@ impl LandingTurn {
         Ok(())
     }
 
+    pub(crate) async fn verify_target(&self, repo: &Path, url: &str) -> Result<()> {
+        self.ensure_current()?;
+        let out = gh(
+            repo,
+            &[
+                "pr".into(),
+                "view".into(),
+                url.into(),
+                "--json".into(),
+                "url,baseRefName".into(),
+            ],
+        )
+        .await?;
+        anyhow::ensure!(out.ok, "cannot recheck merge target: {}", out.combined());
+        let observed: serde_json::Value = serde_json::from_str(&out.stdout)?;
+        self.check_target(url, &observed)
+    }
+
+    fn check_target(&self, url: &str, observed: &serde_json::Value) -> Result<()> {
+        let target = observed["url"].as_str().context("missing PR URL")?;
+        let base = observed["baseRefName"]
+            .as_str()
+            .context("missing target branch")?;
+        let (repository, branch) = read_tickets(&self.ledger)?
+            .lane
+            .context("landing turn has no target lane")?;
+        anyhow::ensure!(
+            target
+                .trim_end_matches('/')
+                .eq_ignore_ascii_case(url.trim_end_matches('/'))
+                && target
+                    .rsplit_once("/pull/")
+                    .is_some_and(|(repo, _)| repo.eq_ignore_ascii_case(&repository))
+                && base == branch,
+            "pull request target changed during landing admission"
+        );
+        Ok(())
+    }
+
     async fn change_submission(
         &self,
         change: impl FnOnce(&mut Option<LandingSubmission>) -> Result<()>,
@@ -665,6 +704,35 @@ pub fn show_landing_queue(home: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auxiliary_turn_rejects_retargeted_pr() {
+        let home = tempfile::tempdir().unwrap();
+        let url = "https://github.com/team/project/pull/1";
+        let path = home.path().join("turn");
+        let mut tickets = LandingTickets {
+            lane: Some(("https://github.com/team/project".into(), "main".into())),
+            ..Default::default()
+        };
+        let turn = LandingTurn::record(
+            turn_file(&path).unwrap().unwrap(),
+            path.with_extension("json"),
+            &mut tickets,
+            url.into(),
+        )
+        .unwrap();
+        assert!(
+            turn.check_target(url, &serde_json::json!({"url": url, "baseRefName": "main"}))
+                .is_ok()
+        );
+        assert!(
+            turn.check_target(
+                url,
+                &serde_json::json!({"url": url, "baseRefName": "other"})
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn integration_turn_corrupt_ledger_blocks_admission() {

@@ -1309,7 +1309,18 @@ async fn find_open_release_pr(repo: &Path) -> Result<Option<(String, String)>> {
 /// escalation path itself never raises one, so suppressing it would leave the
 /// operator with nothing.
 pub async fn after_merge(state: &mut RunState, pr_url: &str) -> Result<()> {
-    after_merge_at(state, pr_url, None, None).await
+    after_merge_at(state, pr_url, None, None).await?;
+    if std::env::var_os("MAGI_WORKER_ID").is_none()
+        && let Some(url) = state
+            .release_bump
+            .as_ref()
+            .filter(|b| b.landing_queued)
+            .and_then(|b| b.pr_url.clone())
+    {
+        state.save()?;
+        crate::release_watch::watch_standalone(&state.repo, &url).await;
+    }
+    Ok(())
 }
 
 /// What one attempt had settled by the time it failed.

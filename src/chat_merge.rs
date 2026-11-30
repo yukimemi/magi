@@ -406,6 +406,13 @@ async fn merge_admitted_with(
             }
             return Err(error);
         }
+        if let Some(turn) = &turn
+            && let Err(error) = turn.verify_target(&admission.repo, &url).await
+        {
+            turn.settle_submission(&url, &rec.action.head).await?;
+            std::fs::remove_file(path)?;
+            return Err(BeforeMergeWrite(error).into());
+        }
         match forge
             .merge(&admission.repo, &url, &rec.action.head, &seen.title)
             .await

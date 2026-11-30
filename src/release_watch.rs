@@ -414,6 +414,15 @@ pub(crate) fn register_actions(home: &Path, repo: &Path, url: &str) -> bool {
     w.save(&pr, &st)
 }
 
+/// A standalone run has no detached maintenance worker to drain its release.
+/// Use the same watcher in the foreground, bounded like ordinary landing.
+pub(crate) async fn watch_standalone(repo: &Path, url: &str) {
+    let watcher = Watcher::new(Box::new(GhForge), crate::run::home());
+    watcher
+        .watch_until_settled(repo, url, land::WAIT_CEILING, land::POLL)
+        .await;
+}
+
 /// Saved explicit ownership links, loaded only for batches with watch questions.
 pub(crate) fn states_for_questions(home: &Path, questions: &[Question]) -> Vec<WatchState> {
     if !questions
@@ -597,6 +606,15 @@ pub(crate) trait ReleaseForge: Send + Sync {
     ) -> Fut<'a, Result<Option<land::LandingTurn>>> {
         Box::pin(async { Ok(None) })
     }
+    /// Empty checks are only eligible when the forge explicitly reports a
+    /// clean, mergeable PR with an empty (not missing) rollup.
+    fn clean_without_checks<'a>(
+        &'a self,
+        _repo: &'a Path,
+        _snap: &'a RollupView,
+    ) -> Fut<'a, Result<bool>> {
+        Box::pin(async { Ok(false) })
+    }
     /// Merge `url` (squash, delete branch) pinned to `head`. `Ok(true)` once
     /// the forge says it merged, `Ok(false)` when it did not.
     fn merge<'a>(&'a self, _repo: &'a Path, url: &'a str, _head: &'a str) -> Fut<'a, Result<bool>> {
@@ -723,6 +741,36 @@ impl ReleaseForge for GhForge {
         })
     }
 
+    fn clean_without_checks<'a>(
+        &'a self,
+        repo: &'a Path,
+        snap: &'a RollupView,
+    ) -> Fut<'a, Result<bool>> {
+        Box::pin(async move {
+            let out = land::gh(
+                repo,
+                &[
+                    "pr".into(),
+                    "view".into(),
+                    snap.url.clone(),
+                    "--json".into(),
+                    "url,state,headRefOid,mergeStateStatus,mergeable,statusCheckRollup".into(),
+                ],
+            )
+            .await?;
+            anyhow::ensure!(out.ok, "cannot read release checks: {}", out.combined());
+            let pr: serde_json::Value = serde_json::from_str(&out.stdout)?;
+            Ok(pr["url"].as_str() == Some(snap.url.as_str())
+                && pr["state"].as_str() == Some("OPEN")
+                && pr["headRefOid"].as_str() == Some(snap.head.as_str())
+                && pr["mergeStateStatus"].as_str() == Some("CLEAN")
+                && pr["mergeable"].as_str() == Some("MERGEABLE")
+                && pr["statusCheckRollup"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty))
+        })
+    }
+
     fn merge<'a>(&'a self, repo: &'a Path, url: &'a str, head: &'a str) -> Fut<'a, Result<bool>> {
         Box::pin(async move {
             let title = self
@@ -768,6 +816,43 @@ pub(crate) struct Watcher {
 impl Watcher {
     pub(crate) fn new(forge: Box<dyn ReleaseForge>, home: PathBuf) -> Self {
         Self { forge, home }
+    }
+
+    async fn watch_until_settled(&self, repo: &Path, url: &str, budget: Duration, poll: Duration) {
+        let Some(pr) = pr_key(url) else { return };
+        let deadline = tokio::time::Instant::now() + budget;
+        while self.state_path(&pr).exists() {
+            self.watch(
+                repo,
+                url,
+                budget.as_secs() as i64,
+                jiff::Timestamp::now().as_second(),
+                &|| false,
+            )
+            .await;
+            if !self.state_path(&pr).exists() {
+                return;
+            }
+            let st = self.load(&pr);
+            if st.question.is_some()
+                || st.ignored
+                || st.landing_attempt_head.is_some()
+                || tokio::time::Instant::now() >= deadline
+            {
+                break;
+            }
+            tokio::time::sleep(poll).await;
+        }
+        if self.state_path(&pr).exists() {
+            self.raise(
+                &pr,
+                url,
+                "standalone-wait".into(),
+                format!(
+                    "Release PR {pr}: landing remains pending; resume monitoring with magi serve"
+                ),
+            );
+        }
     }
 
     fn dir(&self) -> PathBuf {
@@ -985,8 +1070,14 @@ impl Watcher {
             && !st.ignored
             && st.held.as_deref() != Some(st.fingerprint.as_str())
             && !snap.head.is_empty()
-            && !snap.checks.is_empty()
-            && snap.checks.iter().all(|c| c.verdict == Verdict::Pass)
+            && if snap.checks.is_empty() {
+                self.forge
+                    .clean_without_checks(repo, &snap)
+                    .await
+                    .unwrap_or(false)
+            } else {
+                snap.checks.iter().all(|c| c.verdict == Verdict::Pass)
+            }
         {
             if st.landing_attempt_head.as_deref() == Some(&snap.head) || halt() {
                 return;
@@ -1014,6 +1105,16 @@ impl Watcher {
                 }
                 return;
             }
+            if let Some(turn) = &turn
+                && let Err(error) = turn.verify_target(repo, url).await
+            {
+                if turn.settle_submission(url, &snap.head).await.is_ok() {
+                    st.landing_attempt_head = None;
+                    self.save(&pr, &st);
+                }
+                tracing::warn!("release target changed: {error:#}");
+                return;
+            }
             let result = self.forge.merge(repo, url, &snap.head).await;
             if result.is_ok()
                 && let Some(turn) = &turn
@@ -1025,6 +1126,12 @@ impl Watcher {
             drop(turn);
             match result {
                 Ok(true) => self.finish(&pr, &st),
+                Ok(false) => {
+                    // A confirmed refusal did not leave a pending submission.
+                    // Retry on the next eligible watcher lap, not in a tight loop.
+                    st.landing_attempt_head = None;
+                    self.save(&pr, &st);
+                }
                 other => {
                     self.raise(
                         &pr,
@@ -1228,6 +1335,15 @@ impl Watcher {
                             && let Err(error) = turn.begin_submission(&snap.url, &head).await
                         {
                             tracing::warn!("release lost landing turn: {error:#}");
+                            return;
+                        }
+                        if let Some(turn) = &turn
+                            && let Err(error) = turn.verify_target(repo, &snap.url).await
+                        {
+                            if let Err(error) = turn.settle_submission(&snap.url, &head).await {
+                                tracing::warn!("could not retire unstarted submission: {error:#}");
+                            }
+                            tracing::warn!("release target changed: {error:#}");
                             return;
                         }
                         let result = self.forge.merge(repo, &snap.url, &head).await;
@@ -1908,6 +2024,8 @@ mod tests {
         /// `graph.land_approval` as read; `None` is an unreadable config.
         approval: Mutex<Option<bool>>,
         merge_fails: Mutex<bool>,
+        merge_refused: Mutex<bool>,
+        empty_clean: Mutex<bool>,
         /// `Config::discover` itself fails.
         config_fails: Mutex<bool>,
         merge_paused: std::sync::atomic::AtomicBool,
@@ -1922,6 +2040,14 @@ mod tests {
         fn snapshot<'a>(&'a self, _: &'a Path, _: &'a str) -> Fut<'a, Result<RollupView>> {
             let s = self.snap.lock().unwrap().clone();
             Box::pin(async move { s.context("unreadable") })
+        }
+        fn clean_without_checks<'a>(
+            &'a self,
+            _: &'a Path,
+            _: &'a RollupView,
+        ) -> Fut<'a, Result<bool>> {
+            let clean = *self.empty_clean.lock().unwrap();
+            Box::pin(async move { Ok(clean) })
         }
         fn rerun<'a>(&'a self, _: &'a Path, run: &'a str) -> Fut<'a, Result<()>> {
             self.reruns.lock().unwrap().push(run.to_owned());
@@ -1945,12 +2071,17 @@ mod tests {
         fn merge<'a>(&'a self, _: &'a Path, _: &'a str, head: &'a str) -> Fut<'a, Result<bool>> {
             self.merges.lock().unwrap().push(head.to_owned());
             let fails = *self.merge_fails.lock().unwrap();
+            let refused = *self.merge_refused.lock().unwrap();
             Box::pin(async move {
                 if self.merge_paused.load(std::sync::atomic::Ordering::SeqCst) {
                     self.merge_entered.notify_one();
                     self.merge_release.notified().await;
                 }
-                if fails { bail!("refused") } else { Ok(true) }
+                if fails {
+                    bail!("refused")
+                } else {
+                    Ok(!refused)
+                }
             })
         }
         fn land_approval<'a>(&'a self, _: &'a Path) -> Fut<'a, Result<bool>> {
@@ -1970,6 +2101,37 @@ mod tests {
 
     fn red() -> RollupView {
         open(vec![check("win", Verdict::Fail, Some("11"))])
+    }
+
+    #[tokio::test]
+    async fn actions_release_retries_confirmed_refusal_after_restart() {
+        let (dir, fake, w) = rig();
+        let repo = PathBuf::from("/nowhere");
+        assert!(register_actions(dir.path(), &repo, URL));
+        *fake.snap.lock().unwrap() = Some(open(vec![check("ci", Verdict::Pass, Some("11"))]));
+        *fake.merge_refused.lock().unwrap() = true;
+        w.watch(&repo, URL, 3600, 1000, &|| false).await;
+        assert!(w.load("o/r#7").landing_attempt_head.is_none());
+        *fake.merge_refused.lock().unwrap() = false;
+        let restarted = Watcher::new(Box::new(fake.clone()), dir.path().to_path_buf());
+        restarted.watch(&repo, URL, 3600, 1001, &|| false).await;
+        assert_eq!(*fake.merges.lock().unwrap(), vec!["h1", "h1"]);
+        assert!(!restarted.state_path("o/r#7").exists());
+    }
+
+    #[tokio::test]
+    async fn standalone_actions_release_requires_positive_empty_rollup_evidence() {
+        let (dir, fake, w) = rig();
+        let repo = PathBuf::from("/nowhere");
+        assert!(register_actions(dir.path(), &repo, URL));
+        *fake.snap.lock().unwrap() = Some(open(vec![]));
+        w.watch(&repo, URL, 3600, 1000, &|| false).await;
+        assert!(fake.merges.lock().unwrap().is_empty());
+        *fake.empty_clean.lock().unwrap() = true;
+        w.watch_until_settled(&repo, URL, Duration::ZERO, Duration::ZERO)
+            .await;
+        assert_eq!(*fake.merges.lock().unwrap(), vec!["h1"]);
+        assert!(!w.state_path("o/r#7").exists());
     }
 
     #[tokio::test]
