@@ -10579,13 +10579,8 @@ impl Runner {
     /// Enter `land`.
     ///
     /// Shared between a fresh run's first pass through [`Runner::merge`] and
-    /// a resumed run's re-entry. `land::land` itself is what serialises the
-    /// two git-mutating moments inside the loop — the rebase push and
-    /// `gh pr merge` — per repository (see its own doc); nothing here needs
-    /// to hold a lock across the whole call, and doing so would serialise
-    /// this run's CI wait against a *different* run's land-approval resume
-    /// in the same repository, which is exactly the "must not wait on
-    /// another task" property the daemon's slot-freeing exists to give.
+    /// a resumed run's re-entry. `land::land` coordinates the final integration
+    /// turn; ordinary development and verification never take that turn.
     fn run_land(&mut self) -> impl std::future::Future<Output = Result<()>> + '_ {
         Box::pin(self.run_land_inner())
     }

@@ -3506,6 +3506,14 @@ fn land_resume_state(task: &Task) -> LandResume {
     if !state.parked {
         return LandResume::NotLanding;
     }
+    if state.land_turn_waiting {
+        // Final integration may run verification, unlike a decision-only resume.
+        return if land::landing_turn_ready(&crate::run::home(), &state).unwrap_or(false) {
+            LandResume::NotLanding
+        } else {
+            LandResume::StillWaiting
+        };
+    }
     if state.status == RunStatus::Landing
         && state.land_approval.as_ref().is_some_and(|binding| {
             ask::Questions::open()
@@ -4092,6 +4100,13 @@ fn land_resume_state_readonly(task: &Task, home: &Path, now: Timestamp) -> LandR
     };
     if !state.parked {
         return LandResume::NotLanding;
+    }
+    if state.land_turn_waiting {
+        return if land::landing_turn_ready(home, &state).unwrap_or(false) {
+            LandResume::NotLanding
+        } else {
+            LandResume::StillWaiting
+        };
     }
     let store = ask::Questions::at(home.join("questions"));
     if state.status == RunStatus::Landing

@@ -2831,6 +2831,12 @@ pub struct RunState {
     /// Resume must reconcile, sync, gate and publish the existing PR head before CI.
     #[serde(default)]
     pub land_sync_pending: bool,
+    /// Parked or contending for the final integration turn.
+    #[serde(default)]
+    pub land_turn_waiting: bool,
+    /// Grace reserved for the exact approval question, not renewed on restart.
+    #[serde(default)]
+    pub land_turn_approval: Option<(String, i64)>,
     /// Base synchronization attempts spent, including across landing resumes.
     #[serde(default)]
     pub land_sync_attempts: usize,
@@ -3394,6 +3400,8 @@ impl RunState {
             head_e2e: None,
             verification_history: Vec::new(),
             land_sync_pending: false,
+            land_turn_waiting: false,
+            land_turn_approval: None,
             land_sync_attempts: 0,
             land_sync_target: None,
             land_rebase_from: None,

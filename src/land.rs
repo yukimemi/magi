@@ -3477,6 +3477,167 @@ fn repo_merge_lock(repo: &Path) -> Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
+/// A final integration turn spans synchronization, verification and merge
+/// confirmation, rather than only the writes.
+type LandingTurn = crate::pr_head::OwnerLock;
+
+#[derive(Default, Serialize, Deserialize)]
+struct LandingTickets {
+    next: u64,
+    tickets: BTreeMap<String, u64>,
+}
+
+fn landing_turn_path(home: &Path, url: &str, base: &str) -> Result<PathBuf> {
+    let repository = url
+        .rsplit_once("/pull/")
+        .context("cannot identify landing repository")?
+        .0
+        .to_ascii_lowercase();
+    let key = format!("{repository}\0{base}");
+    use sha2::{Digest, Sha256};
+    let encoded: String = Sha256::digest(key.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok(home.join("landing-turns").join(encoded))
+}
+
+fn turn_file(path: &Path) -> Result<Option<LandingTurn>> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    match crate::pr_head::OwnerLock::acquire(file) {
+        Ok(lock) => Ok(Some(lock)),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::WouldBlock
+                || cfg!(windows) && error.raw_os_error() == Some(33) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error).context("acquiring integration turn"),
+    }
+}
+
+fn read_tickets(path: &Path) -> Result<LandingTickets> {
+    match std::fs::read(path) {
+        Ok(data) => Ok(serde_json::from_slice(&data)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(LandingTickets::default()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn eligible_ticket(home: &Path, id: &str) -> bool {
+    let Ok(run) = RunState::load_under(id, home) else {
+        return false;
+    };
+    if run.status != RunStatus::Landing {
+        return false;
+    }
+    let approval = run.parked
+        && run.land_turn_approval.as_ref().is_some_and(|(id, until)| {
+            let store = ask::Questions::at(home.join("questions"));
+            store.get_for_effects(id).is_ok_and(|q| {
+                q.run == run.id
+                    && ((q.status.open() && Timestamp::now().as_second() < *until)
+                        || q.resolution()
+                            .as_deref()
+                            .is_some_and(|answer| approval(Some(answer)) == Approval::Merge))
+            })
+        });
+    if let Some(task) = run.origin.as_ref().and_then(|origin| origin.task.as_ref()) {
+        return crate::queue::Queue::at(home.join("queue"))
+            .get(task)
+            .is_ok_and(|task| {
+                task.execution_runs().last() == Some(&run.id)
+                    && !task.operator_held()
+                    && (task.status.runnable()
+                        || task.status == crate::queue::TaskStatus::Running
+                        || approval && task.status == crate::queue::TaskStatus::Blocked)
+                    && (run.land_turn_waiting || approval)
+            });
+    }
+    run.land_turn_waiting
+        && !run.parked
+        && run.liveness_under(home, false) == crate::run::Liveness::Live
+}
+
+fn oldest_eligible(home: &Path, tickets: &LandingTickets, id: &str) -> bool {
+    let Some(ticket) = tickets.tickets.get(id) else {
+        return false;
+    };
+    !tickets
+        .tickets
+        .iter()
+        .any(|(other, order)| order < ticket && eligible_ticket(home, other))
+}
+
+/// Admission only reads the durable ordering; the worker acquires the lock
+/// again before it can synchronize or merge.
+pub(crate) fn landing_turn_ready(home: &Path, state: &RunState) -> Result<bool> {
+    let pr = state.pr.as_ref().context("landing turn wait has no PR")?;
+    let path = landing_turn_path(home, &pr.url, &state.base_branch)?;
+    let tickets = read_tickets(&path.with_extension("json"))?;
+    Ok(oldest_eligible(home, &tickets, &state.id)
+        && (!path.exists() || turn_file(&path)?.is_some()))
+}
+
+async fn landing_turn(state: &mut RunState, url: &str) -> Result<Option<LandingTurn>> {
+    let home = crate::run::home();
+    let path = landing_turn_path(&home, url, &state.base_branch)?;
+    std::fs::create_dir_all(path.parent().context("landing lock directory")?)?;
+    let ledger = path.with_extension("json");
+    let managed = state
+        .origin
+        .as_ref()
+        .is_some_and(|origin| origin.task.is_some());
+    loop {
+        if let Some(metadata) = turn_file(&path.with_extension("ledger-lock"))? {
+            let mut tickets = read_tickets(&ledger)?;
+            if !tickets.tickets.contains_key(&state.id) {
+                tickets.next = tickets
+                    .next
+                    .checked_add(1)
+                    .context("landing ticket overflow")?;
+                tickets.tickets.insert(state.id.clone(), tickets.next);
+                crate::fold_evidence::atomic_write(&ledger, &serde_json::to_vec(&tickets)?)?;
+            }
+            state.land_turn_waiting = true;
+            state.save()?;
+            if oldest_eligible(&home, &tickets, &state.id)
+                && let Some(turn) = turn_file(&path)?
+            {
+                state.land_turn_waiting = false;
+                state.event(
+                    "land",
+                    format!(
+                        "acquired integration ticket {} on {}",
+                        tickets.tickets[&state.id], state.base_branch
+                    ),
+                );
+                state.save()?;
+                return Ok(Some(turn));
+            }
+            if managed {
+                let reason = format!(
+                    "waiting for integration ticket {} on {}",
+                    tickets.tickets[&state.id], state.base_branch
+                );
+                state.end_pass_parked(crate::run::ParkCause::Interrupt {
+                    reason: reason.clone(),
+                });
+                state.parked = true;
+                state.event("land", reason);
+                state.save()?;
+                return Ok(None);
+            }
+            drop(metadata);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// `owner/repo` out of a pull request url, falling back to the checkout's
 /// directory name when the url is not the usual `host/owner/repo/pull/N`.
 fn repo_label(repo: &Path, pr_url: &str) -> String {
@@ -3563,6 +3724,9 @@ trait Forge {
         None
     }
     async fn view(&self, repo: &Path, pr_url: &str) -> Result<Seen>;
+    async fn base_moved(&self, _state: &RunState, _seen: &Seen) -> Result<bool> {
+        Ok(false)
+    }
     async fn merge(&self, repo: &Path, argv: &[String]) -> Result<(bool, String)>;
     async fn poll(&self);
     /// Rerun the failed jobs of one workflow run.
@@ -3592,6 +3756,22 @@ impl Forge for GhForge {
     }
     async fn view(&self, repo: &Path, pr_url: &str) -> Result<Seen> {
         observe(repo, pr_url).await
+    }
+    async fn base_moved(&self, state: &RunState, seen: &Seen) -> Result<bool> {
+        anyhow::ensure!(
+            seen.base == state.base_branch,
+            "pull request targets a different base branch"
+        );
+        let remote = &state.config.merge.remote;
+        let base = &state.base_branch;
+        let fetched = git::fetch(&state.repo, remote, base).await?;
+        anyhow::ensure!(
+            fetched.ok(),
+            "cannot fetch landing base: {}",
+            fetched.stderr
+        );
+        let tip = git::rev_parse(&state.repo, &format!("{remote}/{base}")).await?;
+        Ok(!git::ancestry(&state.repo, &tip, &seen.head).await?)
     }
     async fn merge(&self, repo: &Path, argv: &[String]) -> Result<(bool, String)> {
         let out = gh(repo, argv).await?;
@@ -4631,6 +4811,7 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
     // the forge (the record is written before the call). It is taken back on
     // the first observation, where a pull request is known to stop with.
     let mut resumed_armed = state.land_armed_head.is_some();
+    let mut turn = None;
 
     'landing: loop {
         let seen = match initial_seen.take() {
@@ -4726,6 +4907,12 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
         }
 
         if state.land_sync_pending && pr.state == PrLifecycle::Open {
+            if turn.is_none() {
+                turn = landing_turn(state, pr_url).await?;
+                if turn.is_none() {
+                    return Ok(pr);
+                }
+            }
             // Disarming can outlive an owner answer. Consume it before our
             // own rebase invalidates the head shown on the decision card.
             if owner_stop(state, &mut pr, forge).await? {
@@ -4779,6 +4966,12 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
             && pr.blocking == Blocking::Behind
             && bound_head(&seen.head, &seen.head, awaiting_head.as_deref()).is_some()
         {
+            if turn.is_none() {
+                turn = landing_turn(state, pr_url).await?;
+                if turn.is_none() {
+                    return Ok(pr);
+                }
+            }
             let synced = synchronize_landing(state, &mut pr, &seen.head, pr_url, forge).await?;
             let Some(head) = synced else {
                 return Ok(pr);
@@ -5002,6 +5195,11 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
         }
         match step {
             Step::Wait => {
+                if turn.is_none() && state.land_turn_waiting {
+                    state.land_turn_waiting = false;
+                    state.land_turn_approval = None;
+                    state.save()?;
+                }
                 if waited >= WAIT_CEILING {
                     let why = format!(
                         "checks were still running after {} minutes",
@@ -5067,6 +5265,24 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
                 return Ok(pr);
             }
             Step::Merge => {
+                if turn.is_none() {
+                    turn = landing_turn(state, pr_url).await?;
+                    if turn.is_none() {
+                        return Ok(pr);
+                    }
+                }
+                if forge.base_moved(state, &seen).await? {
+                    pr.blocking = Blocking::Behind;
+                    let Some(head) =
+                        synchronize_landing(state, &mut pr, &seen.head, pr_url, forge).await?
+                    else {
+                        return Ok(pr);
+                    };
+                    awaiting_head = Some(head);
+                    rechecked = false;
+                    waited = Duration::ZERO;
+                    continue 'landing;
+                }
                 state.check_delivery_evidence(&seen.head)?;
                 let subject = merge_subject(
                     crate::graph::landing_title(state, &seen.title),
@@ -5115,6 +5331,17 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
                         // either merges or stops depending on what it says
                         // by then.
                         ApprovalGate::Pending => {
+                            if let Some(binding) = &state.land_approval
+                                && state
+                                    .land_turn_approval
+                                    .as_ref()
+                                    .is_none_or(|(id, _)| id != &binding.question)
+                            {
+                                state.land_turn_approval = Some((
+                                    binding.question.clone(),
+                                    Timestamp::now().as_second().saturating_add(120),
+                                ));
+                            }
                             state.end_pass_parked(crate::run::ParkCause::Question);
                             state.parked = true;
                             state.event(
@@ -5180,6 +5407,21 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
                         waited += POLL;
                         forge.poll().await;
                         continue;
+                    }
+                    if let Some(current) = &fresh
+                        && forge.base_moved(state, current).await?
+                    {
+                        pr.blocking = Blocking::Behind;
+                        let Some(head) =
+                            synchronize_landing(state, &mut pr, &observed_head, pr_url, forge)
+                                .await?
+                        else {
+                            return Ok(pr);
+                        };
+                        awaiting_head = Some(head);
+                        rechecked = false;
+                        waited = Duration::ZERO;
+                        continue 'landing;
                     }
                 }
                 let argv = merge_argv_at(pr.number, &subject, &observed_head);
@@ -5350,6 +5592,12 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
                 }
             }
             Step::Rebase => {
+                if turn.is_none() {
+                    turn = landing_turn(state, pr_url).await?;
+                    if turn.is_none() {
+                        return Ok(pr);
+                    }
+                }
                 let synced = synchronize_landing(state, &mut pr, &seen.head, pr_url, forge).await?;
                 let Some(head) = synced else {
                     return Ok(pr);
@@ -5364,6 +5612,10 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
                 return Ok(pr);
             }
             Step::Fix { reason } => {
+                state.land_turn_waiting = false;
+                state.land_turn_approval = None;
+                state.save()?;
+                drop(turn.take());
                 round += 1;
                 waited = Duration::ZERO;
                 for c in &pr.review_comments {
@@ -9411,6 +9663,86 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
             !html.contains("<b>"),
             "an agent-influenced path must never become markup"
         );
+    }
+
+    #[test]
+    fn integration_turn_reuses_ticket_after_operator_hold() {
+        let home = tempfile::tempdir().unwrap();
+        let queue = crate::queue::Queue::at(home.path().join("queue"));
+        let mut first = run_state();
+        let mut second = run_state();
+        let mut task = crate::queue::Task::new(
+            "first".into(),
+            first.instruction.clone(),
+            first.repo.clone(),
+            crate::queue::Source::Human,
+        );
+        task.link_run(&first.id);
+        queue.put(&mut task).unwrap();
+        first.origin = Some(crate::run::Origin::queue(&task.id));
+        first.status = RunStatus::Landing;
+        first.land_turn_waiting = true;
+        first.save_under(home.path()).unwrap();
+        second.status = RunStatus::Landing;
+        second.land_turn_waiting = true;
+        second.save_under(home.path()).unwrap();
+        let tickets = LandingTickets {
+            next: 2,
+            tickets: BTreeMap::from([(first.id.clone(), 1), (second.id.clone(), 2)]),
+        };
+        let ledger = home.path().join("tickets.json");
+        crate::fold_evidence::atomic_write(&ledger, &serde_json::to_vec(&tickets).unwrap()).unwrap();
+        assert!(!oldest_eligible(
+            home.path(),
+            &read_tickets(&ledger).unwrap(),
+            &second.id
+        ));
+        task.hold_manual(Some("operator hold".into()));
+        queue.put(&mut task).unwrap();
+        assert!(oldest_eligible(
+            home.path(),
+            &read_tickets(&ledger).unwrap(),
+            &second.id
+        ));
+        task.release();
+        queue.put(&mut task).unwrap();
+        assert!(!oldest_eligible(
+            home.path(),
+            &read_tickets(&ledger).unwrap(),
+            &second.id
+        ));
+    }
+
+    #[test]
+    fn integration_turn_identity_is_repository_and_case_sensitive_base() {
+        let home = tempfile::tempdir().unwrap();
+        let path = |url, base| landing_turn_path(home.path(), url, base).unwrap();
+        let first = path("https://github.com/team/project/pull/1", "main");
+        assert_eq!(
+            first,
+            path("https://github.com/TEAM/PROJECT/pull/2", "main")
+        );
+        assert_ne!(
+            first,
+            path("https://github.com/team/project/pull/2", "Main")
+        );
+        assert_ne!(
+            first,
+            path("https://github.com/team/other/pull/2", "main")
+        );
+        std::fs::create_dir_all(first.parent().unwrap()).unwrap();
+        let open = || {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&first)
+                .unwrap()
+        };
+        let held = crate::pr_head::OwnerLock::acquire(open()).unwrap();
+        assert!(crate::pr_head::OwnerLock::acquire(open()).is_err());
+        drop(held);
+        assert!(crate::pr_head::OwnerLock::acquire(open()).is_ok());
     }
 
     #[tokio::test]
