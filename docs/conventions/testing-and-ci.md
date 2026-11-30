@@ -257,11 +257,12 @@ Windows machine).
   executable, environment or command line references the slot: left alone.
   The cleanup path is compared both as supplied and after resolving aliases
   (including macOS `/var` versus `/private/var`). Unix slots are private
-  (`0700`): Linux checks the test user's open descriptors and mapped files via
-  `/proc`, and macOS checks that user's open paths via `lsof`. A failed
-  inspection of a still-live process or a failed `lsof` invocation defers
-  cleanup rather than assuming the root is unused. Privileged processes and
-  races between inspection and deletion remain outside this protection.
+  (`0700`): Linux checks open descriptors and mapped files via `/proc` for
+  processes with the test user's filesystem UID (not merely its real UID),
+  and macOS checks that user's open paths via `lsof`. A failed inspection
+  of a still-live process or a failed `lsof` invocation defers cleanup.
+  Privileged processes and races between inspection and deletion remain
+  outside this protection.
   Windows also relies on the filesystem refusing deletion of files held open
   without delete sharing. A namespace-wide OS lock serializes sweep and
   monitor cleanup. Only the namespace is examined for removal.
@@ -278,5 +279,8 @@ Windows machine).
   must pass `TMP`, `TEMP` and `TMPDIR` through, or they fall back to the
   profile's temp directory.
 - **Tests of the mechanism** pass a private namespace explicitly and never sweep
-  the real temp directory. Unix socket directories shorten their names when
-  needed for `sun_path`; `/tmp` fallback is disabled under an owned test root.
+  the real temp directory. Linux mechanism tests inspect their own real child
+  processes rather than unrelated host services; an incomplete inspection is
+  separately tested through both sweep and end-of-run removal. Unix socket
+  directories shorten their names when needed for `sun_path`; `/tmp` fallback
+  is disabled under an owned test root.
