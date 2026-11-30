@@ -515,12 +515,15 @@ impl RunState {
             return;
         };
         let limit = self.land_sync_budget();
+        let checkpoint = self.land_sync_checkpoint.as_ref().filter(|c| {
+            c.head.eq_ignore_ascii_case(head) && c.published.eq_ignore_ascii_case(pr_head)
+        });
         if self.land_sync_recovery.stop.as_ref().is_some_and(|s| {
             s.attempts == self.land_sync_attempts
                 && s.limit == limit
                 && s.head.eq_ignore_ascii_case(head)
                 && s.pr_head.eq_ignore_ascii_case(pr_head)
-                && s.checkpoint == self.land_sync_checkpoint
+                && s.checkpoint.as_ref() == checkpoint
                 && s.pr_url == pr.url
                 && s.pr_number == pr.number
                 && s.detail == EXHAUSTED_DETAIL
@@ -533,7 +536,7 @@ impl RunState {
             limit,
             head: head.to_ascii_lowercase(),
             pr_head: pr_head.to_ascii_lowercase(),
-            checkpoint: self.land_sync_checkpoint.clone(),
+            checkpoint: checkpoint.cloned(),
             pr_url: pr.url.clone(),
             pr_number: pr.number,
             tip: tip.to_ascii_lowercase(),
