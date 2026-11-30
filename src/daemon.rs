@@ -2887,6 +2887,17 @@ struct TaskWorker {
     standalone: bool,
 }
 
+/// Distinguish standalone task workers from scheduler-owned workers.
+pub(crate) fn standalone_release_monitor(home: &Path) -> Result<bool> {
+    match crate::worker::current_job(home)? {
+        None => Ok(true),
+        Some(job) if job.kind == "task" => {
+            Ok(serde_json::from_value::<TaskWorker>(job.payload)?.standalone)
+        }
+        Some(_) => Ok(false),
+    }
+}
+
 #[doc(hidden)]
 pub struct TaskWorkerLease {
     pub job: crate::worker::Job,

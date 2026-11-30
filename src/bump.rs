@@ -1310,7 +1310,7 @@ async fn find_open_release_pr(repo: &Path) -> Result<Option<(String, String)>> {
 /// operator with nothing.
 pub async fn after_merge(state: &mut RunState, pr_url: &str) -> Result<()> {
     after_merge_at(state, pr_url, None, None).await?;
-    if std::env::var_os("MAGI_WORKER_ID").is_none()
+    if crate::daemon::standalone_release_monitor(&crate::run::home())?
         && let Some(url) = state
             .release_bump
             .as_ref()

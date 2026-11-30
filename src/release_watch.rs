@@ -606,9 +606,9 @@ pub(crate) trait ReleaseForge: Send + Sync {
     ) -> Fut<'a, Result<Option<land::LandingTurn>>> {
         Box::pin(async { Ok(None) })
     }
-    /// Empty checks are only eligible when the forge explicitly reports a
-    /// clean, mergeable PR with an empty (not missing) rollup.
-    fn clean_without_checks<'a>(
+    /// Positive forge evidence that required checks are satisfied, including
+    /// empty rollups and optional failing checks.
+    fn required_checks_satisfied<'a>(
         &'a self,
         _repo: &'a Path,
         _snap: &'a RollupView,
@@ -620,6 +620,21 @@ pub(crate) trait ReleaseForge: Send + Sync {
     fn merge<'a>(&'a self, _repo: &'a Path, url: &'a str, _head: &'a str) -> Fut<'a, Result<bool>> {
         Box::pin(async move { bail!("cannot merge {url}") })
     }
+}
+
+fn release_checks_satisfied(pr: &serde_json::Value, snap: &RollupView) -> bool {
+    pr["url"].as_str() == Some(snap.url.as_str())
+        && pr["state"].as_str() == Some("OPEN")
+        && pr["headRefOid"].as_str() == Some(snap.head.as_str())
+        && pr["mergeable"].as_str() == Some("MERGEABLE")
+        && pr["statusCheckRollup"].is_array()
+        && match pr["mergeStateStatus"].as_str() {
+            Some("CLEAN") => true,
+            Some("UNSTABLE") => pr["statusCheckRollup"]
+                .as_array()
+                .is_some_and(|checks| !checks.is_empty()),
+            _ => false,
+        }
 }
 
 /// What the forge says about a pull request's branch and merge.
@@ -741,7 +756,7 @@ impl ReleaseForge for GhForge {
         })
     }
 
-    fn clean_without_checks<'a>(
+    fn required_checks_satisfied<'a>(
         &'a self,
         repo: &'a Path,
         snap: &'a RollupView,
@@ -760,14 +775,7 @@ impl ReleaseForge for GhForge {
             .await?;
             anyhow::ensure!(out.ok, "cannot read release checks: {}", out.combined());
             let pr: serde_json::Value = serde_json::from_str(&out.stdout)?;
-            Ok(pr["url"].as_str() == Some(snap.url.as_str())
-                && pr["state"].as_str() == Some("OPEN")
-                && pr["headRefOid"].as_str() == Some(snap.head.as_str())
-                && pr["mergeStateStatus"].as_str() == Some("CLEAN")
-                && pr["mergeable"].as_str() == Some("MERGEABLE")
-                && pr["statusCheckRollup"]
-                    .as_array()
-                    .is_some_and(Vec::is_empty))
+            Ok(release_checks_satisfied(&pr, snap))
         })
     }
 
@@ -1070,14 +1078,12 @@ impl Watcher {
             && !st.ignored
             && st.held.as_deref() != Some(st.fingerprint.as_str())
             && !snap.head.is_empty()
-            && if snap.checks.is_empty() {
-                self.forge
-                    .clean_without_checks(repo, &snap)
+            && ((!snap.checks.is_empty() && snap.checks.iter().all(|c| c.verdict == Verdict::Pass))
+                || self
+                    .forge
+                    .required_checks_satisfied(repo, &snap)
                     .await
-                    .unwrap_or(false)
-            } else {
-                snap.checks.iter().all(|c| c.verdict == Verdict::Pass)
-            }
+                    .unwrap_or(false))
         {
             if st.landing_attempt_head.as_deref() == Some(&snap.head) || halt() {
                 return;
@@ -2041,7 +2047,7 @@ mod tests {
             let s = self.snap.lock().unwrap().clone();
             Box::pin(async move { s.context("unreadable") })
         }
-        fn clean_without_checks<'a>(
+        fn required_checks_satisfied<'a>(
             &'a self,
             _: &'a Path,
             _: &'a RollupView,
@@ -2101,6 +2107,22 @@ mod tests {
 
     fn red() -> RollupView {
         open(vec![check("win", Verdict::Fail, Some("11"))])
+    }
+
+    #[test]
+    fn optional_checks_use_forge_required_check_verdict() {
+        let snap = open(vec![check("optional", Verdict::Fail, None)]);
+        let mut pr = serde_json::json!({
+            "url": snap.url, "state": "OPEN", "headRefOid": snap.head,
+            "mergeable": "MERGEABLE", "mergeStateStatus": "UNSTABLE",
+            "statusCheckRollup": [{"conclusion": "FAILURE"}]
+        });
+        assert!(release_checks_satisfied(&pr, &snap));
+        pr["mergeStateStatus"] = "BLOCKED".into();
+        assert!(!release_checks_satisfied(&pr, &snap));
+        pr["mergeStateStatus"] = "UNSTABLE".into();
+        pr["headRefOid"] = "other".into();
+        assert!(!release_checks_satisfied(&pr, &snap));
     }
 
     #[tokio::test]
