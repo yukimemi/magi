@@ -3626,10 +3626,18 @@ struct LandingSubmission {
     head: String,
 }
 
+#[derive(Serialize, Deserialize)]
+struct AuxiliaryTicket {
+    order: u64,
+    eligible_until: i64,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct LandingTickets {
     next: u64,
     tickets: BTreeMap<String, u64>,
+    #[serde(default)]
+    auxiliary: BTreeMap<String, AuxiliaryTicket>,
     #[serde(default)]
     holder: Option<LandingHolder>,
     #[serde(default)]
@@ -3712,14 +3720,52 @@ fn eligible_ticket(home: &Path, id: &str) -> bool {
         && run.liveness_under(home, false) == crate::run::Liveness::Live
 }
 
-fn oldest_eligible(home: &Path, tickets: &LandingTickets, id: &str) -> bool {
-    let Some(ticket) = tickets.tickets.get(id) else {
-        return false;
-    };
-    !tickets
+fn earlier_eligible<'a>(
+    home: &Path,
+    tickets: &'a LandingTickets,
+    order: u64,
+    now: i64,
+) -> Option<(u64, &'a str)> {
+    let runs = tickets
         .tickets
         .iter()
-        .any(|(other, order)| order < ticket && eligible_ticket(home, other))
+        .filter(|(id, ticket)| **ticket < order && eligible_ticket(home, id))
+        .map(|(id, ticket)| (*ticket, id.as_str()));
+    let auxiliary = tickets
+        .auxiliary
+        .iter()
+        .filter(|(_, ticket)| ticket.order < order && now < ticket.eligible_until)
+        .map(|(url, ticket)| (ticket.order, url.as_str()));
+    runs.chain(auxiliary).min_by_key(|(order, _)| *order)
+}
+
+fn oldest_eligible(home: &Path, tickets: &LandingTickets, id: &str) -> bool {
+    tickets.tickets.get(id).is_some_and(|order| {
+        earlier_eligible(home, tickets, *order, Timestamp::now().as_second()).is_none()
+    })
+}
+
+fn register_auxiliary_ticket(
+    tickets: &mut LandingTickets,
+    target: &str,
+    eligible_until: i64,
+) -> Result<u64> {
+    if let Some(ticket) = tickets.auxiliary.get_mut(target) {
+        ticket.eligible_until = eligible_until;
+        return Ok(ticket.order);
+    }
+    tickets.next = tickets
+        .next
+        .checked_add(1)
+        .context("landing ticket overflow")?;
+    tickets.auxiliary.insert(
+        target.to_owned(),
+        AuxiliaryTicket {
+            order: tickets.next,
+            eligible_until,
+        },
+    );
+    Ok(tickets.next)
 }
 
 /// Admission only reads the durable ordering; the worker acquires the lock
@@ -3732,12 +3778,13 @@ pub(crate) fn landing_turn_ready(home: &Path, state: &RunState) -> Result<bool> 
         && (!path.exists() || turn_file(&path)?.is_some()))
 }
 
-/// Other direct merge paths may use an idle turn, but may not overtake an
-/// eligible run ticket. Their existing PR-level approval checks still apply.
+/// Direct release and chat merges participate in the same order. A finite
+/// retry window prevents an un-retried control from reserving the turn forever.
 pub(crate) async fn auxiliary_landing_turn(
     home: &Path,
     repo: &Path,
     url: &str,
+    retry_grace: Duration,
 ) -> Result<LandingTurn> {
     let out = gh(
         repo,
@@ -3769,11 +3816,23 @@ pub(crate) async fn auxiliary_landing_turn(
         .context("landing queue is busy; retry later")?;
     let ledger = path.with_extension("json");
     let mut tickets = read_tickets(&ledger)?;
-    anyhow::ensure!(
-        !tickets.tickets.keys().any(|id| eligible_ticket(home, id)),
-        "landing queue has an eligible run; retry after its turn"
-    );
+    let now = Timestamp::now().as_second();
+    let target_key = target.trim_end_matches('/').to_ascii_lowercase();
+    let order = register_auxiliary_ticket(
+        &mut tickets,
+        &target_key,
+        now.saturating_add(i64::try_from(retry_grace.as_secs()).unwrap_or(i64::MAX)),
+    )?;
+    crate::fold_evidence::atomic_write(&ledger, &serde_json::to_vec(&tickets)?)?;
+    if let Some((older, owner)) = earlier_eligible(home, &tickets, order, now) {
+        bail!("integration ticket {order} is waiting for ticket {older} ({owner})");
+    }
     let lease = turn_file(&path)?.context("landing integration turn is busy; retry later")?;
+    tickets
+        .auxiliary
+        .get_mut(&target_key)
+        .context("missing auxiliary ticket")?
+        .eligible_until = 0;
     let turn = LandingTurn::record(lease, ledger, &mut tickets, target.to_owned())?;
     drop(metadata);
     turn.reconcile_submission(repo).await?;
@@ -3909,28 +3968,27 @@ async fn landing_turn<F: Forge>(
                 return Ok(Some(turn));
             }
             if managed {
-                let blocker = tickets
-                    .tickets
-                    .iter()
-                    .filter(|(id, order)| {
-                        **order < tickets.tickets[&state.id] && eligible_ticket(&home, id)
+                let blocker = earlier_eligible(
+                    &home,
+                    &tickets,
+                    tickets.tickets[&state.id],
+                    Timestamp::now().as_second(),
+                )
+                .map(|(order, owner)| format!("eligible ticket {order} ({owner})"))
+                .or_else(|| {
+                    tickets.holder.as_ref().map(|holder| {
+                        format!(
+                            "holder {} (generation {}, {}s)",
+                            holder.owner,
+                            holder.generation,
+                            Timestamp::now()
+                                .as_second()
+                                .saturating_sub(holder.since)
+                                .max(0)
+                        )
                     })
-                    .min_by_key(|(_, order)| *order)
-                    .map(|(id, order)| format!("eligible ticket {order} ({id})"))
-                    .or_else(|| {
-                        tickets.holder.as_ref().map(|holder| {
-                            format!(
-                                "holder {} (generation {}, {}s)",
-                                holder.owner,
-                                holder.generation,
-                                Timestamp::now()
-                                    .as_second()
-                                    .saturating_sub(holder.since)
-                                    .max(0)
-                            )
-                        })
-                    })
-                    .unwrap_or_else(|| "another worker holds the turn".into());
+                })
+                .unwrap_or_else(|| "another worker holds the turn".into());
                 let reason = format!(
                     "waiting for integration ticket {} on {}: {blocker}",
                     tickets.tickets[&state.id], state.base_branch
@@ -10080,6 +10138,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         let tickets = LandingTickets {
             next: 2,
             tickets: BTreeMap::from([(first.id.clone(), 1), (second.id.clone(), 2)]),
+            auxiliary: BTreeMap::new(),
             holder: None,
             submission: None,
         };
@@ -10201,6 +10260,36 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         assert_eq!(
             read_tickets(&ledger).unwrap().submission.unwrap().head,
             "new"
+        );
+    }
+
+    #[test]
+    fn integration_turn_auxiliary_retry_keeps_order_but_expires() {
+        let home = tempfile::tempdir().unwrap();
+        let mut tickets = LandingTickets::default();
+        let url = "https://github.com/test/project/pull/1";
+        assert_eq!(
+            register_auxiliary_ticket(&mut tickets, url, 200).unwrap(),
+            1
+        );
+        tickets.next = 2;
+        tickets.tickets.insert("new-run".into(), 2);
+        let ledger = home.path().join("tickets.json");
+        crate::fold_evidence::atomic_write(&ledger, &serde_json::to_vec(&tickets).unwrap())
+            .unwrap();
+        let mut tickets = read_tickets(&ledger).unwrap();
+        assert_eq!(
+            earlier_eligible(home.path(), &tickets, 2, 199),
+            Some((1, url))
+        );
+        assert_eq!(earlier_eligible(home.path(), &tickets, 2, 200), None);
+        assert_eq!(
+            register_auxiliary_ticket(&mut tickets, url, 400).unwrap(),
+            1
+        );
+        assert_eq!(
+            earlier_eligible(home.path(), &tickets, 2, 201),
+            Some((1, url))
         );
     }
 

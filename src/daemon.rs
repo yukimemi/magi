@@ -3484,6 +3484,8 @@ enum LandResume {
     /// request and park again, spending a `gh` call on a decision that has
     /// not changed since the last time this was checked.
     StillWaiting,
+    /// Parked for an integration ticket, without a worker reservation.
+    WaitingTurn,
     /// Parked in `land`, and the question is settled - answered or
     /// abandoned. Resuming this is the one kind of candidate that must not
     /// wait on a free [`Config::daemon`] concurrency slot: see [`poll`].
@@ -3511,7 +3513,7 @@ fn land_resume_state(task: &Task) -> LandResume {
         return if land::landing_turn_ready(&crate::run::home(), &state).unwrap_or(false) {
             LandResume::NotLanding
         } else {
-            LandResume::StillWaiting
+            LandResume::WaitingTurn
         };
     }
     if state.status == RunStatus::Landing
@@ -4077,7 +4079,7 @@ fn skip_reason_label(key: &str) -> String {
         "claim_unavailable" => "claimed by another process".to_owned(),
         "reread_failed" => "could not re-read task".to_owned(),
         "no_longer_runnable" => "no longer runnable".to_owned(),
-        "waiting_on_landing" => "waiting on merge/posting approval".to_owned(),
+        "waiting_on_landing" => "waiting on integration turn or merge/posting approval".to_owned(),
         "cooling_down" => "quota cooldown".to_owned(),
         "ordinary_capacity" => "no free ordinary slot".to_owned(),
         "urgent_capacity" => "urgent slot busy".to_owned(),
@@ -4105,7 +4107,7 @@ fn land_resume_state_readonly(task: &Task, home: &Path, now: Timestamp) -> LandR
         return if land::landing_turn_ready(home, &state).unwrap_or(false) {
             LandResume::NotLanding
         } else {
-            LandResume::StillWaiting
+            LandResume::WaitingTurn
         };
     }
     let store = ask::Questions::at(home.join("questions"));
@@ -4430,8 +4432,14 @@ impl AdmissionSnapshot {
         }
 
         let resume = land_resume_state_readonly(task, home, self.now);
-        if resume == LandResume::StillWaiting {
-            let reason = "waiting on merge/posting approval".to_owned();
+        if matches!(resume, LandResume::StillWaiting | LandResume::WaitingTurn) {
+            let reason = if resume == LandResume::WaitingTurn {
+                task.park_reason
+                    .clone()
+                    .unwrap_or_else(|| "waiting for integration turn".into())
+            } else {
+                "waiting on merge/posting approval".to_owned()
+            };
             return TaskAdmission {
                 mode,
                 reservation_lane: None,
@@ -4666,7 +4674,7 @@ fn claim_dispatch(
         return Err(SkipReason::NoLongerRunnable);
     }
     let resume = land_resume_state(&task);
-    if resume == LandResume::StillWaiting {
+    if matches!(resume, LandResume::StillWaiting | LandResume::WaitingTurn) {
         return Err(SkipReason::WaitingOnLanding);
     }
     let priority = resume == LandResume::Ready;

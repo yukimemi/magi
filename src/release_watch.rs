@@ -717,7 +717,7 @@ impl ReleaseForge for GhForge {
         url: &'a str,
     ) -> Fut<'a, Result<Option<land::LandingTurn>>> {
         Box::pin(async move {
-            land::auxiliary_landing_turn(home, repo, url)
+            land::auxiliary_landing_turn(home, repo, url, LAP + Duration::from_secs(60))
                 .await
                 .map(Some)
         })

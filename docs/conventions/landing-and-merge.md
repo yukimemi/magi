@@ -37,10 +37,14 @@ budget, including when GitHub describes the PR as CLEAN. The fresh base is
 checked before approval and again before the final merge. The normal owner,
 HEAD and check safeguards still apply.
 
-Standing-chat direct merges and release merges use an idle turn and cannot
-overtake eligible run tickets. New Actions release bumps are watched until
-green CI instead of arming forge auto-merge. Before integration, recorded
-release reservations are disarmed and confirmed or the turn stops.
+Standing-chat direct merges and release merges share the ticket order.
+An auxiliary ticket remains eligible for a finite retry window (two minutes
+for chat, one release-watcher lap plus one minute for release). It keeps its
+original number when it becomes eligible again but cannot reserve a turn
+indefinitely if its caller never retries. New Actions release bumps are
+watched until green CI instead of arming forge auto-merge. Before
+integration, recorded release reservations are disarmed and confirmed or
+the turn stops.
 The ticket order is local to one magi home. Other merge clients, legacy
 workers, and unrecorded forge-side reservations can still cause external
 base updates. Do not remove lock files to recover a live worker. Stop or

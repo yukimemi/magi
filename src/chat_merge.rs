@@ -219,7 +219,7 @@ impl Forge for Gh {
         cwd: &Path,
         url: &str,
     ) -> Result<Option<crate::land::LandingTurn>> {
-        crate::land::auxiliary_landing_turn(home, cwd, url)
+        crate::land::auxiliary_landing_turn(home, cwd, url, std::time::Duration::from_secs(120))
             .await
             .map(Some)
     }
