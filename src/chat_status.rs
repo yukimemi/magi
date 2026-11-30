@@ -117,7 +117,10 @@ impl Goals {
             match goal.state {
                 State::Owner => out.owner += 1,
                 State::Runnable => out.runnable += 1,
-                State::Paused if goal.rechecks >= crate::chat_goal::RECHECK_BUDGET => {
+                State::Paused
+                    if goal.rechecks >= crate::chat_goal::RECHECK_BUDGET
+                        && goal.step == crate::chat_goal::RECHECK_PAUSE_STEP =>
+                {
                     out.monitoring_paused += 1
                 }
                 State::Paused => out.paused += 1,
@@ -287,18 +290,14 @@ impl Inventory {
                                 inquiry.id.as_str(),
                                 inquiry.key.strip_prefix("question:").unwrap_or(""),
                             ];
-                            let class = task.map(|t| classify(t, own, tasks, &by_id));
-                            let deferred = class.as_ref().is_some_and(|c| c.deferred);
-                            for detail in class.into_iter().flat_map(|c| c.details) {
-                                if !ev.details.contains(&detail) {
-                                    ev.details.push(detail);
+                            if let Some(task) = task {
+                                for detail in blocker_details(task, own, tasks, &by_id) {
+                                    if !ev.details.contains(&detail) {
+                                        ev.details.push(detail);
+                                    }
                                 }
                             }
-                            if deferred {
-                                ev.deferred.push(owner);
-                            } else {
-                                ev.owner.push(owner);
-                            }
+                            ev.owner.push(owner);
                         }
                         Attention::InFlight => ev.waiting.push(item("decision effect in flight")),
                         Attention::ReleaseFollowup => {
@@ -440,11 +439,6 @@ impl Inventory {
     }
 }
 
-struct Class {
-    deferred: bool,
-    details: Vec<Detail>,
-}
-
 fn status_word(status: TaskStatus) -> &'static str {
     match status {
         TaskStatus::Done => "done",
@@ -468,22 +462,20 @@ fn task_detail(role: &'static str, label: &str, task: &Task) -> Detail {
     }
 }
 
-/// Whether a decision is actionable now or parked behind a verified blocker.
-/// Deferred needs the decision's own task to be waiting on something that is
-/// still live and is not this decision: a dependency task, or a machine hold
-/// with a repair task linked to it. Anything unverifiable stays actionable and
-/// is reported as unknown; nothing here settles or hides a decision.
-fn classify(task: &Task, own: [&str; 2], tasks: &[Task], by_id: &HashMap<&str, &Task>) -> Class {
-    let live = |t: &Task| !matches!(t.status, TaskStatus::Done | TaskStatus::Failed);
+/// Task relationships support progress display, not decision deferral. Neither
+/// dependencies nor follow-ups record whether an independent owner choice can
+/// wait. Keep the choice actionable until decision-specific evidence exists.
+fn blocker_details(
+    task: &Task,
+    own: [&str; 2],
+    tasks: &[Task],
+    by_id: &HashMap<&str, &Task>,
+) -> Vec<Detail> {
     let mut details = Vec::new();
-    let mut verified = false;
     match task.status {
         TaskStatus::Blocked => {
             if task.blocked_by.iter().any(|b| own.contains(&b.as_str())) {
-                return Class {
-                    deferred: false,
-                    details,
-                };
+                return details;
             }
             let reason = task
                 .block_reason
@@ -501,7 +493,6 @@ fn classify(task: &Task, own: [&str; 2], tasks: &[Task], by_id: &HashMap<&str, &
             for dep in &task.blocked_by {
                 if let Some(dep) = by_id.get(dep.as_str()) {
                     details.push(task_detail("progress", "dependency task", dep));
-                    verified |= live(dep);
                 }
             }
         }
@@ -522,23 +513,19 @@ fn classify(task: &Task, own: [&str; 2], tasks: &[Task], by_id: &HashMap<&str, &
             for repair in tasks.iter().filter(|t| {
                 t.followup.as_ref().and_then(|f| f.origin_task.as_deref()) == Some(task.id.as_str())
             }) {
-                details.push(task_detail("progress", "repair task", repair));
-                verified |= live(repair);
+                details.push(task_detail("progress", "follow-up task", repair));
             }
         }
         _ => {}
     }
-    if !verified && task.status == TaskStatus::Blocked {
+    if !details.is_empty() {
         details.push(Detail {
             role: "unknown",
-            text: "blocker could not be verified".into(),
+            text: "whether the open decision can wait is unverified".into(),
             link: None,
         });
     }
-    Class {
-        deferred: verified,
-        details,
-    }
+    details
 }
 
 fn pick(items: &[Item], label: &str) -> (String, Option<Link>) {
@@ -977,33 +964,32 @@ mod projection_tests {
     }
 
     #[test]
-    fn decision_behind_machine_hold_with_queued_repair_is_deferred() {
+    fn decision_beside_machine_hold_and_queued_followup_is_not_proven_deferred() {
         let original = held_original();
         let repair = repair_of(&original, TaskStatus::Queued);
         let inv = collect(&[original, repair]);
         let s = inv.status_of("chat", true, Goals::default(), false);
         assert_eq!(
             (s.kind, s.owner_count, s.deferred_count),
-            (Kind::NeedsAttention, 0, 1)
+            (Kind::NeedsOwner, 1, 0)
         );
         assert_eq!(
             roles(&s),
-            ["deferred_decision", "blocker", "progress"],
+            ["blocker", "progress", "unknown"],
             "{s:?}"
         );
         assert!(
-            s.details[0]
-                .link
+            s.link
                 .as_ref()
                 .is_some_and(|l| l.kind == "decision")
         );
-        assert!(s.details[2].text.contains("queued"));
-        assert!(inv.needs_owner().is_empty());
+        assert!(s.details[1].text.contains("queued"));
+        assert!(inv.needs_owner().contains("chat"));
         assert!(inv.open_decisions().contains("chat"));
     }
 
     #[test]
-    fn finished_or_failed_repair_returns_decision_to_owner() {
+    fn finished_or_failed_followup_does_not_change_owner_status() {
         for end in [TaskStatus::Done, TaskStatus::Failed] {
             let original = held_original();
             let repair = repair_of(&original, end);
@@ -1025,7 +1011,7 @@ mod projection_tests {
             (s.kind, s.owner_count, s.deferred_count),
             (Kind::NeedsOwner, 1, 0)
         );
-        assert_eq!(roles(&s), ["blocker"]);
+        assert_eq!(roles(&s), ["blocker", "unknown"]);
     }
 
     #[test]
@@ -1062,14 +1048,34 @@ mod projection_tests {
         let inv = Inventory::collect(home.path(), &[own, other], &[]);
         let s = inv.status_of("chat", true, Goals::default(), false);
         assert_eq!((s.kind, s.deferred_count), (Kind::NeedsOwner, 0));
+
+        // Even a live prerequisite does not establish the purpose of a
+        // separate approval on the blocked task.
+        let mut waiting = task("chat", TaskStatus::Blocked);
+        let dependency = task("chat", TaskStatus::Queued);
+        waiting.blocked_by = vec![dependency.id.clone()];
+        let inv = collect(&[waiting, dependency]);
+        let s = inv.status_of("chat", true, Goals::default(), false);
+        assert_eq!(
+            (s.kind, s.owner_count, s.deferred_count),
+            (Kind::NeedsOwner, 1, 0)
+        );
+        assert_eq!(roles(&s), ["blocker", "progress", "unknown"]);
+        assert!(inv.needs_owner().contains("chat"));
     }
 
     #[test]
     fn budget_paused_goal_is_monitoring_not_owner_and_stays_visible() {
-        let g = Goals {
-            monitoring_paused: 1,
-            ..Goals::default()
-        };
+        let mut goal: crate::chat_goal::Goal = serde_json::from_value(serde_json::json!({
+            "id":"goal","purpose":"deliver the requested patch","scope":"one task",
+            "condition":{"description":"merge the reviewed head","kind":"runs_merged"},
+            "state":"paused","step":crate::chat_goal::RECHECK_PAUSE_STEP,
+            "source_turn":0,"owner_input":"land this patch",
+            "tasks":[],"runs":["run"],"watches":[],"evidence":"","wake":0,"handled":0,
+            "started":null,"wakes":0,"last_checked":null,"fingerprint":"",
+            "rechecks":crate::chat_goal::RECHECK_BUDGET
+        })).unwrap();
+        let g = Goals::of(std::slice::from_ref(&goal));
         let waiting = Evidence {
             waiting: vec![Item {
                 reason: "queued".into(),
@@ -1083,6 +1089,13 @@ mod projection_tests {
         let alone = derive(true, None, g, false, false);
         assert_eq!(alone.kind, Kind::NeedsAttention);
         assert_eq!(alone.reason, "goal monitoring paused");
+
+        goal.step = "Continuation failed; inspect the retained result before retrying".into();
+        let g = Goals::of(&[goal]);
+        let s = derive(true, Some(&waiting), g, false, false);
+        assert_eq!(s.kind, Kind::NeedsAttention);
+        assert_eq!(s.reason, "goal paused");
+        assert!(!roles(&s).contains(&"monitoring_paused"));
     }
 
     #[test]
