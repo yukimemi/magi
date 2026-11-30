@@ -575,6 +575,14 @@ pub(crate) trait ReleaseForge: Send + Sync {
     fn info<'a>(&'a self, _repo: &'a Path, url: &'a str) -> Fut<'a, Result<PrInfo>> {
         Box::pin(async move { bail!("no pull request info for {url}") })
     }
+    fn landing_turn<'a>(
+        &'a self,
+        _home: &'a Path,
+        _repo: &'a Path,
+        _url: &'a str,
+    ) -> Fut<'a, Result<Option<crate::pr_head::OwnerLock>>> {
+        Box::pin(async { Ok(None) })
+    }
     /// Merge `url` (squash, delete branch) pinned to `head`. `Ok(true)` once
     /// the forge says it merged, `Ok(false)` when it did not.
     fn merge<'a>(&'a self, _repo: &'a Path, url: &'a str, _head: &'a str) -> Fut<'a, Result<bool>> {
@@ -686,6 +694,15 @@ impl ReleaseForge for GhForge {
             }
             parse_info(&out.stdout)
         })
+    }
+
+    fn landing_turn<'a>(
+        &'a self,
+        home: &'a Path,
+        repo: &'a Path,
+        url: &'a str,
+    ) -> Fut<'a, Result<Option<crate::pr_head::OwnerLock>>> {
+        Box::pin(async move { land::auxiliary_landing_turn(home, repo, url).await.map(Some) })
     }
 
     fn merge<'a>(&'a self, repo: &'a Path, url: &'a str, head: &'a str) -> Fut<'a, Result<bool>> {
@@ -1117,7 +1134,17 @@ impl Watcher {
                         }
                     }
                     LocalStep::Merge(head) => {
-                        match self.forge.merge(repo, &snap.url, &head).await {
+                        let turn = match self.forge.landing_turn(&self.home, repo, &snap.url).await {
+                            Ok(turn) => turn,
+                            Err(error) => {
+                                tracing::debug!("release waiting for landing turn: {error:#}");
+                                // No merge was attempted; retain the exact-head decision.
+                                return;
+                            }
+                        };
+                        let result = self.forge.merge(repo, &snap.url, &head).await;
+                        drop(turn);
+                        match result {
                             Ok(true) => {
                                 // Release at once rather than a lap later.
                                 self.save(pr, &st);

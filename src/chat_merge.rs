@@ -162,6 +162,14 @@ struct Snapshot {
 
 trait Forge {
     async fn view(&self, cwd: &Path, url: &str) -> Result<Snapshot>;
+    async fn landing_turn(
+        &self,
+        _home: &Path,
+        _cwd: &Path,
+        _url: &str,
+    ) -> Result<Option<crate::pr_head::OwnerLock>> {
+        Ok(None)
+    }
     async fn merge(&self, cwd: &Path, url: &str, head: &str, title: &str)
     -> Result<(bool, String)>;
 }
@@ -204,6 +212,16 @@ impl Gh {
 impl Forge for Gh {
     async fn view(&self, cwd: &Path, url: &str) -> Result<Snapshot> {
         self.view_with(Path::new("gh"), cwd, url).await
+    }
+    async fn landing_turn(
+        &self,
+        home: &Path,
+        cwd: &Path,
+        url: &str,
+    ) -> Result<Option<crate::pr_head::OwnerLock>> {
+        crate::land::auxiliary_landing_turn(home, cwd, url)
+            .await
+            .map(Some)
     }
     async fn merge(
         &self,
@@ -336,6 +354,7 @@ async fn merge_admitted_with(
 ) -> Result<String> {
     let url = action.url();
     let path = &admission.path;
+    let _turn;
     let mut receipt = if let Some(prior) = admission.receipt.take() {
         if prior.status == "merged" {
             return Ok(prior.detail);
@@ -365,6 +384,10 @@ async fn merge_admitted_with(
         }
         .await
         .map_err(BeforeMergeWrite)?;
+        _turn = forge
+            .landing_turn(home, &admission.repo, &url)
+            .await
+            .map_err(BeforeMergeWrite)?;
         let mut rec = Receipt {
             action,
             status: "started".into(),

@@ -37,9 +37,11 @@ budget, including when GitHub describes the PR as CLEAN. The fresh base is
 checked before approval and again before the final merge. The normal owner,
 HEAD and check safeguards still apply.
 
-The ticket order is local to one magi home. Other merge clients, legacy
-workers, and forge-side auto-merge reservations are not fenced by this turn;
-their base updates can still require bounded recovery. Do not remove lock
+Standing-chat direct merges and local release merges use an idle turn and
+cannot overtake eligible run tickets. The ticket order is local to one magi
+home. Other merge clients, legacy workers, and forge-side auto-merge
+reservations are not fenced by this turn; their base updates can still
+require bounded recovery. Do not remove lock
 files to recover a live worker. Stop or resume the worker through the
 existing execution controls instead.
 

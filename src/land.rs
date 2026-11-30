@@ -3583,6 +3583,49 @@ pub(crate) fn landing_turn_ready(home: &Path, state: &RunState) -> Result<bool> 
         && (!path.exists() || turn_file(&path)?.is_some()))
 }
 
+/// Other direct merge paths may use an idle turn, but may not overtake an
+/// eligible run ticket. Their existing PR-level approval checks still apply.
+pub(crate) async fn auxiliary_landing_turn(
+    home: &Path,
+    repo: &Path,
+    url: &str,
+) -> Result<crate::pr_head::OwnerLock> {
+    let out = gh(
+        repo,
+        &[
+            "pr".into(),
+            "view".into(),
+            url.into(),
+            "--json".into(),
+            "url,baseRefName".into(),
+        ],
+    )
+    .await?;
+    anyhow::ensure!(out.ok, "cannot identify merge target: {}", out.combined());
+    let observed: serde_json::Value = serde_json::from_str(&out.stdout)?;
+    let target = observed["url"].as_str().context("missing PR URL")?;
+    anyhow::ensure!(
+        target
+            .trim_end_matches('/')
+            .eq_ignore_ascii_case(url.trim_end_matches('/')),
+        "forge returned a different merge target"
+    );
+    let base = observed["baseRefName"]
+        .as_str()
+        .filter(|base| !base.is_empty())
+        .context("missing PR target branch")?;
+    let path = landing_turn_path(home, target, base)?;
+    std::fs::create_dir_all(path.parent().context("landing lock directory")?)?;
+    let _metadata = turn_file(&path.with_extension("ledger-lock"))?
+        .context("landing queue is busy; retry later")?;
+    let tickets = read_tickets(&path.with_extension("json"))?;
+    anyhow::ensure!(
+        !tickets.tickets.keys().any(|id| eligible_ticket(home, id)),
+        "landing queue has an eligible run; retry after its turn"
+    );
+    turn_file(&path)?.context("landing integration turn is busy; retry later")
+}
+
 async fn landing_turn(state: &mut RunState, url: &str) -> Result<Option<LandingTurn>> {
     let home = crate::run::home();
     let path = landing_turn_path(&home, url, &state.base_branch)?;
