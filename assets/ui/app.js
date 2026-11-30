@@ -7438,13 +7438,12 @@ function talkStateHref(link) {
   return null;
 }
 const TALK_DETAIL_LABEL = {
-  deferred_decision: "Decision deferred",
   blocker: "Blocked by",
   progress: "Progress",
   monitoring_paused: "Monitoring paused",
   unknown: "Unknown",
 };
-/* Older or partial payloads carry no details or deferred count: render what is there. */
+/* Older or partial payloads carry no details: render what is there. */
 function renderTalkDetails(list, st) {
   if (!list) return;
   const rows = Array.isArray(st.details) ? st.details.filter(d => d && typeof d.text === "string") : [];

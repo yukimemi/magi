@@ -877,7 +877,6 @@ main {
 .talk-detail { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s1) var(--s2); min-width: 0; margin-top: var(--s1); }
 .talk-detail-label { font-weight: 700; color: var(--ink-2); }
 .talk-detail-text { min-width: 0; overflow-wrap: anywhere; }
-.talk-detail[data-role="deferred_decision"] .talk-detail-label { color: var(--on-gold); }
 .talk-detail-link { display: inline-block; min-height: var(--tap); padding: var(--s1) var(--s2); font-weight: 600; }
 /* Runs list rows: the same two-line treatment as the chat list above. Line 1
    is the title alone on the full row; line 2 is the status chip, the
