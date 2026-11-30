@@ -495,7 +495,7 @@ async fn reconcile_with(
             if let Some(goal) = talk.goals.iter_mut().find(|goal| goal.id == id)
                 && goal.rechecks >= crate::chat_goal::RECHECK_BUDGET && goal.active() {
                 goal.state = State::Paused;
-                goal.step = "Evidence recheck budget exhausted; owner input is required to continue observing".into();
+                goal.step = crate::chat_goal::RECHECK_PAUSE_STEP.into();
             }
             Ok(())
         })?;

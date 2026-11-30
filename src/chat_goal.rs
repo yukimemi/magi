@@ -12,6 +12,9 @@ use crate::talk::{Sender, Talk, Talks};
 pub const MAX_WAKES: u32 = 32;
 /// Independent evidence probes a goal may use before observation pauses.
 pub const RECHECK_BUDGET: u32 = 240;
+/// Saved step written when observation (rather than execution) exhausts its budget.
+pub(crate) const RECHECK_PAUSE_STEP: &str =
+    "Evidence recheck budget exhausted; owner input is required to continue observing";
 
 /// Machine-observable completion predicate, chosen to match the owner's request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
