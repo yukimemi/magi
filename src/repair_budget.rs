@@ -378,6 +378,20 @@ async fn public_lease(state: &RunState) -> Result<()> {
                 .is_some_and(serde_json::Value::is_null),
             "repair grant refused: disable PR auto-merge before requesting repair"
         );
+    } else if let Some(selected) = state
+        .pr_recovery
+        .as_ref()
+        .filter(|s| s.disposition == Some(crate::pr_recovery::Disposition::Land))
+    {
+        selected
+            .verify(
+                &state.repo,
+                &state.config.merge.remote,
+                &state.base_branch,
+                &selected.head,
+            )
+            .await
+            .context("repair grant refused: selected public PR or head changed")?;
     }
     Ok(())
 }

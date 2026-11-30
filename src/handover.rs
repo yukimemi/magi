@@ -518,6 +518,10 @@ impl ResumeRefusal {
             Self::ReviewDisabled => "review is disabled (review_rounds = 0) and no retryable checkpoint or pending gate remains".into(),
         };
         let mut detail = format!("run {} cannot resume: {reason}.", state.short());
+        if let Some(cause) = state.stale_pr_cause() {
+            detail.push(' ');
+            detail.push_str(&cause);
+        }
         if let Some(target) = self.successor() {
             let target = if matches!(self, Self::Retired(_)) {
                 target

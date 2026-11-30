@@ -1358,6 +1358,17 @@ impl Task {
         self.runs.get(boundary..).unwrap_or_default()
     }
 
+    /// Attention for a completed task whose current Ready run owns a stale open PR.
+    pub fn stale_pr_attention(&self, home: &Path) -> Option<String> {
+        if self.status != TaskStatus::Done {
+            return None;
+        }
+        let run = crate::run::RunState::load_under(self.execution_runs().last()?, home).ok()?;
+        self.assignment_accepts(&run)
+            .then(|| run.stale_pr_cause())
+            .flatten()
+    }
+
     /// Whether a historical run still belongs to this execution assignment.
     pub fn execution_run(&self, run: &str) -> bool {
         self.execution_runs().iter().any(|id| id == run)

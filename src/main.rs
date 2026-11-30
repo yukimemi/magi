@@ -4156,16 +4156,23 @@ async fn task_cmd_inner(command: TaskCmd, q: Queue) -> Result<()> {
             let admission = magi::daemon::AdmissionSnapshot::capture(&home, jiff::Timestamp::now())
                 .evaluate(&t, &q, inv.as_ref(), &home);
             let (mode, source) = task_build_cache(&t);
+            let stale_pr_attention = t.stale_pr_attention(&home);
             if json {
                 let mut view = serde_json::to_value(&t)?;
                 view["effective_build_cache"] =
                     serde_json::json!({ "mode": mode, "source": source });
                 view["admission"] = serde_json::to_value(&admission)?;
+                if let Some(detail) = &stale_pr_attention {
+                    view["attention"] = serde_json::Value::String(detail.clone());
+                }
                 println!("{}", serde_json::to_string_pretty(&view)?);
                 return Ok(());
             }
             println!("{}  {}", t.id, t.title);
             println!("status    {}", t.status.as_str());
+            if let Some(detail) = stale_pr_attention {
+                println!("attention {detail}");
+            }
             println!("source    {}", t.source.label());
             println!("repo      {}", t.repo.display());
             println!("priority  {}", t.priority);
@@ -4811,8 +4818,8 @@ async fn task_cmd_inner(command: TaskCmd, q: Queue) -> Result<()> {
                 "park the running task before selecting a public head"
             );
             let mut selected = magi::pr_recovery::Selection {
-                url: pr,
-                branch: t.publication_branch(),
+                url: pr.clone(),
+                branch: magi::pr_recovery::recovery_branch(&t, &magi::run::home(), &pr),
                 head,
                 source_head,
                 source_run,
@@ -4821,7 +4828,7 @@ async fn task_cmd_inner(command: TaskCmd, q: Queue) -> Result<()> {
                 instruction: t.instruction.clone(),
                 approved_at: jiff::Timestamp::now(),
             };
-            selected.check_task_assignment(&t.id, &t.instruction, t.reassignments.len())?;
+            selected.check_retained_task(&t, &magi::run::home())?;
             let overrides = t
                 .overrides
                 .get_or_insert_with(|| magi::queue::RunOverrides {
