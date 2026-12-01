@@ -57,11 +57,12 @@ directory under the common Git directory, under the same cross-process lock
 as Git format changes. Never disable it while a retained checkout still has
 per-worktree settings (including `core.excludesFile`).
 
-Housekeeping repairs unrecorded legacy shared hook paths only when the path
-names this home's run hooks directory, its regular `commit-msg` file has
-magi's known header, and the run is proven stopped in that repository under
+Housekeeping repairs unrecorded legacy shared and verified candidate hook
+paths only when the path names this home's run hooks directory, its regular
+`commit-msg` file has magi's known header, and the run is proven stopped in that repository under
 the ownership and execution locks. Journaled settings still require their
-write receipt. Other unrecorded settings require explicit `magi repair-hooks`
+write receipt. Resume checks legacy candidate settings before regenerating the
+hook. Other unrecorded settings require explicit `magi repair-hooks`
 authorization; included configs are never changed.
 
 ## `[worktree] setup` products are hidden, not committed

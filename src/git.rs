@@ -1419,8 +1419,9 @@ pub(crate) async fn clear_hooks_in_with_approval(
     clear_hooks_in_impl(repo, file, hooks_dir, approved, false).await
 }
 
-/// Called only by maintenance after proving the stopped run owns this repository.
-pub(crate) async fn repair_shared_hooks(
+/// Caller holds run ownership and has verified that this config belongs to it.
+/// On resume, call before replacing the historical hook file.
+pub(crate) async fn repair_legacy_run_hooks(
     repo: &Path,
     file: &Path,
     hooks_dir: &Path,

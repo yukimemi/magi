@@ -99,7 +99,7 @@ async fn repair_owner(
         let hooks = dir.join("hooks");
         let shared = common.join("config");
         removed += if approved.is_none() {
-            git::repair_shared_hooks(repo, &shared, &hooks).await?
+            git::repair_legacy_run_hooks(repo, &shared, &hooks).await?
         } else {
             git::clear_hooks_in_with_approval(repo, &shared, &hooks, approved).await?
         };
@@ -114,7 +114,11 @@ async fn repair_owner(
             let result = async {
                 crate::graph::check_candidate_hook_checkout(&root, &worktree, Some(common)).await?;
                 let config = git::linked_hooks_config(&worktree).await?;
-                git::clear_hooks_in_with_approval(repo, &config, &hooks, approved).await
+                if approved.is_none() {
+                    git::repair_legacy_run_hooks(repo, &config, &hooks).await
+                } else {
+                    git::clear_hooks_in_with_approval(repo, &config, &hooks, approved).await
+                }
             }
             .await;
             match result {
@@ -423,8 +427,9 @@ mod tests {
         init_repo(&repo);
         let id = "20261101-123456-dead";
         let runs = home.join("runs");
-        due_run_with_winner_worktree(&runs, &home.join("wt"), &repo, id, RunStatus::Blocked)
-            .await;
+        let (_, checkout) =
+            due_run_with_winner_worktree(&runs, &home.join("wt"), &repo, id, RunStatus::Blocked)
+                .await;
         exited(&home, id);
         let hooks = runs.join(id).join("hooks");
         std::fs::create_dir_all(&hooks).unwrap();
@@ -443,6 +448,9 @@ mod tests {
         let shared = repo.join(".git/config");
         add_value(&repo, &shared, "core.hooksPath", "operator-hooks").await;
         add_value(&repo, &shared, "core.hooksPath", &raw).await;
+        let linked = git::linked_hooks_config(&checkout).await.unwrap();
+        add_value(&repo, &linked, "core.hooksPath", "operator-hooks").await;
+        add_value(&repo, &linked, "core.hooksPath", &raw).await;
         let cfg = Config::default();
         let original = format!("operator-hooks\0{raw}\0");
 
@@ -450,6 +458,10 @@ mod tests {
         assert_eq!(repair(&cfg, &home, &repo, Timestamp::now()).await, 0);
         assert_eq!(
             git::direct_hooks_values(&repo, &shared).await.unwrap(),
+            original
+        );
+        assert_eq!(
+            git::direct_hooks_values(&repo, &linked).await.unwrap(),
             original
         );
         drop(held);
@@ -460,11 +472,19 @@ mod tests {
             git::direct_hooks_values(&repo, &shared).await.unwrap(),
             original
         );
+        assert_eq!(
+            git::direct_hooks_values(&repo, &linked).await.unwrap(),
+            original
+        );
         std::fs::write(&hook, crate::blind::commit_msg_hook(&[])).unwrap();
 
-        assert_eq!(repair(&cfg, &home, &repo, Timestamp::now()).await, 1);
+        assert_eq!(repair(&cfg, &home, &repo, Timestamp::now()).await, 2);
         assert_eq!(
             git::direct_hooks_values(&repo, &shared).await.unwrap(),
+            "operator-hooks\0"
+        );
+        assert_eq!(
+            git::direct_hooks_values(&repo, &linked).await.unwrap(),
             "operator-hooks\0"
         );
         assert_eq!(repair(&cfg, &home, &repo, Timestamp::now()).await, 0);

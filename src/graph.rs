@@ -2767,9 +2767,18 @@ impl Runner {
         let Some(start) = start else {
             return ensure_setup_config(&mut self.state, &repo).await;
         };
-        crate::clean::clear_shared_run_hooks(&repo, &self.state.dir().join("hooks")).await?;
-        let hooks = prepare_candidate_hooks(&mut self.state, &repo).await?;
+        let hooks = self.state.dir().join("hooks");
+        crate::clean::clear_shared_run_hooks(&repo, &hooks).await?;
         let common = crate::repo_lock::common_dir(&repo).await?;
+        for c in self.state.candidates[start..]
+            .iter()
+            .filter(|c| eligible(c))
+        {
+            check_candidate_hook_checkout(&root, &c.worktree, common.as_deref()).await?;
+            let config = git::linked_hooks_config(&c.worktree).await?;
+            git::repair_legacy_run_hooks(&repo, &config, &hooks).await?;
+        }
+        let hooks = prepare_candidate_hooks(&mut self.state, &repo).await?;
         for c in self.state.candidates[start..]
             .iter()
             .filter(|c| eligible(c))
@@ -16647,6 +16656,41 @@ mod tests {
         resumed.state.enabled_worktree_config = true;
         resumed.restore_candidate_config().await.unwrap();
         assert_eq!(direct_candidate_hook(&worktree).await, Some(installed));
+    }
+
+    #[tokio::test]
+    async fn candidate_hooks_migrate_legacy_values_on_resume() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut runner = repository_runner(tmp.path(), None).await;
+        let worktree = runner.state.candidates[0].worktree.clone();
+        let installed = direct_candidate_hook(&worktree).await.unwrap();
+        let hooks = runner.state.dir().join("hooks");
+        std::fs::remove_file(runner.state.dir().join("hook-writes.json")).unwrap();
+        #[cfg(windows)]
+        let legacy = hooks
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        #[cfg(not(windows))]
+        let legacy = git::path_arg(&hooks);
+        let file = git::linked_hooks_config(&worktree).await.unwrap();
+        git::git(
+            &worktree,
+            &[
+                "config",
+                "--file",
+                &git::path_arg(&file),
+                "core.hooksPath",
+                &legacy,
+            ],
+        )
+        .await
+        .unwrap();
+        runner.restore_candidate_config().await.unwrap();
+        assert_eq!(direct_candidate_hook(&worktree).await, Some(installed));
+        runner.finish_candidate_hooks().await.unwrap();
+        assert_eq!(direct_candidate_hook(&worktree).await, None);
     }
 
     #[cfg(unix)]
