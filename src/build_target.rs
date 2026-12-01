@@ -131,6 +131,8 @@ pub enum IsolatedPoolCapacity {
     Measured {
         /// Logical bytes currently occupied under `MAGI_HOME/isolated-builds`.
         used_bytes: u64,
+        /// Logical bytes in the largest existing generation directory.
+        largest_generation_bytes: u64,
         /// Configured `[disk] cache_limit_bytes` cap (`0` = cap disabled).
         limit_bytes: u64,
         /// Top-level generation directories present in the pool.
@@ -147,21 +149,25 @@ pub enum IsolatedPoolCapacity {
 /// Unlike best-effort [`crate::disk::dir_size`], any unreadable directory,
 /// noncanonical/reparse pool root, or metadata failure returns [`IsolatedPoolCapacity::Unknown`].
 pub(crate) fn measure_isolated_pool(home: &Path, limit_bytes: u64) -> IsolatedPoolCapacity {
-    fn measure(home: &Path) -> Result<(u64, usize)> {
+    fn measure(home: &Path) -> Result<(u64, u64, usize)> {
         // Resolve home as the allocator does, not the pool root: resolving a
         // linked pool itself would silently inventory an unrelated directory.
         let base = root(&home.canonicalize()?);
         match fs::symlink_metadata(&base) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0, 0)),
             result => result?,
         };
         plain(&base, true)?;
         let mut used = 0u64;
+        let mut largest = 0u64;
         let mut generations = 0;
-        let mut stack = vec![(base, true)];
-        while let Some((dir, top)) = stack.pop() {
-            for entry in fs::read_dir(&dir)? {
-                let path = entry?.path();
+        let mut stack = Vec::new();
+        for entry in fs::read_dir(&base)? {
+            let path = entry?.path();
+            let mut size = 0u64;
+            let mut generation = false;
+            stack.push(path);
+            while let Some(path) = stack.pop() {
                 let meta = fs::symlink_metadata(&path)?;
                 #[cfg(windows)]
                 {
@@ -169,19 +175,27 @@ pub(crate) fn measure_isolated_pool(home: &Path, limit_bytes: u64) -> IsolatedPo
                     ensure!(meta.file_attributes() & 0x400 == 0, "reparse point: {}", path.display());
                 }
                 if meta.is_dir() {
-                    generations += usize::from(top);
-                    stack.push((path, false));
+                    generation = true;
+                    for entry in fs::read_dir(&path)? {
+                        stack.push(entry?.path());
+                    }
                 } else {
                     ensure!(meta.is_file(), "non-regular pool entry: {}", path.display());
-                    used = used.checked_add(meta.len()).context("pool size overflow")?;
+                    size = size.checked_add(meta.len()).context("pool size overflow")?;
                 }
             }
+            used = used.checked_add(size).context("pool size overflow")?;
+            if generation {
+                generations += 1;
+                largest = largest.max(size);
+            }
         }
-        Ok((used, generations))
+        Ok((used, largest, generations))
     }
     match measure(home) {
-        Ok((used_bytes, generations)) => IsolatedPoolCapacity::Measured {
+        Ok((used_bytes, largest_generation_bytes, generations)) => IsolatedPoolCapacity::Measured {
             used_bytes,
+            largest_generation_bytes,
             limit_bytes,
             generations,
         },
@@ -648,6 +662,36 @@ mod tests {
         fs::create_dir(root(home.path())).unwrap();
         symlink(other.path(), root(home.path()).join("generation")).unwrap();
         assert!(matches!(measure_isolated_pool(home.path(), 1024), IsolatedPoolCapacity::Unknown { .. }));
+    }
+
+    #[test]
+    fn isolated_pool_measures_largest_generation_not_largest_file_or_total() {
+        let home = tempfile::tempdir().unwrap();
+        let pool = root(home.path());
+        assert_eq!(
+            measure_isolated_pool(home.path(), 100),
+            IsolatedPoolCapacity::Measured {
+                used_bytes: 0,
+                largest_generation_bytes: 0,
+                limit_bytes: 100,
+                generations: 0,
+            }
+        );
+        fs::create_dir_all(pool.join("first/nested")).unwrap();
+        fs::create_dir(pool.join("second")).unwrap();
+        fs::write(pool.join("first/a"), [0; 5]).unwrap();
+        fs::write(pool.join("first/nested/b"), [0; 6]).unwrap();
+        fs::write(pool.join("second/a"), [0; 8]).unwrap();
+        fs::write(pool.join("metadata"), [0; 12]).unwrap();
+        assert_eq!(
+            measure_isolated_pool(home.path(), 100),
+            IsolatedPoolCapacity::Measured {
+                used_bytes: 31,
+                largest_generation_bytes: 11,
+                limit_bytes: 100,
+                generations: 2,
+            }
+        );
     }
 
     #[test]

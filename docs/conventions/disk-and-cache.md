@@ -383,6 +383,8 @@ A long build without a matching waiter is not enough. Before selecting isolation
 check the repository, worktree root, run home and isolated pool volumes.
 Count active writer reservations once per volume, allow for one more writer,
 and preserve the admission floor, reclaim threshold and isolated pool cap.
+For the isolated pool cap, estimate the next target as the larger of the
+1 GiB writer reservation and the largest measured existing generation.
 These checks estimate headroom; they do not reserve the entire future build.
 
 The typed decision identifies the observed evidence. Application rechecks it

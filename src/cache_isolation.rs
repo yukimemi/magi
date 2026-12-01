@@ -690,18 +690,19 @@ pub(crate) fn check_disk_and_pool(disk: &DiskAdmissionEvidence) -> Option<(Refus
         )),
         IsolatedPoolCapacity::Measured {
             used_bytes,
+            largest_generation_bytes,
             limit_bytes,
             ..
         } => {
+            let estimated_bytes = disk.next_writer_reserve_bytes.max(*largest_generation_bytes);
             if *limit_bytes > 0
-                && used_bytes.checked_add(disk.next_writer_reserve_bytes).is_none_or(|n| n > *limit_bytes)
+                && used_bytes.checked_add(estimated_bytes).is_none_or(|n| n > *limit_bytes)
             {
                 Some((
                     RefusalReason::PoolCapacityExhausted,
                     format!(
                         "isolated build pool uses {used_bytes} bytes with cap {limit_bytes} bytes; \
-                         insufficient headroom for next writer reservation {} bytes (estimates, not quotas)",
-                        disk.next_writer_reserve_bytes
+                         insufficient headroom for next isolated target estimate {estimated_bytes} bytes (estimates, not quotas)"
                     ),
                 ))
             } else {

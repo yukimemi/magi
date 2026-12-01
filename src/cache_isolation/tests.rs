@@ -21,7 +21,7 @@ fn plenty(_: &Path) -> Result<u64> {
 }
 
 fn empty_pool(_: &Path, limit_bytes: u64) -> IsolatedPoolCapacity {
-    IsolatedPoolCapacity::Measured { used_bytes: 0, limit_bytes, generations: 0 }
+    IsolatedPoolCapacity::Measured { used_bytes: 0, largest_generation_bytes: 0, limit_bytes, generations: 0 }
 }
 
 struct Fixture {
@@ -153,10 +153,29 @@ fn reservation_and_pool_estimates_must_fit_on_every_volume() {
     refusal_is(&ev, RefusalReason::UnknownDiskSpace);
     let disk = ev.disk.as_mut().unwrap();
     disk.volumes = VolumeProbeResult::Measured { volumes: vec![volume("output", 4 * GIB)] };
-    disk.isolated_pool = IsolatedPoolCapacity::Measured { used_bytes: GIB + 1, limit_bytes: 2 * GIB, generations: 1 };
+    disk.isolated_pool = IsolatedPoolCapacity::Measured { used_bytes: GIB + 1, largest_generation_bytes: GIB + 1, limit_bytes: 2 * GIB, generations: 1 };
     refusal_is(&ev, RefusalReason::PoolCapacityExhausted);
     ev.disk.as_mut().unwrap().isolated_pool = IsolatedPoolCapacity::Unknown { detail: "inaccessible generation".into() };
     refusal_is(&ev, RefusalReason::UnknownPoolCapacity);
+}
+
+#[test]
+fn pool_admission_estimates_the_next_target_from_the_largest_generation() {
+    let f = Fixture::new();
+    let mut ev = f.evidence(&f.candidate, named);
+    for (limit_bytes, admitted) in [(5 * GIB - 1, false), (5 * GIB, true), (0, true)] {
+        ev.disk.as_mut().unwrap().isolated_pool = IsolatedPoolCapacity::Measured {
+            used_bytes: 3 * GIB,
+            largest_generation_bytes: 2 * GIB,
+            limit_bytes,
+            generations: 2,
+        };
+        if admitted {
+            assert!(matches!(evaluate(&ev), Evaluation::Isolate { .. }));
+        } else {
+            refusal_is(&ev, RefusalReason::PoolCapacityExhausted);
+        }
+    }
 }
 
 #[test]
