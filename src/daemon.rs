@@ -5492,6 +5492,17 @@ async fn poll(
             .await?;
         }
         let latest = crate::worker::active(home)?;
+        let settles_claims = |job: &crate::worker::Job| {
+            job.kind == "daemon-service"
+                && matches!(
+                    job.key.as_str(),
+                    "service:daemon-housekeeping"
+                        | "service:daemon-conductor"
+                        | "service:daemon-maintenance"
+                        | "service:daemon-decisions"
+                )
+        };
+        let settling_claims = latest.iter().any(settles_claims);
         if latest.iter().any(|job| job.key == "service:daemon-cache")
             || latest
                 .iter()
@@ -5651,19 +5662,18 @@ async fn poll(
             continue;
         }
         if owned.is_empty() && opts.once {
+            let first_settle = !settling_once_services;
             settling_once_services = true;
             // These finite services can own queue claims or publish answers.
             // A skipped claim is not an idle queue until they have finished;
             // scan again afterwards so their changes are actually scheduled.
-            if crate::worker::active(home)?.iter().any(|job| {
-                job.kind == "daemon-service"
-                    && matches!(
-                        job.key.as_str(),
-                        "service:daemon-housekeeping"
-                            | "service:daemon-conductor"
-                            | "service:daemon-maintenance"
-                    )
-            }) {
+            // A service can finish between the candidate scan and this
+            // observation, releasing a claim that just prevented dispatch.
+            // Always perform a service-free scan before declaring idle.
+            if first_settle
+                || settling_claims
+                || crate::worker::active(home)?.iter().any(settles_claims)
+            {
                 stop.idle(RECHECK_WHILE_BUSY.min(opts.poll)).await;
                 continue;
             }
@@ -6366,7 +6376,7 @@ async fn attempt(
         Starter::Review(_) if task.pr_recovery.is_some() => {
             let selected = task.pr_recovery.clone().expect("selected recovery");
             match selected.check_retained_task(task, &crate::run::home()) {
-                Ok(()) => Runner::recover_pr(&repo, &task.id, selected, config)
+                Ok(()) => Box::pin(Runner::recover_pr(&repo, &task.id, selected, config))
                     .await
                     .map(|mut r| {
                         r.state.attachments = attachments.clone();

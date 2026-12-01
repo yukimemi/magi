@@ -1069,7 +1069,7 @@ impl Runner {
         if state.stale_pr_recovery {
             state.event("recovery", "stale public PR: a content conflict requires an explicit base-conflict repair grant");
         }
-        Self::open_selected(repo, state, roles, max_parallel, base_commit, selection).await
+        Box::pin(Self::open_selected(repo, state, roles, max_parallel, base_commit, selection)).await
     }
 
     async fn open_selected(
@@ -1111,7 +1111,7 @@ impl Runner {
                 task_instruction: Some(selection.instruction.clone()),
             };
             state.save()?;
-            Self::open_review(repo, &branch, &mut state, base_commit, &takeover).await
+            Box::pin(Self::open_review(repo, &branch, &mut state, base_commit, &takeover)).await
         }
         .await;
         startup.finish(&mut state, opened)?;
