@@ -6087,6 +6087,7 @@ async fn attempt(
         branch_exists,
         unfinished.as_deref(),
     );
+    let valid_review_branch = review_branch.is_some();
     let retry_selected = task.replacement.is_some()
         && task.resumption.is_some()
         && !task.fresh_start
@@ -6227,9 +6228,8 @@ async fn attempt(
         return Vec::new();
     }
     let review_branch = if consume_review {
-        let valid = review_branch.is_some();
         task.review_instruction = None;
-        task.review_branch.take().filter(|_| valid)
+        task.review_branch.take().filter(|_| valid_review_branch)
     } else {
         None
     };

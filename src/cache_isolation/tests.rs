@@ -300,5 +300,21 @@ fn dispatch_requires_the_same_contention_and_checks_shared_fallback_separately()
     cfg.disk.min_free_bytes = 0;
     assert!(matches!(dispatch(|_, _| LeaseInspection::Free, |_| anyhow::bail!("unmeasurable volume"), &cfg), DispatchRevalidation::HoldForWait { .. }));
     cfg.disk.cache_limit_bytes = GIB - 1;
-    assert!(matches!(dispatch(named, plenty, &cfg), DispatchRevalidation::HoldForWait { fallback, .. } if fallback.reason == RefusalReason::PoolCapacityExhausted));
+    let DispatchRevalidation::HoldForWait { fallback, .. } =
+        dispatch(named, plenty, &cfg)
+    else {
+        panic!("exhausted pool must hold while shared is busy");
+    };
+    assert_eq!(fallback.reason, RefusalReason::PoolCapacityExhausted);
+    assert!(!fallback.fell_back_to_shared);
+    task.hold_machine(Some("Build cache admission is waiting".into()));
+    task.conductor_build_cache.as_mut().unwrap().fallback = Some(fallback);
+    f.queue.put(&mut task).unwrap();
+    let mut ev = f.evidence(&task, named);
+    ev.disk.as_mut().unwrap().isolated_pool = empty_pool(home, GIB - 1);
+    refusal_is(&ev, RefusalReason::PoolCapacityExhausted);
+    ev.disk.as_mut().unwrap().isolated_pool = empty_pool(home, 4 * GIB);
+    assert!(matches!(evaluate(&ev), Evaluation::Isolate { ref fingerprint, .. } if fingerprint == decision.fingerprint()));
+    assert!(matches!(f.apply(&mut task, &decision, named), ApplyOutcome::IsolatedNewRuns { .. }));
+    assert!(matches!(f.apply(&mut task, &decision, named), ApplyOutcome::NoOp { .. }));
 }

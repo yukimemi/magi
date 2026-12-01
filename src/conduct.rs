@@ -1611,7 +1611,6 @@ impl Conductor {
         };
         let runnable_views: Vec<_> = queued.iter().filter_map(&mut task_view).collect();
         let stalled_views: Vec<_> = stalled.iter().filter_map(&mut task_view).collect();
-            .collect();
         let mut finished_views = Vec::with_capacity(finished.len());
         for t in finished {
             let note = notes.remove(&t.id);
@@ -2299,10 +2298,11 @@ mod tests {
                     Conductor::new()
                         .run_once(
                             &cfg,
-                            dir.path(),
+                            CacheApplyContext { home: dir.path(), repo: dir.path(), daemon_config: None },
+                            BTreeMap::new(),
+                            false,
                             &queue,
                             &questions,
-                            dir.path(),
                             &queued,
                             &[],
                             &finished,
@@ -2375,10 +2375,11 @@ mod tests {
                     Conductor::new()
                         .run_once(
                             &cfg,
-                            dir.path(),
+                            CacheApplyContext { home: dir.path(), repo: dir.path(), daemon_config: None },
+                            BTreeMap::new(),
+                            false,
                             &queue,
                             &questions,
-                            dir.path(),
                             &queued,
                             &[],
                             &finished,
@@ -2449,10 +2450,11 @@ mod tests {
                         Conductor::new()
                             .run_once(
                                 &cfg,
-                                dir.path(),
+                                CacheApplyContext { home: dir.path(), repo: dir.path(), daemon_config: None },
+                                BTreeMap::new(),
+                                false,
                                 &queue,
                                 &questions,
-                                dir.path(),
                                 &queued,
                                 &[],
                                 &finished,
@@ -2493,10 +2495,11 @@ mod tests {
         Conductor::new()
             .run_once(
                 &cfg,
-                dir.path(),
+                CacheApplyContext { home: dir.path(), repo: dir.path(), daemon_config: None },
+                BTreeMap::new(),
+                false,
                 &queue,
                 &questions,
-                dir.path(),
                 &[waiting.clone()],
                 &[],
                 &[],
@@ -2568,10 +2571,11 @@ printf '%s\n' "$MOCK_REPLY"
         Conductor::new()
             .run_once(
                 &cfg,
-                dir.path(),
+                CacheApplyContext { home: dir.path(), repo: dir.path(), daemon_config: None },
+                BTreeMap::new(),
+                false,
                 &queue,
                 &questions,
-                dir.path(),
                 &[waiting.clone(), asking.clone(), holding.clone()],
                 &[],
                 &[],
@@ -2611,6 +2615,7 @@ printf '%s\n' "$MOCK_REPLY"
                 choices: Vec::new(),
                 actions: BTreeMap::new(),
                 question_decision: None,
+                build_cache: None,
                 evidence: Vec::new(),
                 missing_dependencies: Vec::new(),
             }],
@@ -2644,6 +2649,7 @@ printf '%s\n' "$MOCK_REPLY"
                 choices: vec!["SQLite".to_owned(), "Redis".to_owned()],
                 actions: BTreeMap::new(),
                 question_decision: None,
+                build_cache: None,
                 evidence: Vec::new(),
                 missing_dependencies: Vec::new(),
             }],
@@ -2768,6 +2774,7 @@ printf '%s\n' "$MOCK_REPLY"
                     choices: Vec::new(),
                     actions: BTreeMap::new(),
                     question_decision: None,
+                    build_cache: None,
                     evidence: Vec::new(),
                     missing_dependencies: Vec::new(),
                 }],

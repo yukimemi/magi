@@ -492,8 +492,11 @@ fn evaluate_at(ev: &CacheIsolationEvidence, stage: Stage) -> Evaluation {
         return refusal(ev, reason, detail);
     }
     let fingerprint = quantized_fingerprint(ev, "isolate:new_runs");
+    // A hold for failed admission can be reconsidered once the live checks
+    // above pass. Only a successful fallback to shared settles this offer.
     if let Some(choice) = &ev.conductor_choice
-        && choice.fingerprint == fingerprint && choice.fallback.is_some()
+        && choice.fingerprint == fingerprint
+        && choice.fallback.as_ref().is_some_and(|f| f.fell_back_to_shared)
     {
         return Evaluation::Refuse {
             reason: RefusalReason::DispatchFallbackRecorded,
