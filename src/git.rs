@@ -1368,20 +1368,11 @@ pub async fn set_worktree_hooks_path(worktree: &Path, hooks_dir: &Path) -> Resul
         // receipt (or roll it back on failed verification) when we didn't write.
         return verify_hooks_path(worktree, &file, &dir).await;
     }
-    if !values.is_empty() {
-        ensure!(
-            journal.legacy
-                && !journal.files.contains_key(&file)
-                && values
-                    .split_terminator('\0')
-                    .all(|v| is_run_hooks_path(v, &hooks)),
-            "refusing to overwrite {HOOKS_PATH} in {}",
-            file.display()
-        );
-        for old in values.split_terminator('\0') {
-            unset_hooks_value(worktree, &file, old, true).await?;
-        }
-    }
+    ensure!(
+        values.is_empty(),
+        "refusing to overwrite {HOOKS_PATH} in {}",
+        file.display()
+    );
     // Persist intent before Git can mutate the file. Only the value with this
     // exact spelling can be removed; equivalent operator spellings are foreign.
     journal.files.insert(file.clone(), Some(dir.clone()));
@@ -1433,17 +1424,13 @@ pub(crate) async fn clear_hooks_in(repo: &Path, file: &Path, hooks_dir: &Path) -
         return Ok(0);
     }
     let values = direct_hooks_values(repo, file).await?;
-    let mut removed = 0;
-    for value in values
+    if values
         .split_terminator('\0')
-        .filter(|v| is_run_hooks_path(v, &hooks))
+        .any(|v| is_run_hooks_path(v, &hooks))
     {
-        removed += usize::from(unset_hooks_value(repo, file, value, true).await?);
+        tracing::warn!(config = %file.display(), "unrecorded legacy {HOOKS_PATH}; verify ownership and remove manually if stale");
     }
-    if removed != 0 {
-        journal.release(file, &hooks)?;
-    }
-    Ok(removed)
+    Ok(0)
 }
 
 /// Exclude a path from a worktree's status without touching `.gitignore`.
@@ -3214,8 +3201,7 @@ done
         clear_worktree_hooks_path(&wt, &hooks).await.unwrap();
         clear_worktree_hooks_path(&wt, &hooks).await.unwrap();
         assert_eq!(direct_hooks_values(&wt, &file).await.unwrap(), "other \0");
-        // This run had no fresh-start marker. A receipt for the resumed
-        // linked install cannot rule out a shared write by the older binary.
+        // A resumed linked install does not prove ownership of shared config.
         git(
             &repo,
             &["config", "--local", "--add", HOOKS_PATH, &path_arg(&hooks)],
@@ -3223,12 +3209,12 @@ done
         .await
         .unwrap();
         let shared = repo.join(".git/config").canonicalize().unwrap();
-        assert_eq!(clear_hooks_in(&repo, &shared, &hooks).await.unwrap(), 1);
+        assert_eq!(clear_hooks_in(&repo, &shared, &hooks).await.unwrap(), 0);
         assert_eq!(
             git(&repo, &["config", "--get-all", HOOKS_PATH])
                 .await
                 .unwrap(),
-            "operator-hooks"
+            format!("operator-hooks\n{}", path_arg(&hooks))
         );
     }
 
@@ -3354,6 +3340,16 @@ done
                 .replace('\\', "/");
             assert!(legacy.starts_with("//?/"));
             git(&wt, &["config", "--worktree", HOOKS_PATH, &legacy])
+                .await
+                .unwrap();
+            clear_worktree_hooks_path(&wt, &hooks).await.unwrap();
+            assert_eq!(
+                git(&wt, &["config", "--worktree", "--get", HOOKS_PATH])
+                    .await
+                    .unwrap(),
+                legacy
+            );
+            git(&wt, &["config", "--worktree", "--unset", HOOKS_PATH])
                 .await
                 .unwrap();
         }

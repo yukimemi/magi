@@ -258,10 +258,13 @@ mod tests {
                 "{}\nunchanged",
                 git::path_arg(&home.join("other/runs").join(id).join("hooks"))
             );
-            for file in [&shared, &linked] {
-                add_value(repo, file, "core.hooksPath", &foreign).await;
-                add_value(repo, file, "core.hooksPath", &raw).await;
-            }
+            // Only the linked setting has a write receipt. The shared legacy
+            // value is indistinguishable from an operator's deliberate choice.
+            git::enable_worktree_config(repo).await.unwrap();
+            git::set_worktree_hooks_path(&checkout, &hooks).await.unwrap();
+            add_value(repo, &shared, "core.hooksPath", &foreign).await;
+            add_value(repo, &shared, "core.hooksPath", &raw).await;
+            add_value(repo, &linked, "core.hooksPath", &foreign).await;
             configs.push((shared, linked, foreign, raw));
         }
         // This run exists and is dead, but the value is in the wrong repo.
@@ -283,7 +286,7 @@ mod tests {
         // marker. No guessed inactivity while a resume owns this generation.
         let held = crate::driver::maintenance(&home, ids[1]).unwrap();
         let pass = super::super::housekeep(&cfg, &home, &bay, &repos[0], Timestamp::now()).await;
-        assert_eq!(pass.stale_hooks_repaired, 2);
+        assert_eq!(pass.stale_hooks_repaired, 1);
         let values = |repo: usize, linked: bool| {
             let file = if linked {
                 &configs[repo].1
@@ -294,7 +297,7 @@ mod tests {
         };
         assert_eq!(
             values(0, false).await.unwrap(),
-            format!("{}\0{}\0", configs[0].2, configs[1].3)
+            format!("{}\0{}\0{}\0", configs[0].2, configs[0].3, configs[1].3)
         );
         assert_eq!(
             values(0, true).await.unwrap(),
@@ -310,7 +313,12 @@ mod tests {
             git::direct_hooks_values(&repos[0], &primary).await.unwrap(),
             format!("{}\0", configs[0].3)
         );
-        assert!(values(1, true).await.unwrap().contains(&configs[1].3));
+        assert!(
+            values(1, true)
+                .await
+                .unwrap()
+                .contains(&git::path_arg(&runs.join(ids[1]).join("hooks")))
+        );
         drop(held);
 
         // Without a usable process/lease identity, even an old blocked
@@ -322,7 +330,7 @@ mod tests {
         unknown.save_under(&home).unwrap();
         assert_eq!(repair(&cfg, &home, &repos[0], Timestamp::now()).await, 0);
         exited(&home, ids[1]);
-        assert_eq!(repair(&cfg, &home, &repos[0], Timestamp::now()).await, 2);
+        assert_eq!(repair(&cfg, &home, &repos[0], Timestamp::now()).await, 1);
         assert_eq!(repair(&cfg, &home, &repos[0], Timestamp::now()).await, 0);
     }
 

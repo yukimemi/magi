@@ -1800,6 +1800,12 @@ impl Runner {
         // drops the future entirely is recovered by fold or maintenance.
         let result = match runner.finish_candidate_hooks().await {
             Ok(()) => result,
+            Err(cleanup) if cleanup.is::<crate::repo_lock::ResourceBlocked>() => {
+                runner
+                    .state
+                    .event("hooks", format!("cleanup deferred to maintenance: {cleanup:#}"));
+                result
+            }
             Err(cleanup) => {
                 runner
                     .state
@@ -2761,8 +2767,7 @@ impl Runner {
             return ensure_setup_config(&mut self.state, &repo).await;
         };
         let hooks = prepare_candidate_hooks(&mut self.state, &repo).await?;
-        // Migrating a legacy pass must not leave its old shared override in
-        // effect for the operator while the resumed pass is running.
+        // Check shared legacy settings without claiming unrecorded ownership.
         crate::clean::clear_shared_run_hooks(&repo, &hooks).await?;
         let common = crate::repo_lock::common_dir(&repo).await?;
         for c in self.state.candidates[start..]
@@ -2786,7 +2791,11 @@ impl Runner {
         {
             return Ok(());
         }
-        let wait = repository_wait(&self.state, None);
+        let wait = if self.state.parked || self.state.resource_block.is_some() {
+            crate::repo_lock::WaitPolicy::immediate()
+        } else {
+            repository_wait(&self.state, None)
+        };
         let _coordination = crate::repo_lock::SeatLease::operation_with(
             &self.state.repo,
             self.state.config.coordination.as_ref(),
@@ -16631,6 +16640,30 @@ mod tests {
         resumed.state.enabled_worktree_config = true;
         resumed.restore_candidate_config().await.unwrap();
         assert_eq!(direct_candidate_hook(&worktree).await, Some(installed));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn candidate_hooks_defer_cleanup_when_repository_is_blocked() {
+        use std::os::fd::AsRawFd as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut runner = registered_runner(tmp.path()).await;
+        runner.state.config.graph.timeout_resource_wait = 1;
+        runner.state.config.agents = vec![spec("implement")];
+        runner.state.save().unwrap();
+        let worktree = runner.state.candidates[0].worktree.clone();
+        let external = std::fs::File::create(runner.state.repo.join(".git/updater.lock")).unwrap();
+        assert_eq!(
+            unsafe { libc::flock(external.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        runner.execute().await.unwrap();
+        assert_eq!(runner.state.status, RunStatus::Blocked);
+        assert!(runner.state.driver_exited);
+        assert!(direct_candidate_hook(&worktree).await.is_some());
+        drop(external);
+        runner.finish_candidate_hooks().await.unwrap();
+        assert_eq!(direct_candidate_hook(&worktree).await, None);
     }
 
     #[tokio::test]
