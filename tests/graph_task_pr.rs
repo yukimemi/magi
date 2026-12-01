@@ -610,6 +610,8 @@ async fn stale_ready_recovery(conflicting: bool) {
             instruction: Some("Keep both notes".into()),
             replace_request: None,
             evidence_digest: None,
+            reopen_occurrence: None,
+            confirm_legacy_reopen_hold: None,
         };
         magi::repair_budget::grant(&queue, &magi::run::home(), request)
             .await
