@@ -482,7 +482,7 @@ async fn check_filing(
             && filing.solo
             && matches!(&filing.source, crate::queue::Source::Agent { run, node }
             if run == &talk.id && node == crate::queue::CHAT_NODE),
-        "standing fix filing requires --solo, this chat's provenance, and no seeds, attachments, hold, priority, urgent dispatch, or build-cache override"
+        "standing fix filing requires --solo, this chat's provenance, and no issue, seeds, attachments, hold, priority, urgent dispatch, or build-cache override"
     );
     let hits = crate::dupes::check(
         queue,

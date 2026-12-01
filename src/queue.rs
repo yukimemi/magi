@@ -1447,6 +1447,7 @@ impl Task {
     pub fn source_label(&self) -> String {
         let actor = self.source.label();
         match &self.issue {
+            Some(issue) if self.source == Source::Human => format!("issue #{}", issue.number),
             Some(issue) => format!("{actor} · issue #{}", issue.number),
             None => actor,
         }
@@ -3724,6 +3725,9 @@ impl Queue {
             if task.chat.is_none() {
                 task.chat = stored.chat.clone();
             }
+            if task.issue.is_none() {
+                task.issue = stored.issue.clone();
+            }
             append_missing(&mut task.chat_notices, stored.chat_notices);
             for failure in stored.startup_failures {
                 task.record_startup_failure(failure);
@@ -5300,7 +5304,15 @@ mod tests {
             assert_eq!(saved.source, t.source);
             assert_eq!(saved.filed_by_chat(), t.filed_by_chat());
             assert_eq!(saved.chat_talk(), t.filed_by_chat());
-            assert!(saved.source_label().contains("issue #42"));
+            if saved.source == Source::Human {
+                assert_eq!(saved.source_label(), "issue #42");
+            } else {
+                assert!(saved.source_label().contains("issue #42"));
+            }
+            let mut stale = saved;
+            stale.issue = None;
+            q.put(&mut stale).unwrap();
+            assert_eq!(q.get(&t.id).unwrap().issue_ref(), Some(issue.clone()));
         }
         let mut old = serde_json::to_value(task("legacy")).unwrap();
         old["schema"] = serde_json::json!(26);
