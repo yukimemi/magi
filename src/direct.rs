@@ -37,6 +37,8 @@ pub struct Filing {
     pub repo: PathBuf,
     /// Who asked: the operator, or the agent seat named by `MAGI_RUN` / `MAGI_NODE`.
     pub source: Source,
+    /// Imported issue, if any.
+    pub issue: Option<crate::queue::IssueRef>,
     /// `--solo`.
     pub solo: bool,
     /// Command-line choices carried onto the task.
@@ -50,6 +52,7 @@ pub struct Filing {
 impl Filing {
     fn into_task(self) -> Task {
         let mut task = Task::new(self.title, self.instruction, self.repo, self.source);
+        task.issue = self.issue;
         task.sources = self.sources;
         task.solo = self.solo;
         task.review_of = self.review_of;
@@ -399,6 +402,7 @@ mod tests {
             title: "review x".to_owned(),
             repo: repo.to_path_buf(),
             source: Source::Human,
+            issue: None,
             solo: false,
             overrides: RunOverrides {
                 merge: Some("none".to_owned()),

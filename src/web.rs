@@ -4439,7 +4439,7 @@ fn task_outcome(
         short: task.short().to_owned(),
         title: task.title.clone(),
         id: task.id.clone(),
-        source_label: task.source.label(),
+        source_label: task.source_label(),
         source_link: source_link(&task.source),
         status: task.status.as_str(),
         attempts: task.attempts,
@@ -5154,7 +5154,7 @@ struct TaskView {
 impl From<Task> for TaskView {
     fn from(task: Task) -> Self {
         Self {
-            source_label: task.source.label(),
+            source_label: task.source_label(),
             reassignment_notes: Vec::new(),
             source_link: source_link(&task.source),
             status_str: task.status.as_str(),
@@ -6302,7 +6302,7 @@ async fn search_get(
                 // `source` serialises as a tagged object; the label is what
                 // the operator reads ("human", "chat@a1b2").
                 if let Some(o) = v.as_object_mut() {
-                    o.insert("filed_by".to_owned(), t.source.label().into());
+                    o.insert("filed_by".to_owned(), t.source_label().into());
                 }
                 Some((t.id, v))
             });
@@ -17704,6 +17704,13 @@ mod tests {
             run: "a b/c".to_owned(),
             node: crate::queue::CHAT_NODE.to_owned(),
         };
+        t.issue = Some(crate::queue::IssueRef {
+            number: 3,
+            repo: "o/r".into(),
+        });
+        let view = TaskView::from(t.clone());
+        assert!(view.source_label.contains("issue #3"));
+        assert_eq!(view.source_link.unwrap().href, "#/chat/a%20b%2Fc");
         let f = flow_for(&t, &[]);
         assert_eq!(f.nodes[0].key, "chat");
         assert_eq!(f.nodes[0].kind, "chat");

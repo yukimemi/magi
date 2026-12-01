@@ -149,7 +149,8 @@ use crate::id_reserve::{IdSource, path_exists};
 /// 25: append-only completion/reopen audit and occurrence-bound completion notices.
 ///
 /// 26: typed conclusive `head_e2e` machine hold cause.
-pub const SCHEMA: u32 = 26;
+/// 27: issue provenance independent of filing attribution.
+pub const SCHEMA: u32 = 27;
 
 const RECOVERY_HOLD_SCHEMA: u32 = 24;
 
@@ -233,6 +234,15 @@ pub enum Source {
         /// `owner/repo`, as `gh` reports it.
         repo: String,
     },
+}
+
+/// GitHub issue imported as the task instruction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueRef {
+    /// Issue number in the originating repository.
+    pub number: u64,
+    /// GitHub `owner/repo`.
+    pub repo: String,
 }
 
 /// The `node` a [`Source::Agent`] carries when the asker is a chat
@@ -543,6 +553,9 @@ pub struct Task {
     pub reassignments: Vec<Reassignment>,
     /// Who asked.
     pub source: Source,
+    /// Issue reference, independent of the filing actor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<IssueRef>,
     /// Durable destination for task decision messages (including tasks filed outside chat).
     #[serde(default)]
     pub chat: Option<String>,
@@ -1255,6 +1268,7 @@ impl Task {
             repo,
             reassignments: Vec::new(),
             source,
+            issue: None,
             chat: None,
             priority: 0,
             solo: false,
@@ -1415,6 +1429,27 @@ impl Task {
         match &self.source {
             Source::Agent { run, node } if node == CHAT_NODE => Some(run),
             _ => None,
+        }
+    }
+
+    /// Issue provenance, including legacy records that stored it as the actor.
+    pub fn issue_ref(&self) -> Option<IssueRef> {
+        self.issue.clone().or_else(|| match &self.source {
+            Source::Issue { number, repo } => Some(IssueRef {
+                number: *number,
+                repo: repo.clone(),
+            }),
+            _ => None,
+        })
+    }
+
+    /// Filing actor and imported issue, when both are known.
+    pub fn source_label(&self) -> String {
+        let actor = self.source.label();
+        match &self.issue {
+            Some(issue) if self.source == Source::Human => format!("issue #{}", issue.number),
+            Some(issue) => format!("{actor} · issue #{}", issue.number),
+            None => actor,
         }
     }
 
@@ -3690,6 +3725,9 @@ impl Queue {
             if task.chat.is_none() {
                 task.chat = stored.chat.clone();
             }
+            if task.issue.is_none() {
+                task.issue = stored.issue.clone();
+            }
             append_missing(&mut task.chat_notices, stored.chat_notices);
             for failure in stored.startup_failures {
                 task.record_startup_failure(failure);
@@ -5240,6 +5278,50 @@ mod tests {
             PathBuf::from("."),
             Source::Human,
         )
+    }
+
+    #[test]
+    fn issue_provenance_survives_queue_round_trip_without_inventing_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let q = Queue::at(dir.path().to_path_buf());
+        let issue = IssueRef {
+            number: 42,
+            repo: "owner/repo".into(),
+        };
+        for source in [
+            Source::Human,
+            Source::Agent {
+                run: "20260101-010101-abcd".into(),
+                node: CHAT_NODE.into(),
+            },
+        ] {
+            let mut t = task("issue");
+            t.source = source;
+            t.issue = Some(issue.clone());
+            q.put(&mut t).unwrap();
+            let saved = q.get(&t.id).unwrap();
+            assert_eq!(saved.issue_ref(), Some(issue.clone()));
+            assert_eq!(saved.source, t.source);
+            assert_eq!(saved.filed_by_chat(), t.filed_by_chat());
+            assert_eq!(saved.chat_talk(), t.filed_by_chat());
+            if saved.source == Source::Human {
+                assert_eq!(saved.source_label(), "issue #42");
+            } else {
+                assert!(saved.source_label().contains("issue #42"));
+            }
+            let mut stale = saved;
+            stale.issue = None;
+            q.put(&mut stale).unwrap();
+            assert_eq!(q.get(&t.id).unwrap().issue_ref(), Some(issue.clone()));
+        }
+        let mut old = serde_json::to_value(task("legacy")).unwrap();
+        old["schema"] = serde_json::json!(26);
+        old["source"] = serde_json::json!({"kind":"issue","number":42,"repo":"owner/repo"});
+        let legacy: Task = serde_json::from_value(old).unwrap();
+        assert_eq!(legacy.issue_ref(), Some(issue));
+        assert_eq!(legacy.filed_by_chat(), None);
+        assert_eq!(legacy.chat_talk(), None);
+        assert_eq!(legacy.source_label(), "issue #42");
     }
 
     #[test]

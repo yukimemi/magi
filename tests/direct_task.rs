@@ -30,6 +30,7 @@ fn review_filing(fx: &common::Fixture, branch: &str, config: std::path::PathBuf)
         instruction: format!("Review the branch `{branch}`."),
         repo: fx.repo.clone(),
         source: Source::Human,
+        issue: None,
         solo: false,
         overrides: RunOverrides {
             merge: Some("none".to_owned()),

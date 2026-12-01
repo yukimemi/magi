@@ -1340,6 +1340,10 @@ mod tests {
                 node: crate::queue::CHAT_NODE.to_owned(),
             },
         );
+        t.issue = Some(crate::queue::IssueRef {
+            number: 42,
+            repo: "owner/repo".into(),
+        });
         t.start("run-1".to_owned());
         let tasks = [t];
         assert!(authorize_post(&tasks, "run-1", "implement", "talk-a").is_ok());

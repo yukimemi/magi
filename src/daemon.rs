@@ -12551,6 +12551,7 @@ mod tests {
                 title: "direct".into(),
                 repo: repo.clone(),
                 source: crate::queue::Source::Human,
+                issue: None,
                 solo: false,
                 overrides,
                 review_of: None,
