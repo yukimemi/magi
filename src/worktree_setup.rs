@@ -471,9 +471,13 @@ async fn hide(wt: &Path, dir: &Path, paths: &[String]) -> Result<()> {
         }
     }
     std::fs::write(&file, body).with_context(|| format!("write {}", file.display()))?;
-    git::git(wt, &["config", "--worktree", "core.excludesFile", &file_s])
-        .await
-        .map(|_| ())
+    let config = git::path_arg(&dir.join("config.worktree"));
+    git::git(
+        wt,
+        &["config", "--file", &config, "core.excludesFile", &file_s],
+    )
+    .await
+    .map(|_| ())
 }
 
 impl SetupStep {
@@ -533,7 +537,7 @@ mod tests {
             .await
             .unwrap();
         // What `prep` and the other callers take before setup runs.
-        git::acquire_worktree_config(&repo).await.unwrap();
+        git::acquire_worktree_config(&repo, &repo).await.unwrap();
         (tmp, repo, wt)
     }
     #[cfg(unix)]
@@ -732,7 +736,7 @@ mod tests {
     #[tokio::test]
     async fn products_without_worktree_config_fail_loudly_and_leave_shared_config_alone() {
         let (_t, repo, wt) = scratch().await;
-        git::release_worktree_config(&repo).await.unwrap();
+        git::release_worktree_config(&repo, &repo).await.unwrap();
         std::fs::write(repo.join("secret"), "s\n").unwrap();
         let err = format!(
             "{:#}",

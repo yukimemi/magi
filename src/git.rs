@@ -105,7 +105,7 @@ async fn worktree_add_raw(cwd: &Path, args: &[&str], kill_on_drop: bool) -> Resu
     git_raw_unlocked(cwd, args, kill_on_drop).await
 }
 
-async fn lock_worktree_config(repo: &Path) -> Result<std::fs::File> {
+async fn lock_worktree_config(repo: &Path) -> Result<(std::fs::File, PathBuf)> {
     let common = git_raw_unlocked(
         repo,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -128,7 +128,7 @@ async fn lock_worktree_config(repo: &Path) -> Result<std::fs::File> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         match crate::pr_head::try_lock_file(&file) {
-            Ok(()) => return Ok(file),
+            Ok(()) => return Ok((file, common)),
             Err(e)
                 if e.kind() == std::io::ErrorKind::WouldBlock || e.raw_os_error() == Some(33) =>
             {
@@ -1137,98 +1137,320 @@ pub async fn disable_worktree_config(repo: &Path) -> Result<()> {
     Ok(())
 }
 
-/// How many runs currently want `extensions.worktreeConfig` on for one
-/// repository, and whether magi is the one that turned it on.
-struct WorktreeConfigRef {
-    /// Runs holding a reference, via [`acquire_worktree_config`].
-    count: usize,
-    /// Did *this process* flip the setting from off to on? If not - it was
-    /// already `true` when the first run in this process asked - nothing
-    /// here ever turns it off either; that is what [`enable_worktree_config`]
-    /// already decided for the single-run case, and the ref-counted version
-    /// must not second-guess it.
-    we_enabled: bool,
+mod worktree_config;
+pub(crate) use worktree_config::worktree_config_owners;
+pub use worktree_config::{acquire_worktree_config, release_worktree_config};
+
+const HOOKS_PATH: &str = "core.hooksPath";
+
+/// Missing records are possible only for pre-journal runs. Such runs can
+/// still have legacy writes in *other* files (including the shared config).
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct HookWrites {
+    legacy: bool,
+    // None remembers a released legacy file, so a repeat cleanup cannot
+    // reclaim a value the operator installed after the first cleanup.
+    files: std::collections::BTreeMap<PathBuf, Option<String>>,
 }
 
-/// One entry per repository, each guarded by its own `tokio::sync::Mutex` so
-/// that two repositories' acquisitions never wait on each other - only two
-/// runs in the *same* repository do, which is the point.
-///
-/// A `std::sync::Mutex` guards the map itself, held only long enough to find
-/// or insert an entry and clone its `Arc`, never across an `.await`.
-static WORKTREE_CONFIG: std::sync::LazyLock<
-    std::sync::Mutex<
-        std::collections::HashMap<PathBuf, std::sync::Arc<tokio::sync::Mutex<WorktreeConfigRef>>>,
-    >,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+impl HookWrites {
+    fn path(hooks: &Path) -> Result<PathBuf> {
+        Ok(hooks
+            .parent()
+            .context("missing run directory")?
+            .join("hook-writes.json"))
+    }
 
-/// The per-repository slot, creating it if this is the first run to ask.
-fn worktree_config_slot(repo: &Path) -> std::sync::Arc<tokio::sync::Mutex<WorktreeConfigRef>> {
-    let mut map = WORKTREE_CONFIG
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    map.entry(repo.to_path_buf())
-        .or_insert_with(|| {
-            std::sync::Arc::new(tokio::sync::Mutex::new(WorktreeConfigRef {
-                count: 0,
-                we_enabled: false,
-            }))
-        })
-        .clone()
+    fn load(hooks: &Path) -> Result<Option<Self>> {
+        let path = Self::path(hooks)?;
+        match path.symlink_metadata() {
+            Ok(meta) => {
+                ensure!(meta.is_file(), "not a regular hook ownership record");
+                Ok(Some(serde_json::from_slice(&std::fs::read(path)?)?))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn save(&self, hooks: &Path) -> Result<()> {
+        crate::fold_evidence::atomic_write(&Self::path(hooks)?, &serde_json::to_vec(self)?)
+    }
+
+    fn new(legacy: bool) -> Self {
+        Self {
+            legacy,
+            files: Default::default(),
+        }
+    }
+
+    fn release(&mut self, file: &Path, hooks: &Path) -> Result<()> {
+        if self.legacy {
+            self.files.insert(file.to_owned(), None);
+        } else {
+            self.files.remove(file);
+        }
+        self.save(hooks)
+    }
 }
 
-/// Take a reference on `extensions.worktreeConfig` being on for `repo`.
-///
-/// [`enable_worktree_config`] alone is only safe for one run in a repository
-/// at a time: it is a plain get-then-set, so a second run's "already true?"
-/// check can see the first run's write and conclude it owns nothing to turn
-/// back off, while the first run's own cleanup turns the setting off under
-/// the second run's feet the moment *it* finishes - the exact race that let a
-/// finished run's fold disable the hook a still-running sibling in the same
-/// repository depended on. This ref-counts instead: the setting is turned on
-/// once, by whichever caller is first, and turned off only once every caller
-/// has released it via [`release_worktree_config`].
-///
-/// The per-repository lock is held across the `git config` call for the
-/// first acquire, so a second, concurrent acquire for the same repository
-/// waits for it rather than racing it - without that, both could observe
-/// "not yet counted" and both try to flip the setting on.
-pub async fn acquire_worktree_config(repo: &Path) -> Result<()> {
-    let slot = worktree_config_slot(repo);
-    let mut entry = slot.lock().await;
-    entry.count += 1;
-    if entry.count == 1 {
-        entry.we_enabled = enable_worktree_config(repo).await?;
+/// Mark a newly reserved run before any checkout can inherit an operator
+/// value. For these runs an absent receipt always means "not ours".
+pub(crate) fn begin_worktree_hooks(hooks: &Path) -> Result<()> {
+    if HookWrites::load(hooks)?.is_none() {
+        HookWrites::new(false).save(hooks)?;
     }
     Ok(())
 }
 
-/// Release a reference taken by [`acquire_worktree_config`].
-///
-/// Only the last release for a repository actually calls
-/// [`disable_worktree_config`], and only when this process was the one that
-/// turned the setting on in the first place.
-pub async fn release_worktree_config(repo: &Path) -> Result<()> {
-    let slot = worktree_config_slot(repo);
-    let mut entry = slot.lock().await;
-    entry.count = entry.count.saturating_sub(1);
-    if entry.count == 0 && entry.we_enabled {
-        disable_worktree_config(repo).await?;
-        entry.we_enabled = false;
+/// Old Windows writers used native separators and/or retained the verbatim
+/// prefix. Compare the whole run directory, never a suffix or an expanded alias.
+pub(crate) fn is_run_hooks_path(value: &str, hooks: &Path) -> bool {
+    let Some(expected) = hooks.to_str().filter(|_| hooks.is_absolute()) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        windows_cli_path(value).eq_ignore_ascii_case(&windows_cli_path(expected))
     }
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        value == expected
+    }
 }
 
-/// Point a single worktree at its own hooks directory.
-///
-/// `core.hooksPath` is normally repo-wide; scoping it with `--worktree` keeps
-/// the operator's own hooks untouched in the primary worktree, and the setting
-/// disappears together with the worktree.
-pub async fn set_worktree_hooks_path(worktree: &Path, hooks_dir: &Path) -> Result<()> {
-    let dir = path_arg(hooks_dir);
-    git(worktree, &["config", "--worktree", "core.hooksPath", &dir])
+/// `git config --file` follows symlinks, including when updating the file.
+fn hooks_config_exists(file: &Path) -> Result<bool> {
+    file.to_str().context("non UTF-8 Git config path")?;
+    match file.symlink_metadata() {
+        Ok(meta) => {
+            ensure!(
+                meta.is_file() && file.canonicalize()? == file,
+                "refusing redirected Git config: {}",
+                file.display()
+            );
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let parent = file.parent().context("missing Git config directory")?;
+            ensure!(
+                parent.canonicalize()? == parent,
+                "refusing redirected Git config directory: {}",
+                parent.display()
+            );
+            Ok(false)
+        }
+        Err(e) => Err(e).context("inspect Git config"),
+    }
+}
+
+/// NUL-terminated values physically in `file`, never from included configs.
+pub(crate) async fn direct_hooks_values(repo: &Path, file: &Path) -> Result<String> {
+    if !hooks_config_exists(file)? {
+        return Ok(String::new());
+    }
+    let out = git_raw(
+        repo,
+        &[
+            "config",
+            "--file",
+            &path_arg(file),
+            "--no-includes",
+            "--null",
+            "--get-all",
+            HOOKS_PATH,
+        ],
+    )
+    .await?;
+    match out.code {
+        Some(0) if out.stdout.ends_with('\0') => Ok(out.stdout),
+        Some(1) if out.stdout.is_empty() && out.stderr.is_empty() => Ok(String::new()),
+        _ => bail!("read {HOOKS_PATH} from {}: {}", file.display(), out.stderr),
+    }
+}
+
+/// Git compares the literal observed value under its own config lock; a value
+/// replaced by the operator between inspection and removal stays untouched.
+async fn unset_hooks_value(repo: &Path, file: &Path, value: &str, all: bool) -> Result<bool> {
+    if !hooks_config_exists(file)? {
+        return Ok(false);
+    }
+    let out = git_raw(
+        repo,
+        &[
+            "config",
+            "--file",
+            &path_arg(file),
+            "--no-includes",
+            "--fixed-value",
+            if all { "--unset-all" } else { "--unset" },
+            HOOKS_PATH,
+            value,
+        ],
+    )
+    .await?;
+    match out.code {
+        Some(0) => Ok(true),
+        Some(5) if out.stderr.is_empty() => Ok(false),
+        _ => bail!("unset {HOOKS_PATH} in {}: {}", file.display(), out.stderr),
+    }
+}
+
+pub(crate) async fn linked_hooks_config(worktree: &Path) -> Result<PathBuf> {
+    let dot_git = worktree.join(".git");
+    ensure!(
+        dot_git.symlink_metadata()?.is_file()
+            && dot_git.canonicalize()? == worktree.canonicalize()?.join(".git"),
+        "not a linked checkout: {}",
+        worktree.display()
+    );
+    Ok(rebase_scratch_admin(worktree, worktree)
         .await
-        .map(|_| ())
+        .context("verify linked checkout for hooks")?
+        .join("config.worktree"))
+}
+
+async fn verify_hooks_path(worktree: &Path, file: &Path, dir: &str) -> Result<()> {
+    let values = direct_hooks_values(worktree, file).await?;
+    ensure!(
+        values.strip_suffix('\0') == Some(dir),
+        "{HOOKS_PATH} changed during installation"
+    );
+    let effective = git(
+        worktree,
+        &[
+            "config",
+            "--null",
+            "--show-scope",
+            "--show-origin",
+            "--get",
+            HOOKS_PATH,
+        ],
+    )
+    .await?;
+    let mut fields = effective.split_terminator('\0');
+    ensure!(
+        fields.next() == Some("worktree")
+            && fields
+                .next()
+                .and_then(|s| s.strip_prefix("file:"))
+                .is_some_and(|s| worktree.join(s).canonicalize().is_ok_and(|p| p == file))
+            && fields.next() == Some(dir)
+            && fields.next().is_none(),
+        "{HOOKS_PATH} did not take effect from {}",
+        file.display()
+    );
+    Ok(())
+}
+
+/// Install only in the verified linked checkout's own config. Never use
+/// `config --worktree` to write: without the extension that can mean `--local`.
+pub async fn set_worktree_hooks_path(worktree: &Path, hooks_dir: &Path) -> Result<()> {
+    let file = linked_hooks_config(worktree).await?;
+    let _lock = lock_worktree_config(worktree).await?;
+    ensure!(
+        config_bool(worktree, true, "extensions.worktreeConfig").await?,
+        "installing worktree hooks requires extensions.worktreeConfig"
+    );
+    let hooks = std::path::absolute(hooks_dir)?;
+    hooks.to_str().context("non UTF-8 hooks directory")?;
+    let dir = path_arg(&hooks);
+    #[cfg(windows)]
+    ensure!(
+        !dir.starts_with("//?/") && !dir.starts_with("//./"),
+        "hooks directory requires an unsupported Windows device path"
+    );
+    let values = direct_hooks_values(worktree, &file).await?;
+    let mut journal = HookWrites::load(&hooks)?.unwrap_or_else(|| HookWrites::new(true));
+    if values.strip_suffix('\0') == Some(dir.as_str()) {
+        // May already be the operator's exact value. Never manufacture a
+        // receipt (or roll it back on failed verification) when we didn't write.
+        return verify_hooks_path(worktree, &file, &dir).await;
+    }
+    ensure!(
+        values.is_empty(),
+        "refusing to overwrite {HOOKS_PATH} in {}",
+        file.display()
+    );
+    // Persist intent before Git can mutate the file. Only the value with this
+    // exact spelling can be removed; equivalent operator spellings are foreign.
+    journal.files.insert(file.clone(), Some(dir.clone()));
+    journal.save(&hooks)?;
+    git(
+        worktree,
+        &[
+            "config",
+            "--file",
+            &path_arg(&file),
+            "--add",
+            HOOKS_PATH,
+            &dir,
+        ],
+    )
+    .await?;
+    if let Err(e) = verify_hooks_path(worktree, &file, &dir).await {
+        unset_hooks_value(worktree, &file, &dir, false)
+            .await
+            .with_context(|| format!("rolling back failed hook installation: {e:#}"))?;
+        journal.release(&file, &hooks)?;
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Remove only this run's literal value(s), even after the extension is off.
+pub async fn clear_worktree_hooks_path(worktree: &Path, hooks_dir: &Path) -> Result<()> {
+    let file = linked_hooks_config(worktree).await?;
+    clear_hooks_in(worktree, &file, hooks_dir).await.map(|_| ())
+}
+
+/// Count distinct literal values removed from a verified config file.
+pub(crate) async fn clear_hooks_in(repo: &Path, file: &Path, hooks_dir: &Path) -> Result<usize> {
+    clear_hooks_in_with_approval(repo, file, hooks_dir, None).await
+}
+
+pub(crate) async fn clear_hooks_in_with_approval(
+    repo: &Path,
+    file: &Path,
+    hooks_dir: &Path,
+    approved: Option<&str>,
+) -> Result<usize> {
+    let _lock = lock_worktree_config(repo).await?;
+    let hooks = std::path::absolute(hooks_dir)?;
+    let mut journal = HookWrites::load(&hooks)?.unwrap_or_else(|| HookWrites::new(true));
+    if let Some(written) = journal.files.get(file) {
+        let Some(value) = written else { return Ok(0) };
+        ensure!(
+            is_run_hooks_path(value, &hooks),
+            "invalid hook ownership record"
+        );
+        let removed = unset_hooks_value(repo, file, value, false).await?;
+        journal.release(file, &hooks)?;
+        return Ok(usize::from(removed));
+    }
+    if !journal.legacy {
+        return Ok(0);
+    }
+    if let Some(value) = approved {
+        ensure!(
+            is_run_hooks_path(value, &hooks),
+            "approval does not name this run's hooks"
+        );
+        let removed = unset_hooks_value(repo, file, value, true).await?;
+        if removed {
+            journal.release(file, &hooks)?;
+        }
+        return Ok(usize::from(removed));
+    }
+    let values = direct_hooks_values(repo, file).await?;
+    if values
+        .split_terminator('\0')
+        .any(|v| is_run_hooks_path(v, &hooks))
+    {
+        tracing::warn!(config = %file.display(), "unrecorded legacy {HOOKS_PATH}; verify ownership and use magi repair-hooks with the exact value");
+    }
+    Ok(0)
 }
 
 /// Exclude a path from a worktree's status without touching `.gitignore`.
@@ -2968,23 +3190,117 @@ done
             .unwrap();
         let hooks = guard.path().join("hooks");
         tokio::fs::create_dir_all(&hooks).await.unwrap();
-
+        git(&repo, &["config", "--local", HOOKS_PATH, "operator-hooks"])
+            .await
+            .unwrap();
+        assert!(set_worktree_hooks_path(&wt, &hooks).await.is_err());
         assert!(enable_worktree_config(&repo).await.unwrap());
+        assert!(set_worktree_hooks_path(&repo, &hooks).await.is_err());
         set_worktree_hooks_path(&wt, &hooks).await.unwrap();
 
-        let in_wt = git(&wt, &["config", "--get", "core.hooksPath"])
-            .await
-            .unwrap();
-        assert!(!in_wt.is_empty());
-        let in_primary = git_raw(&repo, &["config", "--get", "core.hooksPath"])
-            .await
-            .unwrap();
-        assert!(
-            !in_primary.ok(),
-            "primary worktree must keep its own hooks: {in_primary:?}"
+        assert_eq!(
+            git(&wt, &["config", "--get", HOOKS_PATH]).await.unwrap(),
+            path_arg(&hooks)
         );
-
+        assert_eq!(
+            git(&repo, &["config", "--local", "--get-all", HOOKS_PATH])
+                .await
+                .unwrap(),
+            "operator-hooks"
+        );
+        git(
+            &wt,
+            &["config", "--worktree", "--add", HOOKS_PATH, "other "],
+        )
+        .await
+        .unwrap();
+        assert!(set_worktree_hooks_path(&wt, &hooks).await.is_err());
+        // Cleanup still works on dormant config.worktree after a restart.
+        let file = linked_hooks_config(&wt).await.unwrap();
         disable_worktree_config(&repo).await.unwrap();
+        clear_worktree_hooks_path(&wt, &hooks).await.unwrap();
+        clear_worktree_hooks_path(&wt, &hooks).await.unwrap();
+        assert_eq!(direct_hooks_values(&wt, &file).await.unwrap(), "other \0");
+        // A resumed linked install does not prove ownership of shared config.
+        git(
+            &repo,
+            &["config", "--local", "--add", HOOKS_PATH, &path_arg(&hooks)],
+        )
+        .await
+        .unwrap();
+        let shared = repo.join(".git/config").canonicalize().unwrap();
+        assert_eq!(clear_hooks_in(&repo, &shared, &hooks).await.unwrap(), 0);
+        assert_eq!(
+            git(&repo, &["config", "--get-all", HOOKS_PATH])
+                .await
+                .unwrap(),
+            format!("operator-hooks\n{}", path_arg(&hooks))
+        );
+    }
+
+    #[tokio::test]
+    async fn worktree_hooks_never_claim_a_preexisting_identical_value() {
+        let (guard, repo) = scratch().await;
+        let wt = guard.path().join("wt");
+        worktree_add_detached(&repo, &wt, "HEAD").await.unwrap();
+        enable_worktree_config(&repo).await.unwrap();
+        let hooks = guard.path().join("hooks");
+        begin_worktree_hooks(&hooks).unwrap();
+        let file = linked_hooks_config(&wt).await.unwrap();
+        let shared = repo.canonicalize().unwrap().join(".git/config");
+        let value = path_arg(&hooks);
+        // Config copied by Git at worktree creation, or deliberately set by
+        // another tool: same literal as ours, but no installation receipt.
+        git(&wt, &["config", "--worktree", HOOKS_PATH, &value])
+            .await
+            .unwrap();
+        git(&wt, &["config", "--local", HOOKS_PATH, &value])
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            set_worktree_hooks_path(&wt, &hooks).await.unwrap();
+            clear_worktree_hooks_path(&wt, &hooks).await.unwrap();
+            assert_eq!(clear_hooks_in(&repo, &shared, &hooks).await.unwrap(), 0);
+            assert_eq!(
+                direct_hooks_values(&wt, &file).await.unwrap(),
+                format!("{value}\0")
+            );
+            assert_eq!(
+                direct_hooks_values(&repo, &shared).await.unwrap(),
+                format!("{value}\0")
+            );
+        }
+        git(&wt, &["config", "--worktree", "--unset", HOOKS_PATH])
+            .await
+            .unwrap();
+        set_worktree_hooks_path(&wt, &hooks).await.unwrap();
+        set_worktree_hooks_path(&wt, &hooks).await.unwrap();
+        assert_eq!(clear_hooks_in(&wt, &file, &hooks).await.unwrap(), 1);
+        git(&wt, &["config", "--worktree", HOOKS_PATH, &value])
+            .await
+            .unwrap();
+        assert_eq!(clear_hooks_in(&wt, &file, &hooks).await.unwrap(), 0);
+        assert_eq!(
+            direct_hooks_values(&wt, &file).await.unwrap(),
+            format!("{value}\0")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worktree_hooks_refuse_config_redirected_to_shared_file() {
+        let (guard, repo) = scratch().await;
+        let wt = guard.path().join("wt");
+        worktree_add_detached(&repo, &wt, "HEAD").await.unwrap();
+        enable_worktree_config(&repo).await.unwrap();
+        let file = linked_hooks_config(&wt).await.unwrap();
+        let config = repo.join(".git/config");
+        let original = std::fs::read(&config).unwrap();
+        std::os::unix::fs::symlink(&config, file).unwrap();
+        let hooks = guard.path().join("hooks");
+        assert!(set_worktree_hooks_path(&wt, &hooks).await.is_err());
+        assert!(clear_worktree_hooks_path(&wt, &hooks).await.is_err());
+        assert_eq!(std::fs::read(config).unwrap(), original);
     }
 
     #[tokio::test]
@@ -2995,34 +3311,74 @@ done
         worktree_add_branch(&repo, &wt, "magi/test/canon", &base)
             .await
             .unwrap();
-        let hooks = guard.path().join("hooks-canon");
+        let hooks = guard.path().join("hooks with spaces");
         tokio::fs::create_dir_all(&hooks).await.unwrap();
-        tokio::fs::write(
-            hooks.join("commit-msg"),
-            "#!/bin/sh\nprintf 'hooked\\n' > \"$1\"\n",
-        )
-        .await
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(
-                hooks.join("commit-msg"),
-                std::fs::Permissions::from_mode(0o755),
-            )
+        shell_script(
+            &hooks.join("commit-msg"),
+            &crate::blind::commit_msg_hook(&["private-marker".into()]),
+        );
+        git(&repo, &["config", "--local", HOOKS_PATH, "primary-hooks"])
+            .await
             .unwrap();
-        }
 
         assert!(enable_worktree_config(&repo).await.unwrap());
         set_worktree_hooks_path(&wt, &hooks.canonicalize().unwrap())
             .await
             .unwrap();
-        tokio::fs::write(wt.join("hooked.txt"), "x").await.unwrap();
-        git(&wt, &["add", "-A"]).await.unwrap();
-        git(&wt, &["commit", "-q", "-m", "original"]).await.unwrap();
+        let actual = git(&wt, &["config", "--worktree", "--get", HOOKS_PATH])
+            .await
+            .unwrap();
+        assert!(!actual.starts_with("//?/"), "{actual}");
+        let commit = [
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "original",
+            "-m",
+            "private-marker",
+        ];
+        git(&wt, &commit).await.unwrap();
+        git(&repo, &commit).await.unwrap();
         assert_eq!(
-            git(&wt, &["log", "-1", "--format=%s"]).await.unwrap(),
-            "hooked"
+            git(&wt, &["log", "-1", "--format=%B"]).await.unwrap(),
+            "original"
+        );
+        assert_eq!(
+            git(&repo, &["log", "-1", "--format=%B"]).await.unwrap(),
+            "original\n\nprivate-marker"
+        );
+        clear_worktree_hooks_path(&wt, &hooks).await.unwrap();
+        #[cfg(windows)]
+        {
+            // Simulate a run last written by a version without receipts.
+            std::fs::remove_file(HookWrites::path(&hooks).unwrap()).unwrap();
+            let legacy = hooks
+                .canonicalize()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .replace('\\', "/");
+            assert!(legacy.starts_with("//?/"));
+            git(&wt, &["config", "--worktree", HOOKS_PATH, &legacy])
+                .await
+                .unwrap();
+            clear_worktree_hooks_path(&wt, &hooks).await.unwrap();
+            assert_eq!(
+                git(&wt, &["config", "--worktree", "--get", HOOKS_PATH])
+                    .await
+                    .unwrap(),
+                legacy
+            );
+            git(&wt, &["config", "--worktree", "--unset", HOOKS_PATH])
+                .await
+                .unwrap();
+        }
+        clear_worktree_hooks_path(&wt, &hooks).await.unwrap();
+        assert!(
+            !git_raw(&wt, &["config", "--worktree", "--get", HOOKS_PATH])
+                .await
+                .unwrap()
+                .ok()
         );
 
         disable_worktree_config(&repo).await.unwrap();
@@ -3032,10 +3388,29 @@ done
     async fn worktree_config_stays_on_while_a_sibling_run_still_holds_it() {
         let (_g, repo) = scratch().await;
 
-        // Two runs in the same repository, as `Config::daemon.max_concurrent_runs`
-        // now allows: both acquire before either is done.
-        acquire_worktree_config(&repo).await.unwrap();
-        acquire_worktree_config(&repo).await.unwrap();
+        // The child exits before either release: the registry cannot depend
+        // on its process (and the surviving owner can resume idempotently).
+        let first = repo.join("first-run");
+        let second = repo.join("second-run");
+        acquire_worktree_config(&repo, &first).await.unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .quiet()
+            .args([
+                "--exact",
+                "git::tests::worktree_config_child_acquire",
+                "--ignored",
+            ])
+            .current_dir(&repo)
+            .env("MAGI_TEST_CONFIG_OWNER", &second)
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "{}",
+            String::from_utf8_lossy(&child.stdout)
+        );
+        assert_eq!(worktree_config_owners(&repo.join(".git")).unwrap().len(), 2);
+        acquire_worktree_config(&repo, &second).await.unwrap();
 
         let on = git(&repo, &["config", "--get", "extensions.worktreeConfig"])
             .await
@@ -3045,7 +3420,7 @@ done
         // The first run to finish releases its own reference. A plain
         // `disable_worktree_config` here is exactly the bug: it would turn
         // the setting off while the second run still depends on it.
-        release_worktree_config(&repo).await.unwrap();
+        release_worktree_config(&repo, &first).await.unwrap();
         let still_on = git(&repo, &["config", "--get", "extensions.worktreeConfig"])
             .await
             .unwrap();
@@ -3055,7 +3430,7 @@ done
         );
 
         // Only the last release actually turns it back off.
-        release_worktree_config(&repo).await.unwrap();
+        release_worktree_config(&repo, &second).await.unwrap();
         let after = git_raw(&repo, &["config", "--get", "extensions.worktreeConfig"])
             .await
             .unwrap();
@@ -3063,6 +3438,17 @@ done
             !after.ok(),
             "the last release must turn the setting back off: {after:?}"
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "spawned by worktree_config_stays_on_while_a_sibling_run_still_holds_it"]
+    async fn worktree_config_child_acquire() {
+        let Some(owner) = std::env::var_os("MAGI_TEST_CONFIG_OWNER") else {
+            return;
+        };
+        acquire_worktree_config(&std::env::current_dir().unwrap(), Path::new(&owner))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -3076,8 +3462,8 @@ done
         // it must not turn it off - that is what a bare `enable_worktree_config`
         // already promised for the single-run case, and the ref-counted
         // version must keep that promise.
-        acquire_worktree_config(&repo).await.unwrap();
-        release_worktree_config(&repo).await.unwrap();
+        acquire_worktree_config(&repo, &repo).await.unwrap();
+        release_worktree_config(&repo, &repo).await.unwrap();
 
         let still_on = git(&repo, &["config", "--get", "extensions.worktreeConfig"])
             .await

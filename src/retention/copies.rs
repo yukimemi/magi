@@ -1680,7 +1680,7 @@ mod tests {
         git::git(&repo, &["commit", "--no-gpg-sign", "-m", "fixture"])
             .await
             .unwrap();
-        git::acquire_worktree_config(&repo).await.unwrap();
+        git::acquire_worktree_config(&repo, &repo).await.unwrap();
         let head = git::rev_parse(&repo, "HEAD").await.unwrap();
         let mut cfg = crate::config::Config::default();
         cfg.graph.worktree_root = Some(root.join("worktrees"));

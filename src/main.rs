@@ -403,6 +403,13 @@ enum Command {
         #[arg(long)]
         all: bool,
     },
+    /// Remove an operator-confirmed stale legacy hook value from a stopped run.
+    RepairHooks {
+        /// Exact run id (no prefix or latest-run fallback).
+        run: String,
+        /// Exact core.hooksPath value confirmed to have been written by magi.
+        value: String,
+    },
     /// Remove a run's worktrees and branches.
     Fold {
         /// Run id. Plain cleanup defaults to the most recent run. An explicit
@@ -2169,6 +2176,16 @@ async fn dispatch(command: Command) -> Result<()> {
             Ok(())
         }
 
+        Command::RepairHooks { run, value } => {
+            let removed = Box::pin(magi::clean::repair_legacy_hooks(
+                &magi::run::home(),
+                &run,
+                &value,
+            ))
+            .await?;
+            println!("{run}: removed {removed} hook setting(s)");
+            Ok(())
+        }
         Command::Fold {
             id,
             all,
@@ -3780,7 +3797,7 @@ async fn task_cmd(command: TaskCmd) -> Result<()> {
 fn task_cmd_on(
     command: TaskCmd,
     q: Queue,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> {
+) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send>> {
     // Select ordinary file writes before constructing the shared dispatcher.
     // Its debug poll frame reserves locals for every command, including cold
     // run-recovery paths; boxing that frame alone does not bound its stack use.
@@ -7549,8 +7566,12 @@ mod tests {
         assert!(Cli::try_parse_from(["magi", "task", "implementers", "abcd", "-1"]).is_err());
     }
 
-    #[tokio::test]
-    async fn task_add_attach_copies_and_edit_attach_only_keeps_the_text() {
+    #[test]
+    fn task_add_attach_copies_and_edit_attach_only_keeps_the_text() {
+        cli_stack_test(task_add_attach_case);
+    }
+
+    async fn task_add_attach_case() {
         let dir = tempfile::tempdir().unwrap();
         let q = Queue::at(dir.path().join("queue"));
         let shot = dir.path().join("shot.png");
@@ -7700,8 +7721,12 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn task_add_urgent_flag_is_what_sets_the_queued_tasks_urgent_field() {
+    #[test]
+    fn task_add_urgent_flag_is_what_sets_the_queued_tasks_urgent_field() {
+        cli_stack_test(task_add_urgent_case);
+    }
+
+    async fn task_add_urgent_case() {
         let dir = tempfile::tempdir().unwrap();
         let q = Queue::at(dir.path().join("queue"));
 
@@ -7866,8 +7891,12 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn task_add_solo_flag_is_what_sets_the_queued_tasks_solo_field() {
+    #[test]
+    fn task_add_solo_flag_is_what_sets_the_queued_tasks_solo_field() {
+        cli_stack_test(task_add_solo_case);
+    }
+
+    async fn task_add_solo_case() {
         let dir = tempfile::tempdir().unwrap();
         let q = Queue::at(dir.path().join("queue"));
 
@@ -7933,8 +7962,12 @@ mod tests {
         assert!(!plain.solo, "no --solo must leave the task as false");
     }
 
-    #[tokio::test]
-    async fn task_add_refuses_a_query_that_looks_like_a_command() {
+    #[test]
+    fn task_add_refuses_a_query_that_looks_like_a_command() {
+        cli_stack_test(task_add_query_case);
+    }
+
+    async fn task_add_query_case() {
         // The two live incidents this guard exists for: a standing talk's
         // agent ran `magi task add --solo` with the operator's own
         // command-shaped words as the instruction, and each filed a full
@@ -8002,8 +8035,12 @@ mod tests {
         assert!(q.list().is_empty(), "neither refusal may reach the queue");
     }
 
-    #[tokio::test]
-    async fn task_add_from_a_file_is_never_second_guessed() {
+    #[test]
+    fn task_add_from_a_file_is_never_second_guessed() {
+        cli_stack_test(task_add_file_case);
+    }
+
+    async fn task_add_file_case() {
         // `--file` is a deliberate document, not a stray word someone typed
         // or piped - the guard's job is catching a query's argv arriving as
         // an instruction, not judging what an explicitly named file contains.
@@ -8599,8 +8636,12 @@ done
         assert!(err.to_string().contains("does not exist"), "{err:#}");
     }
 
-    #[tokio::test]
-    async fn task_add_rejects_a_broken_repo_without_queuing_anything() {
+    #[test]
+    fn task_add_rejects_a_broken_repo_without_queuing_anything() {
+        cli_stack_test(task_add_broken_repo_case);
+    }
+
+    async fn task_add_broken_repo_case() {
         let dir = tempfile::tempdir().unwrap();
         let q = Queue::at(dir.path().join("queue"));
         let missing = dir.path().join("nowhere");
@@ -8633,8 +8674,12 @@ done
         assert!(q.list().is_empty(), "no task must be left in the queue");
     }
 
-    #[tokio::test]
-    async fn task_add_accepts_a_real_repo_and_queues_the_task() {
+    #[test]
+    fn task_add_accepts_a_real_repo_and_queues_the_task() {
+        cli_stack_test(task_add_real_repo_case);
+    }
+
+    async fn task_add_real_repo_case() {
         let (_repo_dir, repo) = scratch_repo().await;
         let queue_dir = tempfile::tempdir().unwrap();
         let q = Queue::at(queue_dir.path().join("queue"));
@@ -8671,15 +8716,19 @@ done
 
     #[test]
     fn task_add_refuses_a_duplicate_until_forced() {
+        cli_stack_test(task_add_duplicate_case);
+    }
+
+    fn cli_stack_test<F: Future<Output = ()>>(test: impl FnOnce() -> F + Send + 'static) {
         // Exercise the CLI dispatcher with the same stack budget as main.
         std::thread::Builder::new()
             .stack_size(STACK_SIZE)
-            .spawn(|| {
+            .spawn(move || {
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .unwrap()
-                    .block_on(task_add_duplicate_case())
+                    .block_on(test())
             })
             .unwrap()
             .join()
