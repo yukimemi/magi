@@ -8073,7 +8073,8 @@ function renderTalkGoal(talk) {
   const ownerTurn = (talk?.turns || []).findLastIndex(turn => turn.messages?.length
     ? turn.messages.some(message => turnWho({ ...turn, ...message }) === "operator")
     : turnWho(turn) === "operator");
-  if (goal && context?.purpose && ["completed", "stopped"].includes(goal.state)
+  // A stopped goal stays visible: the owner's stop request is itself a later turn.
+  if (goal && context?.purpose && goal.state === "completed"
       && Number.isInteger(goal.source_turn) && ownerTurn > goal.source_turn) goal = null;
   const link = $("talk-goal-open");
   const details = $("talk-summary-details");

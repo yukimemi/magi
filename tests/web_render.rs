@@ -6810,7 +6810,7 @@ async fn chat_context_summary_follows_topic_and_stays_at_closed_tail() {
           const r = strip.getBoundingClientRect();
           return {
             summary: !strip.hidden && r.top >= 0 && r.bottom <= innerHeight,
-            discussion: document.getElementById('talk-goal-state').textContent.includes('Discussion'),
+            discussion: document.getElementById('talk-goal-state').textContent.includes('Stopped'),
             closed: document.getElementById('talk-say').hidden && !document.getElementById('talk-closed').hidden,
             draft: document.getElementById('f-talk-say').value === 'Unsent discussion draft',
             reopen: !document.getElementById('talk-reopen-go').hidden,
