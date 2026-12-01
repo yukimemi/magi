@@ -64,20 +64,159 @@ pub(crate) fn supports(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
+/// Result of checking whether a repository's shell, verification commands, and
+/// worktree setup commands fit isolated build targets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum IsolationCompatibility {
+    /// A shared cache is configured and every verification and setup command
+    /// fits the isolated command grammar.
+    Supported,
+    /// No shared build cache (`CARGO_TARGET_DIR`) is configured.
+    NoSharedCache,
+    /// Shell, verification command, or worktree setup command is incompatible.
+    Unsupported {
+        /// Concrete reason isolation is not supported.
+        reason: String,
+    },
+}
+
+/// Shared compatibility check used by both urgent/immediate auto-isolation and
+/// Conductor's bounded cache-isolation evaluation.
+pub(crate) fn isolation_compatibility(cfg: &Config) -> IsolationCompatibility {
+    if cfg.verify.cache_dir().is_none() {
+        return IsolationCompatibility::NoSharedCache;
+    }
+    if let Err(err) = supports(cfg) {
+        return IsolationCompatibility::Unsupported {
+            reason: format!("{err:#}"),
+        };
+    }
+    for step in &cfg.worktree.setup {
+        if let Some(cmd) = step.run.as_deref()
+            && let Err(err) = command::normalize(cmd)
+        {
+            return IsolationCompatibility::Unsupported {
+                reason: format!("unsupported isolated worktree setup command: {cmd} ({err:#})"),
+            };
+        }
+    }
+    IsolationCompatibility::Supported
+}
+
 /// Should an urgent task take isolated outputs by default here? Only when
 /// there is a shared cache to wait behind and every command isolated mode
 /// would have to run fits it: verification and `[worktree] setup` commands.
 /// An urgent task must never be the one that stops on a command isolated mode
 /// cannot run; an explicit `isolated` stays strict and says so.
 pub(crate) fn urgent_isolation(cfg: &Config) -> bool {
-    cfg.verify.cache_dir().is_some()
-        && supports(cfg).is_ok()
-        && cfg
-            .worktree
-            .setup
-            .iter()
-            .filter_map(|step| step.run.as_deref())
-            .all(|cmd| command::normalize(cmd).is_ok())
+    matches!(
+        isolation_compatibility(cfg),
+        IsolationCompatibility::Supported
+    )
+}
+
+/// Measured or unknown capacity of `MAGI_HOME/isolated-builds`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum IsolatedPoolCapacity {
+    /// Pool usage and limit are known.
+    Measured {
+        /// Logical bytes currently occupied under `MAGI_HOME/isolated-builds`.
+        used_bytes: u64,
+        /// Configured `[disk] cache_limit_bytes` cap (`0` = cap disabled).
+        limit_bytes: u64,
+        /// Top-level generation directories present in the pool.
+        generations: usize,
+    },
+    /// Pool root or entries could not be measured reliably; fail closed.
+    Unknown {
+        /// Diagnostic detail.
+        detail: String,
+    },
+}
+
+/// Fallible measurement of the isolated-build pool under `home`.
+/// Unlike best-effort [`crate::disk::dir_size`], any unreadable directory,
+/// noncanonical/reparse pool root, or metadata failure returns [`IsolatedPoolCapacity::Unknown`].
+pub(crate) fn measure_isolated_pool(home: &Path, limit_bytes: u64) -> IsolatedPoolCapacity {
+    let dir = root(home);
+    match fs::symlink_metadata(&dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return IsolatedPoolCapacity::Measured {
+                used_bytes: 0,
+                limit_bytes,
+                generations: 0,
+            };
+        }
+        Err(error) => {
+            return IsolatedPoolCapacity::Unknown {
+                detail: format!("inspect isolated pool {}: {error}", dir.display()),
+            };
+        }
+        Ok(_) => {}
+    }
+    let canonical = match dir.canonicalize() {
+        Ok(p) => p,
+        Err(error) => {
+            return IsolatedPoolCapacity::Unknown {
+                detail: format!("canonicalize isolated pool {}: {error}", dir.display()),
+            };
+        }
+    };
+    if let Err(error) = plain(&canonical, true) {
+        return IsolatedPoolCapacity::Unknown {
+            detail: format!("isolated pool root is not plain: {error:#}"),
+        };
+    }
+    let mut used_bytes = 0u64;
+    let mut generations = 0usize;
+    let mut stack = vec![(canonical, true)];
+    while let Some((current, is_root)) = stack.pop() {
+        let entries = match fs::read_dir(&current) {
+            Ok(rd) => rd,
+            Err(error) => {
+                return IsolatedPoolCapacity::Unknown {
+                    detail: format!("read isolated pool {}: {error}", current.display()),
+                };
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    return IsolatedPoolCapacity::Unknown {
+                        detail: format!("walk isolated pool {}: {error}", current.display()),
+                    };
+                }
+            };
+            let path = entry.path();
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(error) => {
+                    return IsolatedPoolCapacity::Unknown {
+                        detail: format!("stat isolated pool entry {}: {error}", path.display()),
+                    };
+                }
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                if is_root {
+                    generations += 1;
+                }
+                stack.push((path, false));
+            } else if meta.is_file() {
+                used_bytes = used_bytes.saturating_add(meta.len());
+            }
+        }
+    }
+    IsolatedPoolCapacity::Measured {
+        used_bytes,
+        limit_bytes,
+        generations,
+    }
 }
 
 pub(crate) fn root(home: &Path) -> PathBuf {

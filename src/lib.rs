@@ -38,6 +38,7 @@ pub mod build_id;
 pub mod build_target;
 pub mod bump;
 pub mod cache;
+pub mod cache_isolation;
 pub mod chat_control;
 pub mod chat_goal;
 pub(crate) mod chat_goal_runtime;

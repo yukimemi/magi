@@ -4858,7 +4858,8 @@ async fn start_service(
         "conductor" => {
             let (queued, stalled, finished) = conductor_work(queue, home);
             !(queued.is_empty() && stalled.is_empty() && finished.is_empty())
-                && load_conductor(home)?.worth_a_look(queue, &stalled, &finished)
+                && load_conductor(home)?
+                    .worth_a_look_with_cache(queue, home, &queued, &stalled, &finished)
         }
         "maintenance" => {
             queue.list().iter().any(|task| {
@@ -5050,7 +5051,7 @@ pub async fn run_service_worker(home: &Path, payload: serde_json::Value) -> Resu
             let mut conductor = load_conductor(home)?;
             let (queued, stalled, finished) = conductor_work(&queue, home);
             if !(queued.is_empty() && stalled.is_empty() && finished.is_empty())
-                && conductor.worth_a_look(&queue, &stalled, &finished)
+                && conductor.worth_a_look_with_cache(&queue, home, &queued, &stalled, &finished)
             {
                 let cfg = prepare(&opts.repo, opts)?;
                 conductor
@@ -5908,7 +5909,7 @@ async fn attempt(
         Some(_) => opts.config.as_deref(),
         None => opts.config.as_deref(),
     };
-    let (mut config, layers) = if let Some(run) = saved_recovery {
+    let (mut config, layers, layered_build_cache) = if let Some(run) = saved_recovery {
         // A matching resume owns its resolved configuration and evidence;
         // current layers and inherited overrides only configure new work.
         let mut saved = run.clone();
@@ -5917,7 +5918,8 @@ async fn attempt(
             record(queue, task);
             return Vec::new();
         }
-        (saved.config, Vec::new())
+        let mode = saved.config.verify.build_cache;
+        (saved.config, Vec::new(), mode)
     } else {
         let (mut config, layers) = match Config::discover_fetched(&repo, explicit).await {
             Ok(loaded) => loaded,
@@ -5930,6 +5932,7 @@ async fn attempt(
                 return Vec::new();
             }
         };
+        let layered_mode = config.verify.build_cache;
         if let Err(e) = apply_options(&mut config, opts, task) {
             task.hold_manual(Some(format!(
                 "[config] {e:#}; correct the merge override before releasing the task"
@@ -5944,7 +5947,7 @@ async fn attempt(
             record(queue, task);
             return Vec::new();
         }
-        (config, layers)
+        (config, layers, layered_mode)
     };
     let config_evidence = crate::pr_recovery::ConfigEvidence {
         layers,
@@ -6125,6 +6128,49 @@ async fn attempt(
     } else {
         starter_with_implementers(task, previous.as_ref(), proposed)
     };
+    // Revalidate Conductor-selected isolated mode right before dispatch: disk,
+    // pool, or command compatibility may have changed since Conductor decided.
+    // Explicit owner choices, urgent/immediate policy, and repo-configured
+    // isolation keep their own strict semantics.
+    let mut conductor_fallback_event: Option<String> = None;
+    if !matches!(starter, Starter::Resume(_))
+        && layered_build_cache == BuildCache::Shared
+        && task.build_cache_override(&config)
+            == Some((
+                BuildCache::Isolated,
+                crate::cache_isolation::SOURCE_CONDUCTOR,
+            ))
+    {
+        match crate::cache_isolation::revalidate_for_dispatch(
+            &crate::run::home(),
+            &repo,
+            &config,
+            task,
+            Timestamp::now(),
+        ) {
+            crate::cache_isolation::DispatchRevalidation::AdmitIsolated => {}
+            crate::cache_isolation::DispatchRevalidation::FallbackToShared { fallback, notice } => {
+                conductor_fallback_event = Some(format!(
+                    "shared (fallback from conductor isolated: {})",
+                    fallback.detail
+                ));
+                if let Some(choice) = task.conductor_build_cache.as_mut() {
+                    choice.fallback = Some(fallback);
+                }
+                config.verify.build_cache = BuildCache::Shared;
+                record(queue, task);
+                notices::raise(notice);
+            }
+            crate::cache_isolation::DispatchRevalidation::HoldForWait { fallback, notice } => {
+                if let Some(choice) = task.conductor_build_cache.as_mut() {
+                    choice.fallback = Some(fallback);
+                }
+                config.verify.build_cache = BuildCache::Shared;
+                record(queue, task);
+                notices::raise(notice);
+            }
+        }
+    }
     // A retained execution still writes to its saved output volume. A newer
     // repository policy only selects the volume for a fresh run.
     let disk_reason = match &starter {
@@ -6495,12 +6541,14 @@ async fn attempt(
             return Vec::new();
         }
     };
-    if !matches!(starter, Starter::Resume(_))
-        && let Some((mode, source)) = task.build_cache_override(&runner.state.config)
-    {
-        runner
-            .state
-            .event("build-cache", format!("{mode} selected by {source}"));
+    if !matches!(starter, Starter::Resume(_)) {
+        if let Some((mode, source)) = task.build_cache_override(&runner.state.config) {
+            runner
+                .state
+                .event("build-cache", format!("{mode} selected by {source}"));
+        } else if let Some(msg) = conductor_fallback_event {
+            runner.state.event("build-cache", msg);
+        }
     }
     if task.pr_recovery.is_some() && !matches!(starter, Starter::Resume(_)) {
         runner.state.recovery_config = Some(config_evidence);
@@ -7213,6 +7261,15 @@ pub(crate) fn disk_gate_at(
         crate::disk::free_bytes
     };
     disk_gate_with(repo, config, home, measure)
+}
+
+pub(crate) fn disk_gate_with_probe<F: Fn(&Path) -> Result<u64>>(
+    repo: &Path,
+    config: &Config,
+    home: impl FnOnce() -> PathBuf,
+    free_bytes: F,
+) -> Option<String> {
+    disk_gate_with(repo, config, home, free_bytes)
 }
 
 /// [`disk_gate`] with its free-space measurement supplied by the caller, so a

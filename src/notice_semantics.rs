@@ -288,6 +288,13 @@ pub(crate) fn attention(
     // explicit causes and unrelated notices retain their literal evidence.
     let extra = if (n.cause.is_none() || head_e2e_match) && (held || failed) {
         Value::Null
+    } else if (n.key.starts_with(crate::cache_isolation::ISOLATION_NOTICE_PREFIX)
+        || n.key
+            .starts_with(crate::cache_isolation::REFUSAL_NOTICE_PREFIX))
+        && n.cause.is_some()
+    {
+        // Quantized cache-isolation causes omit volatile raw byte/second values.
+        json!([n.key, n.cause, n.severity, n.link])
     } else {
         json!([n.key, n.cause, n.since, n.severity, n.message, n.link])
     };

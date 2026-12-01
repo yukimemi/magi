@@ -2715,6 +2715,10 @@ pub struct ConductTask {
     /// The latest durable explicit approval, or a legacy transient resume
     /// override. Historical waiting premises yield to the approved instruction.
     pub operator_resume: Option<String>,
+    /// Structured build-cache contention, disk headroom, active writer
+    /// reservations, isolated pool capacity, command/setup compatibility,
+    /// retained-run state and deterministic admission evaluation.
+    pub cache_isolation: Option<String>,
 }
 
 /// One answered question, for [`ConductTask::answers`] and
@@ -2840,6 +2844,9 @@ fn conduct_task_block(t: &ConductTask) -> String {
     }
     if let Some(note) = &t.operator_resume {
         let _ = writeln!(s, "  operator_resume: {note}");
+    }
+    if let Some(cache) = &t.cache_isolation {
+        let _ = writeln!(s, "  cache_isolation: {cache}");
     }
     let _ = writeln!(
         s,
@@ -3145,12 +3152,28 @@ never `agent:`.\n\n",
     );
 
     s.push_str(
+        "Build-cache isolation authority is bounded by each task's `cache_isolation` \
+         evidence block. Only when `evaluation.outcome` is `\"isolate\"` may you attach \
+         `build_cache` using the exact target and `fingerprint` shown:\n\
+         - `{\"action\":\"isolate_new_runs\",\"fingerprint\":\"<exact fingerprint>\"}` when \
+           `evaluation.target.kind == \"new_runs\"` (future runs only; lower precedence than \
+           explicit owner overrides and urgent/immediate policy).\n\
+         - `{\"action\":\"isolate_retained_run\",\"run\":\"<exact run id>\",\"fingerprint\":\"<exact fingerprint>\"}` \
+           when `evaluation.target.kind == \"retained_run\"` (idle shared-cache resource checkpoint \
+           only; preserves run id, winner, verification provenance, budgets, HEAD and approvals).\n\
+         Never propose `build_cache` when `evaluation.outcome` is `\"wait\"` or `\"refuse\"`, \
+         never clear locks or invent overrides, never override explicit owner choices or manual holds, \
+         and never present a new-run override as a fix for a retained run. Magi revalidates live \
+         evidence under the task claim before applying.\n\n",
+    );
+
+    s.push_str(
         "# Output\n\n\
          Your reasoning first, then exactly one fenced json block, last:\n\n\
          ```json\n\
          {\"decisions\":[{\"id\":\"<task id>\",\"blocked_by\":[\"<task or \
          question id>\"],\"missing_dependencies\":[\"<id, only for a missing-only decision>\"],\"reason\":\"<one line>\",\"recovery\":\
-         \"requeue|hold|review|done\",\"question\":\"<text, optional>\",\
+         \"requeue|hold|review|done\",\"build_cache\":{\"action\":\"isolate_new_runs\",\"fingerprint\":\"<exact fingerprint>\"},\"question\":\"<text, optional>\",\
          \"choices\":[\"<optional>\"],\"actions\":{\"<exact choice label>\":{\"do\":\"hold\"}},\"question_decision\":{\"operation\":\"recover\",\"target\":{\"kind\":\"source\",\"reference\":\"<existing branch or commit>\"}}}]}\n\
          ```\n\n\
          Omit any field you have nothing to say for. `\"decisions\":[]` is a \
@@ -3959,6 +3982,7 @@ mod tests {
             blocked_by: Vec::new(),
             answers: Vec::new(),
             operator_resume: None,
+            cache_isolation: None,
         }
     }
 

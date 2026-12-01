@@ -91,6 +91,21 @@ fn cleared(n: &Notice, task: Option<&Task>, run: Option<&serde_json::Value>) -> 
     {
         return true;
     }
+    if n.key
+        .starts_with(crate::cache_isolation::REFUSAL_NOTICE_PREFIX)
+        && task.is_some_and(|t| {
+            t.status == crate::queue::TaskStatus::Done
+                || t.overrides
+                    .as_ref()
+                    .and_then(|o| o.build_cache)
+                    .is_some()
+                || t.conductor_build_cache
+                    .as_ref()
+                    .is_some_and(crate::cache_isolation::ConductorBuildCache::active)
+        })
+    {
+        return true;
+    }
     // A completed run alone does not prove its post-merge release problem cleared.
     if n.key.starts_with("release-bump:")
         && let Some(run) = run

@@ -584,6 +584,9 @@ fn machine_cause_resolved_with_admission(
         {
             return None;
         }
+        if crate::build_target::isolated(&state.config) {
+            return Some(true);
+        }
         return Some(
             state
                 .config

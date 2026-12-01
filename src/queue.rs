@@ -150,7 +150,8 @@ use crate::id_reserve::{IdSource, path_exists};
 ///
 /// 26: typed conclusive `head_e2e` machine hold cause.
 /// 27: issue provenance independent of filing attribution.
-pub const SCHEMA: u32 = 27;
+/// 28: bounded Conductor automatic build-cache selection audit record.
+pub const SCHEMA: u32 = 28;
 
 const RECOVERY_HOLD_SCHEMA: u32 = 24;
 
@@ -849,6 +850,10 @@ pub struct Task {
     /// `#[serde(default)]`.
     #[serde(default)]
     pub overrides: Option<RunOverrides>,
+    /// Bounded automatic build-cache selection recorded by Conductor, stored
+    /// separately from explicit owner choices in [`Task::overrides`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conductor_build_cache: Option<crate::cache_isolation::ConductorBuildCache>,
     /// The branch an explicit `magi review <branch>` asked to review. Unlike
     /// [`Task::review_branch`] (a recovery choice the daemon consumes and
     /// drops back to a competition when the branch is gone), this is the whole
@@ -1318,6 +1323,7 @@ impl Task {
             followup: None,
             origin_chat,
             overrides: None,
+            conductor_build_cache: None,
             review_of: None,
             held_at: None,
             park_reason: None,
@@ -2181,6 +2187,18 @@ impl Task {
         self.disk_resume_run = retained;
     }
 
+    /// Release a machine resource hold back to `Queued` after a validated
+    /// retained-run checkpoint migration, preserving attempts, runs, passes,
+    /// resumption approvals, and pins without triggering re-competition.
+    pub(crate) fn release_for_same_run_resume(&mut self) {
+        self.status = TaskStatus::Queued;
+        self.held_at = None;
+        self.hold_source = None;
+        self.hold_reason = None;
+        self.machine_hold_cause = None;
+        self.last_error = None;
+    }
+
     /// Hold this task at one actionable machine hold for a conclusive `head_e2e` failure.
     pub(crate) fn hold_head_e2e(
         &mut self,
@@ -2475,9 +2493,11 @@ impl Task {
     }
 
     /// Task-level policy for a new run in `config`, before falling back to its
-    /// layered value: the explicit per-task choice, else isolated for an
-    /// immediate or urgent task where that helps and works
-    /// (`build_target::urgent_isolation`).
+    /// layered value:
+    /// 1. Explicit per-task owner choice (`overrides.build_cache`)
+    /// 2. Immediate or urgent auto-isolation (`build_target::urgent_isolation`)
+    /// 3. Conductor's bounded automatic isolation (`conductor_build_cache`, when active and compatible)
+    /// 4. Layered repository config
     pub fn build_cache_override(
         &self,
         config: &crate::config::Config,
@@ -2496,6 +2516,12 @@ impl Task {
                             "urgent"
                         },
                     ))
+            })
+            .or_else(|| {
+                self.conductor_build_cache
+                    .as_ref()
+                    .filter(|c| c.active() && crate::build_target::urgent_isolation(config))
+                    .map(|c| (c.mode, crate::cache_isolation::SOURCE_CONDUCTOR))
             })
     }
 
@@ -2517,6 +2543,9 @@ impl Task {
             });
             overrides.build_cache = mode;
         }
+        // An explicit owner choice or reset supersedes any prior Conductor
+        // automatic selection on this task.
+        self.conductor_build_cache = None;
         Ok(())
     }
 
