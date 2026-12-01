@@ -13,7 +13,7 @@ pub(crate) async fn clear_shared_run_hooks(repo: &Path, hooks_dir: &Path) -> Res
     let Some(common) = repo_lock::common_dir(repo).await? else {
         return Ok(0);
     };
-    git::clear_hooks_in(repo, &common.join("config"), hooks_dir).await
+    git::repair_legacy_run_hooks(repo, &common.join("config"), hooks_dir).await
 }
 
 // Extracting an ID merely avoids opening every run for every config value. The

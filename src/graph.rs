@@ -2770,6 +2770,19 @@ impl Runner {
         let hooks = self.state.dir().join("hooks");
         crate::clean::clear_shared_run_hooks(&repo, &hooks).await?;
         let common = crate::repo_lock::common_dir(&repo).await?;
+        if let Some(common) = &common {
+            let canonical = hooks.canonicalize().ok();
+            let values = git::direct_hooks_values(&repo, &common.join("config")).await?;
+            anyhow::ensure!(
+                !values.split_terminator('\0').any(|value| {
+                    git::is_run_hooks_path(value, &hooks)
+                        || canonical
+                            .as_ref()
+                            .is_some_and(|p| git::is_run_hooks_path(value, p))
+                }),
+                "unresolved shared core.hooksPath; verify ownership and use magi repair-hooks before resuming"
+            );
+        }
         for c in self.state.candidates[start..]
             .iter()
             .filter(|c| eligible(c))
@@ -16687,10 +16700,76 @@ mod tests {
         )
         .await
         .unwrap();
+        let common = crate::repo_lock::common_dir(&runner.state.repo)
+            .await
+            .unwrap()
+            .unwrap();
+        let shared = common.join("config");
+        for value in ["operator-hooks", legacy.as_str()] {
+            git::git(
+                &runner.state.repo,
+                &[
+                    "config",
+                    "--file",
+                    &git::path_arg(&shared),
+                    "--add",
+                    "core.hooksPath",
+                    value,
+                ],
+            )
+            .await
+            .unwrap();
+        }
+        let hook_file = hooks.join("commit-msg");
+        let original_hook = std::fs::read(&hook_file).unwrap();
+        std::fs::write(&hook_file, "#!/bin/sh\nexit 0\n").unwrap();
+        assert!(runner.restore_candidate_config().await.is_err());
+        assert_eq!(
+            git::direct_hooks_values(&runner.state.repo, &shared)
+                .await
+                .unwrap(),
+            format!("operator-hooks\0{legacy}\0")
+        );
+        std::fs::write(&hook_file, original_hook).unwrap();
         runner.restore_candidate_config().await.unwrap();
         assert_eq!(direct_candidate_hook(&worktree).await, Some(installed));
+        assert_eq!(
+            git::direct_hooks_values(&runner.state.repo, &shared)
+                .await
+                .unwrap(),
+            "operator-hooks\0"
+        );
         runner.finish_candidate_hooks().await.unwrap();
         assert_eq!(direct_candidate_hook(&worktree).await, None);
+        assert_eq!(
+            git::direct_hooks_values(&runner.state.repo, &shared)
+                .await
+                .unwrap(),
+            "operator-hooks\0"
+        );
+
+        // An older stopped run may be folded before any resume or maintenance.
+        std::fs::remove_file(runner.state.dir().join("hook-writes.json")).unwrap();
+        git::git(
+            &runner.state.repo,
+            &[
+                "config",
+                "--file",
+                &git::path_arg(&shared),
+                "--add",
+                "core.hooksPath",
+                &legacy,
+            ],
+        )
+        .await
+        .unwrap();
+        runner.finish_candidate_hooks().await.unwrap();
+        assert_eq!(
+            git::direct_hooks_values(&runner.state.repo, &shared)
+                .await
+                .unwrap(),
+            "operator-hooks\0"
+        );
     }
 
     #[cfg(unix)]
