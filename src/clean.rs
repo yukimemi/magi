@@ -23,6 +23,7 @@
 
 mod hooks;
 pub(crate) use hooks::clear_shared_run_hooks;
+pub use hooks::repair_legacy_hooks;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};

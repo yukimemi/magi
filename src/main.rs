@@ -403,6 +403,13 @@ enum Command {
         #[arg(long)]
         all: bool,
     },
+    /// Remove an operator-confirmed stale legacy hook value from a stopped run.
+    RepairHooks {
+        /// Exact run id (no prefix or latest-run fallback).
+        run: String,
+        /// Exact core.hooksPath value confirmed to have been written by magi.
+        value: String,
+    },
     /// Remove a run's worktrees and branches.
     Fold {
         /// Run id. Plain cleanup defaults to the most recent run. An explicit
@@ -2166,6 +2173,11 @@ async fn dispatch(command: Command) -> Result<()> {
             Ok(())
         }
 
+        Command::RepairHooks { run, value } => {
+            let removed = magi::clean::repair_legacy_hooks(&magi::run::home(), &run, &value).await?;
+            println!("{run}: removed {removed} hook setting(s)");
+            Ok(())
+        }
         Command::Fold {
             id,
             all,

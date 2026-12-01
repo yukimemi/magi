@@ -54,6 +54,7 @@ async fn repair_owner(
     id: &str,
     extension_owner: Option<&Path>,
     now: Timestamp,
+    approved: Option<&str>,
 ) -> Result<usize> {
     let dir = home.join("runs").join(id);
     let record = dir.join("run.json");
@@ -72,12 +73,14 @@ async fn repair_owner(
         || state.liveness_under(home, crate::daemon::is_working_on(home, id, now))
             != run::Liveness::Dead
     {
+        ensure!(approved.is_none(), "run is not proven stopped");
         return Ok(0);
     }
     let _driver = crate::driver::maintenance(home, id)?;
     if !state.repo.join(".git").try_exists()?
         || repo_lock::common_dir(&state.repo).await?.as_deref() != Some(common)
     {
+        ensure!(approved.is_none(), "run repository does not match");
         return Ok(0);
     }
     let _coordination = repo_lock::SeatLease::operation_with(
@@ -89,7 +92,9 @@ async fn repair_owner(
     let mut removed = 0;
     if state.config.blind.commit_msg_hook {
         let hooks = dir.join("hooks");
-        removed += git::clear_hooks_in(repo, &common.join("config"), &hooks).await?;
+        removed +=
+            git::clear_hooks_in_with_approval(repo, &common.join("config"), &hooks, approved)
+                .await?;
         let root = state.worktree_root();
         for worktree in crate::graph::run_hooks_worktrees(&state) {
             if !worktree.join(".git").try_exists()? {
@@ -101,12 +106,15 @@ async fn repair_owner(
             let result = async {
                 crate::graph::check_candidate_hook_checkout(&root, &worktree, Some(common)).await?;
                 let config = git::linked_hooks_config(&worktree).await?;
-                git::clear_hooks_in(repo, &config, &hooks).await
+                git::clear_hooks_in_with_approval(repo, &config, &hooks, approved).await
             }
             .await;
             match result {
                 Ok(n) => removed += n,
                 Err(e) => {
+                    if approved.is_some() {
+                        return Err(e);
+                    }
                     tracing::warn!(%id, path = %worktree.display(), "housekeep: repair candidate hooks: {e:#}")
                 }
             }
@@ -154,7 +162,7 @@ async fn repair_repo(home: &Path, repo: &Path, common: &Path, now: Timestamp) ->
     }
     let mut removed = 0;
     for (id, owner) in owners {
-        match repair_owner(home, repo, common, &id, owner.as_deref(), now).await {
+        match repair_owner(home, repo, common, &id, owner.as_deref(), now, None).await {
             Ok(n) => removed += n,
             Err(e) => {
                 tracing::warn!(%id, repo = %repo.display(), "housekeep: repair run hooks: {e:#}")
@@ -188,6 +196,23 @@ pub(super) async fn repair(cfg: &Config, home: &Path, current: &Path, now: Times
         }
     }
     removed
+}
+
+/// One-shot operator authorization for an exact legacy hook value.
+/// The same run ownership, liveness and checkout checks as housekeeping apply.
+pub async fn repair_legacy_hooks(home: &Path, id: &str, value: &str) -> Result<usize> {
+    ensure!(run::is_run_id(id), "an exact run id is required");
+    let home = std::path::absolute(home)?;
+    let hooks = home.join("runs").join(id).join("hooks");
+    ensure!(
+        git::is_run_hooks_path(value, &hooks),
+        "value does not name this run's hooks"
+    );
+    let state = super::read_state(&home.join("runs"), id)?;
+    ensure!(state.config.blind.commit_msg_hook, "run did not enable candidate hooks");
+    let common = repo_lock::common_dir(&state.repo).await?
+        .ok_or_else(|| anyhow::anyhow!("run repository unavailable"))?;
+    repair_owner(&home, &state.repo, &common, id, None, Timestamp::now(), Some(value)).await
 }
 
 #[cfg(test)]
@@ -332,6 +357,48 @@ mod tests {
         exited(&home, ids[1]);
         assert_eq!(repair(&cfg, &home, &repos[0], Timestamp::now()).await, 1);
         assert_eq!(repair(&cfg, &home, &repos[0], Timestamp::now()).await, 0);
+    }
+
+    #[tokio::test]
+    async fn approved_legacy_hooks_are_removed_before_resume() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let repo = home.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        init_repo(&repo);
+        let id = "20261101-123456-dead";
+        let runs = home.join("runs");
+        let (_, checkout) =
+            due_run_with_winner_worktree(&runs, &home.join("wt"), &repo, id, RunStatus::Blocked)
+                .await;
+        exited(&home, id);
+        let hooks = runs.join(id).join("hooks");
+        git::enable_worktree_config(&repo).await.unwrap();
+        #[cfg(windows)]
+        let raw = hooks.to_str().unwrap().replace('\\', "/");
+        #[cfg(not(windows))]
+        let raw = git::path_arg(&hooks);
+        let shared = repo.join(".git/config");
+        let linked = git::linked_hooks_config(&checkout).await.unwrap();
+        add_value(&repo, &shared, "core.hooksPath", "operator-hooks").await;
+        for file in [&shared, &linked] {
+            add_value(&repo, file, "core.hooksPath", &raw).await;
+        }
+        let held = crate::driver::maintenance(&home, id).unwrap();
+        assert!(repair_legacy_hooks(&home, id, &raw).await.is_err());
+        drop(held);
+        assert!(repair_legacy_hooks(&home, id, "operator-hooks").await.is_err());
+        assert_eq!(repair_legacy_hooks(&home, id, &raw).await.unwrap(), 2);
+        assert_eq!(
+            git::direct_hooks_values(&repo, &shared).await.unwrap(),
+            "operator-hooks\0"
+        );
+        assert!(git::direct_hooks_values(&repo, &linked).await.unwrap().is_empty());
+        git::set_worktree_hooks_path(&checkout, &hooks).await.unwrap();
+        assert_eq!(
+            git::direct_hooks_values(&repo, &linked).await.unwrap(),
+            format!("{}\0", git::path_arg(&hooks))
+        );
     }
 
     #[tokio::test]

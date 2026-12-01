@@ -1407,6 +1407,15 @@ pub async fn clear_worktree_hooks_path(worktree: &Path, hooks_dir: &Path) -> Res
 
 /// Count distinct literal values removed from a verified config file.
 pub(crate) async fn clear_hooks_in(repo: &Path, file: &Path, hooks_dir: &Path) -> Result<usize> {
+    clear_hooks_in_with_approval(repo, file, hooks_dir, None).await
+}
+
+pub(crate) async fn clear_hooks_in_with_approval(
+    repo: &Path,
+    file: &Path,
+    hooks_dir: &Path,
+    approved: Option<&str>,
+) -> Result<usize> {
     let _lock = lock_worktree_config(repo).await?;
     let hooks = std::path::absolute(hooks_dir)?;
     let mut journal = HookWrites::load(&hooks)?.unwrap_or_else(|| HookWrites::new(true));
@@ -1423,12 +1432,23 @@ pub(crate) async fn clear_hooks_in(repo: &Path, file: &Path, hooks_dir: &Path) -
     if !journal.legacy {
         return Ok(0);
     }
+    if let Some(value) = approved {
+        ensure!(
+            is_run_hooks_path(value, &hooks),
+            "approval does not name this run's hooks"
+        );
+        let removed = unset_hooks_value(repo, file, value, true).await?;
+        if removed {
+            journal.release(file, &hooks)?;
+        }
+        return Ok(usize::from(removed));
+    }
     let values = direct_hooks_values(repo, file).await?;
     if values
         .split_terminator('\0')
         .any(|v| is_run_hooks_path(v, &hooks))
     {
-        tracing::warn!(config = %file.display(), "unrecorded legacy {HOOKS_PATH}; verify ownership and remove manually if stale");
+        tracing::warn!(config = %file.display(), "unrecorded legacy {HOOKS_PATH}; verify ownership and use magi repair-hooks with the exact value");
     }
     Ok(0)
 }
