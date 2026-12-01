@@ -109,6 +109,52 @@ pub(crate) enum Attention {
     Resolved,
 }
 
+/// Display-only assertion by the question's producer that its answer can wait
+/// for this exact prerequisite during the captured blocking episode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionPrerequisite {
+    /// Full prerequisite task ID.
+    pub task: String,
+    /// Identity of the original task's blocking cause.
+    pub cause: String,
+    /// Start of the original task's blocking episode.
+    pub since: Timestamp,
+    /// Exact saved reason at filing.
+    pub reason: Option<String>,
+}
+
+impl DecisionPrerequisite {
+    /// Capture only a current, explicitly linked prerequisite.
+    pub fn capture(origin: &crate::queue::Task, dependency: &crate::queue::Task) -> Option<Self> {
+        use crate::queue::TaskStatus;
+        if origin.id == dependency.id || origin.repo != dependency.repo {
+            return None;
+        }
+        let (since, reason) = match origin.status {
+            TaskStatus::Blocked if origin.blocked_by.contains(&dependency.id) => {
+                (origin.blocked_at?, origin.block_reason.clone())
+            }
+            TaskStatus::Held
+                if !origin.operator_held()
+                    && dependency
+                        .followup
+                        .as_ref()
+                        .and_then(|f| f.origin_task.as_deref())
+                        == Some(origin.id.as_str()) =>
+            {
+                (origin.held_at?, origin.hold_reason.clone())
+            }
+            _ => return None,
+        };
+        Some(Self {
+            task: dependency.id.clone(),
+            cause: origin.chat_notice_key()?,
+            since,
+            reason,
+        })
+    }
+}
+
 /// Durable decision state embedded in an inquiry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
