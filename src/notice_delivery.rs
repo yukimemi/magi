@@ -153,7 +153,10 @@ fn reconcile(n: &Notice, queue: &Queue, talks: &Talks, home: &Path, repo: &Path)
     }
     // An unreadable retained run can itself be the reason isolation was
     // refused. The explicit task link owns this report.
-    let run = if task.is_some() && n.key.starts_with(crate::cache_isolation::REFUSAL_NOTICE_PREFIX) {
+    let run = if task.is_some()
+        && n.key
+            .starts_with(crate::cache_isolation::REFUSAL_NOTICE_PREFIX)
+    {
         run_of(n).and_then(|id| read_run(home, id).ok())
     } else {
         run_of(n).map(|id| read_run(home, id)).transpose()?

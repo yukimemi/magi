@@ -4800,7 +4800,11 @@ mod tests {
         let mut edit = queue.get(&task.id).unwrap();
         edit.hold_manual(Some("investigating".into()));
         queue.put(&mut edit).unwrap();
-        assert!(!queue.commit_cache_choice(&mut task, cache_choice()).unwrap());
+        assert!(
+            !queue
+                .commit_cache_choice(&mut task, cache_choice())
+                .unwrap()
+        );
         let retained = queue.get(&task.id).unwrap();
         assert!(retained.operator_held());
         assert!(retained.conductor_build_cache.is_none());
@@ -4810,15 +4814,26 @@ mod tests {
     fn changed_commands_require_dispatch_revalidation_not_silent_shared_fallback() {
         let mut cfg = crate::config::Config::default();
         cfg.verify.shell = Some(vec!["sh".into(), "-c".into()]);
-        cfg.verify.gate.push("CARGO_TARGET_DIR=/tmp/cache cargo test | tee log".into());
+        cfg.verify
+            .gate
+            .push("CARGO_TARGET_DIR=/tmp/cache cargo test | tee log".into());
         let mut task = task("revalidate");
         task.conductor_build_cache = Some(cache_choice());
-        assert_eq!(task.build_cache_override(&cfg), Some((BuildCache::Isolated, "conductor")));
+        assert_eq!(
+            task.build_cache_override(&cfg),
+            Some((BuildCache::Isolated, "conductor"))
+        );
         cfg.verify.gate[0] = "CARGO_TARGET_DIR=/tmp/cache cargo test".into();
         task.set_immediate(true).unwrap();
-        assert_eq!(task.build_cache_override(&cfg), Some((BuildCache::Isolated, "immediate")));
+        assert_eq!(
+            task.build_cache_override(&cfg),
+            Some((BuildCache::Isolated, "immediate"))
+        );
         task.change_build_cache(Some(BuildCache::Shared)).unwrap();
-        assert_eq!(task.build_cache_override(&cfg), Some((BuildCache::Shared, "task-override")));
+        assert_eq!(
+            task.build_cache_override(&cfg),
+            Some((BuildCache::Shared, "task-override"))
+        );
         assert!(task.conductor_build_cache.is_none());
     }
 

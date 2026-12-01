@@ -573,12 +573,7 @@ pub fn inspect(home: &Path, cache_dir: &Path) -> LeaseInspection {
     )
 }
 
-fn inspect_with<F, O>(
-    home: &Path,
-    cache_dir: &Path,
-    alive: F,
-    outputs_probe: O,
-) -> LeaseInspection
+fn inspect_with<F, O>(home: &Path, cache_dir: &Path, alive: F, outputs_probe: O) -> LeaseInspection
 where
     F: Fn(u32, Timestamp) -> Option<bool>,
     O: Fn(&Path, &Path) -> Result<bool>,
@@ -635,7 +630,10 @@ where
     };
     let recorded = Path::new(&lease.cache_dir);
     if recorded != cache_dir
-        && !recorded.canonicalize().ok().zip(cache_dir.canonicalize().ok())
+        && !recorded
+            .canonicalize()
+            .ok()
+            .zip(cache_dir.canonicalize().ok())
             .is_some_and(|(a, b)| a == b)
     {
         return LeaseInspection::Unknown {
@@ -643,13 +641,17 @@ where
         };
     }
     match alive(lease.owner.pid, lease.acquired_at) {
-        Some(true) if crate::run::is_run_id(&lease.owner.run)
-            && !lease.owner.node.trim().is_empty()
-            && !lease.owner.seat.trim().is_empty() => LeaseInspection::Active {
+        Some(true)
+            if crate::run::is_run_id(&lease.owner.run)
+                && !lease.owner.node.trim().is_empty()
+                && !lease.owner.seat.trim().is_empty() =>
+        {
+            LeaseInspection::Active {
                 owner: lease.owner,
                 acquired_at: lease.acquired_at,
                 outputs_held,
-            },
+            }
+        }
         Some(false) if outputs_held => LeaseInspection::UnnamedOutputs {
             last_owner: Some(lease.owner),
         },
@@ -1305,7 +1307,10 @@ mod tests {
         };
         let probe = |live| inspect_with(home.path(), &cache, |_, _| live, |_, _| Ok(true));
         assert!(matches!(probe(None), LeaseInspection::Unknown { .. }));
-        assert!(matches!(probe(Some(false)), LeaseInspection::UnnamedOutputs { .. }));
+        assert!(matches!(
+            probe(Some(false)),
+            LeaseInspection::UnnamedOutputs { .. }
+        ));
         assert!(matches!(probe(Some(true)), LeaseInspection::Active { owner, .. } if owner == who));
 
         let path = lease_path(home.path(), &cache);

@@ -104,7 +104,10 @@ pub(crate) fn isolation_compatibility(cfg: &Config) -> IsolationCompatibility {
     for step in &cfg.worktree.pre_clean {
         if let Err(err) = command::normalize(&step.run) {
             return IsolationCompatibility::Unsupported {
-                reason: format!("unsupported isolated worktree pre-clean command: {} ({err:#})", step.run),
+                reason: format!(
+                    "unsupported isolated worktree pre-clean command: {} ({err:#})",
+                    step.run
+                ),
             };
         }
     }
@@ -172,7 +175,11 @@ pub(crate) fn measure_isolated_pool(home: &Path, limit_bytes: u64) -> IsolatedPo
                 #[cfg(windows)]
                 {
                     use std::os::windows::fs::MetadataExt as _;
-                    ensure!(meta.file_attributes() & 0x400 == 0, "reparse point: {}", path.display());
+                    ensure!(
+                        meta.file_attributes() & 0x400 == 0,
+                        "reparse point: {}",
+                        path.display()
+                    );
                 }
                 if meta.is_dir() {
                     generation = true;
@@ -200,7 +207,10 @@ pub(crate) fn measure_isolated_pool(home: &Path, limit_bytes: u64) -> IsolatedPo
             generations,
         },
         Err(error) => IsolatedPoolCapacity::Unknown {
-            detail: format!("could not measure isolated build pool under {}: {error:#}", home.display()),
+            detail: format!(
+                "could not measure isolated build pool under {}: {error:#}",
+                home.display()
+            ),
         },
     }
 }
@@ -657,11 +667,17 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let other = tempfile::tempdir().unwrap();
         symlink(other.path(), root(home.path())).unwrap();
-        assert!(matches!(measure_isolated_pool(home.path(), 1024), IsolatedPoolCapacity::Unknown { .. }));
+        assert!(matches!(
+            measure_isolated_pool(home.path(), 1024),
+            IsolatedPoolCapacity::Unknown { .. }
+        ));
         fs::remove_file(root(home.path())).unwrap();
         fs::create_dir(root(home.path())).unwrap();
         symlink(other.path(), root(home.path()).join("generation")).unwrap();
-        assert!(matches!(measure_isolated_pool(home.path(), 1024), IsolatedPoolCapacity::Unknown { .. }));
+        assert!(matches!(
+            measure_isolated_pool(home.path(), 1024),
+            IsolatedPoolCapacity::Unknown { .. }
+        ));
     }
 
     #[test]
@@ -698,12 +714,16 @@ mod tests {
     fn isolated_compatibility_includes_cleanup_before_reusing_worktrees() {
         let mut cfg = Config::default();
         cfg.verify.shell = Some(vec!["sh".into(), "-c".into()]);
-        cfg.verify.gate.push("CARGO_TARGET_DIR=/cache cargo test".into());
+        cfg.verify
+            .gate
+            .push("CARGO_TARGET_DIR=/cache cargo test".into());
         cfg.worktree.pre_clean.push(crate::config::PreCleanStep {
             run: "cargo test | tee results".into(),
             timeout_secs: None,
         });
-        assert!(matches!(isolation_compatibility(&cfg), IsolationCompatibility::Unsupported { reason } if reason.contains("pre-clean")));
+        assert!(
+            matches!(isolation_compatibility(&cfg), IsolationCompatibility::Unsupported { reason } if reason.contains("pre-clean"))
+        );
     }
 
     #[test]

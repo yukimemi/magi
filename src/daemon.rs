@@ -5951,11 +5951,15 @@ async fn attempt(
         }
         (config, layers, choice)
     };
-    let conductor_selected = build_cache_choice == Some((BuildCache::Isolated, crate::cache_isolation::SOURCE_CONDUCTOR));
+    let conductor_selected = build_cache_choice
+        == Some((
+            BuildCache::Isolated,
+            crate::cache_isolation::SOURCE_CONDUCTOR,
+        ));
     // Recovery admission below may update in-memory inputs. An admission
     // receipt may not overwrite a concurrent hold, control edit or run link.
-    let admission_snapshot = (conductor_selected || task.awaiting_shared_cache_admission(&config))
-        .then(|| task.clone());
+    let admission_snapshot =
+        (conductor_selected || task.awaiting_shared_cache_admission(&config)).then(|| task.clone());
     let config_evidence = crate::pr_recovery::ConfigEvidence {
         layers,
         overrides: task.overrides.clone(),
@@ -6188,7 +6192,8 @@ async fn attempt(
             hold_shared_admission(queue, task, expected, reason);
             return Vec::new();
         }
-        conductor_fallback_event = Some("shared admission recovered after isolation refusal".into());
+        conductor_fallback_event =
+            Some("shared admission recovered after isolation refusal".into());
     }
     // A retained execution still writes to its saved output volume. A newer
     // repository policy only selects the volume for a fresh run.
@@ -6563,7 +6568,9 @@ async fn attempt(
         if let Some(msg) = conductor_fallback_event {
             runner.state.event("build-cache", msg);
         } else if let Some((mode, source)) = build_cache_choice {
-            runner.state.event("build-cache", format!("{mode} selected by {source}"));
+            runner
+                .state
+                .event("build-cache", format!("{mode} selected by {source}"));
         }
     }
     if task.pr_recovery.is_some() && !matches!(starter, Starter::Resume(_)) {

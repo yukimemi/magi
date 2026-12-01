@@ -242,8 +242,11 @@ pub(crate) fn attention(
     n: &Notice,
 ) -> Option<String> {
     if n.cause.is_some()
-        && (n.key.starts_with(crate::cache_isolation::ISOLATION_NOTICE_PREFIX)
-            || n.key.starts_with(crate::cache_isolation::REFUSAL_NOTICE_PREFIX))
+        && (n
+            .key
+            .starts_with(crate::cache_isolation::ISOLATION_NOTICE_PREFIX)
+            || n.key
+                .starts_with(crate::cache_isolation::REFUSAL_NOTICE_PREFIX))
     {
         // Already bound by the producer to the task, target, holder and
         // admission band. An unrelated pass or changed raw bytes is not news.

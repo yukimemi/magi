@@ -791,8 +791,14 @@ fn apply_one_with_context(
     // Reaffirming the hold would replace its cause; requeue/review would
     // discard its recovery. Neither is a cache contention remedy.
     if task.status == TaskStatus::Held
-        && task.hold_reason.as_deref().is_some_and(|r| r.starts_with(crate::cache::RESOURCE_HOLD))
-        && task.hold_notice_cause.as_ref().is_some_and(|c| c.stage.starts_with("resource:shared build cache:"))
+        && task
+            .hold_reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with(crate::cache::RESOURCE_HOLD))
+        && task
+            .hold_notice_cause
+            .as_ref()
+            .is_some_and(|c| c.stage.starts_with("resource:shared build cache:"))
     {
         return Ok(());
     }
@@ -1238,8 +1244,15 @@ impl CacheWatch {
             Free | Stale { .. } => "free".into(),
             UnnamedOutputs { .. } => "unnamed".into(),
             Unknown { .. } => "unknown".into(),
-            Active { owner, acquired_at, outputs_held } => {
-                format!("{}:{}:{}:{}:{acquired_at}:{outputs_held}", owner.run, owner.node, owner.seat, owner.pid)
+            Active {
+                owner,
+                acquired_at,
+                outputs_held,
+            } => {
+                format!(
+                    "{}:{}:{}:{}:{acquired_at}:{outputs_held}",
+                    owner.run, owner.node, owner.seat, owner.pid
+                )
             }
         }
     }
@@ -1252,10 +1265,14 @@ impl CacheWatch {
 
     fn changed(&self, home: &Path, now: i64) -> bool {
         self.wake_at.is_some_and(|at| now >= at)
-            || self.leases.iter().any(|(dir, prior)| {
-                Self::lease_signal(&crate::cache::inspect(home, dir)) != *prior
-            })
-            || self.runs.iter().any(|(run, old)| Self::run_stamp(home, run) != *old)
+            || self
+                .leases
+                .iter()
+                .any(|(dir, prior)| Self::lease_signal(&crate::cache::inspect(home, dir)) != *prior)
+            || self
+                .runs
+                .iter()
+                .any(|(run, old)| Self::run_stamp(home, run) != *old)
     }
 
     fn revisit_in(&mut self, now: i64, seconds: u64) {
@@ -1285,7 +1302,11 @@ fn input_fingerprint(task: &Task) -> String {
         o.remove("hold_reason");
         // A dispatcher fallback *is* new evidence; only our selection itself
         // is silent.
-        if task.conductor_build_cache.as_ref().is_none_or(|c| c.fallback.is_none()) {
+        if task
+            .conductor_build_cache
+            .as_ref()
+            .is_none_or(|c| c.fallback.is_none())
+        {
             o.remove("conductor_build_cache");
         }
         if let Some(ro) = o.get_mut("resume_override").and_then(|r| r.as_object_mut()) {
@@ -1401,7 +1422,8 @@ impl Conductor {
         if queued.is_empty() && finished.is_empty() {
             return false;
         }
-        self.cache_watch.changed(home, jiff::Timestamp::now().as_second())
+        self.cache_watch
+            .changed(home, jiff::Timestamp::now().as_second())
     }
 
     /// Call the conductor once, unless nothing has changed since the last
@@ -1422,7 +1444,11 @@ impl Conductor {
         max_attempts: usize,
     ) {
         let queue_changed = self.worth_a_look(queue, stalled, finished);
-        if !queue_changed && !self.cache_watch.changed(home, jiff::Timestamp::now().as_second()) {
+        if !queue_changed
+            && !self
+                .cache_watch
+                .changed(home, jiff::Timestamp::now().as_second())
+        {
             return;
         }
         // A potentially long pool measurement must not swallow an owner edit.
@@ -1433,9 +1459,17 @@ impl Conductor {
             .filter(|t| t.status == TaskStatus::Held)
             .map(|t| (t.id.clone(), input_fingerprint(t)))
             .collect();
-        let ctx = CacheApplyContext { home, repo, daemon_config };
+        let ctx = CacheApplyContext {
+            home,
+            repo,
+            daemon_config,
+        };
         let notes = self.observe_cache(
-            ctx, cfg, queue, queued.iter().chain(stalled).chain(finished), queue_changed,
+            ctx,
+            cfg,
+            queue,
+            queued.iter().chain(stalled).chain(finished),
+            queue_changed,
         );
         self.last_seen = Some(self.snapshot(queue, stalled, finished));
         if queue.revision() != revision {
@@ -1447,7 +1481,15 @@ impl Conductor {
         }
         if let Err(e) = self
             .run_once(
-                cfg, ctx, notes, !queue_changed, queue, questions, queued, stalled, finished,
+                cfg,
+                ctx,
+                notes,
+                !queue_changed,
+                queue,
+                questions,
+                queued,
+                stalled,
+                finished,
                 max_attempts,
             )
             .await
@@ -1468,7 +1510,11 @@ impl Conductor {
     ) -> BTreeMap<String, String> {
         use crate::cache_isolation::{CacheWaits, Evaluation, WaitReason};
         use std::cell::OnceCell;
-        let CacheApplyContext { home, repo, daemon_config } = ctx;
+        let CacheApplyContext {
+            home,
+            repo,
+            daemon_config,
+        } = ctx;
         let mut notes = BTreeMap::new();
         let old_offers = std::mem::take(&mut self.cache_watch.offers);
         self.cache_watch = CacheWatch::default();
@@ -1490,13 +1536,17 @@ impl Conductor {
             let layered = if task_repo == repo && explicit == daemon_config {
                 cfg
             } else {
-                match configs.entry((task_repo.clone(), explicit.map(Path::to_owned)))
+                match configs
+                    .entry((task_repo.clone(), explicit.map(Path::to_owned)))
                     .or_insert_with(|| Config::discover(&task_repo, explicit).map(|(c, _)| c))
                 {
                     Ok(cfg) => cfg,
                     Err(e) => {
                         if queue_changed {
-                            notes.insert(t.id.clone(), format!("unavailable (no cache authority): {e:#}"));
+                            notes.insert(
+                                t.id.clone(),
+                                format!("unavailable (no cache authority): {e:#}"),
+                            );
                         }
                         continue;
                     }
@@ -1506,14 +1556,22 @@ impl Conductor {
             if let Some(o) = &t.overrides {
                 o.apply(task_cfg.to_mut());
             }
-            let Some(dir) = task_cfg.verify.cache_dir() else { continue };
-            let lease = leases.entry(dir.clone()).or_insert_with(|| crate::cache::inspect(home, &dir));
+            let Some(dir) = task_cfg.verify.cache_dir() else {
+                continue;
+            };
+            let lease = leases
+                .entry(dir.clone())
+                .or_insert_with(|| crate::cache::inspect(home, &dir));
             let observations = if matches!(lease, crate::cache::LeaseInspection::Active { .. }) {
                 waits.get_or_init(|| {
                     let all_tasks = queue.list();
                     for other in &all_tasks {
-                        if other.status == TaskStatus::Running && let Some(run) = other.execution_runs().last() {
-                            self.cache_watch.runs.insert(run.clone(), CacheWatch::run_stamp(home, run));
+                        if other.status == TaskStatus::Running
+                            && let Some(run) = other.execution_runs().last()
+                        {
+                            self.cache_watch
+                                .runs
+                                .insert(run.clone(), CacheWatch::run_stamp(home, run));
                         }
                     }
                     CacheWaits::collect(home, &all_tasks, now)
@@ -1521,14 +1579,32 @@ impl Conductor {
             } else {
                 &no_waits
             };
-            let active = live.get_or_init(|| crate::daemon::current_work(home, now)
-                .into_iter().map(|work| work.task).collect()).contains(&t.id);
+            let active = live
+                .get_or_init(|| {
+                    crate::daemon::current_work(home, now)
+                        .into_iter()
+                        .map(|work| work.task)
+                        .collect()
+                })
+                .contains(&t.id);
             let ev = crate::cache_isolation::collect_evidence_with(
-                home, &task_repo, &task_cfg, t, observations, active, now,
-                |_, _| lease.clone(), crate::disk::managed_free_bytes,
+                home,
+                &task_repo,
+                &task_cfg,
+                t,
+                observations,
+                active,
+                now,
+                |_, _| lease.clone(),
+                crate::disk::managed_free_bytes,
                 |_, limit| {
-                    let mut measured = pool.get_or_init(|| crate::build_target::measure_isolated_pool(home, limit)).clone();
-                    if let crate::build_target::IsolatedPoolCapacity::Measured { limit_bytes, .. } = &mut measured {
+                    let mut measured = pool
+                        .get_or_init(|| crate::build_target::measure_isolated_pool(home, limit))
+                        .clone();
+                    if let crate::build_target::IsolatedPoolCapacity::Measured {
+                        limit_bytes, ..
+                    } = &mut measured
+                    {
                         *limit_bytes = limit;
                     }
                     measured
@@ -1536,18 +1612,36 @@ impl Conductor {
             );
             let eval = crate::cache_isolation::evaluate(&ev);
             match &eval {
-                Evaluation::Wait { reason: WaitReason::ContentionNotSustained, .. } => {
+                Evaluation::Wait {
+                    reason: WaitReason::ContentionNotSustained,
+                    ..
+                } => {
                     watch_waiters = true;
                     for w in &ev.waits {
-                        if w.matches_current_lease && !w.timed_out && w.waited_secs < ev.sustained_threshold_secs {
-                            self.cache_watch.revisit_in(now.as_second(), ev.sustained_threshold_secs - w.waited_secs);
+                        if w.matches_current_lease
+                            && !w.timed_out
+                            && w.waited_secs < ev.sustained_threshold_secs
+                        {
+                            self.cache_watch.revisit_in(
+                                now.as_second(),
+                                ev.sustained_threshold_secs - w.waited_secs,
+                            );
                         }
                     }
                 }
-                Evaluation::Refuse { reason, fingerprint, detail, actionable: true } => {
+                Evaluation::Refuse {
+                    reason,
+                    fingerprint,
+                    detail,
+                    actionable: true,
+                } => {
                     crate::cache_isolation::raise_refusal_notice(
-                        home, t, ev.retained_run.as_ref().map(|r| r.run_id.as_str()),
-                        *reason, fingerprint, detail,
+                        home,
+                        t,
+                        ev.retained_run.as_ref().map(|r| r.run_id.as_str()),
+                        *reason,
+                        fingerprint,
+                        detail,
                     );
                     if ev.disk.is_some() {
                         // Capacity and reservations can change without a queue write.
@@ -1555,17 +1649,27 @@ impl Conductor {
                     }
                 }
                 Evaluation::Isolate { fingerprint, .. } => {
-                    self.cache_settled.insert(t.id.clone(), input_fingerprint(t));
-                    self.cache_watch.offers.insert(t.id.clone(), fingerprint.clone());
+                    self.cache_settled
+                        .insert(t.id.clone(), input_fingerprint(t));
+                    self.cache_watch
+                        .offers
+                        .insert(t.id.clone(), fingerprint.clone());
                 }
                 _ => {}
             }
-            if queue_changed || matches!(&eval, Evaluation::Isolate { fingerprint, .. } if old_offers.get(&t.id) != Some(fingerprint)) {
-                notes.insert(t.id.clone(), crate::cache_isolation::render_for_prompt(&ev, &eval));
+            if queue_changed
+                || matches!(&eval, Evaluation::Isolate { fingerprint, .. } if old_offers.get(&t.id) != Some(fingerprint))
+            {
+                notes.insert(
+                    t.id.clone(),
+                    crate::cache_isolation::render_for_prompt(&ev, &eval),
+                );
             }
         }
-        self.cache_watch.leases = leases.into_iter()
-            .map(|(dir, lease)| (dir, CacheWatch::lease_signal(&lease))).collect();
+        self.cache_watch.leases = leases
+            .into_iter()
+            .map(|(dir, lease)| (dir, CacheWatch::lease_signal(&lease)))
+            .collect();
         if !watch_waiters {
             self.cache_watch.runs.clear();
         }
@@ -1631,9 +1735,14 @@ impl Conductor {
         );
 
         let body = if cache_only {
-            format!("{body}\n\nOnly cache contention changed. Return standalone build_cache proposals or no decisions. Do not change scheduling, holds or recovery.")
+            format!(
+                "{body}\n\nOnly cache contention changed. Return standalone build_cache proposals or no decisions. Do not change scheduling, holds or recovery."
+            )
         } else {
-            format!("{body}\n\n{}", crate::queue::dependency_facts(queue, questions))
+            format!(
+                "{body}\n\n{}",
+                crate::queue::dependency_facts(queue, questions)
+            )
         };
         let artifacts = home.join("conduct").join("artifacts");
         // Bound to a local: `Invocation` only borrows the cache path, and the
@@ -1710,8 +1819,10 @@ impl Conductor {
         drop(busy);
         let mut verdict = result?;
         verdict.decisions.retain(|d| match &d.build_cache {
-            Some(decision) => self.cache_watch.offers.get(&d.id).map(String::as_str)
-                == Some(decision.fingerprint()),
+            Some(decision) => {
+                self.cache_watch.offers.get(&d.id).map(String::as_str)
+                    == Some(decision.fingerprint())
+            }
             None => !cache_only,
         });
         attach_facts(cfg, repo, queue, &mut verdict).await;
@@ -2298,7 +2409,11 @@ mod tests {
                     Conductor::new()
                         .run_once(
                             &cfg,
-                            CacheApplyContext { home: dir.path(), repo: dir.path(), daemon_config: None },
+                            CacheApplyContext {
+                                home: dir.path(),
+                                repo: dir.path(),
+                                daemon_config: None,
+                            },
                             BTreeMap::new(),
                             false,
                             &queue,
@@ -2375,7 +2490,11 @@ mod tests {
                     Conductor::new()
                         .run_once(
                             &cfg,
-                            CacheApplyContext { home: dir.path(), repo: dir.path(), daemon_config: None },
+                            CacheApplyContext {
+                                home: dir.path(),
+                                repo: dir.path(),
+                                daemon_config: None,
+                            },
                             BTreeMap::new(),
                             false,
                             &queue,
@@ -2450,7 +2569,11 @@ mod tests {
                         Conductor::new()
                             .run_once(
                                 &cfg,
-                                CacheApplyContext { home: dir.path(), repo: dir.path(), daemon_config: None },
+                                CacheApplyContext {
+                                    home: dir.path(),
+                                    repo: dir.path(),
+                                    daemon_config: None,
+                                },
                                 BTreeMap::new(),
                                 false,
                                 &queue,
@@ -2495,7 +2618,11 @@ mod tests {
         Conductor::new()
             .run_once(
                 &cfg,
-                CacheApplyContext { home: dir.path(), repo: dir.path(), daemon_config: None },
+                CacheApplyContext {
+                    home: dir.path(),
+                    repo: dir.path(),
+                    daemon_config: None,
+                },
                 BTreeMap::new(),
                 false,
                 &queue,
@@ -2571,7 +2698,11 @@ printf '%s\n' "$MOCK_REPLY"
         Conductor::new()
             .run_once(
                 &cfg,
-                CacheApplyContext { home: dir.path(), repo: dir.path(), daemon_config: None },
+                CacheApplyContext {
+                    home: dir.path(),
+                    repo: dir.path(),
+                    daemon_config: None,
+                },
                 BTreeMap::new(),
                 false,
                 &queue,

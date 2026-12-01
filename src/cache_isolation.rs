@@ -68,7 +68,9 @@ impl ConductorBuildCache {
     /// Whether this selection is currently active for new runs.
     #[must_use]
     pub fn active(&self) -> bool {
-        self.source == SOURCE_CONDUCTOR && self.mode == BuildCache::Isolated && self.fallback.is_none()
+        self.source == SOURCE_CONDUCTOR
+            && self.mode == BuildCache::Isolated
+            && self.fallback.is_none()
     }
 }
 
@@ -111,7 +113,6 @@ impl CacheIsolationDecision {
             Self::IsolateNewRuns { fingerprint } => fingerprint,
         }
     }
-
 }
 
 /// What a bounded isolation decision applies to.
@@ -486,7 +487,12 @@ fn evaluate_at(ev: &CacheIsolationEvidence, stage: Stage) -> Evaluation {
         return outcome;
     }
     if let Some((reason, detail)) = ev.disk.as_ref().map_or_else(
-        || Some((RefusalReason::UnknownDiskSpace, "disk admission was not measured".to_owned())),
+        || {
+            Some((
+                RefusalReason::UnknownDiskSpace,
+                "disk admission was not measured".to_owned(),
+            ))
+        },
         check_disk_and_pool,
     ) {
         return refusal(ev, reason, detail);
@@ -496,12 +502,16 @@ fn evaluate_at(ev: &CacheIsolationEvidence, stage: Stage) -> Evaluation {
     // above pass. Only a successful fallback to shared settles this offer.
     if let Some(choice) = &ev.conductor_choice
         && choice.fingerprint == fingerprint
-        && choice.fallback.as_ref().is_some_and(|f| f.fell_back_to_shared)
+        && choice
+            .fallback
+            .as_ref()
+            .is_some_and(|f| f.fell_back_to_shared)
     {
         return Evaluation::Refuse {
             reason: RefusalReason::DispatchFallbackRecorded,
             fingerprint,
-            detail: "dispatch previously refused this authorization; retaining shared admission".into(),
+            detail: "dispatch previously refused this authorization; retaining shared admission"
+                .into(),
             actionable: false,
         };
     }
@@ -527,10 +537,12 @@ fn refusal(ev: &CacheIsolationEvidence, reason: RefusalReason, detail: String) -
 }
 
 fn preserved(ev: &CacheIsolationEvidence, stage: Stage) -> Option<Evaluation> {
-    let wait = |reason| Some(Evaluation::Wait {
-        reason,
-        fingerprint: quantized_fingerprint(ev, &format!("wait:{reason:?}")),
-    });
+    let wait = |reason| {
+        Some(Evaluation::Wait {
+            reason,
+            fingerprint: quantized_fingerprint(ev, &format!("wait:{reason:?}")),
+        })
+    };
 
     if ev.task_status == TaskStatus::Done {
         return wait(WaitReason::TaskTerminal);
@@ -544,7 +556,12 @@ fn preserved(ev: &CacheIsolationEvidence, stage: Stage) -> Option<Evaluation> {
     if ev.active_run || (ev.task_status == TaskStatus::Running && stage == Stage::Selection) {
         return wait(WaitReason::ActiveRun);
     }
-    if stage == Stage::Selection && ev.conductor_choice.as_ref().is_some_and(ConductorBuildCache::active) {
+    if stage == Stage::Selection
+        && ev
+            .conductor_choice
+            .as_ref()
+            .is_some_and(ConductorBuildCache::active)
+    {
         return wait(WaitReason::AlreadySelectedByConductor);
     }
     if ev.configured_build_cache == BuildCache::Isolated {
@@ -573,43 +590,62 @@ fn before_admission(ev: &CacheIsolationEvidence, stage: Stage) -> Option<Evaluat
         } else {
             RefusalReason::RetainedRunNotIdle
         };
-        return Some(refusal(ev, reason, format!(
-            "task already has execution {}; leaving its saved mode, holds, pins and same-run recovery unchanged",
-            run.run_id
-        )));
+        return Some(refusal(
+            ev,
+            reason,
+            format!(
+                "task already has execution {}; leaving its saved mode, holds, pins and same-run recovery unchanged",
+                run.run_id
+            ),
+        ));
     }
     match &ev.compatibility {
         IsolationCompatibility::Supported => None,
         IsolationCompatibility::NoSharedCache => Some(Evaluation::Wait {
-            reason: WaitReason::NoSharedCache, fingerprint: quantized_fingerprint(ev, "wait:NoSharedCache"),
+            reason: WaitReason::NoSharedCache,
+            fingerprint: quantized_fingerprint(ev, "wait:NoSharedCache"),
         }),
-        IsolationCompatibility::Unsupported { reason } => Some(refusal(ev, RefusalReason::UnsupportedCommands, reason.clone())),
+        IsolationCompatibility::Unsupported { reason } => Some(refusal(
+            ev,
+            RefusalReason::UnsupportedCommands,
+            reason.clone(),
+        )),
     }
 }
 
 fn contention_obstacle(ev: &CacheIsolationEvidence) -> Option<Evaluation> {
     let reason = match &ev.lease {
         CacheLeaseEvidence::Unknown { detail } => {
-            return Some(refusal(ev, RefusalReason::UnknownCacheOwnership, detail.clone()));
+            return Some(refusal(
+                ev,
+                RefusalReason::UnknownCacheOwnership,
+                detail.clone(),
+            ));
         }
         CacheLeaseEvidence::UnnamedOutputs { .. } => {
             return Some(refusal(ev, RefusalReason::UnnamedOutputOwnership,
                 "shared outputs are owned without a confirmed named live holder; inspect the cache owner or wait for cleanup".to_owned()));
         }
-        CacheLeaseEvidence::Free | CacheLeaseEvidence::Stale { .. } => WaitReason::NoActiveContention,
+        CacheLeaseEvidence::Free | CacheLeaseEvidence::Stale { .. } => {
+            WaitReason::NoActiveContention
+        }
         CacheLeaseEvidence::ActiveNamed { run, .. } => {
             if ev.retained_run.as_ref().is_some_and(|r| r.run_id == *run) {
                 WaitReason::SelfHolder
-            } else if ev.waits.iter().any(|w| w.matches_current_lease
-                && (w.timed_out || w.waited_secs >= ev.sustained_threshold_secs))
-            {
+            } else if ev.waits.iter().any(|w| {
+                w.matches_current_lease
+                    && (w.timed_out || w.waited_secs >= ev.sustained_threshold_secs)
+            }) {
                 return None;
             } else {
                 WaitReason::ContentionNotSustained
             }
         }
     };
-    Some(Evaluation::Wait { reason, fingerprint: quantized_fingerprint(ev, &format!("wait:{reason:?}")) })
+    Some(Evaluation::Wait {
+        reason,
+        fingerprint: quantized_fingerprint(ev, &format!("wait:{reason:?}")),
+    })
 }
 
 /// Evaluate disk gate, per-volume headroom + writer reservations + reclaim
@@ -697,9 +733,13 @@ pub(crate) fn check_disk_and_pool(disk: &DiskAdmissionEvidence) -> Option<(Refus
             limit_bytes,
             ..
         } => {
-            let estimated_bytes = disk.next_writer_reserve_bytes.max(*largest_generation_bytes);
+            let estimated_bytes = disk
+                .next_writer_reserve_bytes
+                .max(*largest_generation_bytes);
             if *limit_bytes > 0
-                && used_bytes.checked_add(estimated_bytes).is_none_or(|n| n > *limit_bytes)
+                && used_bytes
+                    .checked_add(estimated_bytes)
+                    .is_none_or(|n| n > *limit_bytes)
             {
                 Some((
                     RefusalReason::PoolCapacityExhausted,
@@ -795,16 +835,34 @@ where
     F: Fn(&Path) -> Result<u64>,
     P: Fn(&Path, u64) -> IsolatedPoolCapacity,
 {
-    collect_at(home, repo, cfg, task, active_run, now, inspect_lease, free_bytes, measure_pool,
-        |dir, lease| waits.for_lease(Some(dir), lease), Stage::Selection)
+    collect_at(
+        home,
+        repo,
+        cfg,
+        task,
+        active_run,
+        now,
+        inspect_lease,
+        free_bytes,
+        measure_pool,
+        |dir, lease| waits.for_lease(Some(dir), lease),
+        Stage::Selection,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
 fn collect_at(
-    home: &Path, repo: &Path, cfg: &Config, task: &Task, active_run: bool, now: Timestamp,
+    home: &Path,
+    repo: &Path,
+    cfg: &Config,
+    task: &Task,
+    active_run: bool,
+    now: Timestamp,
     inspect_lease: impl Fn(&Path, &Path) -> LeaseInspection,
-    free_bytes: impl Fn(&Path) -> Result<u64>, measure_pool: impl Fn(&Path, u64) -> IsolatedPoolCapacity,
-    waits: impl FnOnce(&Path, &CacheLeaseEvidence) -> Vec<ObservedCacheWait>, stage: Stage,
+    free_bytes: impl Fn(&Path) -> Result<u64>,
+    measure_pool: impl Fn(&Path, u64) -> IsolatedPoolCapacity,
+    waits: impl FnOnce(&Path, &CacheLeaseEvidence) -> Vec<ObservedCacheWait>,
+    stage: Stage,
 ) -> CacheIsolationEvidence {
     let effective_repo = effective_repo(task, repo);
     let retained_run = observe_retained_run(home, task, now);
@@ -867,7 +925,13 @@ fn collect_at(
         evidence.waits = waits(dir, &evidence.lease);
     }
     if before_admission(&evidence, stage).is_none() {
-        evidence.disk = Some(isolated_disk(home, &effective_repo, cfg, &free_bytes, &measure_pool));
+        evidence.disk = Some(isolated_disk(
+            home,
+            &effective_repo,
+            cfg,
+            &free_bytes,
+            &measure_pool,
+        ));
     }
     evidence
 }
@@ -875,29 +939,42 @@ fn collect_at(
 fn isolated_paths(home: &Path, repo: &Path, cfg: &Config) -> Vec<PathBuf> {
     vec![
         repo.to_owned(),
-        cfg.graph.worktree_root.clone().unwrap_or_else(crate::run::default_worktree_root),
+        cfg.graph
+            .worktree_root
+            .clone()
+            .unwrap_or_else(crate::run::default_worktree_root),
         home.to_owned(),
         build_target::root(home),
     ]
 }
 
 fn isolated_disk(
-    home: &Path, repo: &Path, cfg: &Config,
+    home: &Path,
+    repo: &Path,
+    cfg: &Config,
     free_bytes: &impl Fn(&Path) -> Result<u64>,
     measure_pool: &impl Fn(&Path, u64) -> IsolatedPoolCapacity,
 ) -> DiskAdmissionEvidence {
     let mut isolated_cfg = cfg.clone();
     isolated_cfg.verify.build_cache = BuildCache::Isolated;
-    let disk_gate_reason = crate::daemon::disk_gate_with_probe(repo, &isolated_cfg, || home.to_owned(), free_bytes);
-    let volumes = match OutputLease::probe_volume_admission(home, &isolated_paths(home, repo, cfg), free_bytes) {
+    let disk_gate_reason =
+        crate::daemon::disk_gate_with_probe(repo, &isolated_cfg, || home.to_owned(), free_bytes);
+    let volumes = match OutputLease::probe_volume_admission(
+        home,
+        &isolated_paths(home, repo, cfg),
+        free_bytes,
+    ) {
         Ok(volumes) => VolumeProbeResult::Measured { volumes },
-        Err(error) => VolumeProbeResult::Unknown { detail: format!("{error:#}") },
+        Err(error) => VolumeProbeResult::Unknown {
+            detail: format!("{error:#}"),
+        },
     };
     DiskAdmissionEvidence {
         min_free_bytes: cfg.disk.min_free_bytes,
         reclaim_free_bytes: cfg.disk.reclaim_threshold(),
         next_writer_reserve_bytes: OutputLease::WRITER_RESERVATION_BYTES,
-        disk_gate_reason, volumes,
+        disk_gate_reason,
+        volumes,
         isolated_pool: measure_pool(home, cfg.disk.cache_limit_bytes),
     }
 }
@@ -1006,37 +1083,72 @@ impl CacheWaits {
             if task.status == TaskStatus::Done {
                 continue;
             }
-            let Some(id) = task.execution_runs().last() else { continue };
-            let Ok(state) = RunState::load_under(id, home) else { continue };
-            if state.id != *id || !task.assignment_accepts(&state) || state.config.verify.build_cache != BuildCache::Shared {
+            let Some(id) = task.execution_runs().last() else {
+                continue;
+            };
+            let Ok(state) = RunState::load_under(id, home) else {
+                continue;
+            };
+            if state.id != *id
+                || !task.assignment_accepts(&state)
+                || state.config.verify.build_cache != BuildCache::Shared
+            {
                 continue;
             }
-            let Some(dir) = state.config.verify.cache_dir() else { continue };
+            let Some(dir) = state.config.verify.cache_dir() else {
+                continue;
+            };
             if let Some(w) = &state.resource_wait
-                && w.kind == "shared build cache" && w.since <= now
-                && state.liveness_under(home, crate::daemon::is_working_on(home, id, now)) == Liveness::Live
+                && w.kind == "shared build cache"
+                && w.since <= now
+                && state.liveness_under(home, crate::daemon::is_working_on(home, id, now))
+                    == Liveness::Live
                 && let Some(holder) = w.holder.strip_prefix(&format!("{}: ", dir.display()))
             {
-                index.0.entry(dir.clone()).or_default().push(ObservedCacheWait {
-                    run_id: id.clone(), node: w.node.clone(), kind: w.kind.clone(),
-                    holder: holder.to_owned(), waited_secs: elapsed_secs(w.since, now),
-                    limit_secs: w.limit_secs, timed_out: false, observed_at: w.since,
-                    matches_current_lease: false,
-                });
+                index
+                    .0
+                    .entry(dir.clone())
+                    .or_default()
+                    .push(ObservedCacheWait {
+                        run_id: id.clone(),
+                        node: w.node.clone(),
+                        kind: w.kind.clone(),
+                        holder: holder.to_owned(),
+                        waited_secs: elapsed_secs(w.since, now),
+                        limit_secs: w.limit_secs,
+                        timed_out: false,
+                        observed_at: w.since,
+                        matches_current_lease: false,
+                    });
             }
             if let Some(b) = &state.resource_block
-                && b.kind == "shared build cache" && b.at <= now
-                && let ResourceBlockCause::Timeout { waited_secs, limit_secs } = b.cause
-                && waited_secs >= limit_secs && limit_secs > 0
-                && let Some((budget, tail)) = b.detail.strip_prefix(&format!("{}: timed out after ", dir.display()))
+                && b.kind == "shared build cache"
+                && b.at <= now
+                && let ResourceBlockCause::Timeout {
+                    waited_secs,
+                    limit_secs,
+                } = b.cause
+                && waited_secs >= limit_secs
+                && limit_secs > 0
+                && let Some((budget, tail)) = b
+                    .detail
+                    .strip_prefix(&format!("{}: timed out after ", dir.display()))
                     .and_then(|s| s.split_once("s waiting for the build cache at "))
                 && budget.parse::<u64>().is_ok()
-                && let Some(holder) = tail.strip_prefix(&format!("{} (", dir.display())).and_then(|s| s.strip_suffix(')'))
+                && let Some(holder) = tail
+                    .strip_prefix(&format!("{} (", dir.display()))
+                    .and_then(|s| s.strip_suffix(')'))
             {
                 index.0.entry(dir).or_default().push(ObservedCacheWait {
-                    run_id: id.clone(), node: b.node.clone(), kind: b.kind.clone(),
-                    holder: holder.to_owned(), waited_secs, limit_secs, timed_out: true,
-                    observed_at: b.at, matches_current_lease: false,
+                    run_id: id.clone(),
+                    node: b.node.clone(),
+                    kind: b.kind.clone(),
+                    holder: holder.to_owned(),
+                    waited_secs,
+                    limit_secs,
+                    timed_out: true,
+                    observed_at: b.at,
+                    matches_current_lease: false,
                 });
             }
         }
@@ -1044,13 +1156,26 @@ impl CacheWaits {
     }
 
     fn for_lease(&self, dir: Option<&Path>, lease: &CacheLeaseEvidence) -> Vec<ObservedCacheWait> {
-        let mut waits = dir.and_then(|dir| self.0.get(dir)).cloned().unwrap_or_default();
-        if let CacheLeaseEvidence::ActiveNamed { run, node, seat, pid, acquired_at, .. } = lease {
+        let mut waits = dir
+            .and_then(|dir| self.0.get(dir))
+            .cloned()
+            .unwrap_or_default();
+        if let CacheLeaseEvidence::ActiveNamed {
+            run,
+            node,
+            seat,
+            pid,
+            acquired_at,
+            ..
+        } = lease
+        {
             let holder = cache::named_holder_description(run, node, seat, *pid);
             for w in &mut waits {
                 // The same borrower can release and reacquire. Don't credit an
                 // old wait to its new lease, even when every identity field matches.
-                w.matches_current_lease = w.run_id != *run && w.holder == holder && w.observed_at >= *acquired_at
+                w.matches_current_lease = w.run_id != *run
+                    && w.holder == holder
+                    && w.observed_at >= *acquired_at
                     && (!w.timed_out || elapsed_secs(*acquired_at, w.observed_at) >= w.waited_secs);
             }
         }
@@ -1204,15 +1329,21 @@ where
             if decision.fingerprint() != fingerprint {
                 return Ok(ApplyOutcome::NoOp { reason: "cache-isolation authorization no longer matches the observed lease and admission".into() });
             }
-            let audit_reason = reason.filter(|s| !s.is_empty()).map_or_else(|| summary.clone(), |s| format!("{summary}; Conductor: {s}"));
+            let audit_reason = reason
+                .filter(|s| !s.is_empty())
+                .map_or_else(|| summary.clone(), |s| format!("{summary}; Conductor: {s}"));
             let choice = ConductorBuildCache {
-                mode: BuildCache::Isolated, source: SOURCE_CONDUCTOR.to_owned(),
-                fingerprint: fingerprint.clone(), decided_at: now, reason: Some(audit_reason),
+                mode: BuildCache::Isolated,
+                source: SOURCE_CONDUCTOR.to_owned(),
+                fingerprint: fingerprint.clone(),
+                decided_at: now,
+                reason: Some(audit_reason),
                 fallback: None,
             };
             if !queue.commit_cache_choice(task, choice)? {
                 return Ok(ApplyOutcome::NoOp {
-                    reason: "task changed during cache admission; preserving current owner state".into(),
+                    reason: "task changed during cache admission; preserving current owner state"
+                        .into(),
                 });
             }
             raise_isolated_notice(home, task, &fingerprint, &summary);
@@ -1288,7 +1419,15 @@ where
     let mut shared_cfg = isolated_cfg.clone();
     shared_cfg.verify.build_cache = BuildCache::Shared;
     let evidence = collect_at(
-        home, repo, &shared_cfg, task, false, now, &inspect_lease, &free_bytes, &measure_pool,
+        home,
+        repo,
+        &shared_cfg,
+        task,
+        false,
+        now,
+        &inspect_lease,
+        &free_bytes,
+        &measure_pool,
         |dir, lease| {
             let tasks = Queue::at(home.join("queue")).list();
             CacheWaits::collect(home, &tasks, now).for_lease(Some(dir), lease)
@@ -1297,21 +1436,41 @@ where
     );
     let isolated_failure = match evaluate_at(&evidence, Stage::Dispatch) {
         Evaluation::Isolate { fingerprint, .. }
-            if task.conductor_build_cache.as_ref().is_some_and(|c| c.active() && c.fingerprint == fingerprint) =>
+            if task
+                .conductor_build_cache
+                .as_ref()
+                .is_some_and(|c| c.active() && c.fingerprint == fingerprint) =>
         {
-            OutputLease::admit_with(home, &isolated_paths(home, repo, isolated_cfg),
-                isolated_cfg.disk.reclaim_threshold().max(isolated_cfg.disk.min_free_bytes), &free_bytes)
-                .err().map(|error| (RefusalReason::DiskAdmissionUnavailable, format!("isolated output admission refused: {error:#}")))
+            OutputLease::admit_with(
+                home,
+                &isolated_paths(home, repo, isolated_cfg),
+                isolated_cfg
+                    .disk
+                    .reclaim_threshold()
+                    .max(isolated_cfg.disk.min_free_bytes),
+                &free_bytes,
+            )
+            .err()
+            .map(|error| {
+                (
+                    RefusalReason::DiskAdmissionUnavailable,
+                    format!("isolated output admission refused: {error:#}"),
+                )
+            })
         }
         Evaluation::Refuse { reason, detail, .. } => Some((reason, detail)),
-        _ => Some((RefusalReason::ContentionChanged, "the authorized shared-cache wait and live named holder no longer match".to_owned())),
+        _ => Some((
+            RefusalReason::ContentionChanged,
+            "the authorized shared-cache wait and live named holder no longer match".to_owned(),
+        )),
     };
 
     let Some((reason, detail)) = isolated_failure else {
         return DispatchRevalidation::AdmitIsolated;
     };
 
-    let shared_block = shared_dispatch_block_with(home, repo, &shared_cfg, &inspect_lease, &free_bytes);
+    let shared_block =
+        shared_dispatch_block_with(home, repo, &shared_cfg, &inspect_lease, &free_bytes);
 
     let fp = task
         .conductor_build_cache
@@ -1341,7 +1500,10 @@ where
         .cause(format!("fallback:{}:{fp}", reason.as_str()));
         DispatchRevalidation::FallbackToShared { fallback, notice }
     } else {
-        let detail = format!("{detail}; shared admission: {}", shared_block.as_deref().unwrap_or_default());
+        let detail = format!(
+            "{detail}; shared admission: {}",
+            shared_block.as_deref().unwrap_or_default()
+        );
         let fallback = ConductorCacheFallback {
             at: now,
             reason,
@@ -1367,17 +1529,35 @@ where
 
 /// Recheck a dispatch hold before falling back to shared mode.
 pub(crate) fn shared_dispatch_block(home: &Path, repo: &Path, cfg: &Config) -> Option<String> {
-    shared_dispatch_block_with(home, repo, cfg, &cache::inspect, &crate::disk::managed_free_bytes)
+    shared_dispatch_block_with(
+        home,
+        repo,
+        cfg,
+        &cache::inspect,
+        &crate::disk::managed_free_bytes,
+    )
 }
 
 fn shared_dispatch_block_with(
-    home: &Path, repo: &Path, cfg: &Config, inspect: &impl Fn(&Path, &Path) -> LeaseInspection,
+    home: &Path,
+    repo: &Path,
+    cfg: &Config,
+    inspect: &impl Fn(&Path, &Path) -> LeaseInspection,
     free_bytes: &impl Fn(&Path) -> Result<u64>,
 ) -> Option<String> {
-    if let Some(reason) = crate::daemon::disk_gate_with_probe(repo, cfg, || home.to_owned(), free_bytes) {
+    if let Some(reason) =
+        crate::daemon::disk_gate_with_probe(repo, cfg, || home.to_owned(), free_bytes)
+    {
         return Some(reason);
     }
-    let mut paths = vec![repo.to_owned(), home.to_owned(), cfg.graph.worktree_root.clone().unwrap_or_else(crate::run::default_worktree_root)];
+    let mut paths = vec![
+        repo.to_owned(),
+        home.to_owned(),
+        cfg.graph
+            .worktree_root
+            .clone()
+            .unwrap_or_else(crate::run::default_worktree_root),
+    ];
     if let Some(dir) = cfg.verify.cache_dir() {
         match inspect(home, &dir) {
             LeaseInspection::Free | LeaseInspection::Stale { .. } => (),
@@ -1389,22 +1569,24 @@ fn shared_dispatch_block_with(
     // Even an opted-out shared floor cannot turn unknown space into proof for
     // an automatic fallback. The ordinary writer admission remains authoritative.
     match OutputLease::probe_volume_admission(home, &paths, free_bytes) {
-        Err(error) => return Some(format!("could not measure shared output volumes: {error:#}")),
-        Ok(volumes) if volumes.is_empty() => return Some("no shared output volumes identified".into()),
+        Err(error) => {
+            return Some(format!(
+                "could not measure shared output volumes: {error:#}"
+            ));
+        }
+        Ok(volumes) if volumes.is_empty() => {
+            return Some("no shared output volumes identified".into());
+        }
         Ok(_) => (),
     }
     OutputLease::admit_with(home, &paths, cfg.disk.min_free_bytes, free_bytes)
-        .err().map(|error| format!("shared output admission refused: {error:#}"))
+        .err()
+        .map(|error| format!("shared output admission refused: {error:#}"))
 }
 
 /// Raise a single deduplicated informational notice when Conductor applies
 /// automatic build-cache isolation.
-fn raise_isolated_notice(
-    home: &Path,
-    task: &Task,
-    fingerprint: &str,
-    summary: &str,
-) {
+fn raise_isolated_notice(home: &Path, task: &Task, fingerprint: &str, summary: &str) {
     let message = format!(
         "Conductor selected isolated build cache for a new run of task {} ({summary}).",
         task.short()
