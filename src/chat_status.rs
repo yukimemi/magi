@@ -53,7 +53,7 @@ pub struct Link {
 /// else is still open. Never grants authority and never replaces the state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Detail {
-    /// `blocker`, `progress`, `monitoring_paused` or `unknown`.
+    /// `deferred_decision`, `blocker`, `progress`, `monitoring_paused` or `unknown`.
     pub role: &'static str,
     /// Human-readable reason.
     pub text: String,
@@ -61,9 +61,6 @@ pub struct Detail {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub link: Option<Link>,
 }
-
-/// Most supporting lines one row carries.
-const MAX_DETAILS: usize = 6;
 
 /// The wire projection of one row's status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -175,6 +172,18 @@ impl Inventory {
             .collect()
     }
 
+    /// Closed chats with unresolved requests must remain discoverable even
+    /// when none of their choices is actionable yet.
+    pub fn open_decisions(&self) -> HashSet<&str> {
+        self.chats
+            .iter()
+            .filter(|(_, e)| {
+                !e.owner.is_empty() || e.details.iter().any(|d| d.role == "deferred_decision")
+            })
+            .map(|(id, _)| id.as_str())
+            .collect()
+    }
+
     fn evidence(&mut self, chat: &str) -> &mut Evidence {
         self.chats.entry(chat.to_owned()).or_default()
     }
@@ -205,6 +214,11 @@ impl Inventory {
         let by_id: HashMap<&str, &Task> = tasks.iter().map(|t| (t.id.as_str(), t)).collect();
         let by_question: HashMap<&str, &Question> =
             questions.iter().map(|q| (q.id.as_str(), q)).collect();
+        let running: HashMap<_, _> = tasks
+            .iter()
+            .filter(|t| t.status == TaskStatus::Running)
+            .map(|t| (t.id.as_str(), running_status(home, t)))
+            .collect();
         let mut mirrored: HashSet<String> = HashSet::new();
 
         match Outbox::at(home).list_readable() {
@@ -264,7 +278,7 @@ impl Inventory {
                         Attention::OwnerChoice => {
                             let owner = Item {
                                 reason: decision.reason.clone(),
-                                link,
+                                link: link.clone(),
                             };
                             let own = [
                                 inquiry.id.as_str(),
@@ -277,7 +291,16 @@ impl Inventory {
                                     }
                                 }
                             }
-                            ev.owner.push(owner);
+                            if deferred {
+                                ev.details.push(Detail {
+                                    role: "deferred_decision",
+                                    text: owner.reason,
+                                    link: owner.link,
+                                });
+                                ev.waiting.push(item("waiting on decision prerequisite"));
+                            } else {
+                                ev.owner.push(owner);
+                            }
                         }
                         Attention::InFlight => ev.waiting.push(item("decision effect in flight")),
                         Attention::ReleaseFollowup => {
@@ -366,27 +389,11 @@ impl Inventory {
                     }
                 }
                 TaskStatus::Running => {
-                    use crate::run::{Liveness, RunState, RunStatus};
-                    match task
-                        .execution_runs()
-                        .last()
-                        .and_then(|id| RunState::load_under(id, home).ok())
-                    {
-                        Some(run) if task.assignment_accepts(&run) => match run
-                            .liveness_under(home, false)
-                        {
-                            Liveness::Live
-                                if run.resource_wait.is_some()
-                                    || (run.status == RunStatus::Landing
-                                        && run.active.is_empty()) =>
-                            {
-                                ev.waiting.push(reason("waiting"))
-                            }
-                            Liveness::Live => ev.working.push(reason("running")),
-                            Liveness::Dead => ev.attention.push(reason("execution stopped")),
-                            Liveness::Unknown => ev.attention.push(reason("execution unverified")),
-                        },
-                        _ => ev.attention.push(reason("execution evidence unavailable")),
+                    let (kind, word) = running[task.id.as_str()];
+                    match kind {
+                        Kind::Working => ev.working.push(reason(word)),
+                        Kind::Waiting => ev.waiting.push(reason(word)),
+                        _ => ev.attention.push(reason(word)),
                     }
                 }
                 TaskStatus::Queued | TaskStatus::Parked => ev.waiting.push(reason("queued")),
@@ -431,7 +438,7 @@ fn status_word(status: TaskStatus) -> &'static str {
     }
 }
 
-fn task_detail(role: &'static str, label: &str, task: &Task) -> Detail {
+fn task_detail(label: &str, task: &Task, running: &HashMap<&str, (Kind, &'static str)>) -> Detail {
     Detail {
         role,
         text: format!("{label} {}: {}", short(&task.id), status_word(task.status)),
@@ -442,14 +449,14 @@ fn task_detail(role: &'static str, label: &str, task: &Task) -> Detail {
     }
 }
 
-/// Task relationships support progress display, not decision deferral. Neither
-/// dependencies nor follow-ups record whether an independent owner choice can
-/// wait. Keep the choice actionable until decision-specific evidence exists.
+/// Task relationships support progress display, not decision deferral on their own.
 fn blocker_details(
     task: &Task,
     own: [&str; 2],
     tasks: &[Task],
     by_id: &HashMap<&str, &Task>,
+    running: &HashMap<&str, (Kind, &'static str)>,
+    deferred: bool,
 ) -> Vec<Detail> {
     let mut details = Vec::new();
     match task.status {
@@ -472,7 +479,7 @@ fn blocker_details(
             });
             for dep in &task.blocked_by {
                 if let Some(dep) = by_id.get(dep.as_str()) {
-                    details.push(task_detail("progress", "dependency task", dep));
+                    details.push(task_detail("dependency task", dep, running));
                 }
             }
         }
@@ -493,12 +500,12 @@ fn blocker_details(
             for repair in tasks.iter().filter(|t| {
                 t.followup.as_ref().and_then(|f| f.origin_task.as_deref()) == Some(task.id.as_str())
             }) {
-                details.push(task_detail("progress", "follow-up task", repair));
+                details.push(task_detail("follow-up task", repair, running));
             }
         }
         _ => {}
     }
-    if !details.is_empty() {
+    if !deferred && !details.is_empty() {
         details.push(Detail {
             role: "unknown",
             text: "whether the open decision can wait is unverified".into(),
@@ -547,7 +554,6 @@ pub fn derive(
             link: None,
         });
     }
-    details.truncate(MAX_DETAILS);
     status.details = details;
     status
 }

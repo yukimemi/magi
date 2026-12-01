@@ -141,6 +141,9 @@ pub struct Decision {
     /// Latest read-only forge evidence, not a decision outcome.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_observation: Option<TargetObservation>,
+    /// Producer-declared prerequisite; never a decision outcome or consent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prerequisite: Option<DecisionPrerequisite>,
     /// Complete lifecycle history; never pruned by delivery or read receipts.
     pub history: Vec<Event>,
 }
@@ -160,6 +163,7 @@ impl Decision {
             source_retired: false,
             last_observation: None,
             history: vec![],
+            prerequisite: None,
         }
     }
 

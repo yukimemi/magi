@@ -576,6 +576,10 @@ enum Command {
         /// Omit to create a new inquiry on each invocation.
         #[arg(long, conflicts_with_all = ["wait", "thread", "settle"])]
         request: Option<String>,
+        /// This inquiry can wait until the exact linked prerequisite task finishes.
+        /// Display only; never use for independent consent or authorization.
+        #[arg(long, conflicts_with_all = ["wait", "thread", "settle"])]
+        defer_until_task: Option<String>,
         /// An answer to offer; repeat for more. Omit for a free-text reply.
         ///
         /// With `--thread`, replaces the question's choices wholesale rather
@@ -2415,6 +2419,7 @@ async fn dispatch(command: Command) -> Result<()> {
             summary,
             detail,
             request,
+            defer_until_task,
             choices,
             actions,
             timeout,
@@ -2430,6 +2435,7 @@ async fn dispatch(command: Command) -> Result<()> {
                 summary,
                 detail,
                 request,
+                defer_until_task,
                 choices,
                 actions,
                 timeout,
@@ -3143,6 +3149,7 @@ struct AskArgs {
     summary: Option<String>,
     detail: Option<String>,
     request: Option<String>,
+    defer_until_task: Option<String>,
     choices: Vec<String>,
     actions: Vec<String>,
     timeout: Option<u64>,
@@ -3173,6 +3180,7 @@ async fn ask_cmd(args: AskArgs) -> Result<()> {
         summary,
         detail,
         request,
+        defer_until_task,
         choices,
         actions,
         timeout,
@@ -3251,11 +3259,20 @@ async fn ask_cmd(args: AskArgs) -> Result<()> {
             );
             let request = request
                 .unwrap_or_else(|| magi::rng::SplitMix64::new(magi::rng::entropy()).uuid_v4());
-            let inquiry = magi::task_inquiry::Outbox::at(&home).file_for_occurrence(
+            let prerequisite = defer_until_task
+                .as_deref()
+                .map(|id| {
+                    let dependency = queue.get(id)?;
+                    anyhow::ensure!(dependency.id == id, "give the full prerequisite task ID");
+                    magi::task_decision::DecisionPrerequisite::capture(task, &dependency)
+                        .context("prerequisite is not linked to the current blocking episode")
+                })
+                .transpose()?;
+            let inquiry = magi::task_inquiry::Outbox::at(&home).file_with_prerequisite(
                 task,
                 (task.id != run).then(|| run.clone()),
                 format!("{node}:{seat}:{run}"),
-                &request,
+                (&request, prerequisite),
                 &summary,
                 &detail,
             )?;
