@@ -11,15 +11,16 @@ mod common;
 use std::fs::File;
 use std::path::Path;
 use std::process::{Child, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::seat_block::{
-    PollOutcome, SeatBlock, poll_task_completion, poll_task_running, poll_while_running, task_ended,
+    PollOutcome, SeatBlock, poll_task_running, poll_while_running, task_completion_outcome,
+    task_ended,
 };
 use common::{Judges, fixture, home_lock, magi_cli};
 use magi::daemon::{self, Opts, Stop};
 use magi::queue::{Queue, RunOverrides, Source, Task, TaskStatus};
-use magi::run::RunState;
+use magi::run::{RunState, RunStatus};
 
 fn write_config(dir: &Path, config: &magi::config::Config) -> std::path::PathBuf {
     let path = dir.join("magi.toml");
@@ -78,6 +79,70 @@ fn file_task(
     });
     queue.put(&mut task).unwrap();
     task
+}
+
+/// A scheduler milestone can span several real runs and Git operations. Bound
+/// a stall, not their cumulative runtime under concurrent test load.
+fn progress_check<'a>(
+    queue: &'a Queue,
+    tasks: &'a [&Task],
+    stall: Duration,
+    outcome: impl Fn(usize, &Task) -> PollOutcome + 'a,
+) -> impl FnMut() -> PollOutcome + 'a {
+    #[derive(Debug, Default)]
+    struct Progress {
+        task: Option<(TaskStatus, usize, usize, usize)>,
+        run: Option<(String, RunStatus, usize)>,
+    }
+    let mut observed: Vec<_> = tasks.iter().map(|_| Progress::default()).collect();
+    let mut last_progress = Instant::now();
+    let mut next_sample = last_progress;
+    move || {
+        let now = Instant::now();
+        if now < next_sample {
+            return PollOutcome::Pending;
+        }
+        next_sample = now + Duration::from_millis(250);
+        let mut result = PollOutcome::Ready;
+        for (i, (task, previous)) in tasks.iter().zip(&mut observed).enumerate() {
+            let Ok(task) = queue.get(&task.id) else {
+                result = result.and(PollOutcome::Pending);
+                continue;
+            };
+            let current = (
+                task.status,
+                task.attempts,
+                task.runs.len(),
+                task.passes.len(),
+            );
+            if previous.task != Some(current) {
+                previous.task = Some(current);
+                last_progress = now;
+            }
+            if let Some(run) = task.runs.last().and_then(|id| RunState::load(id).ok()) {
+                let current = (run.id, run.status, run.events.len());
+                if previous.run.as_ref().is_none_or(|old| {
+                    old.0 != current.0
+                        || current.2 > old.2
+                        || (current.2 == old.2 && current.1 != old.1)
+                }) {
+                    previous.run = Some(current);
+                    last_progress = now;
+                }
+            }
+            result = result.and(outcome(i, &task));
+        }
+        if result == PollOutcome::Pending && now.duration_since(last_progress) >= stall {
+            return PollOutcome::Failed(format!(
+                "no scheduler progress for {stall:?}: {observed:?}"
+            ));
+        }
+        result
+    }
+}
+
+fn done(_: usize, task: &Task) -> PollOutcome {
+    task_completion_outcome(task, |t| t.status == TaskStatus::Done)
 }
 
 common::e2e! {
@@ -176,36 +241,12 @@ async fn multiple_immediate_tasks_dispatch_while_ordinary_and_urgent_lanes_are_s
     block.release();
 
     let all_tasks = [&ordinary_1, &urgent_1, &ordinary_2, &urgent_2, &imm_1, &imm_2];
-    let is_complete = |t: &Task| t.status == TaskStatus::Done;
-    tokio::time::timeout(
-        Duration::from_secs(180),
-        poll_while_running(
-            &mut serve,
-            || {
-                PollOutcome::all(
-                    all_tasks
-                        .iter()
-                        .map(|t| poll_task_completion(&queue, &t.id, is_complete)),
-                )
-            },
-            "task failed after release",
-        ),
+    poll_while_running(
+        &mut serve,
+        progress_check(&queue, &all_tasks, Duration::from_secs(180), done),
+        "task failed after release",
     )
-    .await
-    .unwrap_or_else(|_| {
-        let states: Vec<_> = all_tasks
-            .iter()
-            .map(|t| {
-                let s = queue.get(&t.id).ok();
-                (
-                    t.title.clone(),
-                    s.as_ref().map(|t| t.status),
-                    s.as_ref().and_then(|t| t.last_error.clone()),
-                )
-            })
-            .collect();
-        panic!("all six tasks never reached Done within 180s: {states:?}");
-    });
+    .await;
 
     stop.stop();
     tokio::time::timeout(Duration::from_secs(60), serve)
@@ -255,14 +296,22 @@ fn spawn_scheduler(home: &Path, repo: &Path, config: &Path, log: &Path) -> Proce
     Process(child)
 }
 
-async fn wait_for(mut predicate: impl FnMut() -> bool, what: &str) {
-    tokio::time::timeout(Duration::from_secs(90), async {
-        while !predicate() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+async fn wait_for_scheduler(
+    process: &mut Process,
+    mut check: impl FnMut() -> PollOutcome,
+    what: &str,
+) {
+    poll_while_running(
+        &mut std::future::pending::<()>(),
+        || {
+            if let Some(status) = process.0.try_wait().expect("inspect scheduler") {
+                return PollOutcome::Failed(format!("scheduler exited: {status}"));
+            }
+            check()
+        },
+        what,
+    )
+    .await;
 }
 
 common::e2e! {
@@ -318,24 +367,18 @@ async fn interrupt_rescans_after_first_ordinary_reservation() {
     .expect("ordinary was not asked to park");
     assert!(interrupt_state.exists(), "interrupt dispatched without a park sequence");
     block.release();
-    let completion = || {
-        let task = queue.get(&ordinary.id).unwrap();
-        let ordinary = match task.status {
+    let tasks = [&ordinary, &marked];
+    let completion = progress_check(&queue, &tasks, Duration::from_secs(90), |i, task| {
+        if i == 1 {
+            return done(i, task);
+        }
+        match task.status {
             TaskStatus::Done => PollOutcome::Ready,
             TaskStatus::Running | TaskStatus::Queued | TaskStatus::Parked => PollOutcome::Pending,
             status => PollOutcome::Failed(format!("ordinary: {status:?}: {:?}", task.last_error)),
-        };
-        ordinary.and(poll_task_completion(&queue, &marked.id, |t| t.status == TaskStatus::Done))
-    };
-    tokio::time::timeout(
-        Duration::from_secs(90),
-        poll_while_running(&mut serve, completion, "interrupt completion and ordinary resume"),
-    )
-    .await
-    .unwrap_or_else(|_| panic!(
-        "completion timeout: ordinary={:?}, interrupt={:?}",
-        queue.get(&ordinary.id), queue.get(&marked.id),
-    ));
+        }
+    });
+    poll_while_running(&mut serve, completion, "interrupt completion and ordinary resume").await;
     stop.stop();
     tokio::time::timeout(Duration::from_secs(60), serve)
         .await
@@ -381,19 +424,20 @@ async fn scheduler_restart_preserves_immediate_and_ordinary_lanes_without_duplic
         &fx.tmp.path().join("old-imm.log"),
     );
 
-    let has_driver = |task_id: &str| {
-        queue
-            .get(task_id)
-            .ok()
-            .filter(|t| t.status == TaskStatus::Running)
-            .and_then(|t| t.runs.first().cloned())
-            .and_then(|run_id| RunState::load(&run_id).ok())
-            .and_then(|state| state.driver_pid)
-            .is_some()
-    };
-
-    wait_for(
-        || block.started_path().exists() && has_driver(&ordinary.id) && has_driver(&imm_1.id),
+    let starting = [&ordinary, &imm_1];
+    wait_for_scheduler(
+        &mut old,
+        progress_check(&queue, &starting, Duration::from_secs(90), |_, task| {
+            task_completion_outcome(task, |t| {
+                block.started_path().exists()
+                    && t.status == TaskStatus::Running
+                    && t.runs
+                        .first()
+                        .and_then(|id| RunState::load(id).ok())
+                        .and_then(|state| state.driver_pid)
+                        .is_some()
+            })
+        }),
         "both ordinary and immediate-1 drivers to start",
     )
     .await;
@@ -413,22 +457,28 @@ async fn scheduler_restart_preserves_immediate_and_ordinary_lanes_without_duplic
     let ordinary_after = file_task(&queue, &fx.repo, &config_path, "ordinary-after", false, false);
     let imm_2 = file_task(&queue, &fx.repo, &config_path, "immediate-restart-2", false, true);
 
-    let new = spawn_scheduler(
+    let mut new = spawn_scheduler(
         &magi_home,
         &fx.repo,
         &config_path,
         &fx.tmp.path().join("new-imm.log"),
     );
 
-    wait_for(
-        || {
-            daemon::read_status(&magi_home).is_some_and(|r| {
-                r.pid == Some(new.0.id())
-                    && r.polls >= 2
-                    && r.current.iter().any(|c| c.task == ordinary.id)
-                    && r.current.iter().any(|c| c.task == imm_1.id)
-            }) && queue.get(&imm_2.id).is_ok_and(|t| t.status == TaskStatus::Running)
-        },
+    let new_pid = new.0.id();
+    let adopting = [&ordinary, &imm_1, &imm_2];
+    wait_for_scheduler(
+        &mut new,
+        progress_check(&queue, &adopting, Duration::from_secs(90), |_, task| {
+            task_completion_outcome(task, |t| {
+                t.status == TaskStatus::Running
+                    && daemon::read_status(&magi_home).is_some_and(|r| {
+                        r.pid == Some(new_pid)
+                            && r.polls >= 2
+                            && r.current.iter().any(|c| c.task == ordinary.id)
+                            && r.current.iter().any(|c| c.task == imm_1.id)
+                    })
+            })
+        }),
         "new scheduler to adopt both reservations and dispatch immediate-2",
     )
     .await;
@@ -446,12 +496,10 @@ async fn scheduler_restart_preserves_immediate_and_ordinary_lanes_without_duplic
 
     block.release();
 
-    wait_for(
-        || {
-            [&ordinary, &imm_1, &ordinary_after, &imm_2]
-                .iter()
-                .all(|t| queue.get(&t.id).is_ok_and(|s| s.status == TaskStatus::Done))
-        },
+    let tasks = [&ordinary, &imm_1, &ordinary_after, &imm_2];
+    wait_for_scheduler(
+        &mut new,
+        progress_check(&queue, &tasks, Duration::from_secs(90), done),
         "all tasks to finish cleanly after restart",
     )
     .await;
