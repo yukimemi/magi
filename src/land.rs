@@ -3512,7 +3512,7 @@ async fn announce_red_merge(state: &mut RunState, pr: &PrState) {
 /// `graph.land` is on. Returns the last observation, so the caller can report
 /// what magi was looking at when it stopped.
 pub async fn land(state: &mut RunState, pr_url: &str) -> Result<PrState> {
-    land_with(state, pr_url, &GhForge).await
+    Box::pin(land_with(state, pr_url, &GhForge)).await
 }
 
 /// The forge calls whose timing the loop's decisions depend on, behind a seam
@@ -4772,7 +4772,7 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
 
         if state.land_sync_pending && pr.state == PrLifecycle::Open {
             if turn.is_none() {
-                turn = landing_turn(state, &pr.url, forge).await?;
+                turn = Box::pin(landing_turn(state, &pr.url, forge)).await?;
                 if turn.is_none() {
                     return Ok(pr);
                 }
@@ -4831,7 +4831,7 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
             && bound_head(&seen.head, &seen.head, awaiting_head.as_deref()).is_some()
         {
             if turn.is_none() {
-                turn = landing_turn(state, &pr.url, forge).await?;
+                turn = Box::pin(landing_turn(state, &pr.url, forge)).await?;
                 if turn.is_none() {
                     return Ok(pr);
                 }
@@ -5143,7 +5143,7 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
             }
             Step::Merge => {
                 if turn.is_none() {
-                    turn = landing_turn(state, &pr.url, forge).await?;
+                    turn = Box::pin(landing_turn(state, &pr.url, forge)).await?;
                     if turn.is_none() {
                         return Ok(pr);
                     }
@@ -5518,7 +5518,7 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
             }
             Step::Rebase => {
                 if turn.is_none() {
-                    turn = landing_turn(state, &pr.url, forge).await?;
+                    turn = Box::pin(landing_turn(state, &pr.url, forge)).await?;
                     if turn.is_none() {
                         return Ok(pr);
                     }

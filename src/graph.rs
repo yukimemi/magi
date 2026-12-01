@@ -10638,7 +10638,7 @@ impl Runner {
                     // (the decision call, `gh`, `cargo`) is recorded and never
                     // turns a landed run into a failed one.
                     if bump::should_release_bump(self.state.status)
-                        && let Err(e) = bump::after_merge(&mut self.state, &pr.url).await
+                        && let Err(e) = Box::pin(bump::after_merge(&mut self.state, &pr.url)).await
                     {
                         // The event is the run's own record. Not-eligible cases
                         // (disabled, no `Cargo.toml`, ...) return `Ok`, so an

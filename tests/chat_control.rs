@@ -497,6 +497,7 @@ fi
             f.tmp.path().join(file),
             serde_json::to_vec(&serde_json::json!({
                 "url": "https://github.com/example/project/pull/1", "state": state,
+                "baseRefName": "main",
                 "isDraft": false, "mergeable": "MERGEABLE", "headRefOid": head,
                 "title": "Example change"
             }))
