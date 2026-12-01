@@ -293,8 +293,32 @@ impl Inventory {
                                 inquiry.id.as_str(),
                                 inquiry.key.strip_prefix("question:").unwrap_or(""),
                             ];
+                            let deferred = decision.status == DecisionStatus::AwaitingOwner
+                                && decision.prerequisite.as_ref().is_some_and(|p| {
+                                    task.is_some_and(|origin| {
+                                        !origin.blocked_by.iter().any(|b| own.contains(&b.as_str()))
+                                            && by_id.get(p.task.as_str()).is_some_and(|dep| {
+                                                crate::task_decision::DecisionPrerequisite::capture(
+                                                    origin, dep,
+                                                )
+                                                .as_ref()
+                                                    == Some(p)
+                                                    && (dep.status == TaskStatus::Queued
+                                                        || running
+                                                            .get(dep.id.as_str())
+                                                            .is_some_and(|(kind, _)| {
+                                                                matches!(
+                                                                    kind,
+                                                                    Kind::Working | Kind::Waiting
+                                                                )
+                                                            }))
+                                            })
+                                    })
+                                });
                             if let Some(task) = task {
-                                for detail in blocker_details(task, own, tasks, &by_id) {
+                                for detail in
+                                    blocker_details(task, own, tasks, &by_id, &running, deferred)
+                                {
                                     if !ev.details.contains(&detail) {
                                         ev.details.push(detail);
                                     }
@@ -435,6 +459,28 @@ impl Inventory {
     }
 }
 
+fn running_status(home: &Path, task: &Task) -> (Kind, &'static str) {
+    use crate::run::{Liveness, RunState, RunStatus};
+    match task
+        .execution_runs()
+        .last()
+        .and_then(|id| RunState::load_under(id, home).ok())
+    {
+        Some(run) if task.assignment_accepts(&run) => match run.liveness_under(home, false) {
+            Liveness::Live
+                if run.resource_wait.is_some()
+                    || (run.status == RunStatus::Landing && run.active.is_empty()) =>
+            {
+                (Kind::Waiting, "waiting")
+            }
+            Liveness::Live => (Kind::Working, "running"),
+            Liveness::Dead => (Kind::NeedsAttention, "execution stopped"),
+            Liveness::Unknown => (Kind::NeedsAttention, "execution unverified"),
+        },
+        _ => (Kind::NeedsAttention, "execution evidence unavailable"),
+    }
+}
+
 fn status_word(status: TaskStatus) -> &'static str {
     match status {
         TaskStatus::Done => "done",
@@ -449,8 +495,14 @@ fn status_word(status: TaskStatus) -> &'static str {
 
 fn task_detail(label: &str, task: &Task, running: &HashMap<&str, (Kind, &'static str)>) -> Detail {
     Detail {
-        role,
-        text: format!("{label} {}: {}", short(&task.id), status_word(task.status)),
+        role: "progress",
+        text: format!(
+            "{label} {}: {}",
+            short(&task.id),
+            running
+                .get(task.id.as_str())
+                .map_or_else(|| status_word(task.status), |(_, word)| word)
+        ),
         link: Some(Link {
             kind: "task",
             id: task.id.clone(),
@@ -968,6 +1020,71 @@ mod projection_tests {
         assert_eq!(s.details[0].text, "PR ownership unresolved");
         assert!(s.details[2].text.contains("unverified"));
         assert!(inv.needs_owner().contains("chat"));
+    }
+
+    #[test]
+    fn explicit_prerequisite_defers_only_its_own_decision_while_current() {
+        let home = tempfile::TempDir::new().unwrap();
+        let outbox = Outbox::at(home.path());
+        let mut original = held_original();
+        let mut repair = repair_of(&original, TaskStatus::Queued);
+        let prerequisite =
+            crate::task_decision::DecisionPrerequisite::capture(&original, &repair).unwrap();
+        let inquiry = outbox
+            .file_with_prerequisite(
+                &original,
+                None,
+                "s".into(),
+                ("policy", Some(prerequisite)),
+                "Ctrl-Break policy",
+                "Wait for ownership repair first",
+            )
+            .unwrap();
+        let goals = Goals {
+            monitoring_paused: 1,
+            ..Goals::default()
+        };
+        let collect = |original: &Task, repair: &Task| {
+            Inventory::collect(home.path(), &[original.clone(), repair.clone()], &[])
+        };
+        let inv = collect(&original, &repair);
+        let s = inv.status_of("chat", false, goals, false);
+        assert_eq!((s.kind, s.owner_count), (Kind::NeedsAttention, 0));
+        assert!(inv.needs_owner().is_empty());
+        assert!(inv.open_decisions().contains("chat"));
+        assert!(s.details.iter().any(|d| d.role == "deferred_decision"
+            && d.link.as_ref().is_some_and(|l| l.id == inquiry.id)));
+        assert!(roles(&s).contains(&"monitoring_paused"));
+        assert!(roles(&s).contains(&"blocker"));
+        assert!(
+            s.details
+                .iter()
+                .any(|d| d.role == "progress" && d.text.contains("queued"))
+        );
+
+        // Missing execution evidence must neither claim progress nor hide the question.
+        repair.status = TaskStatus::Running;
+        let s = collect(&original, &repair).status_of("chat", true, goals, false);
+        assert_eq!((s.kind, s.owner_count), (Kind::NeedsOwner, 1));
+        assert!(
+            s.details
+                .iter()
+                .any(|d| d.text.contains("execution evidence unavailable"))
+        );
+        assert!(!roles(&s).contains(&"deferred_decision"));
+
+        repair.status = TaskStatus::Queued;
+        outbox
+            .file(&original, None, "s".into(), "Independent approval", "")
+            .unwrap();
+        let s = collect(&original, &repair).status_of("chat", true, goals, false);
+        assert_eq!((s.kind, s.owner_count), (Kind::NeedsOwner, 1));
+        assert!(roles(&s).contains(&"deferred_decision"));
+
+        original.hold_reason = Some("Different hold".into());
+        let s = collect(&original, &repair).status_of("chat", true, goals, false);
+        assert_eq!((s.kind, s.owner_count), (Kind::NeedsOwner, 2));
+        assert!(!roles(&s).contains(&"deferred_decision"));
     }
 
     #[test]

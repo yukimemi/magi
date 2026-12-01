@@ -3255,6 +3255,10 @@ async fn ask_cmd(args: AskArgs) -> Result<()> {
             return Ok(());
         }
     }
+    anyhow::ensure!(
+        defer_until_task.is_none(),
+        "--defer-until-task requires a task inquiry"
+    );
 
     let budget = std::time::Duration::from_secs(timeout.unwrap_or(cfg.graph.answer_timeout));
     // Refused here, at filing time, so a typo cannot become a question whose
