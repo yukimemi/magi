@@ -136,11 +136,12 @@ pub fn sanitize_patch(site: &str, patch: &str, cfg: &Blind) -> (String, Vec<Leak
     (text, leaks)
 }
 
-const COMMIT_MSG_HOOK_HEADER: &str =
+/// Stable prefix used to recognize magi's own legacy commit-message hooks.
+pub const COMMIT_MSG_HOOK_MARKER: &str =
     "#!/bin/sh\n# Installed by magi. Candidate history must not name its author:\n";
 
 pub(crate) fn is_commit_msg_hook(text: &str) -> bool {
-    text.starts_with(COMMIT_MSG_HOOK_HEADER)
+    text.starts_with(COMMIT_MSG_HOOK_MARKER)
 }
 
 /// The `commit-msg` hook installed into every candidate worktree.
@@ -150,7 +151,7 @@ pub(crate) fn is_commit_msg_hook(text: &str) -> bool {
 /// expansion of each configured substring so the hook and
 /// [`strip_attribution`] agree on what counts as attribution.
 pub fn commit_msg_hook(patterns: &[String]) -> String {
-    let mut script = String::from(COMMIT_MSG_HOOK_HEADER);
+    let mut script = String::from(COMMIT_MSG_HOOK_MARKER);
     script.push_str(
         "# a judge that can read `Co-Authored-By:` is no longer blind.\n\
          set -e\n\

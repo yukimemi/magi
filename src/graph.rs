@@ -15110,6 +15110,7 @@ async fn fold_run_with_policy(
     // Remove even the kept winner's override, before any dirty worktree
     // can refuse removal. An interrupted driver may never have run cleanup.
     let run_dir = home.join("runs").join(&state.id);
+    // Keep the journal and extension on cleanup failure so maintenance can retry.
     let mut hooks_clean = true;
     if repo.join(".git").try_exists()?
         && let Err(e) = clear_run_hooks(state, &run_dir, run_hooks_worktrees(state)).await
@@ -15117,7 +15118,6 @@ async fn fold_run_with_policy(
         hooks_clean = false;
         tracing::warn!(run = %state.id, "fold: hook cleanup deferred: {e:#}");
         state.event("fold", format!("hook cleanup deferred: {e:#}"));
-        state.save_under(home)?;
     }
 
     for i in 0..state.candidates.len() {

@@ -375,10 +375,11 @@ mod tests {
                 .unwrap()
                 .contains(&git::path_arg(&runs.join(ids[1]).join("hooks")))
         );
-        let first_hook = runs.join(ids[0]).join("hooks/commit-msg");
-        std::fs::write(&first_hook, "#!/bin/sh\n# operator hook\n").unwrap();
-        assert_eq!(repair(&cfg, &home, &repos[0], Timestamp::now()).await, 0);
-        std::fs::write(&first_hook, crate::blind::commit_msg_hook(&[])).unwrap();
+        std::fs::write(
+            runs.join(ids[0]).join("hooks/commit-msg"),
+            crate::blind::commit_msg_hook(&[]),
+        )
+        .unwrap();
 
         // Without a usable process/lease identity, even an old blocked
         // record proves neither ownership is idle nor that its hook is stale.
@@ -411,6 +412,66 @@ mod tests {
             format!("{}\0", configs[1].2)
         );
         assert_eq!(repair(&cfg, &home, &repos[0], Timestamp::now()).await, 0);
+    }
+
+    #[tokio::test]
+    async fn maintenance_removes_provable_own_leftover_and_keeps_user_values() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let repo = home.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        init_repo(&repo);
+        let id = "20261101-123456-dead";
+        let runs = home.join("runs");
+        due_run_with_winner_worktree(&runs, &home.join("wt"), &repo, id, RunStatus::Blocked)
+            .await;
+        exited(&home, id);
+        let hooks = runs.join(id).join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("commit-msg");
+        std::fs::write(&hook, crate::blind::commit_msg_hook(&[])).unwrap();
+        #[cfg(windows)]
+        let raw = hooks
+            .canonicalize()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .replace('\\', "/")
+            .to_ascii_uppercase();
+        #[cfg(not(windows))]
+        let raw = git::path_arg(&hooks);
+        let shared = repo.join(".git/config");
+        add_value(&repo, &shared, "core.hooksPath", "operator-hooks").await;
+        add_value(&repo, &shared, "core.hooksPath", &raw).await;
+        let cfg = Config::default();
+        let original = format!("operator-hooks\0{raw}\0");
+
+        let held = crate::driver::maintenance(&home, id).unwrap();
+        assert_eq!(repair(&cfg, &home, &repo, Timestamp::now()).await, 0);
+        assert_eq!(
+            git::direct_hooks_values(&repo, &shared).await.unwrap(),
+            original
+        );
+        drop(held);
+
+        std::fs::write(&hook, "#!/bin/sh\nexit 0\n").unwrap();
+        assert_eq!(repair(&cfg, &home, &repo, Timestamp::now()).await, 0);
+        assert_eq!(
+            git::direct_hooks_values(&repo, &shared).await.unwrap(),
+            original
+        );
+        std::fs::write(&hook, crate::blind::commit_msg_hook(&[])).unwrap();
+
+        assert_eq!(repair(&cfg, &home, &repo, Timestamp::now()).await, 1);
+        assert_eq!(
+            git::direct_hooks_values(&repo, &shared).await.unwrap(),
+            "operator-hooks\0"
+        );
+        assert_eq!(repair(&cfg, &home, &repo, Timestamp::now()).await, 0);
+        assert_eq!(
+            git::direct_hooks_values(&repo, &shared).await.unwrap(),
+            "operator-hooks\0"
+        );
     }
 
     #[tokio::test]
