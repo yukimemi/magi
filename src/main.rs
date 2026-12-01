@@ -2174,7 +2174,8 @@ async fn dispatch(command: Command) -> Result<()> {
         }
 
         Command::RepairHooks { run, value } => {
-            let removed = magi::clean::repair_legacy_hooks(&magi::run::home(), &run, &value).await?;
+            let removed =
+                magi::clean::repair_legacy_hooks(&magi::run::home(), &run, &value).await?;
             println!("{run}: removed {removed} hook setting(s)");
             Ok(())
         }

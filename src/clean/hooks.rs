@@ -209,10 +209,23 @@ pub async fn repair_legacy_hooks(home: &Path, id: &str, value: &str) -> Result<u
         "value does not name this run's hooks"
     );
     let state = super::read_state(&home.join("runs"), id)?;
-    ensure!(state.config.blind.commit_msg_hook, "run did not enable candidate hooks");
-    let common = repo_lock::common_dir(&state.repo).await?
+    ensure!(
+        state.config.blind.commit_msg_hook,
+        "run did not enable candidate hooks"
+    );
+    let common = repo_lock::common_dir(&state.repo)
+        .await?
         .ok_or_else(|| anyhow::anyhow!("run repository unavailable"))?;
-    repair_owner(&home, &state.repo, &common, id, None, Timestamp::now(), Some(value)).await
+    repair_owner(
+        &home,
+        &state.repo,
+        &common,
+        id,
+        None,
+        Timestamp::now(),
+        Some(value),
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -286,7 +299,9 @@ mod tests {
             // Only the linked setting has a write receipt. The shared legacy
             // value is indistinguishable from an operator's deliberate choice.
             git::enable_worktree_config(repo).await.unwrap();
-            git::set_worktree_hooks_path(&checkout, &hooks).await.unwrap();
+            git::set_worktree_hooks_path(&checkout, &hooks)
+                .await
+                .unwrap();
             add_value(repo, &shared, "core.hooksPath", &foreign).await;
             add_value(repo, &shared, "core.hooksPath", &raw).await;
             add_value(repo, &linked, "core.hooksPath", &foreign).await;
@@ -387,14 +402,25 @@ mod tests {
         let held = crate::driver::maintenance(&home, id).unwrap();
         assert!(repair_legacy_hooks(&home, id, &raw).await.is_err());
         drop(held);
-        assert!(repair_legacy_hooks(&home, id, "operator-hooks").await.is_err());
+        assert!(
+            repair_legacy_hooks(&home, id, "operator-hooks")
+                .await
+                .is_err()
+        );
         assert_eq!(repair_legacy_hooks(&home, id, &raw).await.unwrap(), 2);
         assert_eq!(
             git::direct_hooks_values(&repo, &shared).await.unwrap(),
             "operator-hooks\0"
         );
-        assert!(git::direct_hooks_values(&repo, &linked).await.unwrap().is_empty());
-        git::set_worktree_hooks_path(&checkout, &hooks).await.unwrap();
+        assert!(
+            git::direct_hooks_values(&repo, &linked)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        git::set_worktree_hooks_path(&checkout, &hooks)
+            .await
+            .unwrap();
         assert_eq!(
             git::direct_hooks_values(&repo, &linked).await.unwrap(),
             format!("{}\0", git::path_arg(&hooks))

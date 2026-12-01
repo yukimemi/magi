@@ -1801,9 +1801,10 @@ impl Runner {
         let result = match runner.finish_candidate_hooks().await {
             Ok(()) => result,
             Err(cleanup) if cleanup.is::<crate::repo_lock::ResourceBlocked>() => {
-                runner
-                    .state
-                    .event("hooks", format!("cleanup deferred to maintenance: {cleanup:#}"));
+                runner.state.event(
+                    "hooks",
+                    format!("cleanup deferred to maintenance: {cleanup:#}"),
+                );
                 result
             }
             Err(cleanup) => {
