@@ -7566,6 +7566,7 @@ function talkStateHref(link) {
   return null;
 }
 const TALK_DETAIL_LABEL = {
+  deferred_decision: "Decision deferred",
   blocker: "Blocked by",
   progress: "Progress",
   monitoring_paused: "Monitoring paused",

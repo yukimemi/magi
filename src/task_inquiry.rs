@@ -219,6 +219,19 @@ impl Outbox {
         summary: &str,
         detail: &str,
     ) -> Result<Inquiry> {
+        self.file_with_prerequisite(task, run, source, (request, None), summary, detail)
+    }
+
+    /// File a new occurrence with an explicit display-only prerequisite.
+    pub fn file_with_prerequisite(
+        &self,
+        task: &crate::queue::Task,
+        run: Option<String>,
+        source: String,
+        (request, prerequisite): (&str, Option<crate::task_decision::DecisionPrerequisite>),
+        summary: &str,
+        detail: &str,
+    ) -> Result<Inquiry> {
         ensure!(!request.trim().is_empty(), "inquiry occurrence is empty");
         ensure!(!summary.trim().is_empty(), "inquiry summary is empty");
         ensure!(
@@ -277,6 +290,9 @@ impl Outbox {
             task.id,
             run.as_deref().unwrap_or("none")
         );
+        let mut decision =
+            crate::task_decision::Decision::awaiting(clean(summary).chars().take(240).collect());
+        decision.prerequisite = prerequisite;
         self.enqueue(Inquiry {
             schema: 1,
             id: id.clone(),
@@ -291,9 +307,7 @@ impl Outbox {
             evidence: None,
             created_at: Timestamp::now(),
             delivered_to: None,
-            decision: Some(crate::task_decision::Decision::awaiting(
-                clean(summary).chars().take(240).collect(),
-            )),
+            decision: Some(decision),
             delivery_error: None,
             archived: false,
         })
