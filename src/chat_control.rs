@@ -267,6 +267,9 @@ pub struct Filing {
     pub repo: std::path::PathBuf,
     /// Filing provenance prepared by the CLI.
     pub source: crate::queue::Source,
+    /// Imported issue, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<crate::queue::IssueRef>,
     /// Resolved implementation imports.
     pub sources: crate::refs::Sources,
     /// Optional initial hold reason.
@@ -498,7 +501,14 @@ async fn execute(
             outbox.settle(&inquiry, talk, &reason, replacement.as_deref())?;
             format!("settled decision {inquiry}: {reason}")
         }
-        Operation::Add { filing } => serde_json::to_string(&file_task(queue, *filing)?)?,
+        Operation::Add { filing } => {
+            ensure!(
+                matches!(&filing.source, crate::queue::Source::Agent { run, node }
+                    if run == talk && node == crate::queue::CHAT_NODE),
+                "filing must retain this conversation's provenance"
+            );
+            serde_json::to_string(&file_task(queue, *filing)?)?
+        }
         Operation::Done {
             task,
             reason,
@@ -785,6 +795,7 @@ async fn execute(
 
 fn file_task(queue: &Queue, filing: Filing) -> Result<Task> {
     let mut task = Task::new(filing.title, filing.instruction, filing.repo, filing.source);
+    task.issue = filing.issue;
     task.sources = filing.sources;
     if let Some(reason) = filing.hold {
         task.hold_manual(Some(reason));

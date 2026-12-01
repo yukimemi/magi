@@ -478,6 +478,7 @@ async fn check_filing(
             && filing.implementers.is_none()
             && filing.build_cache.is_none()
             && filing.attach.is_empty()
+            && filing.issue.is_none()
             && filing.solo
             && matches!(&filing.source, crate::queue::Source::Agent { run, node }
             if run == &talk.id && node == crate::queue::CHAT_NODE),

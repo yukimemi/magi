@@ -1891,12 +1891,14 @@ async fn dispatch(command: Command) -> Result<()> {
             // finish must not start, and a held task must not spend an
             // attempt on the way in.
             disk_precheck(&repo, &cfg)?;
-            let source = task_source(issue).await;
+            let source = task_source();
+            let issue = task_issue(issue).await;
             let filing = magi::direct::Filing {
                 title: queue::title_from(&text, 72),
                 instruction: text,
                 repo,
                 source,
+                issue,
                 solo: false,
                 overrides,
                 review_of: None,
@@ -1975,7 +1977,8 @@ async fn dispatch(command: Command) -> Result<()> {
                     "Review the branch `{branch}` (review-only: no implementation, no judging)."
                 ),
                 repo,
-                source: task_source(None).await,
+                source: task_source(),
+                issue: None,
                 solo: false,
                 overrides,
                 sources: Default::default(),
@@ -3836,7 +3839,8 @@ fn task_cmd_on(
                 guard_free_form_text("magi task add", &text, had_separator(), &subcommand_words())?;
             }
             let title = title.unwrap_or_else(|| queue::title_from(&text, 72));
-            let source = task_source(issue).await;
+            let source = task_source();
+            let issue = task_issue(issue).await;
             // Checked and stored as an absolute path here, not left for
             // `serve` to discover: the daemon that runs this task has its
             // own working directory, so a bad `--repo` must fail while a
@@ -3882,6 +3886,7 @@ fn task_cmd_on(
                             instruction: text,
                             repo,
                             source,
+                            issue,
                             sources: selected,
                             hold,
                             priority,
@@ -3896,6 +3901,7 @@ fn task_cmd_on(
                 serde_json::from_str::<Task>(&response)?
             } else {
                 let mut task = Task::new(title, text, repo, source);
+                task.issue = issue;
                 task.sources = selected;
                 if let Some(reason) = hold {
                     task.hold_manual(Some(reason));
@@ -3932,7 +3938,7 @@ fn task_cmd_on(
                 println!(
                     "filed {} [{}]{} {}",
                     task.short(),
-                    task.source.label(),
+                    task.source_label(),
                     mode_tag,
                     task.title
                 );
@@ -4135,7 +4141,7 @@ async fn task_cmd_inner(command: TaskCmd, q: Queue) -> Result<()> {
                     t.short(),
                     t.status.as_str(),
                     attempts,
-                    t.source.label(),
+                    t.source_label(),
                     t.title
                 );
             }
@@ -4173,7 +4179,7 @@ async fn task_cmd_inner(command: TaskCmd, q: Queue) -> Result<()> {
             if let Some(detail) = stale_pr_attention {
                 println!("attention {detail}");
             }
-            println!("source    {}", t.source.label());
+            println!("source    {}", t.source_label());
             println!("repo      {}", t.repo.display());
             println!("priority  {}", t.priority);
             if let Some(start) = &t.sources.start_from {
@@ -5166,7 +5172,14 @@ async fn resolve_stats_repo(value: &Path, cwd: &Path, states: &[RunState]) -> Re
 /// no flag can be forgotten or forged by accident: `MAGI_RUN` is set only by
 /// `agent::invoke`. That is what makes "86% of tasks were filed by agents" a
 /// measurement rather than a claim.
-async fn task_source(issue: Option<u64>) -> Source {
+fn task_source() -> Source {
+    match agent_env() {
+        Some((run, node)) => Source::Agent { run, node },
+        None => Source::Human,
+    }
+}
+
+async fn task_issue(issue: Option<u64>) -> Option<queue::IssueRef> {
     if let Some(number) = issue {
         let repo = tokio::process::Command::new("gh")
             .args([
@@ -5185,12 +5198,9 @@ async fn task_source(issue: Option<u64>) -> Source {
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "unknown".to_owned());
-        return Source::Issue { number, repo };
+        return Some(queue::IssueRef { number, repo });
     }
-    match agent_env() {
-        Some((run, node)) => Source::Agent { run, node },
-        None => Source::Human,
-    }
+    None
 }
 
 /// The task whose own claims a merge approval's deputy never collides with:
@@ -5578,7 +5588,7 @@ async fn resume_run(
         &run_id,
         &runner.state.instruction,
         &runner.state.repo,
-        task_source(None).await,
+        task_source(),
         &runner.state.sources,
     )?;
     ensure!(
