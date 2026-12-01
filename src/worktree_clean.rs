@@ -325,6 +325,12 @@ mod tests {
         let mut cfg = Config::default();
         cfg.graph.worktree_root = Some(tmp.path().join("worktrees"));
         cfg.disk.min_free_bytes = 0;
+        // These Windows cases use only shell built-ins or native commands.
+        // Avoid starting MSYS merely to return an exit code.
+        #[cfg(windows)]
+        {
+            cfg.verify.shell = Some(vec!["cmd".into(), "/D".into(), "/C".into()]);
+        }
         cfg.worktree.pre_clean = commands
             .iter()
             .map(|run| PreCleanStep {
@@ -635,7 +641,6 @@ mod tests {
     #[tokio::test]
     async fn windows_readonly_cache_uses_project_attribute_cleanup() {
         let (_tmp, mut state, wt) = fixture(&["attrib -R cache\\module"]).await;
-        state.config.verify.shell = Some(vec!["cmd".into(), "/C".into()]);
         std::fs::create_dir_all(wt.join("cache")).unwrap();
         let file = wt.join("cache/module");
         std::fs::write(&file, "cache").unwrap();
