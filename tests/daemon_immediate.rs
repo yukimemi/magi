@@ -485,12 +485,13 @@ async fn interrupt_rescans_after_first_ordinary_reservation() {
         Duration::from_secs(90),
         |i, task| {
             if i == 0 {
-                // Publication precedes delivery. A fast worker may already have
-                // consumed its control and settled the parked pass.
-                let control = magi::worker::control(&magi_home, &ordinary_key).unwrap();
-                if control == Some(magi::worker::Control::Park)
-                    || task.status == TaskStatus::Parked
-                {
+                // Wait for delivery to the worker's pause handle, not just
+                // publication of the request, before releasing the seat.
+                let delivered = magi::worker::observe_active(&magi_home).unwrap().iter().any(|job| {
+                    job.key == ordinary_key
+                        && magi_home.join("worker-parks").join(format!("{}.ack", job.id)).exists()
+                });
+                if delivered || task.status == TaskStatus::Parked {
                     PollOutcome::Ready
                 } else if matches!(task.status, TaskStatus::Queued | TaskStatus::Running) {
                     PollOutcome::Pending

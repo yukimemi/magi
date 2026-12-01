@@ -3115,6 +3115,11 @@ pub async fn run_task_worker(home: &Path, payload: serde_json::Value) -> Result<
                         .and_then(|body| serde_json::from_slice(&body).ok())
                         .unwrap_or(crate::run::ParkCause::Operator);
                     stop.park(cause);
+                    // Distinguish delivery to the pause handle from publication
+                    // of the control, which can precede it by a polling interval.
+                    if let Err(error) = std::fs::write(park_path.with_extension("ack"), "") {
+                        tracing::warn!("could not record park delivery: {error}");
+                    }
                     return;
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
@@ -3136,6 +3141,8 @@ pub async fn run_task_worker(home: &Path, payload: serde_json::Value) -> Result<
         .await
     };
     watcher.abort();
+    let _ = watcher.await;
+    let _ = std::fs::remove_file(park_path.with_extension("ack"));
     let _ = std::fs::remove_file(park_path);
     persist_cooldown(home, &quota).await?;
     Ok(())
