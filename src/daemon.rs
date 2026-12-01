@@ -5057,6 +5057,7 @@ pub async fn run_service_worker(home: &Path, payload: serde_json::Value) -> Resu
                 conductor
                     .maybe_run(
                         &cfg,
+                        opts.config.as_deref(),
                         &opts.repo,
                         &queue,
                         &questions,
@@ -5909,7 +5910,7 @@ async fn attempt(
         Some(_) => opts.config.as_deref(),
         None => opts.config.as_deref(),
     };
-    let (mut config, layers, layered_build_cache) = if let Some(run) = saved_recovery {
+    let (mut config, layers, build_cache_choice) = if let Some(run) = saved_recovery {
         // A matching resume owns its resolved configuration and evidence;
         // current layers and inherited overrides only configure new work.
         let mut saved = run.clone();
@@ -5918,8 +5919,7 @@ async fn attempt(
             record(queue, task);
             return Vec::new();
         }
-        let mode = saved.config.verify.build_cache;
-        (saved.config, Vec::new(), mode)
+        (saved.config, Vec::new(), None)
     } else {
         let (mut config, layers) = match Config::discover_fetched(&repo, explicit).await {
             Ok(loaded) => loaded,
@@ -5932,14 +5932,16 @@ async fn attempt(
                 return Vec::new();
             }
         };
-        let layered_mode = config.verify.build_cache;
-        if let Err(e) = apply_options(&mut config, opts, task) {
-            task.hold_manual(Some(format!(
-                "[config] {e:#}; correct the merge override before releasing the task"
-            )));
-            record(queue, task);
-            return Vec::new();
-        }
+        let choice = match apply_options(&mut config, opts, task) {
+            Ok(choice) => choice,
+            Err(e) => {
+                task.hold_manual(Some(format!(
+                    "[config] {e:#}; correct the merge override before releasing the task"
+                )));
+                record(queue, task);
+                return Vec::new();
+            }
+        };
         if let Some(selected) = &task.pr_recovery
             && let Err(e) = selected.configure(&mut config)
         {
@@ -5947,8 +5949,13 @@ async fn attempt(
             record(queue, task);
             return Vec::new();
         }
-        (config, layers, layered_mode)
+        (config, layers, choice)
     };
+    let conductor_selected = build_cache_choice == Some((BuildCache::Isolated, crate::cache_isolation::SOURCE_CONDUCTOR));
+    // Recovery admission below may update in-memory inputs. An admission
+    // receipt may not overwrite a concurrent hold, control edit or run link.
+    let admission_snapshot = (conductor_selected || task.awaiting_shared_cache_admission(&config))
+        .then(|| task.clone());
     let config_evidence = crate::pr_recovery::ConfigEvidence {
         layers,
         overrides: task.overrides.clone(),
@@ -6134,12 +6141,8 @@ async fn attempt(
     // isolation keep their own strict semantics.
     let mut conductor_fallback_event: Option<String> = None;
     if !matches!(starter, Starter::Resume(_))
-        && layered_build_cache == BuildCache::Shared
-        && task.build_cache_override(&config)
-            == Some((
-                BuildCache::Isolated,
-                crate::cache_isolation::SOURCE_CONDUCTOR,
-            ))
+        && conductor_selected
+        && let Some(expected) = &admission_snapshot
     {
         match crate::cache_isolation::revalidate_for_dispatch(
             &crate::run::home(),
@@ -6158,18 +6161,33 @@ async fn attempt(
                     choice.fallback = Some(fallback);
                 }
                 config.verify.build_cache = BuildCache::Shared;
-                record(queue, task);
+                if let Err(error) = queue.commit_disk_wait(task, expected) {
+                    tracing::warn!("could not commit shared-cache fallback: {error:#}");
+                    return Vec::new();
+                }
                 notices::raise(notice);
             }
             crate::cache_isolation::DispatchRevalidation::HoldForWait { fallback, notice } => {
+                let reason = format!("Build cache admission is waiting: {}", fallback.detail);
                 if let Some(choice) = task.conductor_build_cache.as_mut() {
                     choice.fallback = Some(fallback);
                 }
-                config.verify.build_cache = BuildCache::Shared;
-                record(queue, task);
-                notices::raise(notice);
+                if hold_shared_admission(queue, task, expected, reason) {
+                    notices::raise(notice);
+                }
+                return Vec::new();
             }
         }
+    } else if !matches!(starter, Starter::Resume(_))
+        && let Some(expected) = &admission_snapshot
+    {
+        if let Some(reason) =
+            crate::cache_isolation::shared_dispatch_block(&crate::run::home(), &repo, &config)
+        {
+            hold_shared_admission(queue, task, expected, reason);
+            return Vec::new();
+        }
+        conductor_fallback_event = Some("shared admission recovered after isolation refusal".into());
     }
     // A retained execution still writes to its saved output volume. A newer
     // repository policy only selects the volume for a fresh run.
@@ -6542,12 +6560,10 @@ async fn attempt(
         }
     };
     if !matches!(starter, Starter::Resume(_)) {
-        if let Some((mode, source)) = task.build_cache_override(&runner.state.config) {
-            runner
-                .state
-                .event("build-cache", format!("{mode} selected by {source}"));
-        } else if let Some(msg) = conductor_fallback_event {
+        if let Some(msg) = conductor_fallback_event {
             runner.state.event("build-cache", msg);
+        } else if let Some((mode, source)) = build_cache_choice {
+            runner.state.event("build-cache", format!("{mode} selected by {source}"));
         }
     }
     if task.pr_recovery.is_some() && !matches!(starter, Starter::Resume(_)) {
@@ -7030,7 +7046,11 @@ fn prepare_for(repo: &Path, opts: &Opts, task: &Task) -> Result<Config> {
     Ok(config)
 }
 
-fn apply_options(config: &mut Config, opts: &Opts, task: &Task) -> Result<()> {
+fn apply_options(
+    config: &mut Config,
+    opts: &Opts,
+    task: &Task,
+) -> Result<Option<(BuildCache, &'static str)>> {
     if task
         .overrides
         .as_ref()
@@ -7042,10 +7062,26 @@ fn apply_options(config: &mut Config, opts: &Opts, task: &Task) -> Result<()> {
     if let Some(o) = &task.overrides {
         o.apply(config);
     }
-    if let Some((mode, _)) = task.build_cache_override(config) {
+    let choice = task.build_cache_override(config);
+    if let Some((mode, _)) = choice {
         config.verify.build_cache = mode;
     }
-    Ok(())
+    Ok(choice)
+}
+
+/// Pre-start capacity waits spend no attempt, and use the existing bounded
+/// monitor. The fallback receipt additionally requires shared lease admission.
+fn hold_shared_admission(queue: &Queue, task: &mut Task, expected: &Task, reason: String) -> bool {
+    let last_check = task.disk_checked_at;
+    task.last_error = Some(reason.clone());
+    task.hold_machine(Some(reason));
+    task.mark_startup_disk_capacity();
+    task.disk_checked_at = last_check;
+    if let Err(error) = queue.commit_disk_wait(task, expected) {
+        tracing::warn!("could not commit shared-cache wait: {error:#}");
+        return false;
+    }
+    true
 }
 
 /// Load the config for a task's repository, with the merge override applied.

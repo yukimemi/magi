@@ -17,19 +17,17 @@
 //! reservations and free-space probes, not a filesystem quota guaranteeing
 //! future build size.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::Result;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use crate::build_target::{
-    self, IsolatedPoolCapacity, IsolationCompatibility,
-};
+use crate::build_target::{self, IsolatedPoolCapacity, IsolationCompatibility};
 use crate::cache::{self, LeaseInspection};
 use crate::config::{BuildCache, Config};
 use crate::notices::{Link, Notice, Notices};
-use crate::proc::Quiet as _;
 use crate::queue::{HoldSource, Queue, Task, TaskStatus};
 use crate::retention::{OutputLease, VolumeAdmissionProbe};
 use crate::run::{Liveness, ResourceBlockCause, RunState, RunStatus};
@@ -60,9 +58,6 @@ pub struct ConductorBuildCache {
     /// Concise audit reason summarizing contention and headroom.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// Retained run id when this decision authorized an idle checkpoint migration.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_run: Option<String>,
     /// Recorded when dispatch revalidation could not admit isolated mode and
     /// reverted/fell back to shared mode, preventing oscillate loops.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -73,7 +68,7 @@ impl ConductorBuildCache {
     /// Whether this selection is currently active for new runs.
     #[must_use]
     pub fn active(&self) -> bool {
-        self.fallback.is_none() && self.target_run.is_none()
+        self.source == SOURCE_CONDUCTOR && self.mode == BuildCache::Isolated && self.fallback.is_none()
     }
 }
 
@@ -94,46 +89,15 @@ pub struct ConductorCacheFallback {
     pub fell_back_to_shared: bool,
 }
 
-/// Persistent audit record on [`RunState`] for a validated idle
-/// shared-cache resource-checkpoint migration to isolated mode.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BuildCacheMigration {
-    /// Prior build-cache mode (`BuildCache::Shared`).
-    pub from: BuildCache,
-    /// Migrated build-cache mode (`BuildCache::Isolated`).
-    pub to: BuildCache,
-    /// Producer identity ([`SOURCE_CONDUCTOR`]).
-    pub source: String,
-    /// Quantized evidence fingerprint authorized for this migration.
-    pub fingerprint: String,
-    /// When the migration was saved.
-    pub migrated_at: Timestamp,
-    /// Timestamp of the shared-cache `resource_block` checkpoint migrated.
-    pub checkpoint_at: Timestamp,
-    /// Node recorded on the checkpoint `resource_block`.
-    pub checkpoint_node: String,
-    /// Concise audit summary.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-}
-
 /// Bounded typed decision Conductor may include in a [`crate::conduct::Decision`].
 ///
 /// Cannot express arbitrary config changes, owner-override removal, lock
 /// clearing, or forced re-competition.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CacheIsolationDecision {
     /// Select isolated builds for future runs of this task.
     IsolateNewRuns {
-        /// Exact quantized evidence fingerprint shown to Conductor.
-        fingerprint: String,
-    },
-    /// Migrate an idle retained run stopped at a shared-cache resource
-    /// checkpoint to isolated mode while preserving all other saved run state.
-    IsolateRetainedRun {
-        /// Exact full run id owned by this task.
-        run: String,
         /// Exact quantized evidence fingerprint shown to Conductor.
         fingerprint: String,
     },
@@ -144,21 +108,10 @@ impl CacheIsolationDecision {
     #[must_use]
     pub fn fingerprint(&self) -> &str {
         match self {
-            Self::IsolateNewRuns { fingerprint }
-            | Self::IsolateRetainedRun { fingerprint, .. } => fingerprint,
+            Self::IsolateNewRuns { fingerprint } => fingerprint,
         }
     }
 
-    /// Target implied by this decision.
-    #[must_use]
-    pub fn target(&self) -> IsolationTarget {
-        match self {
-            Self::IsolateNewRuns { .. } => IsolationTarget::NewRuns,
-            Self::IsolateRetainedRun { run, .. } => {
-                IsolationTarget::RetainedRun { run: run.clone() }
-            }
-        }
-    }
 }
 
 /// What a bounded isolation decision applies to.
@@ -167,11 +120,6 @@ impl CacheIsolationDecision {
 pub enum IsolationTarget {
     /// Future runs of the task (never retroactively modifies an existing run).
     NewRuns,
-    /// One specific idle retained run stopped at a shared-cache checkpoint.
-    RetainedRun {
-        /// Exact full run id.
-        run: String,
-    },
 }
 
 /// Why no automatic isolation or refusal notice applies (ordinary waiting or
@@ -233,6 +181,8 @@ pub enum RefusalReason {
     RetainedRunUnsafeToMigrate,
     /// Previous dispatch revalidation already fell back under unchanged evidence.
     DispatchFallbackRecorded,
+    /// Dispatch can no longer corroborate the authorized lease and wait.
+    ContentionChanged,
 }
 
 impl RefusalReason {
@@ -251,6 +201,7 @@ impl RefusalReason {
             Self::RetainedRunNotIdle => "retained_run_not_idle",
             Self::RetainedRunUnsafeToMigrate => "retained_run_unsafe_to_migrate",
             Self::DispatchFallbackRecorded => "dispatch_fallback_recorded",
+            Self::ContentionChanged => "contention_changed",
         }
     }
 }
@@ -323,6 +274,8 @@ pub enum CacheLeaseEvidence {
         seat: String,
         /// Holder OS process id.
         pid: u32,
+        /// Stable identity of this borrowing interval, not just the holder PID.
+        acquired_at: Timestamp,
         /// Elapsed seconds since the lease was acquired.
         held_secs: u64,
         /// Whether an OS output lease is also currently held.
@@ -364,6 +317,10 @@ pub struct ObservedCacheWait {
     pub limit_secs: u64,
     /// Whether this entry came from a recorded `ResourceBlockCause::Timeout`.
     pub timed_out: bool,
+    /// Start of a live wait, or time the timeout was recorded.
+    pub observed_at: Timestamp,
+    /// The recorded holder and the entire wait interval match this lease.
+    pub matches_current_lease: bool,
 }
 
 /// Structured state of a task's latest retained execution run, when one exists.
@@ -468,14 +425,14 @@ pub struct CacheIsolationEvidence {
     pub waits: Vec<ObservedCacheWait>,
     /// Command and worktree-setup compatibility against task config.
     pub compatibility: IsolationCompatibility,
-    /// Disk headroom, active writer reservations, and isolated pool capacity.
-    pub disk: DiskAdmissionEvidence,
+    /// Headroom, reservations and pool measurement, only for an eligible target.
+    pub disk: Option<DiskAdmissionEvidence>,
 }
 
 /// Compute the sustained contention threshold from `[graph] timeout_resource_wait`.
 #[must_use]
 pub fn sustained_threshold_secs(timeout_resource_wait_secs: u64) -> u64 {
-    (timeout_resource_wait_secs / 2).max(1)
+    timeout_resource_wait_secs.div_ceil(2).max(1)
 }
 
 /// Classify a task's current hold state conservatively.
@@ -515,274 +472,141 @@ pub fn classify_hold(task: &Task) -> HoldKind {
 /// spurious re-evaluation or repeated notices.
 #[must_use]
 pub fn evaluate(ev: &CacheIsolationEvidence) -> Evaluation {
-    let base_fp = |tag: &str| quantized_fingerprint(ev, tag);
+    evaluate_at(ev, Stage::Selection)
+}
 
-    // 1. Preserve terminal tasks, explicit owner choices, manual holds, active
-    //    runs, already-isolated config, and urgent/immediate policy.
-    if ev.task_status == TaskStatus::Done {
-        return Evaluation::Wait {
-            reason: WaitReason::TaskTerminal,
-            fingerprint: base_fp("wait:terminal"),
-        };
-    }
-    if ev.explicit_build_cache.is_some() {
-        return Evaluation::Wait {
-            reason: WaitReason::ExplicitOwnerChoice,
-            fingerprint: base_fp("wait:explicit_owner"),
-        };
-    }
-    if matches!(ev.hold_kind, HoldKind::Manual | HoldKind::LegacyUnknown) {
-        return Evaluation::Wait {
-            reason: WaitReason::ManualHold,
-            fingerprint: base_fp("wait:manual_hold"),
-        };
-    }
-    if ev.active_run {
-        return Evaluation::Wait {
-            reason: WaitReason::ActiveRun,
-            fingerprint: base_fp("wait:active_run"),
-        };
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Selection,
+    Dispatch,
+}
 
-    let retained_resumable = ev.retained_run.as_ref().filter(|r| {
-        !ev.fresh_start
-            && (r.resumable || r.unreadable.is_some() || r.liveness != Liveness::Dead)
+fn evaluate_at(ev: &CacheIsolationEvidence, stage: Stage) -> Evaluation {
+    if let Some(outcome) = before_admission(ev, stage) {
+        return outcome;
+    }
+    if let Some((reason, detail)) = ev.disk.as_ref().map_or_else(
+        || Some((RefusalReason::UnknownDiskSpace, "disk admission was not measured".to_owned())),
+        check_disk_and_pool,
+    ) {
+        return refusal(ev, reason, detail);
+    }
+    let fingerprint = quantized_fingerprint(ev, "isolate:new_runs");
+    if let Some(choice) = &ev.conductor_choice
+        && choice.fingerprint == fingerprint && choice.fallback.is_some()
+    {
+        return Evaluation::Refuse {
+            reason: RefusalReason::DispatchFallbackRecorded,
+            fingerprint,
+            detail: "dispatch previously refused this authorization; retaining shared admission".into(),
+            actionable: false,
+        };
+    }
+    let CacheLeaseEvidence::ActiveNamed { run, node, .. } = &ev.lease else {
+        unreachable!("before_admission requires a named holder")
+    };
+    Evaluation::Isolate {
+        target: IsolationTarget::NewRuns,
+        fingerprint,
+        summary: format!(
+            "shared-cache wait behind run {run} node {node} reached the contention threshold; isolated volume headroom and pool capacity admitted a new run"
+        ),
+    }
+}
+
+fn refusal(ev: &CacheIsolationEvidence, reason: RefusalReason, detail: String) -> Evaluation {
+    Evaluation::Refuse {
+        reason,
+        fingerprint: quantized_fingerprint(ev, reason.as_str()),
+        detail,
+        actionable: true,
+    }
+}
+
+fn preserved(ev: &CacheIsolationEvidence, stage: Stage) -> Option<Evaluation> {
+    let wait = |reason| Some(Evaluation::Wait {
+        reason,
+        fingerprint: quantized_fingerprint(ev, &format!("wait:{reason:?}")),
     });
 
-    if retained_resumable.is_none() {
-        if ev.configured_build_cache == BuildCache::Isolated {
-            return Evaluation::Wait {
-                reason: WaitReason::AlreadyIsolated,
-                fingerprint: base_fp("wait:already_isolated"),
-            };
-        }
-        if ev.urgent_or_immediate && ev.compatibility == IsolationCompatibility::Supported {
-            return Evaluation::Wait {
-                reason: WaitReason::UrgentPolicyApplies,
-                fingerprint: base_fp("wait:urgent_policy"),
-            };
-        }
-        if ev
-            .conductor_choice
-            .as_ref()
-            .is_some_and(ConductorBuildCache::active)
-        {
-            return Evaluation::Wait {
-                reason: WaitReason::AlreadySelectedByConductor,
-                fingerprint: base_fp("wait:already_selected"),
-            };
-        }
-    } else if let Some(run) = retained_resumable
-        && run.saved_build_cache == Some(BuildCache::Isolated)
-    {
-        return Evaluation::Wait {
-            reason: WaitReason::AlreadyIsolated,
-            fingerprint: base_fp("wait:retained_already_isolated"),
-        };
+    if ev.task_status == TaskStatus::Done {
+        return wait(WaitReason::TaskTerminal);
+    }
+    if ev.explicit_build_cache.is_some() {
+        return wait(WaitReason::ExplicitOwnerChoice);
+    }
+    if matches!(ev.hold_kind, HoldKind::Manual | HoldKind::LegacyUnknown) {
+        return wait(WaitReason::ManualHold);
+    }
+    if ev.active_run || (ev.task_status == TaskStatus::Running && stage == Stage::Selection) {
+        return wait(WaitReason::ActiveRun);
+    }
+    if stage == Stage::Selection && ev.conductor_choice.as_ref().is_some_and(ConductorBuildCache::active) {
+        return wait(WaitReason::AlreadySelectedByConductor);
+    }
+    if ev.configured_build_cache == BuildCache::Isolated {
+        return wait(WaitReason::AlreadyIsolated);
+    }
+    if ev.urgent_or_immediate && ev.compatibility == IsolationCompatibility::Supported {
+        return wait(WaitReason::UrgentPolicyApplies);
+    }
+    if ev.shared_cache_dir.is_none() {
+        return wait(WaitReason::NoSharedCache);
+    }
+    None
+}
+
+fn before_admission(ev: &CacheIsolationEvidence, stage: Stage) -> Option<Evaluation> {
+    if let Some(outcome) = preserved(ev, stage) {
+        return Some(outcome);
     }
 
-    if ev.shared_cache_dir.is_none()
-        || (retained_resumable.is_none()
-            && ev.compatibility == IsolationCompatibility::NoSharedCache)
-    {
-        return Evaluation::Wait {
-            reason: WaitReason::NoSharedCache,
-            fingerprint: base_fp("wait:no_shared_cache"),
-        };
+    if let Some(outcome) = contention_obstacle(ev) {
+        return Some(outcome);
     }
+    if let Some(run) = &ev.retained_run {
+        let reason = if run.liveness == Liveness::Dead {
+            RefusalReason::RetainedRunUnsafeToMigrate
+        } else {
+            RefusalReason::RetainedRunNotIdle
+        };
+        return Some(refusal(ev, reason, format!(
+            "task already has execution {}; leaving its saved mode, holds, pins and same-run recovery unchanged",
+            run.run_id
+        )));
+    }
+    match &ev.compatibility {
+        IsolationCompatibility::Supported => None,
+        IsolationCompatibility::NoSharedCache => Some(Evaluation::Wait {
+            reason: WaitReason::NoSharedCache, fingerprint: quantized_fingerprint(ev, "wait:NoSharedCache"),
+        }),
+        IsolationCompatibility::Unsupported { reason } => Some(refusal(ev, RefusalReason::UnsupportedCommands, reason.clone())),
+    }
+}
 
-    // 2. Fail closed on unknown ownership or unnamed output ownership before
-    //    checking contention thresholds; never isolate or clear locks.
-    match &ev.lease {
+fn contention_obstacle(ev: &CacheIsolationEvidence) -> Option<Evaluation> {
+    let reason = match &ev.lease {
         CacheLeaseEvidence::Unknown { detail } => {
-            let reason = RefusalReason::UnknownCacheOwnership;
-            return Evaluation::Refuse {
-                reason,
-                fingerprint: base_fp(reason.as_str()),
-                detail: format!(
-                    "shared build cache lease is unreadable or unavailable ({detail}); \
-                     failing closed without automatic isolation or lock clearing"
-                ),
-                actionable: true,
-            };
+            return Some(refusal(ev, RefusalReason::UnknownCacheOwnership, detail.clone()));
         }
-        CacheLeaseEvidence::UnnamedOutputs { last_run } => {
-            let reason = RefusalReason::UnnamedOutputOwnership;
-            let suffix = last_run
-                .as_deref()
-                .map(|r| format!(" (last recorded borrower: {r})"))
-                .unwrap_or_default();
-            return Evaluation::Refuse {
-                reason,
-                fingerprint: base_fp(reason.as_str()),
-                detail: format!(
-                    "shared build cache output lease is held without a confirmed named live holder{suffix}; \
-                     failing closed without automatic isolation or lock clearing"
-                ),
-                actionable: true,
-            };
+        CacheLeaseEvidence::UnnamedOutputs { .. } => {
+            return Some(refusal(ev, RefusalReason::UnnamedOutputOwnership,
+                "shared outputs are owned without a confirmed named live holder; inspect the cache owner or wait for cleanup".to_owned()));
         }
-        CacheLeaseEvidence::Free | CacheLeaseEvidence::Stale { .. } => {
-            return Evaluation::Wait {
-                reason: WaitReason::NoActiveContention,
-                fingerprint: base_fp("wait:no_contention"),
-            };
-        }
-        CacheLeaseEvidence::ActiveNamed {
-            run: holder_run,
-            node: holder_node,
-            held_secs,
-            ..
-        } => {
-            if retained_resumable.is_some_and(|r| r.run_id == *holder_run) {
-                return Evaluation::Wait {
-                    reason: WaitReason::SelfHolder,
-                    fingerprint: base_fp("wait:self_holder"),
-                };
-            }
-            let threshold = ev.sustained_threshold_secs.max(1);
-            let sustained = *held_secs >= threshold
-                || ev
-                    .waits
-                    .iter()
-                    .any(|w| w.timed_out || w.waited_secs >= threshold)
-                || retained_resumable.is_some_and(|r| r.shared_cache_checkpoint);
-            if !sustained {
-                return Evaluation::Wait {
-                    reason: WaitReason::ContentionNotSustained,
-                    fingerprint: base_fp("wait:not_sustained"),
-                };
-            }
-
-            // 3. Contention is sustained under a confirmed named holder.
-            //    Determine target and enforce retained-run safety first.
-            let (target, effective_compat) = if let Some(run) = retained_resumable {
-                if run.unreadable.is_some() {
-                    let reason = RefusalReason::RetainedRunUnsafeToMigrate;
-                    return Evaluation::Refuse {
-                        reason,
-                        fingerprint: base_fp(reason.as_str()),
-                        detail: format!(
-                            "retained run {} is unreadable ({}); keeping saved mode and ordinary recovery without re-competing",
-                            run.run_id,
-                            run.unreadable.as_deref().unwrap_or("unknown error")
-                        ),
-                        actionable: true,
-                    };
-                }
-                if run.liveness != Liveness::Dead {
-                    let reason = RefusalReason::RetainedRunNotIdle;
-                    return Evaluation::Refuse {
-                        reason,
-                        fingerprint: base_fp(reason.as_str()),
-                        detail: format!(
-                            "retained run {} liveness is {:?}; refusing migration and preserving active/unknown execution",
-                            run.run_id, run.liveness
-                        ),
-                        actionable: true,
-                    };
-                }
-                let idle_checkpoint = run.status == Some(RunStatus::Blocked)
-                    && run.resumable
-                    && !run.parked
-                    && !run.has_active_seats
-                    && !run.released_or_retired
-                    && run.saved_build_cache == Some(BuildCache::Shared)
-                    && run.shared_cache_checkpoint
-                    && run.checkpoint_at.is_some();
-                if !idle_checkpoint {
-                    let reason = RefusalReason::RetainedRunUnsafeToMigrate;
-                    return Evaluation::Refuse {
-                        reason,
-                        fingerprint: base_fp(reason.as_str()),
-                        detail: format!(
-                            "retained run {} is not at a validated idle shared-cache resource checkpoint; \
-                             keeping saved mode and ordinary same-run recovery (no new-run override applied)",
-                            run.run_id
-                        ),
-                        actionable: true,
-                    };
-                }
-                (
-                    IsolationTarget::RetainedRun {
-                        run: run.run_id.clone(),
-                    },
-                    &run.saved_config_compatibility,
-                )
-            } else {
-                (IsolationTarget::NewRuns, &ev.compatibility)
-            };
-
-            // 4. Command and worktree-setup compatibility.
-            match effective_compat {
-                IsolationCompatibility::Supported => {}
-                IsolationCompatibility::NoSharedCache => {
-                    return Evaluation::Wait {
-                        reason: WaitReason::NoSharedCache,
-                        fingerprint: base_fp("wait:no_shared_cache"),
-                    };
-                }
-                IsolationCompatibility::Unsupported { reason: why } => {
-                    let reason = RefusalReason::UnsupportedCommands;
-                    return Evaluation::Refuse {
-                        reason,
-                        fingerprint: base_fp(reason.as_str()),
-                        detail: format!(
-                            "isolated builds are unsupported for this repository's commands/setup ({why}); failing closed"
-                        ),
-                        actionable: true,
-                    };
-                }
-            }
-
-            // 5. Disk headroom, active writer reservations, reclaim threshold,
-            //    and isolated pool capacity.
-            if let Some((reason, detail)) = check_disk_and_pool(&ev.disk) {
-                return Evaluation::Refuse {
-                    reason,
-                    fingerprint: base_fp(reason.as_str()),
-                    detail,
-                    actionable: true,
-                };
-            }
-
-            // 6. Prevent isolate <-> dispatch-fallback oscillation on unchanged evidence.
-            let isolate_tag = match &target {
-                IsolationTarget::NewRuns => "isolate:new_runs",
-                IsolationTarget::RetainedRun { .. } => "isolate:retained_run",
-            };
-            let fp = base_fp(isolate_tag);
-            if let Some(choice) = &ev.conductor_choice
-                && let Some(fb) = &choice.fallback
-                && (choice.fingerprint == fp || fb.fingerprint == fp)
+        CacheLeaseEvidence::Free | CacheLeaseEvidence::Stale { .. } => WaitReason::NoActiveContention,
+        CacheLeaseEvidence::ActiveNamed { run, .. } => {
+            if ev.retained_run.as_ref().is_some_and(|r| r.run_id == *run) {
+                WaitReason::SelfHolder
+            } else if ev.waits.iter().any(|w| w.matches_current_lease
+                && (w.timed_out || w.waited_secs >= ev.sustained_threshold_secs))
             {
-                return Evaluation::Refuse {
-                    reason: RefusalReason::DispatchFallbackRecorded,
-                    fingerprint: base_fp(RefusalReason::DispatchFallbackRecorded.as_str()),
-                    detail: format!(
-                        "dispatcher already fell back from automatic isolation under unchanged evidence ({}); \
-                         suppressing repeated isolation",
-                        fb.detail
-                    ),
-                    actionable: false,
-                };
-            }
-
-            let summary = match &target {
-                IsolationTarget::NewRuns => format!(
-                    "sustained shared-cache contention (holder run {holder_run} node {holder_node}) with proven disk headroom and pool capacity; isolated builds admitted for new runs"
-                ),
-                IsolationTarget::RetainedRun { run } => format!(
-                    "sustained shared-cache contention (holder run {holder_run} node {holder_node}) with proven disk headroom and pool capacity; idle shared-cache checkpoint on run {run} eligible for isolated migration"
-                ),
-            };
-            Evaluation::Isolate {
-                target,
-                fingerprint: fp,
-                summary,
+                return None;
+            } else {
+                WaitReason::ContentionNotSustained
             }
         }
-    }
+    };
+    Some(Evaluation::Wait { reason, fingerprint: quantized_fingerprint(ev, &format!("wait:{reason:?}")) })
 }
 
 /// Evaluate disk gate, per-volume headroom + writer reservations + reclaim
@@ -840,28 +664,10 @@ pub(crate) fn check_disk_and_pool(disk: &DiskAdmissionEvidence) -> Option<(Refus
                 ),
             ));
         }
-        let floor_required = disk
-            .min_free_bytes
-            .saturating_add(vol.active_reserved_bytes)
-            .saturating_add(disk.next_writer_reserve_bytes);
-        if disk.min_free_bytes > 0 && vol.free_bytes < floor_required {
-            return Some((
-                RefusalReason::DiskPressure,
-                format!(
-                    "volume {} ({}) has {} bytes free, below admission floor {} + active writer reservations {} + next writer reservation {} bytes (estimates, not quotas)",
-                    vol.volume_id,
-                    vol.paths.join(", "),
-                    vol.free_bytes,
-                    disk.min_free_bytes,
-                    vol.active_reserved_bytes,
-                    disk.next_writer_reserve_bytes
-                ),
-            ));
-        }
-        let headroom_required = base_threshold
-            .saturating_add(vol.active_reserved_bytes)
-            .saturating_add(disk.next_writer_reserve_bytes);
-        if vol.free_bytes < headroom_required {
+        let required = base_threshold
+            .checked_add(vol.active_reserved_bytes)
+            .and_then(|n| n.checked_add(disk.next_writer_reserve_bytes));
+        if required.is_none_or(|n| vol.free_bytes < n) {
             return Some((
                 RefusalReason::DiskPressure,
                 format!(
@@ -888,7 +694,7 @@ pub(crate) fn check_disk_and_pool(disk: &DiskAdmissionEvidence) -> Option<(Refus
             ..
         } => {
             if *limit_bytes > 0
-                && used_bytes.saturating_add(disk.next_writer_reserve_bytes) > *limit_bytes
+                && used_bytes.checked_add(disk.next_writer_reserve_bytes).is_none_or(|n| n > *limit_bytes)
             {
                 Some((
                     RefusalReason::PoolCapacityExhausted,
@@ -908,7 +714,6 @@ pub(crate) fn check_disk_and_pool(disk: &DiskAdmissionEvidence) -> Option<(Refus
 /// Deterministic FNV-1a 64-bit fingerprint over quantized state bands (never raw
 /// free bytes or raw elapsed seconds).
 fn quantized_fingerprint(ev: &CacheIsolationEvidence, outcome_tag: &str) -> String {
-    let threshold = ev.sustained_threshold_secs.max(1);
     let lease_band = match &ev.lease {
         CacheLeaseEvidence::Free => "free".to_owned(),
         CacheLeaseEvidence::Stale { run, .. } => format!("stale:{run}"),
@@ -919,29 +724,21 @@ fn quantized_fingerprint(ev: &CacheIsolationEvidence, outcome_tag: &str) -> Stri
         CacheLeaseEvidence::ActiveNamed {
             run,
             node,
-            held_secs,
+            seat,
+            pid,
+            acquired_at,
             ..
-        } => {
-            let sustained = *held_secs >= threshold
-                || ev
-                    .waits
-                    .iter()
-                    .any(|w| w.timed_out || w.waited_secs >= threshold)
-                || ev
-                    .retained_run
-                    .as_ref()
-                    .is_some_and(|r| r.shared_cache_checkpoint);
-            format!("active:{run}:{node}:sustained={sustained}")
-        }
+        } => format!("active:{run}:{node}:{seat}:{pid}:{acquired_at}"),
     };
     let compat_band = match &ev.compatibility {
         IsolationCompatibility::Supported => "supported",
         IsolationCompatibility::NoSharedCache => "no_shared_cache",
         IsolationCompatibility::Unsupported { .. } => "unsupported",
     };
-    let disk_band = match check_disk_and_pool(&ev.disk) {
-        None => "admitted",
-        Some((r, _)) => r.as_str(),
+    let disk_band = match ev.disk.as_ref().map(check_disk_and_pool) {
+        None => "not_probed",
+        Some(None) => "admitted",
+        Some(Some((r, _))) => r.as_str(),
     };
     let retained_band = match &ev.retained_run {
         None => "none".to_owned(),
@@ -957,12 +754,10 @@ fn quantized_fingerprint(ev: &CacheIsolationEvidence, outcome_tag: &str) -> Stri
         ),
     };
     let canonical = format!(
-        "v1|task={}|status={}|hold={:?}|explicit={:?}|cfg={:?}|lease={}|compat={}|disk={}|retained={}|out={}",
+        "v2|task={}|cache={:?}|threshold={}|lease={}|compat={}|disk={}|retained={}|out={}",
         ev.task_id,
-        ev.task_status.as_str(),
-        ev.hold_kind,
-        ev.explicit_build_cache,
-        ev.configured_build_cache,
+        ev.shared_cache_dir,
+        ev.sustained_threshold_secs,
         lease_band,
         compat_band,
         disk_band,
@@ -977,39 +772,14 @@ fn quantized_fingerprint(ev: &CacheIsolationEvidence, outcome_tag: &str) -> Stri
     format!("ci-{hash:016x}")
 }
 
-/// Collect structured evidence for `task` using the real filesystem, lease,
-/// pool, and disk probes.
-pub fn collect_evidence(
-    home: &Path,
-    repo: &Path,
-    cfg: &Config,
-    task: &Task,
-    all_tasks: &[Task],
-    active_run: bool,
-    now: Timestamp,
-) -> CacheIsolationEvidence {
-    collect_evidence_with(
-        home,
-        repo,
-        cfg,
-        task,
-        all_tasks,
-        active_run,
-        now,
-        cache::inspect,
-        crate::disk::managed_free_bytes,
-        build_target::measure_isolated_pool,
-    )
-}
-
-/// [`collect_evidence`] with injectable probes for deterministic testing.
+/// Collect evidence for one task using the turn's shared index of waits.
 #[allow(clippy::too_many_arguments)]
 pub fn collect_evidence_with<I, F, P>(
     home: &Path,
     repo: &Path,
     cfg: &Config,
     task: &Task,
-    all_tasks: &[Task],
+    waits: &CacheWaits,
     active_run: bool,
     now: Timestamp,
     inspect_lease: I,
@@ -1021,16 +791,21 @@ where
     F: Fn(&Path) -> Result<u64>,
     P: Fn(&Path, u64) -> IsolatedPoolCapacity,
 {
+    collect_at(home, repo, cfg, task, active_run, now, inspect_lease, free_bytes, measure_pool,
+        |dir, lease| waits.for_lease(Some(dir), lease), Stage::Selection)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_at(
+    home: &Path, repo: &Path, cfg: &Config, task: &Task, active_run: bool, now: Timestamp,
+    inspect_lease: impl Fn(&Path, &Path) -> LeaseInspection,
+    free_bytes: impl Fn(&Path) -> Result<u64>, measure_pool: impl Fn(&Path, u64) -> IsolatedPoolCapacity,
+    waits: impl FnOnce(&Path, &CacheLeaseEvidence) -> Vec<ObservedCacheWait>, stage: Stage,
+) -> CacheIsolationEvidence {
     let effective_repo = effective_repo(task, repo);
     let retained_run = observe_retained_run(home, task, now);
-    let target_cfg = retained_run
-        .as_ref()
-        .filter(|r| !task.fresh_start && r.resumable && r.unreadable.is_none())
-        .and_then(|r| RunState::load_under(&r.run_id, home).ok())
-        .map(|s| s.config);
-    let eval_cfg = target_cfg.as_ref().unwrap_or(cfg);
-    let shared_cache_dir = eval_cfg.verify.cache_dir();
-    let timeout_secs = eval_cfg.graph.timeout_resource_wait;
+    let shared_cache_dir = cfg.verify.cache_dir();
+    let timeout_secs = cfg.graph.timeout_resource_wait;
     let threshold = sustained_threshold_secs(timeout_secs);
 
     let lease = match shared_cache_dir.as_deref() {
@@ -1046,7 +821,8 @@ where
                 node: owner.node,
                 seat: owner.seat,
                 pid: owner.pid,
-                held_secs: (now.as_second() - acquired_at.as_second()).max(0) as u64,
+                acquired_at,
+                held_secs: elapsed_secs(acquired_at, now),
                 outputs_held,
             },
             LeaseInspection::Stale { owner, .. } => CacheLeaseEvidence::Stale {
@@ -1060,48 +836,8 @@ where
         },
     };
 
-    let waits = collect_cache_waits(home, shared_cache_dir.as_deref(), task, all_tasks, now);
     let compatibility = build_target::isolation_compatibility(cfg);
-
-    let mut isolated_cfg = eval_cfg.clone();
-    isolated_cfg.verify.build_cache = BuildCache::Isolated;
-    let probe_repo = target_cfg
-        .as_ref()
-        .and_then(|_| {
-            retained_run
-                .as_ref()
-                .and_then(|r| RunState::load_under(&r.run_id, home).ok())
-                .map(|s| s.repo)
-        })
-        .unwrap_or_else(|| effective_repo.clone());
-
-    let disk_gate_reason =
-        crate::daemon::disk_gate_with_probe(&probe_repo, &isolated_cfg, || home.to_owned(), &free_bytes);
-
-    let mut affected_paths = vec![
-        probe_repo,
-        eval_cfg
-            .graph
-            .worktree_root
-            .clone()
-            .unwrap_or_else(crate::run::default_worktree_root),
-        home.to_path_buf(),
-        build_target::root(home),
-    ];
-    if let Some(run) = &retained_run {
-        affected_paths.extend(run.worktree_paths.iter().cloned());
-    }
-
-    let volumes = match OutputLease::probe_volume_admission(home, &affected_paths, &free_bytes) {
-        Ok(volumes) => VolumeProbeResult::Measured { volumes },
-        Err(error) => VolumeProbeResult::Unknown {
-            detail: format!("{error:#}"),
-        },
-    };
-
-    let isolated_pool = measure_pool(home, eval_cfg.disk.cache_limit_bytes);
-
-    CacheIsolationEvidence {
+    let mut evidence = CacheIsolationEvidence {
         task_id: task.id.clone(),
         task_status: task.status,
         active_run,
@@ -1116,16 +852,49 @@ where
         timeout_resource_wait_secs: timeout_secs,
         sustained_threshold_secs: threshold,
         lease,
-        waits,
+        waits: Vec::new(),
         compatibility,
-        disk: DiskAdmissionEvidence {
-            min_free_bytes: eval_cfg.disk.min_free_bytes,
-            reclaim_free_bytes: eval_cfg.disk.reclaim_threshold(),
-            next_writer_reserve_bytes: OutputLease::WRITER_RESERVATION_BYTES,
-            disk_gate_reason,
-            volumes,
-            isolated_pool,
-        },
+        disk: None,
+    };
+    if matches!(evidence.lease, CacheLeaseEvidence::ActiveNamed { .. })
+        && preserved(&evidence, stage).is_none()
+        && let Some(dir) = evidence.shared_cache_dir.as_deref()
+    {
+        evidence.waits = waits(dir, &evidence.lease);
+    }
+    if before_admission(&evidence, stage).is_none() {
+        evidence.disk = Some(isolated_disk(home, &effective_repo, cfg, &free_bytes, &measure_pool));
+    }
+    evidence
+}
+
+fn isolated_paths(home: &Path, repo: &Path, cfg: &Config) -> Vec<PathBuf> {
+    vec![
+        repo.to_owned(),
+        cfg.graph.worktree_root.clone().unwrap_or_else(crate::run::default_worktree_root),
+        home.to_owned(),
+        build_target::root(home),
+    ]
+}
+
+fn isolated_disk(
+    home: &Path, repo: &Path, cfg: &Config,
+    free_bytes: &impl Fn(&Path) -> Result<u64>,
+    measure_pool: &impl Fn(&Path, u64) -> IsolatedPoolCapacity,
+) -> DiskAdmissionEvidence {
+    let mut isolated_cfg = cfg.clone();
+    isolated_cfg.verify.build_cache = BuildCache::Isolated;
+    let disk_gate_reason = crate::daemon::disk_gate_with_probe(repo, &isolated_cfg, || home.to_owned(), free_bytes);
+    let volumes = match OutputLease::probe_volume_admission(home, &isolated_paths(home, repo, cfg), free_bytes) {
+        Ok(volumes) => VolumeProbeResult::Measured { volumes },
+        Err(error) => VolumeProbeResult::Unknown { detail: format!("{error:#}") },
+    };
+    DiskAdmissionEvidence {
+        min_free_bytes: cfg.disk.min_free_bytes,
+        reclaim_free_bytes: cfg.disk.reclaim_threshold(),
+        next_writer_reserve_bytes: OutputLease::WRITER_RESERVATION_BYTES,
+        disk_gate_reason, volumes,
+        isolated_pool: measure_pool(home, cfg.disk.cache_limit_bytes),
     }
 }
 
@@ -1184,7 +953,7 @@ fn observe_retained_run(home: &Path, task: &Task, now: Timestamp) -> Option<Reta
     };
     let working = crate::daemon::is_working_on(home, &run_id, now);
     let liveness = state.liveness_under(home, working);
-    let resumable = state.status.resumable() && crate::handover::can_resume(&state);
+    let resumable = crate::handover::resume_refusal_under(&state, Some(home)).is_none();
     let checkpoint = state.resource_block.as_ref().filter(|b| {
         b.kind == "shared build cache" && matches!(b.cause, ResourceBlockCause::Timeout { .. })
     });
@@ -1216,86 +985,73 @@ fn observe_retained_run(home: &Path, task: &Task, now: Timestamp) -> Option<Reta
     })
 }
 
-fn same_cache_dir(a: &Path, b: &Path) -> bool {
-    let norm = |p: &Path| {
-        std::fs::canonicalize(p)
-            .unwrap_or_else(|_| p.to_path_buf())
-            .display()
-            .to_string()
-            .replace('\\', "/")
-            .to_ascii_lowercase()
-    };
-    norm(a) == norm(b)
+fn elapsed_secs(from: Timestamp, to: Timestamp) -> u64 {
+    ((to.as_nanosecond() - from.as_nanosecond()).max(0) / 1_000_000_000) as u64
 }
 
-fn collect_cache_waits(
-    home: &Path,
-    shared_cache_dir: Option<&Path>,
-    task: &Task,
-    all_tasks: &[Task],
-    now: Timestamp,
-) -> Vec<ObservedCacheWait> {
-    let Some(target_cache) = shared_cache_dir else {
-        return Vec::new();
-    };
-    let mut seen_runs = std::collections::BTreeSet::new();
-    let mut out = Vec::new();
-    for t in std::iter::once(task).chain(all_tasks.iter()) {
-        if !matches!(
-            t.status,
-            TaskStatus::Running | TaskStatus::Held | TaskStatus::Failed | TaskStatus::Queued
-        ) {
-            continue;
+/// Latest live waits and recorded timeouts, read once per queue snapshot.
+#[derive(Default)]
+pub struct CacheWaits(BTreeMap<PathBuf, Vec<ObservedCacheWait>>);
+
+impl CacheWaits {
+    /// Index only waits provably on a configured shared cache. A stale live-wait
+    /// record on a dead or unidentifiable driver is not evidence of persistence.
+    pub fn collect(home: &Path, tasks: &[Task], now: Timestamp) -> Self {
+        let mut index = Self::default();
+        for task in tasks {
+            if task.status == TaskStatus::Done {
+                continue;
+            }
+            let Some(id) = task.execution_runs().last() else { continue };
+            let Ok(state) = RunState::load_under(id, home) else { continue };
+            if state.id != *id || !task.assignment_accepts(&state) || state.config.verify.build_cache != BuildCache::Shared {
+                continue;
+            }
+            let Some(dir) = state.config.verify.cache_dir() else { continue };
+            if let Some(w) = &state.resource_wait
+                && w.kind == "shared build cache" && w.since <= now
+                && state.liveness_under(home, crate::daemon::is_working_on(home, id, now)) == Liveness::Live
+                && let Some(holder) = w.holder.strip_prefix(&format!("{}: ", dir.display()))
+            {
+                index.0.entry(dir.clone()).or_default().push(ObservedCacheWait {
+                    run_id: id.clone(), node: w.node.clone(), kind: w.kind.clone(),
+                    holder: holder.to_owned(), waited_secs: elapsed_secs(w.since, now),
+                    limit_secs: w.limit_secs, timed_out: false, observed_at: w.since,
+                    matches_current_lease: false,
+                });
+            }
+            if let Some(b) = &state.resource_block
+                && b.kind == "shared build cache" && b.at <= now
+                && let ResourceBlockCause::Timeout { waited_secs, limit_secs } = b.cause
+                && waited_secs >= limit_secs && limit_secs > 0
+                && let Some((budget, tail)) = b.detail.strip_prefix(&format!("{}: timed out after ", dir.display()))
+                    .and_then(|s| s.split_once("s waiting for the build cache at "))
+                && budget.parse::<u64>().is_ok()
+                && let Some(holder) = tail.strip_prefix(&format!("{} (", dir.display())).and_then(|s| s.strip_suffix(')'))
+            {
+                index.0.entry(dir).or_default().push(ObservedCacheWait {
+                    run_id: id.clone(), node: b.node.clone(), kind: b.kind.clone(),
+                    holder: holder.to_owned(), waited_secs, limit_secs, timed_out: true,
+                    observed_at: b.at, matches_current_lease: false,
+                });
+            }
         }
-        let Some(run_id) = t.execution_runs().last() else {
-            continue;
-        };
-        if !seen_runs.insert(run_id.clone()) {
-            continue;
-        }
-        let Ok(state) = RunState::load_under(run_id, home) else {
-            continue;
-        };
-        if !state
-            .config
-            .verify
-            .cache_dir()
-            .is_some_and(|dir| same_cache_dir(&dir, target_cache))
-        {
-            continue;
-        }
-        if let Some(wait) = &state.resource_wait
-            && wait.kind == "shared build cache"
-        {
-            out.push(ObservedCacheWait {
-                run_id: state.id.clone(),
-                node: wait.node.clone(),
-                kind: wait.kind.clone(),
-                holder: wait.holder.clone(),
-                waited_secs: (now.as_second() - wait.since.as_second()).max(0) as u64,
-                limit_secs: wait.limit_secs,
-                timed_out: false,
-            });
-        }
-        if let Some(block) = &state.resource_block
-            && block.kind == "shared build cache"
-            && let ResourceBlockCause::Timeout {
-                waited_secs,
-                limit_secs,
-            } = block.cause
-        {
-            out.push(ObservedCacheWait {
-                run_id: state.id.clone(),
-                node: block.node.clone(),
-                kind: block.kind.clone(),
-                holder: block.detail.clone(),
-                waited_secs,
-                limit_secs,
-                timed_out: true,
-            });
-        }
+        index
     }
-    out
+
+    fn for_lease(&self, dir: Option<&Path>, lease: &CacheLeaseEvidence) -> Vec<ObservedCacheWait> {
+        let mut waits = dir.and_then(|dir| self.0.get(dir)).cloned().unwrap_or_default();
+        if let CacheLeaseEvidence::ActiveNamed { run, node, seat, pid, acquired_at, .. } = lease {
+            let holder = cache::named_holder_description(run, node, seat, *pid);
+            for w in &mut waits {
+                // The same borrower can release and reacquire. Don't credit an
+                // old wait to its new lease, even when every identity field matches.
+                w.matches_current_lease = w.run_id != *run && w.holder == holder && w.observed_at >= *acquired_at
+                    && (!w.timed_out || elapsed_secs(*acquired_at, w.observed_at) >= w.waited_secs);
+            }
+        }
+        waits
+    }
 }
 
 /// Render structured cache-isolation evidence and evaluation for the Conductor
@@ -1332,15 +1088,6 @@ pub enum ApplyOutcome {
     IsolatedNewRuns {
         /// Fingerprint authorized.
         fingerprint: String,
-    },
-    /// Migrated an idle retained run at a shared-cache checkpoint.
-    MigratedRetainedRun {
-        /// Run id migrated.
-        run: String,
-        /// Fingerprint authorized.
-        fingerprint: String,
-        /// Whether the run record was already saved (crash-recovery completion).
-        already_saved_on_run: bool,
     },
     /// No-op: already applied or ordinary waiting.
     NoOp {
@@ -1404,38 +1151,20 @@ where
     F: Fn(&Path) -> Result<u64>,
     P: Fn(&Path, u64) -> IsolatedPoolCapacity,
 {
-    let all_tasks = queue.list();
     let active_run = crate::daemon::is_working_on_task(home, &task.id, now);
 
-    // Crash-recovery idempotency for retained-run migration: if a prior attempt
-    // persisted the run migration and crashed before saving the task record,
-    // finish the queue side idempotently before live evaluation sees the run as
-    // already isolated.
-    if let CacheIsolationDecision::IsolateRetainedRun { run, fingerprint } = decision
-        && let Some(outcome) = try_complete_partial_migration(
-            home,
-            queue,
-            task,
-            run,
-            fingerprint,
-            reason.clone(),
-            now,
-        )?
-    {
-        return Ok(outcome);
-    }
-
-    let evidence = collect_evidence_with(
+    let evidence = collect_at(
         home,
         repo,
         cfg,
         task,
-        &all_tasks,
         active_run,
         now,
         inspect_lease,
         &free_bytes,
         &measure_pool,
+        |dir, lease| CacheWaits::collect(home, &queue.list(), now).for_lease(Some(dir), lease),
+        Stage::Selection,
     );
     let eval = evaluate(&evidence);
     match eval {
@@ -1464,547 +1193,28 @@ where
             })
         }
         Evaluation::Isolate {
-            target,
+            target: IsolationTarget::NewRuns,
             fingerprint,
             summary,
         } => {
-            if decision.fingerprint() != fingerprint || decision.target() != target {
+            if decision.fingerprint() != fingerprint {
+                return Ok(ApplyOutcome::NoOp { reason: "cache-isolation authorization no longer matches the observed lease and admission".into() });
+            }
+            let audit_reason = reason.filter(|s| !s.is_empty()).map_or_else(|| summary.clone(), |s| format!("{summary}; Conductor: {s}"));
+            let choice = ConductorBuildCache {
+                mode: BuildCache::Isolated, source: SOURCE_CONDUCTOR.to_owned(),
+                fingerprint: fingerprint.clone(), decided_at: now, reason: Some(audit_reason),
+                fallback: None,
+            };
+            if !queue.commit_cache_choice(task, choice)? {
                 return Ok(ApplyOutcome::NoOp {
-                    reason: format!(
-                        "stale conductor cache-isolation decision (expected target {:?} fingerprint {}, got {:?} {})",
-                        target,
-                        fingerprint,
-                        decision.target(),
-                        decision.fingerprint()
-                    ),
+                    reason: "task changed during cache admission; preserving current owner state".into(),
                 });
             }
-            let audit_reason = reason.or(Some(summary));
-            match target {
-                IsolationTarget::NewRuns => {
-                    if task.operator_held()
-                        || task.overrides.as_ref().and_then(|o| o.build_cache).is_some()
-                    {
-                        return Ok(ApplyOutcome::NoOp {
-                            reason: "owner hold or explicit build-cache override present"
-                                .to_owned(),
-                        });
-                    }
-                    task.stamp_schema();
-                    task.conductor_build_cache = Some(ConductorBuildCache {
-                        mode: BuildCache::Isolated,
-                        source: SOURCE_CONDUCTOR.to_owned(),
-                        fingerprint: fingerprint.clone(),
-                        decided_at: now,
-                        reason: audit_reason.clone(),
-                        target_run: None,
-                        fallback: None,
-                    });
-                    queue.put(task)?;
-                    raise_isolated_notice(
-                        home,
-                        task,
-                        None,
-                        &fingerprint,
-                        audit_reason.as_deref().unwrap_or("sustained shared-cache contention"),
-                    );
-                    Ok(ApplyOutcome::IsolatedNewRuns { fingerprint })
-                }
-                IsolationTarget::RetainedRun { run } => {
-                    match migrate_retained_run_with(
-                        home,
-                        queue,
-                        task,
-                        &run,
-                        &fingerprint,
-                        audit_reason,
-                        now,
-                        &free_bytes,
-                        &measure_pool,
-                    ) {
-                        Ok(outcome) => Ok(outcome),
-                        Err(err) => {
-                            let detail = format!("{err:#}");
-                            let ref_reason = RefusalReason::RetainedRunUnsafeToMigrate;
-                            let ref_fp = quantized_fingerprint(&evidence, ref_reason.as_str());
-                            raise_refusal_notice(
-                                home,
-                                task,
-                                Some(&run),
-                                ref_reason,
-                                &ref_fp,
-                                &detail,
-                            );
-                            Ok(ApplyOutcome::Refused {
-                                reason: ref_reason,
-                                detail,
-                            })
-                        }
-                    }
-                }
-            }
+            raise_isolated_notice(home, task, &fingerprint, &summary);
+            Ok(ApplyOutcome::IsolatedNewRuns { fingerprint })
         }
     }
-}
-
-/// Complete a previously persisted retained-run migration whose process crashed
-/// between `RunState::save_under` and `Queue::put`.
-fn try_complete_partial_migration(
-    home: &Path,
-    queue: &Queue,
-    task: &mut Task,
-    run_id: &str,
-    fingerprint: &str,
-    reason: Option<String>,
-    now: Timestamp,
-) -> Result<Option<ApplyOutcome>> {
-    if task.operator_held()
-        || task.overrides.as_ref().and_then(|o| o.build_cache).is_some()
-        || task.fresh_start
-        || task.execution_runs().last().map(String::as_str) != Some(run_id)
-    {
-        return Ok(None);
-    }
-    let run_dir = home.join("runs").join(run_id);
-    if !run_dir.is_dir() {
-        return Ok(None);
-    }
-    let Ok(_owner) = crate::pr_head::owner_lock(home, run_id) else {
-        return Ok(None);
-    };
-    let Ok(_exec) = crate::driver::maintenance(home, run_id) else {
-        return Ok(None);
-    };
-    let Ok(state) = RunState::load_under(run_id, home) else {
-        return Ok(None);
-    };
-    if state.id != run_id || state.config.verify.build_cache != BuildCache::Isolated {
-        return Ok(None);
-    }
-    let Some(migration) = &state.build_cache_migration else {
-        return Ok(None);
-    };
-    if migration.source != SOURCE_CONDUCTOR || migration.fingerprint != fingerprint {
-        return Ok(None);
-    }
-    let already_recorded = task.conductor_build_cache.as_ref().is_some_and(|c| {
-        c.source == SOURCE_CONDUCTOR
-            && c.fingerprint == fingerprint
-            && c.target_run.as_deref() == Some(run_id)
-    });
-    let still_resource_held = is_machine_cache_resource_hold(task);
-    if already_recorded && !still_resource_held {
-        return Ok(Some(ApplyOutcome::NoOp {
-            reason: format!("retained run {run_id} migration already completed"),
-        }));
-    }
-    commit_task_migration(
-        home,
-        queue,
-        task,
-        run_id,
-        fingerprint,
-        reason.or_else(|| migration.reason.clone()),
-        now,
-    )?;
-    Ok(Some(ApplyOutcome::MigratedRetainedRun {
-        run: run_id.to_owned(),
-        fingerprint: fingerprint.to_owned(),
-        already_saved_on_run: true,
-    }))
-}
-
-fn is_machine_cache_resource_hold(task: &Task) -> bool {
-    task.status == TaskStatus::Held
-        && task.hold_source == Some(HoldSource::Machine)
-        && task
-            .hold_reason
-            .as_deref()
-            .is_some_and(|r| r.starts_with(cache::RESOURCE_HOLD))
-}
-
-fn commit_task_migration(
-    home: &Path,
-    queue: &Queue,
-    task: &mut Task,
-    run_id: &str,
-    fingerprint: &str,
-    reason: Option<String>,
-    now: Timestamp,
-) -> Result<()> {
-    task.stamp_schema();
-    task.conductor_build_cache = Some(ConductorBuildCache {
-        mode: BuildCache::Isolated,
-        source: SOURCE_CONDUCTOR.to_owned(),
-        fingerprint: fingerprint.to_owned(),
-        decided_at: now,
-        reason: reason.clone(),
-        target_run: Some(run_id.to_owned()),
-        fallback: None,
-    });
-    if is_machine_cache_resource_hold(task) {
-        // Release the machine cache hold back to Queued while preserving
-        // attempts, runs, passes, resumption approvals, and pinned run so the
-        // daemon resumes this exact run without re-competing.
-        task.release_for_same_run_resume();
-    }
-    queue.put(task)?;
-    raise_isolated_notice(
-        home,
-        task,
-        Some(run_id),
-        fingerprint,
-        reason
-            .as_deref()
-            .unwrap_or("migrated idle shared-cache checkpoint to isolated build cache"),
-    );
-    Ok(())
-}
-
-/// Separately validated idle shared-cache resource-checkpoint transition for a
-/// retained run.
-///
-/// Acquires locks non-blockingly in the repository's established lock order
-/// (task claim held by caller -> public-head owner lock -> execution lease ->
-/// candidate worktree output leases), revalidates liveness, HEAD, saved-config
-/// compatibility, disk headroom, and pool capacity, mutates only
-/// `config.verify.build_cache`, `build_cache_migration`, and one audit event,
-/// and verifies every other serialized field of `RunState` is unchanged before
-/// persisting.
-#[allow(clippy::too_many_arguments)]
-pub fn migrate_retained_run_with<F, P>(
-    home: &Path,
-    queue: &Queue,
-    task: &mut Task,
-    run_id: &str,
-    fingerprint: &str,
-    reason: Option<String>,
-    now: Timestamp,
-    free_bytes: &F,
-    measure_pool: &P,
-) -> Result<ApplyOutcome>
-where
-    F: Fn(&Path) -> Result<u64>,
-    P: Fn(&Path, u64) -> IsolatedPoolCapacity,
-{
-    ensure!(!task.operator_held(), "task has a manual or legacy hold");
-    ensure!(
-        task.overrides
-            .as_ref()
-            .and_then(|o| o.build_cache)
-            .is_none(),
-        "task carries an explicit owner build-cache override"
-    );
-    ensure!(!task.fresh_start, "task requested a fresh start");
-    ensure!(
-        task.review_branch.is_none(),
-        "task carries a pending review-branch selection"
-    );
-    ensure!(
-        task.execution_runs().last().map(String::as_str) == Some(run_id),
-        "run {run_id} is not the task's latest retained run"
-    );
-    ensure!(
-        task.resume_override
-            .as_ref()
-            .and_then(|o| o.pinned_run.as_deref())
-            .is_none_or(|p| p == run_id),
-        "task has a resume pin for another run"
-    );
-    ensure!(
-        task.disk_resume_run
-            .as_deref()
-            .is_none_or(|p| p == run_id),
-        "task has a disk-resume pin for another run"
-    );
-    ensure!(
-        !crate::daemon::is_working_on_task(home, &task.id, now)
-            && !crate::daemon::is_working_on(home, run_id, now),
-        "task or run is currently active"
-    );
-
-    let run_dir = home.join("runs").join(run_id);
-    ensure!(run_dir.is_dir(), "run directory for {run_id} does not exist");
-
-    // 1. Pre-lock liveness assessment (taking execution lease makes a run read
-    //    as live, so liveness must be proven Dead beforehand and re-verified
-    //    against the freshly reloaded record under locks).
-    let pre = RunState::load_under(run_id, home).context("load retained run before locks")?;
-    ensure!(pre.id == run_id, "retained run record id mismatch");
-    let pre_liveness = pre.liveness_under(home, crate::daemon::is_working_on(home, run_id, now));
-    ensure!(
-        pre_liveness == Liveness::Dead,
-        "retained run {run_id} is not proven idle (liveness={pre_liveness:?})"
-    );
-
-    // 2. Non-blocking locks in established order: owner lock, then execution lease.
-    let _owner = crate::pr_head::owner_lock(home, run_id)
-        .context("retained run owner lock unavailable")?;
-    let _exec = crate::driver::maintenance(home, run_id)
-        .context("retained run execution lease unavailable")?;
-
-    // 3. Reload under both locks and ensure no driver activity occurred in between.
-    let before = RunState::load_under(run_id, home).context("reload retained run under locks")?;
-    ensure!(before.id == run_id, "retained run record id mismatch");
-    ensure!(
-        before.driver_pid == pre.driver_pid
-            && before.driver_started_at == pre.driver_started_at
-            && before.driver_exited == pre.driver_exited
-            && before.passes.len() == pre.passes.len()
-            && before.updated_at == pre.updated_at,
-        "retained run {run_id} changed before locks were acquired"
-    );
-
-    // 4. Crash-recovery idempotency if already migrated under this fingerprint.
-    if before.config.verify.build_cache == BuildCache::Isolated {
-        if let Some(m) = &before.build_cache_migration
-            && m.source == SOURCE_CONDUCTOR
-            && m.fingerprint == fingerprint
-        {
-            commit_task_migration(home, queue, task, run_id, fingerprint, reason, now)?;
-            return Ok(ApplyOutcome::MigratedRetainedRun {
-                run: run_id.to_owned(),
-                fingerprint: fingerprint.to_owned(),
-                already_saved_on_run: true,
-            });
-        }
-        bail!("retained run {run_id} is already in isolated mode");
-    }
-
-    // 5. Validate idle shared-cache resource checkpoint invariants.
-    ensure!(
-        before.status == RunStatus::Blocked && before.status.resumable(),
-        "retained run {run_id} is not blocked and resumable (status={:?})",
-        before.status
-    );
-    ensure!(
-        crate::handover::can_resume(&before),
-        "retained run {run_id} is not eligible for resume"
-    );
-    ensure!(!before.parked, "retained run {run_id} is parked");
-    ensure!(
-        before.active.is_empty(),
-        "retained run {run_id} still has active seats"
-    );
-    ensure!(
-        before.released_to.is_none()
-            && before.retired_to.is_none()
-            && before.pr_taken_over_by.is_none(),
-        "retained run {run_id} ownership was released or superseded"
-    );
-    ensure!(
-        before.config.verify.build_cache == BuildCache::Shared,
-        "retained run {run_id} is not using shared build cache"
-    );
-    let block = before
-        .resource_block
-        .as_ref()
-        .context("retained run has no resource_block checkpoint")?;
-    ensure!(
-        block.kind == "shared build cache"
-            && matches!(block.cause, ResourceBlockCause::Timeout { .. }),
-        "retained run {run_id} did not stop on a shared build cache timeout checkpoint"
-    );
-
-    // 6. Validate saved config compatibility with isolated mode.
-    match build_target::isolation_compatibility(&before.config) {
-        IsolationCompatibility::Supported => {}
-        IsolationCompatibility::NoSharedCache => {
-            bail!("saved run config has no shared build cache");
-        }
-        IsolationCompatibility::Unsupported { reason } => {
-            bail!("saved run config is incompatible with isolated builds: {reason}");
-        }
-    }
-
-    // 7. Non-blocking exclusive output leases & HEAD verification on every
-    //    existing candidate worktree.
-    let mut _worktree_leases = Vec::new();
-    for cand in &before.candidates {
-        if cand.worktree.as_os_str().is_empty() {
-            continue;
-        }
-        if !cand.worktree.exists() {
-            if cand.failed.is_none() {
-                bail!(
-                    "retained run candidate {} worktree is missing: {}",
-                    cand.label,
-                    cand.worktree.display()
-                );
-            }
-            continue;
-        }
-        let lease = OutputLease::take(&cand.worktree, true).with_context(|| {
-            format!(
-                "candidate {} worktree output lease is busy or unavailable",
-                cand.label
-            )
-        })?;
-        verify_worktree_head(&before.repo, &cand.worktree, &cand.branch)?;
-        _worktree_leases.push(lease);
-    }
-
-    // 8. Revalidate disk headroom, active writer reservations, pool capacity,
-    //    and live OutputLease admission under the saved config.
-    let mut isolated_cfg = before.config.clone();
-    isolated_cfg.verify.build_cache = BuildCache::Isolated;
-    let disk_gate_reason = crate::daemon::disk_gate_with_probe(
-        &before.repo,
-        &isolated_cfg,
-        || home.to_owned(),
-        free_bytes,
-    );
-    let mut affected_paths = vec![
-        before.repo.clone(),
-        before.worktree_root(),
-        home.to_path_buf(),
-        build_target::root(home),
-    ];
-    affected_paths.extend(
-        before
-            .candidates
-            .iter()
-            .map(|c| c.worktree.clone())
-            .filter(|p| !p.as_os_str().is_empty()),
-    );
-    let volumes = match OutputLease::probe_volume_admission(home, &affected_paths, free_bytes) {
-        Ok(volumes) => VolumeProbeResult::Measured { volumes },
-        Err(error) => VolumeProbeResult::Unknown {
-            detail: format!("{error:#}"),
-        },
-    };
-    let disk_ev = DiskAdmissionEvidence {
-        min_free_bytes: isolated_cfg.disk.min_free_bytes,
-        reclaim_free_bytes: isolated_cfg.disk.reclaim_threshold(),
-        next_writer_reserve_bytes: OutputLease::WRITER_RESERVATION_BYTES,
-        disk_gate_reason,
-        volumes,
-        isolated_pool: measure_pool(home, isolated_cfg.disk.cache_limit_bytes),
-    };
-    if let Some((_, detail)) = check_disk_and_pool(&disk_ev) {
-        bail!("disk/pool admission refused retained-run migration: {detail}");
-    }
-    // Verify live OutputLease admission succeeds (reservation immediately dropped).
-    let _admit_probe = OutputLease::admit_with(
-        home,
-        &affected_paths,
-        isolated_cfg.disk.min_free_bytes,
-        free_bytes,
-    )
-    .context("OutputLease isolated admission refused retained-run migration")?;
-    drop(_admit_probe);
-
-    // 9. Mutate ONLY build-cache mode, migration audit, and one audit event,
-    //    then prove all other saved state is identical before saving.
-    let mut after = before.clone();
-    after.config.verify.build_cache = BuildCache::Isolated;
-    after.build_cache_migration = Some(BuildCacheMigration {
-        from: BuildCache::Shared,
-        to: BuildCache::Isolated,
-        source: SOURCE_CONDUCTOR.to_owned(),
-        fingerprint: fingerprint.to_owned(),
-        migrated_at: now,
-        checkpoint_at: block.at,
-        checkpoint_node: block.node.clone(),
-        reason: reason.clone(),
-    });
-    after.event(
-        "build-cache",
-        format!(
-            "migrated idle shared-cache checkpoint ({}) from shared to isolated by {} [{}]",
-            block.node, SOURCE_CONDUCTOR, fingerprint
-        ),
-    );
-
-    verify_retained_run_invariants(&before, &after)?;
-    after
-        .save_under_at(home, now)
-        .context("save migrated retained run")?;
-
-    commit_task_migration(home, queue, task, run_id, fingerprint, reason, now)?;
-    Ok(ApplyOutcome::MigratedRetainedRun {
-        run: run_id.to_owned(),
-        fingerprint: fingerprint.to_owned(),
-        already_saved_on_run: false,
-    })
-}
-
-fn verify_worktree_head(repo: &Path, worktree: &Path, branch: &str) -> Result<()> {
-    let rev = |dir: &Path, spec: &str| -> Result<String> {
-        let out = std::process::Command::new("git")
-            .args(["rev-parse", "--verify", "--end-of-options", spec])
-            .current_dir(dir)
-            .quiet()
-            .output()
-            .with_context(|| format!("git rev-parse {spec} in {}", dir.display()))?;
-        ensure!(
-            out.status.success(),
-            "git rev-parse {spec} failed in {}: {}",
-            dir.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-        let sha = String::from_utf8(out.stdout)?.trim().to_owned();
-        ensure!(
-            !sha.is_empty() && sha.bytes().all(|b| b.is_ascii_hexdigit()),
-            "invalid commit sha for {spec}"
-        );
-        Ok(sha)
-    };
-    let wt_head = rev(worktree, "HEAD")?;
-    if !branch.is_empty() {
-        let branch_ref = format!("refs/heads/{branch}");
-        let branch_head = rev(repo, &branch_ref)?;
-        ensure!(
-            wt_head == branch_head,
-            "worktree HEAD ({wt_head}) diverged from recorded candidate branch {branch} ({branch_head})"
-        );
-    }
-    Ok(())
-}
-
-/// Prove that a retained-run migration changed ONLY `config.verify.build_cache`,
-/// `build_cache_migration`, `updated_at`, and appended exactly one `"build-cache"`
-/// audit event, leaving run id, winner, candidates, verification provenance,
-/// budgets, passes, HEADs, and approvals byte-for-byte identical.
-pub fn verify_retained_run_invariants(before: &RunState, after: &RunState) -> Result<()> {
-    ensure!(before.id == after.id, "run id changed");
-    ensure!(
-        before.config.verify.build_cache == BuildCache::Shared
-            && after.config.verify.build_cache == BuildCache::Isolated,
-        "migration must transition build_cache from shared to isolated"
-    );
-    ensure!(
-        after.build_cache_migration.is_some(),
-        "migration audit record missing"
-    );
-    ensure!(
-        after.events.len() == before.events.len() + 1
-            && after.events[..before.events.len()] == before.events[..]
-            && after.events.last().is_some_and(|e| e.node == "build-cache"),
-        "events must only append one build-cache migration record"
-    );
-
-    let mut before_val = serde_json::to_value(before).context("serialize pre-migration run")?;
-    let mut after_val = serde_json::to_value(after).context("serialize post-migration run")?;
-    for val in [&mut before_val, &mut after_val] {
-        if let Some(obj) = val.as_object_mut() {
-            obj.remove("build_cache_migration");
-            obj.remove("events");
-            obj.remove("updated_at");
-            if let Some(verify) = obj
-                .get_mut("config")
-                .and_then(|c| c.get_mut("verify"))
-                .and_then(|v| v.as_object_mut())
-            {
-                verify.remove("build_cache");
-            }
-        }
-    }
-    ensure!(
-        before_val == after_val,
-        "retained-run migration altered state outside build_cache and migration audit"
-    );
-    Ok(())
 }
 
 /// Result of dispatcher revalidation right before starting a new run selected
@@ -2071,96 +1281,33 @@ where
     F: Fn(&Path) -> Result<u64>,
     P: Fn(&Path, u64) -> IsolatedPoolCapacity,
 {
-    let worktree_root = isolated_cfg
-        .graph
-        .worktree_root
-        .clone()
-        .unwrap_or_else(crate::run::default_worktree_root);
-    let isolated_paths = vec![
-        repo.to_path_buf(),
-        worktree_root.clone(),
-        home.to_path_buf(),
-        build_target::root(home),
-    ];
-
-    let isolated_failure: Option<(RefusalReason, String)> =
-        match build_target::isolation_compatibility(isolated_cfg) {
-            IsolationCompatibility::Supported => {
-                let disk_gate_reason = crate::daemon::disk_gate_with_probe(
-                    repo,
-                    isolated_cfg,
-                    || home.to_owned(),
-                    &free_bytes,
-                );
-                let volumes =
-                    match OutputLease::probe_volume_admission(home, &isolated_paths, &free_bytes) {
-                        Ok(volumes) => VolumeProbeResult::Measured { volumes },
-                        Err(error) => VolumeProbeResult::Unknown {
-                            detail: format!("{error:#}"),
-                        },
-                    };
-                let disk_ev = DiskAdmissionEvidence {
-                    min_free_bytes: isolated_cfg.disk.min_free_bytes,
-                    reclaim_free_bytes: isolated_cfg.disk.reclaim_threshold(),
-                    next_writer_reserve_bytes: OutputLease::WRITER_RESERVATION_BYTES,
-                    disk_gate_reason,
-                    volumes,
-                    isolated_pool: measure_pool(home, isolated_cfg.disk.cache_limit_bytes),
-                };
-                if let Some(fail) = check_disk_and_pool(&disk_ev) {
-                    Some(fail)
-                } else {
-                    match OutputLease::admit_with(
-                        home,
-                        &isolated_paths,
-                        isolated_cfg.disk.min_free_bytes,
-                        &free_bytes,
-                    ) {
-                        Ok(_probe) => None,
-                        Err(error) => Some((
-                            RefusalReason::DiskPressure,
-                            format!("isolated OutputLease admission failed at dispatch: {error:#}"),
-                        )),
-                    }
-                }
-            }
-            IsolationCompatibility::NoSharedCache => Some((
-                RefusalReason::UnsupportedCommands,
-                "repository no longer configures a shared build cache".to_owned(),
-            )),
-            IsolationCompatibility::Unsupported { reason } => Some((
-                RefusalReason::UnsupportedCommands,
-                format!("commands/setup no longer compatible with isolated mode: {reason}"),
-            )),
-        };
+    let mut shared_cfg = isolated_cfg.clone();
+    shared_cfg.verify.build_cache = BuildCache::Shared;
+    let evidence = collect_at(
+        home, repo, &shared_cfg, task, false, now, &inspect_lease, &free_bytes, &measure_pool,
+        |dir, lease| {
+            let tasks = Queue::at(home.join("queue")).list();
+            CacheWaits::collect(home, &tasks, now).for_lease(Some(dir), lease)
+        },
+        Stage::Dispatch,
+    );
+    let isolated_failure = match evaluate_at(&evidence, Stage::Dispatch) {
+        Evaluation::Isolate { fingerprint, .. }
+            if task.conductor_build_cache.as_ref().is_some_and(|c| c.active() && c.fingerprint == fingerprint) =>
+        {
+            OutputLease::admit_with(home, &isolated_paths(home, repo, isolated_cfg),
+                isolated_cfg.disk.reclaim_threshold().max(isolated_cfg.disk.min_free_bytes), &free_bytes)
+                .err().map(|error| (RefusalReason::DiskAdmissionUnavailable, format!("isolated output admission refused: {error:#}")))
+        }
+        Evaluation::Refuse { reason, detail, .. } => Some((reason, detail)),
+        _ => Some((RefusalReason::ContentionChanged, "the authorized shared-cache wait and live named holder no longer match".to_owned())),
+    };
 
     let Some((reason, detail)) = isolated_failure else {
         return DispatchRevalidation::AdmitIsolated;
     };
 
-    // Check whether ordinary shared admission can safely proceed.
-    let mut shared_cfg = isolated_cfg.clone();
-    shared_cfg.verify.build_cache = BuildCache::Shared;
-    let shared_gate_ok =
-        crate::daemon::disk_gate_with_probe(repo, &shared_cfg, || home.to_owned(), &free_bytes)
-            .is_none();
-    let shared_lease_safe = shared_cfg.verify.cache_dir().is_none_or(|dir| {
-        !matches!(
-            inspect_lease(home, &dir),
-            LeaseInspection::Unknown { .. } | LeaseInspection::UnnamedOutputs { .. }
-        )
-    });
-    let mut shared_paths = vec![repo.to_path_buf(), worktree_root];
-    if let Some(cache_dir) = shared_cfg.verify.cache_dir() {
-        shared_paths.push(cache_dir);
-    }
-    let shared_output_ok = OutputLease::admit_with(
-        home,
-        &shared_paths,
-        shared_cfg.disk.min_free_bytes,
-        &free_bytes,
-    )
-    .is_ok();
+    let shared_block = shared_dispatch_block_with(home, repo, &shared_cfg, &inspect_lease, &free_bytes);
 
     let fp = task
         .conductor_build_cache
@@ -2168,7 +1315,7 @@ where
         .map(|c| c.fingerprint.clone())
         .unwrap_or_else(|| format!("dispatch-fallback:{}", reason.as_str()));
 
-    if shared_gate_ok && shared_lease_safe && shared_output_ok {
+    if shared_block.is_none() {
         let fallback = ConductorCacheFallback {
             at: now,
             reason,
@@ -2190,6 +1337,7 @@ where
         .cause(format!("fallback:{}:{fp}", reason.as_str()));
         DispatchRevalidation::FallbackToShared { fallback, notice }
     } else {
+        let detail = format!("{detail}; shared admission: {}", shared_block.as_deref().unwrap_or_default());
         let fallback = ConductorCacheFallback {
             at: now,
             reason,
@@ -2213,38 +1361,56 @@ where
     }
 }
 
+/// Recheck a dispatch hold before falling back to shared mode.
+pub(crate) fn shared_dispatch_block(home: &Path, repo: &Path, cfg: &Config) -> Option<String> {
+    shared_dispatch_block_with(home, repo, cfg, &cache::inspect, &crate::disk::managed_free_bytes)
+}
+
+fn shared_dispatch_block_with(
+    home: &Path, repo: &Path, cfg: &Config, inspect: &impl Fn(&Path, &Path) -> LeaseInspection,
+    free_bytes: &impl Fn(&Path) -> Result<u64>,
+) -> Option<String> {
+    if let Some(reason) = crate::daemon::disk_gate_with_probe(repo, cfg, || home.to_owned(), free_bytes) {
+        return Some(reason);
+    }
+    let mut paths = vec![repo.to_owned(), home.to_owned(), cfg.graph.worktree_root.clone().unwrap_or_else(crate::run::default_worktree_root)];
+    if let Some(dir) = cfg.verify.cache_dir() {
+        match inspect(home, &dir) {
+            LeaseInspection::Free | LeaseInspection::Stale { .. } => (),
+            LeaseInspection::Unknown { detail } => return Some(detail),
+            _ => return Some("shared cache or its outputs are still owned".into()),
+        }
+        paths.push(dir);
+    }
+    // Even an opted-out shared floor cannot turn unknown space into proof for
+    // an automatic fallback. The ordinary writer admission remains authoritative.
+    match OutputLease::probe_volume_admission(home, &paths, free_bytes) {
+        Err(error) => return Some(format!("could not measure shared output volumes: {error:#}")),
+        Ok(volumes) if volumes.is_empty() => return Some("no shared output volumes identified".into()),
+        Ok(_) => (),
+    }
+    OutputLease::admit_with(home, &paths, cfg.disk.min_free_bytes, free_bytes)
+        .err().map(|error| format!("shared output admission refused: {error:#}"))
+}
+
 /// Raise a single deduplicated informational notice when Conductor applies
 /// automatic build-cache isolation.
-pub fn raise_isolated_notice(
+fn raise_isolated_notice(
     home: &Path,
     task: &Task,
-    migrated_run: Option<&str>,
     fingerprint: &str,
     summary: &str,
 ) {
-    let message = match migrated_run {
-        Some(run) => format!(
-            "Conductor migrated idle shared-cache checkpoint on run {run} for task {} to isolated build cache ({summary}). Run identity, winner, verification provenance, budgets, HEAD and approvals were preserved.",
-            task.short()
-        ),
-        None => format!(
-            "Conductor selected isolated build cache for future runs of task {} ({summary}). Explicit task overrides and urgent/immediate policy still take precedence.",
-            task.short()
-        ),
-    };
-    let target_tag = match migrated_run {
-        Some(run) => format!("retained:{run}"),
-        None => "new-runs".to_owned(),
-    };
-    let mut notice = Notice::info(&format!("{ISOLATION_NOTICE_PREFIX}{}", task.id), message)
+    let message = format!(
+        "Conductor selected isolated build cache for a new run of task {} ({summary}).",
+        task.short()
+    );
+    let notice = Notice::info(&format!("{ISOLATION_NOTICE_PREFIX}{}", task.id), message)
         .link(Link::Task {
             id: task.id.clone(),
         })
         .about([task.id.clone()])
-        .cause(format!("isolated:{target_tag}:{fingerprint}"));
-    if let Some(run) = migrated_run {
-        notice = notice.for_run(Some(run.to_owned()));
-    }
+        .cause(format!("isolated:new-runs:{fingerprint}"));
     let _ = Notices::at(home.join("notifications")).raise(notice);
 }
 
@@ -2276,3 +1442,6 @@ pub fn raise_refusal_notice(
     }
     let _ = Notices::at(home.join("notifications")).raise(notice);
 }
+
+#[cfg(test)]
+mod tests;

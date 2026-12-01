@@ -101,6 +101,13 @@ pub(crate) fn isolation_compatibility(cfg: &Config) -> IsolationCompatibility {
             };
         }
     }
+    for step in &cfg.worktree.pre_clean {
+        if let Err(err) = command::normalize(&step.run) {
+            return IsolationCompatibility::Unsupported {
+                reason: format!("unsupported isolated worktree pre-clean command: {} ({err:#})", step.run),
+            };
+        }
+    }
     IsolationCompatibility::Supported
 }
 
@@ -140,82 +147,47 @@ pub enum IsolatedPoolCapacity {
 /// Unlike best-effort [`crate::disk::dir_size`], any unreadable directory,
 /// noncanonical/reparse pool root, or metadata failure returns [`IsolatedPoolCapacity::Unknown`].
 pub(crate) fn measure_isolated_pool(home: &Path, limit_bytes: u64) -> IsolatedPoolCapacity {
-    let dir = root(home);
-    match fs::symlink_metadata(&dir) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return IsolatedPoolCapacity::Measured {
-                used_bytes: 0,
-                limit_bytes,
-                generations: 0,
-            };
-        }
-        Err(error) => {
-            return IsolatedPoolCapacity::Unknown {
-                detail: format!("inspect isolated pool {}: {error}", dir.display()),
-            };
-        }
-        Ok(_) => {}
-    }
-    let canonical = match dir.canonicalize() {
-        Ok(p) => p,
-        Err(error) => {
-            return IsolatedPoolCapacity::Unknown {
-                detail: format!("canonicalize isolated pool {}: {error}", dir.display()),
-            };
-        }
-    };
-    if let Err(error) = plain(&canonical, true) {
-        return IsolatedPoolCapacity::Unknown {
-            detail: format!("isolated pool root is not plain: {error:#}"),
+    fn measure(home: &Path) -> Result<(u64, usize)> {
+        // Resolve home as the allocator does, not the pool root: resolving a
+        // linked pool itself would silently inventory an unrelated directory.
+        let base = root(&home.canonicalize()?);
+        match fs::symlink_metadata(&base) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+            result => result?,
         };
-    }
-    let mut used_bytes = 0u64;
-    let mut generations = 0usize;
-    let mut stack = vec![(canonical, true)];
-    while let Some((current, is_root)) = stack.pop() {
-        let entries = match fs::read_dir(&current) {
-            Ok(rd) => rd,
-            Err(error) => {
-                return IsolatedPoolCapacity::Unknown {
-                    detail: format!("read isolated pool {}: {error}", current.display()),
-                };
-            }
-        };
-        for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(error) => {
-                    return IsolatedPoolCapacity::Unknown {
-                        detail: format!("walk isolated pool {}: {error}", current.display()),
-                    };
+        plain(&base, true)?;
+        let mut used = 0u64;
+        let mut generations = 0;
+        let mut stack = vec![(base, true)];
+        while let Some((dir, top)) = stack.pop() {
+            for entry in fs::read_dir(&dir)? {
+                let path = entry?.path();
+                let meta = fs::symlink_metadata(&path)?;
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt as _;
+                    ensure!(meta.file_attributes() & 0x400 == 0, "reparse point: {}", path.display());
                 }
-            };
-            let path = entry.path();
-            let meta = match fs::symlink_metadata(&path) {
-                Ok(meta) => meta,
-                Err(error) => {
-                    return IsolatedPoolCapacity::Unknown {
-                        detail: format!("stat isolated pool entry {}: {error}", path.display()),
-                    };
+                if meta.is_dir() {
+                    generations += usize::from(top);
+                    stack.push((path, false));
+                } else {
+                    ensure!(meta.is_file(), "non-regular pool entry: {}", path.display());
+                    used = used.checked_add(meta.len()).context("pool size overflow")?;
                 }
-            };
-            if meta.file_type().is_symlink() {
-                continue;
-            }
-            if meta.is_dir() {
-                if is_root {
-                    generations += 1;
-                }
-                stack.push((path, false));
-            } else if meta.is_file() {
-                used_bytes = used_bytes.saturating_add(meta.len());
             }
         }
+        Ok((used, generations))
     }
-    IsolatedPoolCapacity::Measured {
-        used_bytes,
-        limit_bytes,
-        generations,
+    match measure(home) {
+        Ok((used_bytes, generations)) => IsolatedPoolCapacity::Measured {
+            used_bytes,
+            limit_bytes,
+            generations,
+        },
+        Err(error) => IsolatedPoolCapacity::Unknown {
+            detail: format!("could not measure isolated build pool under {}: {error:#}", home.display()),
+        },
     }
 }
 
@@ -663,6 +635,32 @@ impl Operation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn isolated_pool_never_borrows_capacity_from_a_link_target() {
+        use std::os::unix::fs::symlink;
+        let home = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        symlink(other.path(), root(home.path())).unwrap();
+        assert!(matches!(measure_isolated_pool(home.path(), 1024), IsolatedPoolCapacity::Unknown { .. }));
+        fs::remove_file(root(home.path())).unwrap();
+        fs::create_dir(root(home.path())).unwrap();
+        symlink(other.path(), root(home.path()).join("generation")).unwrap();
+        assert!(matches!(measure_isolated_pool(home.path(), 1024), IsolatedPoolCapacity::Unknown { .. }));
+    }
+
+    #[test]
+    fn isolated_compatibility_includes_cleanup_before_reusing_worktrees() {
+        let mut cfg = Config::default();
+        cfg.verify.shell = Some(vec!["sh".into(), "-c".into()]);
+        cfg.verify.gate.push("CARGO_TARGET_DIR=/cache cargo test".into());
+        cfg.worktree.pre_clean.push(crate::config::PreCleanStep {
+            run: "cargo test | tee results".into(),
+            timeout_secs: None,
+        });
+        assert!(matches!(isolation_compatibility(&cfg), IsolationCompatibility::Unsupported { reason } if reason.contains("pre-clean")));
+    }
 
     #[test]
     fn retention_recognises_only_this_modules_admin_files() {

@@ -74,6 +74,9 @@ fixer chain (graft: sonnet -> sol -> astra) over a wait that was not the agent's
   `daemon::settle_and_diagnose` refunds the attempt and holds the task with a
   machine hold prefixed `cache::RESOURCE_HOLD` (`[resource] `); `triage` releases
   it when the lease is free. A park request outranks it (the run stays parked).
+  Conductor's per-task isolation decision is not a checkpoint transition.
+  A retained run resumes with its saved build mode; cache contention does
+  not authorize a replacement competition or invalidate verification or approvals.
 - **Visible.** `RunState::resource_wait` is set while seats wait; `report::active_seats`
   (and so the web run page) says "waiting for the shared build cache (holder)" and
   prints no countdown. A seat's `started_at` is re-stamped at spawn

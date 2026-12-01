@@ -2983,10 +2983,6 @@ pub struct RunState {
     /// Cleared by resume.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_block: Option<ResourceBlock>,
-    /// Audit record when an idle shared-cache resource checkpoint was safely
-    /// migrated to isolated build cache without altering run identity or state.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub build_cache_migration: Option<crate::cache_isolation::BuildCacheMigration>,
     /// The run that took this run's worktree over, when one did — see
     /// [`crate::handover`]. `Some` means the worktree is gone on purpose and
     /// the run can no longer be resumed from it ([`Self::released`]).
@@ -3430,7 +3426,6 @@ impl RunState {
             parked: false,
             resource_wait: None,
             resource_block: None,
-            build_cache_migration: None,
             released_to: None,
             released_branches: Vec::new(),
             fold_settled_at: None,

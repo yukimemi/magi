@@ -3153,18 +3153,15 @@ never `agent:`.\n\n",
 
     s.push_str(
         "Build-cache isolation authority is bounded by each task's `cache_isolation` \
-         evidence block. Only when `evaluation.outcome` is `\"isolate\"` may you attach \
-         `build_cache` using the exact target and `fingerprint` shown:\n\
-         - `{\"action\":\"isolate_new_runs\",\"fingerprint\":\"<exact fingerprint>\"}` when \
-           `evaluation.target.kind == \"new_runs\"` (future runs only; lower precedence than \
-           explicit owner overrides and urgent/immediate policy).\n\
-         - `{\"action\":\"isolate_retained_run\",\"run\":\"<exact run id>\",\"fingerprint\":\"<exact fingerprint>\"}` \
-           when `evaluation.target.kind == \"retained_run\"` (idle shared-cache resource checkpoint \
-           only; preserves run id, winner, verification provenance, budgets, HEAD and approvals).\n\
-         Never propose `build_cache` when `evaluation.outcome` is `\"wait\"` or `\"refuse\"`, \
-         never clear locks or invent overrides, never override explicit owner choices or manual holds, \
-         and never present a new-run override as a fix for a retained run. Magi revalidates live \
-         evidence under the task claim before applying.\n\n",
+         evidence block. Only when `evaluation.outcome` is `\"isolate\"` and the target is \
+         `new_runs` may you return a standalone decision for this task:\n\
+         `{\"id\":\"<task id>\",\"build_cache\":{\"action\":\"isolate_new_runs\",\
+         \"fingerprint\":\"<exact fingerprint from evaluation>\"},\"reason\":\"<one line>\"}`.\n\
+         This selects a cache for future runs only. Do not combine it with a question, \
+         dependency or recovery. When waiting or refused, omit the cache decision; \
+         Magi reports actionable refusals. Never requeue, re-compete, clear locks, \
+         change a hold or change a retained run's saved mode to work around contention. \
+         Leave same-run recovery intact. Magi revalidates under the task claim.\n\n",
     );
 
     s.push_str(
@@ -3173,7 +3170,7 @@ never `agent:`.\n\n",
          ```json\n\
          {\"decisions\":[{\"id\":\"<task id>\",\"blocked_by\":[\"<task or \
          question id>\"],\"missing_dependencies\":[\"<id, only for a missing-only decision>\"],\"reason\":\"<one line>\",\"recovery\":\
-         \"requeue|hold|review|done\",\"build_cache\":{\"action\":\"isolate_new_runs\",\"fingerprint\":\"<exact fingerprint>\"},\"question\":\"<text, optional>\",\
+         \"requeue|hold|review|done\",\"question\":\"<text, optional>\",\
          \"choices\":[\"<optional>\"],\"actions\":{\"<exact choice label>\":{\"do\":\"hold\"}},\"question_decision\":{\"operation\":\"recover\",\"target\":{\"kind\":\"source\",\"reference\":\"<existing branch or commit>\"}}}]}\n\
          ```\n\n\
          Omit any field you have nothing to say for. `\"decisions\":[]` is a \

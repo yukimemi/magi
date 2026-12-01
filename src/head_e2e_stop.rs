@@ -1061,6 +1061,7 @@ mod tests {
                     actions: Default::default(),
                     question_decision: None,
                     evidence: Vec::new(),
+                    build_cache: None,
                 }],
             },
         )

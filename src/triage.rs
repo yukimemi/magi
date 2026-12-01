@@ -527,6 +527,11 @@ fn machine_cause_resolved_with_admission(
             || (repo_for(task), override_config.as_ref().unwrap_or(cfg)),
             |state| (state.repo.clone(), &state.config),
         );
+        if saved.is_none() && task.awaiting_shared_cache_admission(config) {
+            return Some(
+                crate::cache_isolation::shared_dispatch_block(home, &repo, config).is_none(),
+            );
+        }
         if crate::daemon::disk_gate_at(&repo, config, || home.to_owned()).is_some() {
             return Some(false);
         }
@@ -2230,6 +2235,43 @@ mod tests {
                 "{kind}"
             );
         }
+    }
+
+    #[test]
+    fn cache_isolation_fallback_waits_for_unnamed_output_owner() {
+        use crate::cache_isolation::{ConductorBuildCache, ConductorCacheFallback, RefusalReason};
+        let (dir, _, _) = store();
+        let home = dir.path();
+        let shared = home.join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        let mut cfg = Config::default();
+        cfg.graph.worktree_root = Some(home.to_owned());
+        cfg.disk.min_free_bytes = 0;
+        cfg.verify.gate = vec![format!(
+            "CARGO_TARGET_DIR='{}' cargo check",
+            shared.display()
+        )];
+        let mut task = disk_task(home.to_owned());
+        task.mark_startup_disk_capacity();
+        let at = Timestamp::now();
+        task.conductor_build_cache = Some(ConductorBuildCache {
+            source: crate::cache_isolation::SOURCE_CONDUCTOR.into(),
+            mode: crate::config::BuildCache::Isolated,
+            decided_at: at,
+            fingerprint: "proof".into(),
+            reason: None,
+            fallback: Some(ConductorCacheFallback {
+                at,
+                reason: RefusalReason::UnknownCacheOwnership,
+                detail: "unproven".into(),
+                fingerprint: "proof".into(),
+                fell_back_to_shared: false,
+            }),
+        });
+        let lease = crate::retention::OutputLease::cache(home, &shared, false).unwrap();
+        assert_eq!(machine_cause_resolved_under(&task, &cfg, home), Some(false));
+        drop(lease);
+        assert_eq!(machine_cause_resolved_under(&task, &cfg, home), Some(true));
     }
 
     #[test]

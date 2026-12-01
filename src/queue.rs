@@ -1361,6 +1361,7 @@ impl Task {
         self.review_instruction = None;
         self.pr_recovery = None;
         self.replacement = None;
+        self.conductor_build_cache = None;
         self.interrupt = false;
         self.resume_override = None;
         self.fresh_start = true;
@@ -2187,18 +2188,6 @@ impl Task {
         self.disk_resume_run = retained;
     }
 
-    /// Release a machine resource hold back to `Queued` after a validated
-    /// retained-run checkpoint migration, preserving attempts, runs, passes,
-    /// resumption approvals, and pins without triggering re-competition.
-    pub(crate) fn release_for_same_run_resume(&mut self) {
-        self.status = TaskStatus::Queued;
-        self.held_at = None;
-        self.hold_source = None;
-        self.hold_reason = None;
-        self.machine_hold_cause = None;
-        self.last_error = None;
-    }
-
     /// Hold this task at one actionable machine hold for a conclusive `head_e2e` failure.
     pub(crate) fn hold_head_e2e(
         &mut self,
@@ -2496,7 +2485,7 @@ impl Task {
     /// layered value:
     /// 1. Explicit per-task owner choice (`overrides.build_cache`)
     /// 2. Immediate or urgent auto-isolation (`build_target::urgent_isolation`)
-    /// 3. Conductor's bounded automatic isolation (`conductor_build_cache`, when active and compatible)
+    /// 3. Conductor's selection (revalidated at dispatch, even if commands changed)
     /// 4. Layered repository config
     pub fn build_cache_override(
         &self,
@@ -2520,9 +2509,20 @@ impl Task {
             .or_else(|| {
                 self.conductor_build_cache
                     .as_ref()
-                    .filter(|c| c.active() && crate::build_target::urgent_isolation(config))
+                    .filter(|c| c.active() && config.verify.build_cache == BuildCache::Shared)
                     .map(|c| (c.mode, crate::cache_isolation::SOURCE_CONDUCTOR))
             })
+    }
+
+    /// The previous dispatcher could admit neither mode. Triage and the
+    /// next dispatch must prove shared admission again unless policy changed.
+    pub(crate) fn awaiting_shared_cache_admission(&self, config: &crate::config::Config) -> bool {
+        self.conductor_build_cache
+            .as_ref()
+            .and_then(|choice| choice.fallback.as_ref())
+            .is_some_and(|fallback| !fallback.fell_back_to_shared)
+            && config.verify.build_cache == BuildCache::Shared
+            && self.build_cache_override(config).is_none()
     }
 
     /// Set or clear the policy for new runs without changing any saved run.
@@ -3475,6 +3475,26 @@ impl Queue {
         self.write_record(task)
     }
 
+    /// Bind Conductor's narrow grant to the exact snapshot that was evaluated.
+    /// The worker claim alone does not serialize all task and run-link writes.
+    pub(crate) fn commit_cache_choice(
+        &self,
+        task: &mut Task,
+        choice: crate::cache_isolation::ConductorBuildCache,
+    ) -> Result<bool> {
+        let _lock = self.lock_task(&task.id)?;
+        let mut stored = self.get(&task.id)?;
+        if serde_json::to_value(&stored)? != serde_json::to_value(&*task)? {
+            *task = stored;
+            return Ok(false);
+        }
+        stored.conductor_build_cache = Some(choice);
+        stored.stamp_schema();
+        self.write_record_inner(&mut stored, false)?;
+        *task = stored;
+        Ok(true)
+    }
+
     /// Save an exact-run recovery pin only if its admitted owner snapshot is current.
     pub(crate) fn commit_base_recovery(
         &self,
@@ -3518,7 +3538,7 @@ impl Queue {
             .context(crate::repair_budget::PublicationUnknown)
     }
 
-    /// Save a disk monitor transition only while its complete task snapshot matches.
+    /// Save a disk monitor or dispatcher admission transition only while its task snapshot matches.
     pub(crate) fn commit_disk_wait(&self, task: &mut Task, expected: &Task) -> Result<()> {
         let _lock = self.lock_task(&task.id)?;
         anyhow::ensure!(
@@ -4761,6 +4781,47 @@ fn new_id() -> String {
 
 #[cfg(test)]
 mod tests {
+    fn cache_choice() -> crate::cache_isolation::ConductorBuildCache {
+        crate::cache_isolation::ConductorBuildCache {
+            mode: BuildCache::Isolated,
+            source: crate::cache_isolation::SOURCE_CONDUCTOR.into(),
+            fingerprint: "test-headroom".into(),
+            decided_at: Timestamp::now(),
+            reason: None,
+            fallback: None,
+        }
+    }
+
+    #[test]
+    fn cache_choice_cannot_overwrite_a_concurrent_manual_hold() {
+        let (_dir, queue) = queue();
+        let mut task = task("busy");
+        queue.put(&mut task).unwrap();
+        let mut edit = queue.get(&task.id).unwrap();
+        edit.hold_manual(Some("investigating".into()));
+        queue.put(&mut edit).unwrap();
+        assert!(!queue.commit_cache_choice(&mut task, cache_choice()).unwrap());
+        let retained = queue.get(&task.id).unwrap();
+        assert!(retained.operator_held());
+        assert!(retained.conductor_build_cache.is_none());
+    }
+
+    #[test]
+    fn changed_commands_require_dispatch_revalidation_not_silent_shared_fallback() {
+        let mut cfg = crate::config::Config::default();
+        cfg.verify.shell = Some(vec!["sh".into(), "-c".into()]);
+        cfg.verify.gate.push("CARGO_TARGET_DIR=/tmp/cache cargo test | tee log".into());
+        let mut task = task("revalidate");
+        task.conductor_build_cache = Some(cache_choice());
+        assert_eq!(task.build_cache_override(&cfg), Some((BuildCache::Isolated, "conductor")));
+        cfg.verify.gate[0] = "CARGO_TARGET_DIR=/tmp/cache cargo test".into();
+        task.set_immediate(true).unwrap();
+        assert_eq!(task.build_cache_override(&cfg), Some((BuildCache::Isolated, "immediate")));
+        task.change_build_cache(Some(BuildCache::Shared)).unwrap();
+        assert_eq!(task.build_cache_override(&cfg), Some((BuildCache::Shared, "task-override")));
+        assert!(task.conductor_build_cache.is_none());
+    }
+
     #[test]
     fn reassignment_clears_repository_bound_execution_selections() {
         let mut task = Task::new(
@@ -4770,6 +4831,7 @@ mod tests {
             Source::Human,
         );
         task.review_branch = Some("old-review".into());
+        task.conductor_build_cache = Some(cache_choice());
         task.review_instruction = Some("old criteria".into());
         task.pr_recovery = Some(crate::pr_recovery::Selection {
             url: "https://example.invalid/pull/1".into(),
@@ -4798,6 +4860,7 @@ mod tests {
         });
         task.interrupt = true;
         task.reassign_repository("new".into(), "test");
+        assert!(task.conductor_build_cache.is_none());
         assert!(task.review_branch.is_none());
         assert!(task.review_instruction.is_none());
         assert!(task.pr_recovery.is_none());
