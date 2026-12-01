@@ -6994,6 +6994,8 @@ impl Default for GhUser {
 pub(crate) mod tests {
     use super::*;
     use crate::run::{Candidate, ReviewRecord, ReviewRound, Tally};
+    #[cfg(unix)]
+    use std::sync::Arc;
 
     fn head_json(head: &str, base: &str, state: &str, cross: bool) -> String {
         format!(
