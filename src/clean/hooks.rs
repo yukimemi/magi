@@ -26,7 +26,12 @@ fn hook_owner(runs: &Path, raw: &str) -> Option<String> {
     }
     #[cfg(windows)]
     let id = &id.to_ascii_lowercase();
-    git::is_run_hooks_path(raw, &runs.join(id).join("hooks")).then(|| id.to_string())
+    let hooks = runs.join(id).join("hooks");
+    (git::is_run_hooks_path(raw, &hooks)
+        || runs
+            .canonicalize()
+            .is_ok_and(|p| git::is_run_hooks_path(raw, &p.join(id).join("hooks"))))
+    .then(|| id.to_string())
 }
 
 fn configs(common: &Path) -> Result<Vec<PathBuf>> {
@@ -92,9 +97,12 @@ async fn repair_owner(
     let mut removed = 0;
     if state.config.blind.commit_msg_hook {
         let hooks = dir.join("hooks");
-        removed +=
-            git::clear_hooks_in_with_approval(repo, &common.join("config"), &hooks, approved)
-                .await?;
+        let shared = common.join("config");
+        removed += if approved.is_none() {
+            git::repair_shared_hooks(repo, &shared, &hooks).await?
+        } else {
+            git::clear_hooks_in_with_approval(repo, &shared, &hooks, approved).await?
+        };
         let root = state.worktree_root();
         for worktree in crate::graph::run_hooks_worktrees(&state) {
             if !worktree.join(".git").try_exists()? {
@@ -296,8 +304,8 @@ mod tests {
                 "{}\nunchanged",
                 git::path_arg(&home.join("other/runs").join(id).join("hooks"))
             );
-            // Only the linked setting has a write receipt. The shared legacy
-            // value is indistinguishable from an operator's deliberate choice.
+            // Only the linked setting has a write receipt; the shared value
+            // initially lacks the hook content needed to prove ownership.
             git::enable_worktree_config(repo).await.unwrap();
             git::set_worktree_hooks_path(&checkout, &hooks)
                 .await
@@ -306,9 +314,14 @@ mod tests {
             add_value(repo, &shared, "core.hooksPath", &raw).await;
             add_value(repo, &linked, "core.hooksPath", &foreign).await;
             configs.push((shared, linked, foreign, raw));
+            if id == ids[1] {
+                std::fs::write(hooks.join("commit-msg"), crate::blind::commit_msg_hook(&[]))
+                    .unwrap();
+            }
         }
         // This run exists and is dead, but the value is in the wrong repo.
         add_value(&repos[0], &configs[0].0, "core.hooksPath", &configs[1].3).await;
+        add_value(&repos[0], &configs[0].0, "core.hooksPath", "operator-hooks").await;
         // An operator's included hook must not be edited, even if its value
         // happens to name this exact run.
         let included = repos[0].join("included.config");
@@ -337,7 +350,10 @@ mod tests {
         };
         assert_eq!(
             values(0, false).await.unwrap(),
-            format!("{}\0{}\0{}\0", configs[0].2, configs[0].3, configs[1].3)
+            format!(
+                "{}\0{}\0{}\0operator-hooks\0",
+                configs[0].2, configs[0].3, configs[1].3
+            )
         );
         assert_eq!(
             values(0, true).await.unwrap(),
@@ -359,7 +375,10 @@ mod tests {
                 .unwrap()
                 .contains(&git::path_arg(&runs.join(ids[1]).join("hooks")))
         );
-        drop(held);
+        let first_hook = runs.join(ids[0]).join("hooks/commit-msg");
+        std::fs::write(&first_hook, "#!/bin/sh\n# operator hook\n").unwrap();
+        assert_eq!(repair(&cfg, &home, &repos[0], Timestamp::now()).await, 0);
+        std::fs::write(&first_hook, crate::blind::commit_msg_hook(&[])).unwrap();
 
         // Without a usable process/lease identity, even an old blocked
         // record proves neither ownership is idle nor that its hook is stale.
@@ -368,9 +387,29 @@ mod tests {
         unknown.driver_claimed = None;
         unknown.driver_pid = None;
         unknown.save_under(&home).unwrap();
-        assert_eq!(repair(&cfg, &home, &repos[0], Timestamp::now()).await, 0);
+        drop(held);
+        let pass = super::super::housekeep(&cfg, &home, &bay, &repos[0], Timestamp::now()).await;
+        assert_eq!(pass.stale_hooks_repaired, 1);
+        assert_eq!(
+            values(0, false).await.unwrap(),
+            format!("{}\0{}\0operator-hooks\0", configs[0].2, configs[1].3)
+        );
+        assert_eq!(
+            git::direct_hooks_values(&repos[0], &included)
+                .await
+                .unwrap(),
+            format!("{}\0", configs[0].3)
+        );
+        assert_eq!(
+            git::direct_hooks_values(&repos[0], &primary).await.unwrap(),
+            format!("{}\0", configs[0].3)
+        );
         exited(&home, ids[1]);
-        assert_eq!(repair(&cfg, &home, &repos[0], Timestamp::now()).await, 1);
+        assert_eq!(repair(&cfg, &home, &repos[0], Timestamp::now()).await, 2);
+        assert_eq!(
+            values(1, false).await.unwrap(),
+            format!("{}\0", configs[1].2)
+        );
         assert_eq!(repair(&cfg, &home, &repos[0], Timestamp::now()).await, 0);
     }
 

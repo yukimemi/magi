@@ -2767,9 +2767,8 @@ impl Runner {
         let Some(start) = start else {
             return ensure_setup_config(&mut self.state, &repo).await;
         };
+        crate::clean::clear_shared_run_hooks(&repo, &self.state.dir().join("hooks")).await?;
         let hooks = prepare_candidate_hooks(&mut self.state, &repo).await?;
-        // Check shared legacy settings without claiming unrecorded ownership.
-        crate::clean::clear_shared_run_hooks(&repo, &hooks).await?;
         let common = crate::repo_lock::common_dir(&repo).await?;
         for c in self.state.candidates[start..]
             .iter()
@@ -15111,8 +15110,14 @@ async fn fold_run_with_policy(
     // Remove even the kept winner's override, before any dirty worktree
     // can refuse removal. An interrupted driver may never have run cleanup.
     let run_dir = home.join("runs").join(&state.id);
-    if repo.join(".git").try_exists()? {
-        clear_run_hooks(state, &run_dir, run_hooks_worktrees(state)).await?;
+    let mut hooks_clean = true;
+    if repo.join(".git").try_exists()?
+        && let Err(e) = clear_run_hooks(state, &run_dir, run_hooks_worktrees(state)).await
+    {
+        hooks_clean = false;
+        tracing::warn!(run = %state.id, "fold: hook cleanup deferred: {e:#}");
+        state.event("fold", format!("hook cleanup deferred: {e:#}"));
+        state.save_under(home)?;
     }
 
     for i in 0..state.candidates.len() {
@@ -15168,7 +15173,7 @@ async fn fold_run_with_policy(
     // so does anything a run never claimed that happens to share the bay.
     remove_if_empty(&root);
 
-    if repo.join(".git").try_exists()? {
+    if hooks_clean && repo.join(".git").try_exists()? {
         release_run_config(state, &run_dir).await?;
     }
     // What this fold itself found, written in the same locked save: nothing
@@ -15176,7 +15181,8 @@ async fn fold_run_with_policy(
     // "gone"). The busy-time fold turn skips such a run only while the bay is
     // still confirmed absent; any fold that found work clears the mark.
     state.fold_settled_at =
-        (removed.is_empty() && matches!(root.try_exists(), Ok(false))).then(Timestamp::now);
+        (hooks_clean && removed.is_empty() && matches!(root.try_exists(), Ok(false)))
+            .then(Timestamp::now);
     state.save_under(home)?;
     Ok(removed)
 }
@@ -18411,6 +18417,34 @@ mod tests {
             assert!(winner.worktree.exists());
             assert!(git::branch_exists(&repo, &winner.branch).await.unwrap());
         }
+    }
+
+    #[tokio::test]
+    async fn fold_run_continues_when_hook_cleanup_fails() {
+        let (_tmp, mut runner) = preservation_resume_fixture().await;
+        let repo = runner.state.repo.clone();
+        let loser = runner.state.candidates[0].clone();
+        let winner = runner.state.candidates[1].clone();
+        runner.state.config.blind.commit_msg_hook = true;
+        acquire_run_config(&mut runner.state, &repo).await.unwrap();
+        runner.state.save().unwrap();
+        std::fs::write(runner.state.dir().join("hook-writes.json"), "{").unwrap();
+
+        fold_run(&mut runner.state, false, &crate::run::home())
+            .await
+            .unwrap();
+        let state = RunState::load(&runner.state.id).unwrap();
+        assert!(!loser.worktree.exists());
+        assert!(!git::branch_exists(&repo, &loser.branch).await.unwrap());
+        assert!(winner.worktree.exists());
+        assert!(state.enabled_worktree_config);
+        assert!(state.fold_settled_at.is_none());
+        assert!(
+            state
+                .events
+                .iter()
+                .any(|e| e.node == "fold" && e.message.contains("hook cleanup deferred"))
+        );
     }
 
     /// The recovery-retention override, refused for the rule under test. The

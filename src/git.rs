@@ -1416,6 +1416,25 @@ pub(crate) async fn clear_hooks_in_with_approval(
     hooks_dir: &Path,
     approved: Option<&str>,
 ) -> Result<usize> {
+    clear_hooks_in_impl(repo, file, hooks_dir, approved, false).await
+}
+
+/// Called only by maintenance after proving the stopped run owns this repository.
+pub(crate) async fn repair_shared_hooks(
+    repo: &Path,
+    file: &Path,
+    hooks_dir: &Path,
+) -> Result<usize> {
+    clear_hooks_in_impl(repo, file, hooks_dir, None, true).await
+}
+
+async fn clear_hooks_in_impl(
+    repo: &Path,
+    file: &Path,
+    hooks_dir: &Path,
+    approved: Option<&str>,
+    prove_legacy: bool,
+) -> Result<usize> {
     let _lock = lock_worktree_config(repo).await?;
     let hooks = std::path::absolute(hooks_dir)?;
     let mut journal = HookWrites::load(&hooks)?.unwrap_or_else(|| HookWrites::new(true));
@@ -1444,6 +1463,32 @@ pub(crate) async fn clear_hooks_in_with_approval(
         return Ok(usize::from(removed));
     }
     let values = direct_hooks_values(repo, file).await?;
+    if prove_legacy && legacy_commit_msg(&hooks) {
+        let canonical = hooks.canonicalize()?;
+        let mut removed = 0;
+        for value in values
+            .split_terminator('\0')
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            if is_run_hooks_path(value, &hooks) || is_run_hooks_path(value, &canonical) {
+                match unset_hooks_value(repo, file, value, true).await {
+                    Ok(true) => removed += 1,
+                    Ok(false) => {}
+                    Err(e) => tracing::warn!(config = %file.display(), "repair legacy hook: {e:#}"),
+                }
+            }
+        }
+        // Do not tombstone a partially repaired file: retry outstanding values.
+        if removed > 0
+            && !direct_hooks_values(repo, file)
+                .await?
+                .split_terminator('\0')
+                .any(|v| is_run_hooks_path(v, &hooks) || is_run_hooks_path(v, &canonical))
+        {
+            journal.release(file, &hooks)?;
+        }
+        return Ok(removed);
+    }
     if values
         .split_terminator('\0')
         .any(|v| is_run_hooks_path(v, &hooks))
@@ -1451,6 +1496,30 @@ pub(crate) async fn clear_hooks_in_with_approval(
         tracing::warn!(config = %file.display(), "unrecorded legacy {HOOKS_PATH}; verify ownership and use magi repair-hooks with the exact value");
     }
     Ok(0)
+}
+
+fn legacy_commit_msg(hooks: &Path) -> bool {
+    use std::io::Read as _;
+    let path = hooks.join("commit-msg");
+    let Ok(meta) = path.symlink_metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() > 1024 * 1024 {
+        return false;
+    }
+    // Reject redirected hooks directories as well as redirected hook files.
+    if hooks
+        .parent()
+        .and_then(|p| p.canonicalize().ok())
+        .map(|p| p.join("hooks"))
+        != hooks.canonicalize().ok()
+    {
+        return false;
+    }
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(1024 * 1024 + 1).read_to_string(&mut text))
+        .is_ok_and(|n| n <= 1024 * 1024 && crate::blind::is_commit_msg_hook(&text))
 }
 
 /// Exclude a path from a worktree's status without touching `.gitignore`.
