@@ -48,6 +48,23 @@ removals. Only these allowlisted switches are read; includes and templates are
 not evaluated. Gate, e2e, roster and prompts still come from the base layers.
 Question evidence and run events retain the source file and commit.
 
+## Candidate hooks belong to the linked worktree
+
+Prep writes `core.hooksPath` to the candidate's `config.worktree`, not via
+`git config --worktree`: that option can select the shared config when
+`extensions.worktreeConfig` is off. Extension ownership is journaled by run
+directory under the common Git directory, under the same cross-process lock
+as Git format changes. Never disable it while a retained checkout still has
+per-worktree settings (including `core.excludesFile`).
+
+Housekeeping repairs unrecorded legacy shared and verified candidate hook
+paths only when the path names this home's run hooks directory, its regular
+`commit-msg` file has magi's known header, and the run is proven stopped in that repository under
+the ownership and execution locks. Journaled settings still require their
+write receipt. Resume checks legacy candidate settings before regenerating the
+hook. Other unrecorded settings require explicit `magi repair-hooks`
+authorization; included configs are never changed.
+
 ## `[worktree] setup` products are hidden, not committed
 
 `src/worktree_setup.rs` runs after every worktree magi creates (candidates,

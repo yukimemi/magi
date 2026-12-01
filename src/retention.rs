@@ -6081,7 +6081,9 @@ mod tests {
         let mut report = Report::default();
         copies::evict(&f.home, &Fx::disk(), Fx::now(), &mut report).await;
         assert_eq!(report.evicted_copies, 1, "{report:?}");
-        git::acquire_worktree_config(&f.repo).await.unwrap();
+        git::acquire_worktree_config(&f.repo, &state.dir())
+            .await
+            .unwrap();
         state.config.verify.build_cache = crate::config::BuildCache::Isolated;
         state.config.verify.shell = Some(vec!["sh".into(), "-c".into()]);
         state.config.disk.min_free_bytes = 0;

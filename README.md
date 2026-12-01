@@ -116,6 +116,16 @@ starts voting on the model's reputation. Four mechanisms prevent that:
 | A per-worktree `commit-msg` hook deletes `Co-Authored-By:` / `Generated with …` before they can land | `src/blind.rs`, `src/git.rs` |
 | The same trailers are stripped again at presentation time, and uncommitted work is rescued under a neutral identity | `src/blind.rs`, `src/git.rs` |
 
+The hook changes only candidate checkouts. Stopping a run removes its hook
+setting even if the checkout is kept; resuming reinstalls it. Housekeeping
+also checks known repositories for stale settings left by older runs, even
+with auto-fold disabled. For unrecorded legacy shared settings, it requires
+an exact path to this home's run hooks directory, magi's own `commit-msg`
+header, and a proven stopped run belonging to that repository. Unproven
+legacy settings require explicit confirmation via `magi repair-hooks`.
+To inspect a checkout without changing it, run
+`git config --show-origin --show-scope --get-all core.hooksPath`.
+
 The facilitator is **code, not an agent**. magi assigns the labels, relays the
 transcript, and collects the final votes one-to-one. A moderator that never
 learns an author cannot leak one, and there is no seat for a model to be

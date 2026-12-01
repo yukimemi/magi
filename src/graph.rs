@@ -660,10 +660,14 @@ impl StartupGuard {
         });
         state.status = RunStatus::Blocked;
         state.reserve()?;
-        Ok(Self {
+        let guard = Self {
             id: state.id.clone(),
             armed: true,
-        })
+        };
+        if state.config.blind.commit_msg_hook {
+            git::begin_worktree_hooks(&state.dir().join("hooks"))?;
+        }
+        Ok(guard)
     }
 
     fn stage(&self, state: &mut RunState, stage: &str) -> Result<()> {
@@ -1787,10 +1791,33 @@ impl Runner {
         let result = match result {
             Err(e) if e.is::<crate::repo_lock::ResourceBlocked>() => {
                 record_repository_block(&mut runner.state, &e);
-                runner.park_here()?;
-                Ok(())
+                runner.park_here().map(|_| ())
             }
             other => other,
+        };
+        // Still holding the execution lease: a resume must not install a new
+        // hook between this pass stopping and its cleanup. Cancellation that
+        // drops the future entirely is recovered by fold or maintenance.
+        let result = match runner.finish_candidate_hooks().await {
+            Ok(()) => result,
+            Err(cleanup) if cleanup.is::<crate::repo_lock::ResourceBlocked>() => {
+                runner.state.event(
+                    "hooks",
+                    format!("cleanup deferred to maintenance: {cleanup:#}"),
+                );
+                result
+            }
+            Err(cleanup) => {
+                runner
+                    .state
+                    .event("hooks", format!("cleanup failed: {cleanup:#}"));
+                match result {
+                    Ok(()) => Err(cleanup),
+                    Err(error) => {
+                        Err(error.context(format!("hook cleanup also failed: {cleanup:#}")))
+                    }
+                }
+            }
         };
         execution.driver.finish(&mut runner.state).await?;
         let ended = if result.is_err() {
@@ -2307,6 +2334,7 @@ impl Runner {
             )
             .await?;
         }
+        self.restore_candidate_config().await?;
         self.state.configure_recovery_resume()?;
         if self
             .state
@@ -2713,6 +2741,93 @@ impl Runner {
 
     // ---------------------------------------------------------------- prep
 
+    async fn restore_candidate_config(&mut self) -> Result<()> {
+        if self.state.candidates.is_empty()
+            || !self.state.prep_complete.unwrap_or(true)
+            || self.state.prep_failure.is_some()
+        {
+            return Ok(());
+        }
+        let root = self.state.worktree_root();
+        let eligible = |c: &Candidate| {
+            !c.folded
+                && c.worktree == root.join(format!("cand-{}", c.label))
+                && c.worktree.join(".git").is_file()
+        };
+        let start = if self.state.config.blind.commit_msg_hook {
+            self.state.candidates.iter().position(eligible)
+        } else {
+            None
+        };
+        if start.is_none() && self.state.config.worktree.setup.is_empty() {
+            return Ok(());
+        }
+        let repo = self.state.repo.clone();
+        let _coordination = self.coordinate(&repo).await?;
+        let Some(start) = start else {
+            return ensure_setup_config(&mut self.state, &repo).await;
+        };
+        let hooks = self.state.dir().join("hooks");
+        crate::clean::clear_shared_run_hooks(&repo, &hooks).await?;
+        let common = crate::repo_lock::common_dir(&repo).await?;
+        if let Some(common) = &common {
+            let canonical = hooks.canonicalize().ok();
+            let values = git::direct_hooks_values(&repo, &common.join("config")).await?;
+            anyhow::ensure!(
+                !values.split_terminator('\0').any(|value| {
+                    git::is_run_hooks_path(value, &hooks)
+                        || canonical
+                            .as_ref()
+                            .is_some_and(|p| git::is_run_hooks_path(value, p))
+                }),
+                "unresolved shared core.hooksPath; verify ownership and use magi repair-hooks before resuming"
+            );
+        }
+        for c in self.state.candidates[start..]
+            .iter()
+            .filter(|c| eligible(c))
+        {
+            check_candidate_hook_checkout(&root, &c.worktree, common.as_deref()).await?;
+            let config = git::linked_hooks_config(&c.worktree).await?;
+            git::repair_legacy_run_hooks(&repo, &config, &hooks).await?;
+        }
+        let hooks = prepare_candidate_hooks(&mut self.state, &repo).await?;
+        for c in self.state.candidates[start..]
+            .iter()
+            .filter(|c| eligible(c))
+        {
+            check_candidate_hook_checkout(&root, &c.worktree, common.as_deref()).await?;
+            git::set_worktree_hooks_path(&c.worktree, &hooks).await?;
+        }
+        Ok(())
+    }
+
+    async fn finish_candidate_hooks(&mut self) -> Result<()> {
+        let dir = self.state.dir();
+        let paths = run_hooks_worktrees(&self.state);
+        if !self.state.repo.join(".git").try_exists()?
+            || (paths.is_empty()
+                && !self.state.enabled_worktree_config
+                && !dir.join("hooks").try_exists()?
+                && self.state.config.worktree.setup.is_empty())
+        {
+            return Ok(());
+        }
+        let wait = if self.state.parked || self.state.resource_block.is_some() {
+            crate::repo_lock::WaitPolicy::immediate()
+        } else {
+            repository_wait(&self.state, None)
+        };
+        let _coordination = crate::repo_lock::SeatLease::operation_with(
+            &self.state.repo,
+            self.state.config.coordination.as_ref(),
+            &wait,
+        )
+        .await?;
+        clear_run_hooks(&self.state, &dir, paths).await?;
+        release_run_config(&mut self.state, &dir).await
+    }
+
     /// Run `[worktree] setup` in a seat's fresh worktree. A failure blocks the
     /// run with the step and its output in the event; it is never swallowed.
     /// During `prep` (`in_prep`) the whole preparation is rolled back, so a
@@ -2811,30 +2926,12 @@ impl Runner {
         let root = self.state.worktree_root();
         let labels = blind::assign_labels(self.roles.implementers.len(), self.state.seed);
 
-        // The hook is the write-time half of the blindness contract; the
-        // presentation filter in `blind` is the half that cannot be bypassed.
-        let hooks_dir = self.state.dir().join("hooks");
-        if self.state.config.blind.commit_msg_hook {
-            std::fs::create_dir_all(&hooks_dir)
-                .with_context(|| format!("create {}", hooks_dir.display()))?;
-            let script = blind::commit_msg_hook(&self.state.config.blind.strip_lines);
-            let path = hooks_dir.join("commit-msg");
-            std::fs::write(&path, script).with_context(|| format!("write {}", path.display()))?;
-            make_executable(&path)?;
-            // Ref-counted rather than a plain idempotent set: with more than
-            // one run able to be in flight in the same repository at once
-            // (see `Config::daemon.max_concurrent_runs`), a bare "already
-            // true?" check cannot tell "another run of mine still needs
-            // this" from "nobody does", and the run that happens to finish
-            // first would disable the hook out from under a sibling still
-            // relying on it.
-            git::acquire_worktree_config(&repo).await?;
-            self.state.enabled_worktree_config = true;
-        }
-
-        // `[worktree] setup` hides its products per worktree, which needs the
-        // same per-worktree config the hook does. Held until fold, like it.
-        ensure_setup_config(&mut self.state, &repo).await?;
+        let hooks_dir = if self.state.config.blind.commit_msg_hook {
+            Some(prepare_candidate_hooks(&mut self.state, &repo).await?)
+        } else {
+            ensure_setup_config(&mut self.state, &repo).await?;
+            None
+        };
 
         for (index, (spec, label)) in self
             .roles
@@ -2861,8 +2958,8 @@ impl Runner {
             );
             self.state.save()?;
             git::worktree_add_branch(&repo, &worktree, &branch, &start).await?;
-            if self.state.config.blind.commit_msg_hook {
-                git::set_worktree_hooks_path(&worktree, &hooks_dir).await?;
+            if let Some(hooks_dir) = &hooks_dir {
+                git::set_worktree_hooks_path(&worktree, hooks_dir).await?;
             }
             git::local_exclude(&worktree, "/.magi/").await?;
             if let Err(e) = worktree_setup::prepare_with(
@@ -15032,6 +15129,19 @@ async fn fold_run_with_policy(
     let mut removed = Vec::new();
     let isolated = crate::build_target::isolated(&state.config);
 
+    // Remove even the kept winner's override, before any dirty worktree
+    // can refuse removal. An interrupted driver may never have run cleanup.
+    let run_dir = home.join("runs").join(&state.id);
+    // Keep the journal and extension on cleanup failure so maintenance can retry.
+    let mut hooks_clean = true;
+    if repo.join(".git").try_exists()?
+        && let Err(e) = clear_run_hooks(state, &run_dir, run_hooks_worktrees(state)).await
+    {
+        hooks_clean = false;
+        tracing::warn!(run = %state.id, "fold: hook cleanup deferred: {e:#}");
+        state.event("fold", format!("hook cleanup deferred: {e:#}"));
+    }
+
     for i in 0..state.candidates.len() {
         let c = state.candidates[i].clone();
         let is_winner = Some(c.label) == winner;
@@ -15085,19 +15195,16 @@ async fn fold_run_with_policy(
     // so does anything a run never claimed that happens to share the bay.
     remove_if_empty(&root);
 
-    if state.enabled_worktree_config && drop_winner {
-        // A release, not a raw disable: some sibling run in this repository
-        // may still hold its own reference (see `git::acquire_worktree_config`),
-        // and only the last release actually turns the setting back off.
-        git::release_worktree_config(&repo).await.ok();
-        state.enabled_worktree_config = false;
+    if hooks_clean && repo.join(".git").try_exists()? {
+        release_run_config(state, &run_dir).await?;
     }
     // What this fold itself found, written in the same locked save: nothing
     // left to remove and no bay on disk (a failed or erroring check is not
     // "gone"). The busy-time fold turn skips such a run only while the bay is
     // still confirmed absent; any fold that found work clears the mark.
     state.fold_settled_at =
-        (removed.is_empty() && matches!(root.try_exists(), Ok(false))).then(Timestamp::now);
+        (hooks_clean && removed.is_empty() && matches!(root.try_exists(), Ok(false)))
+            .then(Timestamp::now);
     state.save_under(home)?;
     Ok(removed)
 }
@@ -15244,13 +15351,117 @@ pub fn worst_open(state: &RunState) -> Option<Severity> {
         .max()
 }
 
-/// `[worktree] setup` hides its products per worktree, which needs
-/// `extensions.worktreeConfig`. Taken once per run and released with the run's
-/// worktrees, like the hook's; every place that runs setup calls this first.
+/// Registered candidate checkouts, plus intent saved before a partial prep
+/// could install a hook and die without registering its candidate.
+pub(crate) fn run_hooks_worktrees(state: &RunState) -> BTreeSet<PathBuf> {
+    let root = state.worktree_root();
+    let mut paths: BTreeSet<_> = state
+        .candidates
+        .iter()
+        .filter(|c| c.worktree == root.join(format!("cand-{}", c.label)))
+        .map(|c| c.worktree.clone())
+        .collect();
+    if state.prep_complete != Some(true) {
+        #[derive(serde::Deserialize)]
+        struct Intent {
+            worktree: PathBuf,
+        }
+        for event in state.events.iter().filter(|e| e.node == "prep-intent") {
+            if let Ok(Intent { worktree }) = serde_json::from_str(&event.message)
+                && worktree.parent() == Some(root.as_path())
+                && worktree
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| {
+                        matches!(name.as_bytes(), [b'c', b'a', b'n', b'd', b'-', b'A'..=b'Z'])
+                    })
+            {
+                paths.insert(worktree);
+            }
+        }
+    }
+    paths
+}
+
+pub(crate) async fn check_candidate_hook_checkout(
+    root: &Path,
+    path: &Path,
+    common: Option<&Path>,
+) -> Result<()> {
+    anyhow::ensure!(
+        common.is_some()
+            && path.parent() == Some(root)
+            && root.symlink_metadata()?.is_dir()
+            && root
+                .canonicalize()?
+                .join(path.file_name().context("candidate has no name")?)
+                == path.canonicalize()?
+            && crate::repo_lock::common_dir(path).await?.as_deref() == common,
+        "cannot prove hook checkout belongs to this run: {}",
+        path.display()
+    );
+    Ok(())
+}
+
+async fn prepare_candidate_hooks(state: &mut RunState, repo: &Path) -> Result<PathBuf> {
+    let hooks = state.dir().join("hooks");
+    std::fs::create_dir_all(&hooks).with_context(|| format!("create {}", hooks.display()))?;
+    let path = hooks.join("commit-msg");
+    std::fs::write(
+        &path,
+        blind::commit_msg_hook(&state.config.blind.strip_lines),
+    )
+    .with_context(|| format!("write {}", path.display()))?;
+    make_executable(&path)?;
+    acquire_run_config(state, repo).await?;
+    Ok(hooks)
+}
+
+async fn clear_run_hooks(state: &RunState, dir: &Path, paths: BTreeSet<PathBuf>) -> Result<()> {
+    if !state.config.blind.commit_msg_hook {
+        return Ok(());
+    }
+    let hooks = dir.join("hooks");
+    let mut failure = crate::clean::clear_shared_run_hooks(&state.repo, &hooks)
+        .await
+        .err();
+    let root = state.worktree_root();
+    let mut common = None;
+    for path in paths {
+        if !path.join(".git").is_file() {
+            continue;
+        }
+        if common.is_none() {
+            common = crate::repo_lock::common_dir(&state.repo).await?;
+        }
+        let result = async {
+            check_candidate_hook_checkout(&root, &path, common.as_deref()).await?;
+            git::clear_worktree_hooks_path(&path, &hooks).await
+        }
+        .await;
+        if let Err(error) = result {
+            tracing::warn!(checkout = %path.display(), %error, "could not clear candidate hook");
+            failure.get_or_insert(error);
+        }
+    }
+    failure.map_or(Ok(()), Err)
+}
+
+async fn acquire_run_config(state: &mut RunState, repo: &Path) -> Result<()> {
+    git::acquire_worktree_config(repo, &state.dir()).await?;
+    state.enabled_worktree_config = true;
+    Ok(())
+}
+
+async fn release_run_config(state: &mut RunState, dir: &Path) -> Result<()> {
+    git::release_worktree_config(&state.repo, dir).await?;
+    state.enabled_worktree_config = false;
+    Ok(())
+}
+
 async fn ensure_setup_config(state: &mut RunState, repo: &Path) -> Result<()> {
-    if !state.config.worktree.setup.is_empty() && !state.enabled_worktree_config {
-        git::acquire_worktree_config(repo).await?;
-        state.enabled_worktree_config = true;
+    if !state.config.worktree.setup.is_empty() {
+        acquire_run_config(state, repo).await?;
     }
     Ok(())
 }
@@ -16420,6 +16631,196 @@ mod tests {
         runner.roles.judges = vec![spec("judge")];
         runner.prep().await.unwrap();
         runner
+    }
+
+    async fn direct_candidate_hook(checkout: &Path) -> Option<String> {
+        let file = git::git(checkout, &["rev-parse", "--git-path", "config.worktree"])
+            .await
+            .unwrap();
+        let out = git::git_raw(
+            checkout,
+            &["config", "--file", &file, "--get", "core.hooksPath"],
+        )
+        .await
+        .unwrap();
+        match out.code {
+            Some(0) => Some(out.stdout),
+            Some(1) => None,
+            other => panic!("read candidate hook: {other:?}: {}", out.stderr),
+        }
+    }
+
+    #[tokio::test]
+    async fn candidate_hooks_are_reinstalled_after_a_parked_pass() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut runner = repository_runner(tmp.path(), None).await;
+        runner.state.config.agents = vec![spec("implement")];
+        runner.state.save().unwrap();
+        let worktree = runner.state.candidates[0].worktree.clone();
+        let installed = direct_candidate_hook(&worktree).await.unwrap();
+        runner.pause.park();
+        runner.execute().await.unwrap();
+        assert!(runner.state.parked);
+        assert_eq!(direct_candidate_hook(&worktree).await, None);
+
+        let mut resumed = Runner::resume(&runner.state.id).unwrap();
+        // Old run records could still say "enabled" after a sibling process
+        // disabled the actual extension. The record is not proof.
+        resumed.state.enabled_worktree_config = true;
+        resumed.restore_candidate_config().await.unwrap();
+        assert_eq!(direct_candidate_hook(&worktree).await, Some(installed));
+    }
+
+    #[tokio::test]
+    async fn candidate_hooks_migrate_legacy_values_on_resume() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut runner = repository_runner(tmp.path(), None).await;
+        let worktree = runner.state.candidates[0].worktree.clone();
+        let installed = direct_candidate_hook(&worktree).await.unwrap();
+        let hooks = runner.state.dir().join("hooks");
+        std::fs::remove_file(runner.state.dir().join("hook-writes.json")).unwrap();
+        #[cfg(windows)]
+        let legacy = hooks
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        #[cfg(not(windows))]
+        let legacy = git::path_arg(&hooks);
+        let file = git::linked_hooks_config(&worktree).await.unwrap();
+        git::git(
+            &worktree,
+            &[
+                "config",
+                "--file",
+                &git::path_arg(&file),
+                "core.hooksPath",
+                &legacy,
+            ],
+        )
+        .await
+        .unwrap();
+        let common = crate::repo_lock::common_dir(&runner.state.repo)
+            .await
+            .unwrap()
+            .unwrap();
+        let shared = common.join("config");
+        for value in ["operator-hooks", legacy.as_str()] {
+            git::git(
+                &runner.state.repo,
+                &[
+                    "config",
+                    "--file",
+                    &git::path_arg(&shared),
+                    "--add",
+                    "core.hooksPath",
+                    value,
+                ],
+            )
+            .await
+            .unwrap();
+        }
+        let hook_file = hooks.join("commit-msg");
+        let original_hook = std::fs::read(&hook_file).unwrap();
+        std::fs::write(&hook_file, "#!/bin/sh\nexit 0\n").unwrap();
+        assert!(runner.restore_candidate_config().await.is_err());
+        assert_eq!(
+            git::direct_hooks_values(&runner.state.repo, &shared)
+                .await
+                .unwrap(),
+            format!("operator-hooks\0{legacy}\0")
+        );
+        std::fs::write(&hook_file, original_hook).unwrap();
+        runner.restore_candidate_config().await.unwrap();
+        assert_eq!(direct_candidate_hook(&worktree).await, Some(installed));
+        assert_eq!(
+            git::direct_hooks_values(&runner.state.repo, &shared)
+                .await
+                .unwrap(),
+            "operator-hooks\0"
+        );
+        runner.finish_candidate_hooks().await.unwrap();
+        assert_eq!(direct_candidate_hook(&worktree).await, None);
+        assert_eq!(
+            git::direct_hooks_values(&runner.state.repo, &shared)
+                .await
+                .unwrap(),
+            "operator-hooks\0"
+        );
+
+        // An older stopped run may be folded before any resume or maintenance.
+        std::fs::remove_file(runner.state.dir().join("hook-writes.json")).unwrap();
+        git::git(
+            &runner.state.repo,
+            &[
+                "config",
+                "--file",
+                &git::path_arg(&shared),
+                "--add",
+                "core.hooksPath",
+                &legacy,
+            ],
+        )
+        .await
+        .unwrap();
+        runner.finish_candidate_hooks().await.unwrap();
+        assert_eq!(
+            git::direct_hooks_values(&runner.state.repo, &shared)
+                .await
+                .unwrap(),
+            "operator-hooks\0"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn candidate_hooks_defer_cleanup_when_repository_is_blocked() {
+        use std::os::fd::AsRawFd as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut runner = registered_runner(tmp.path()).await;
+        runner.state.config.graph.timeout_resource_wait = 1;
+        runner.state.config.agents = vec![spec("implement")];
+        runner.state.save().unwrap();
+        let worktree = runner.state.candidates[0].worktree.clone();
+        let external = std::fs::File::create(runner.state.repo.join(".git/updater.lock")).unwrap();
+        assert_eq!(
+            unsafe { libc::flock(external.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        runner.execute().await.unwrap();
+        assert_eq!(runner.state.status, RunStatus::Blocked);
+        assert!(runner.state.driver_exited);
+        assert!(direct_candidate_hook(&worktree).await.is_some());
+        drop(external);
+        runner.finish_candidate_hooks().await.unwrap();
+        assert_eq!(direct_candidate_hook(&worktree).await, None);
+    }
+
+    #[tokio::test]
+    async fn candidate_hooks_are_cleared_after_partial_prep_fails() {
+        ask_test_home();
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        init_repo(&repo);
+        let mut runner = runner_at(RunStatus::Prep);
+        runner.state.repo = repo.clone();
+        runner.state.base_commit = git::rev_parse(&repo, "HEAD").await.unwrap();
+        runner.state.config.graph.worktree_root = Some(tmp.path().join("wt"));
+        runner.roles.implementers = vec![spec("one"), spec("two")];
+        let label = blind::assign_labels(2, runner.state.seed)[1];
+        git::git(&repo, &["branch", &runner.state.branch_for(label)])
+            .await
+            .unwrap();
+        runner.state.save().unwrap();
+        assert!(runner.execute().await.is_err());
+        assert_eq!(runner.state.status, RunStatus::Blocked);
+        assert!(runner.state.driver_exited);
+        assert_eq!(runner.state.candidates.len(), 1);
+        assert_eq!(
+            direct_candidate_hook(&runner.state.candidates[0].worktree).await,
+            None
+        );
     }
 
     const AUTH_OUTAGE: &str = r#"{"is_error":true,"terminal_reason":"api_error","result":"Failed to authenticate: OAuth session expired and could not be refreshed"}"#;
@@ -18139,6 +18540,34 @@ mod tests {
             assert!(winner.worktree.exists());
             assert!(git::branch_exists(&repo, &winner.branch).await.unwrap());
         }
+    }
+
+    #[tokio::test]
+    async fn fold_run_continues_when_hook_cleanup_fails() {
+        let (_tmp, mut runner) = preservation_resume_fixture().await;
+        let repo = runner.state.repo.clone();
+        let loser = runner.state.candidates[0].clone();
+        let winner = runner.state.candidates[1].clone();
+        runner.state.config.blind.commit_msg_hook = true;
+        acquire_run_config(&mut runner.state, &repo).await.unwrap();
+        runner.state.save().unwrap();
+        std::fs::write(runner.state.dir().join("hook-writes.json"), "{").unwrap();
+
+        fold_run(&mut runner.state, false, &crate::run::home())
+            .await
+            .unwrap();
+        let state = RunState::load(&runner.state.id).unwrap();
+        assert!(!loser.worktree.exists());
+        assert!(!git::branch_exists(&repo, &loser.branch).await.unwrap());
+        assert!(winner.worktree.exists());
+        assert!(state.enabled_worktree_config);
+        assert!(state.fold_settled_at.is_none());
+        assert!(
+            state
+                .events
+                .iter()
+                .any(|e| e.node == "fold" && e.message.contains("hook cleanup deferred"))
+        );
     }
 
     /// The recovery-retention override, refused for the rule under test. The
@@ -21892,11 +22321,16 @@ esac
         state.status = RunStatus::Ready;
 
         state.save_under(&crate::run::home()).unwrap();
+        // A killed driver can leave the real override in place without a
+        // trustworthy enabled flag. Fold still clears the winner it keeps.
+        let hooks = prepare_candidate_hooks(&mut state, &repo).await.unwrap();
+        git::set_worktree_hooks_path(&wt_a, &hooks).await.unwrap();
         fold_run(&mut state, false, &crate::run::home())
             .await
             .expect("fold_run");
 
         assert!(wt_a.exists(), "the unmerged winner's worktree survives");
+        assert_eq!(direct_candidate_hook(&wt_a).await, None);
         assert!(
             git::branch_exists(&repo, "magi/x/A").await.unwrap(),
             "the unmerged winner's branch survives"
@@ -21948,7 +22382,9 @@ esac
         git::worktree_add_detached(&repo, &reviewer, "main")
             .await
             .unwrap();
-        git::acquire_worktree_config(&repo).await.unwrap();
+        let owner = home.join("runs").join(&state.id);
+        std::fs::create_dir_all(&owner).unwrap();
+        git::acquire_worktree_config(&repo, &owner).await.unwrap();
         state.enabled_worktree_config = true;
         state.status = RunStatus::Ready;
         state.candidates.push(Candidate {

@@ -81,6 +81,40 @@ pub fn scan(roots: &[PathBuf]) -> Vec<Repo> {
     out
 }
 
+/// Checkouts known locally, including repositories named by runs or queue tasks
+/// outside the configured scan roots. Linked checkouts can share a repository.
+pub(crate) fn known(home: &Path, current: &Path, cfg: &crate::config::Config) -> Vec<PathBuf> {
+    #[derive(serde::Deserialize)]
+    struct RunRepo {
+        repo: PathBuf,
+    }
+
+    let mut paths: Vec<_> = scan(&cfg.repos.roots).into_iter().map(|r| r.path).collect();
+    let runs = home.join("runs");
+    let recorded = crate::run::list_ids_in(&runs).into_iter().filter_map(|id| {
+        let file = std::fs::File::open(runs.join(id).join("run.json")).ok()?;
+        let run: RunRepo = serde_json::from_reader(std::io::BufReader::new(file)).ok()?;
+        Some(run.repo)
+    });
+    let queued = crate::queue::Queue::at(home.join("queue"))
+        .list()
+        .into_iter()
+        .map(|t| t.repo);
+    for path in queued.chain(recorded) {
+        let path = path.canonicalize().unwrap_or(path);
+        if path.join(".git").exists() && !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    let current = current
+        .canonicalize()
+        .unwrap_or_else(|_| current.to_path_buf());
+    if !paths.contains(&current) {
+        paths.push(current);
+    }
+    paths
+}
+
 /// Immediate subdirectories of `dir`, or none when it cannot be read.
 fn subdirs(dir: &Path) -> Vec<PathBuf> {
     std::fs::read_dir(dir)
