@@ -3925,48 +3925,32 @@ fn task_cmd_on(
             } else {
                 Default::default()
             };
-            let task = if let Some(request) = immediate_request {
-                let response = control_from_chat(magi::chat_control::Operation::AddImmediate {
-                    request,
-                    filing: Box::new(magi::chat_control::Filing {
-                        title,
-                        instruction: text,
-                        repo,
-                        source,
-                        issue,
-                        sources: selected,
-                        hold,
-                        priority,
-                        solo,
-                        urgent,
-                        implementers,
-                        build_cache,
-                        attach: absolute_paths(&attach, &cwd),
-                    }),
-                    force,
-                })
-                .await?;
-                serde_json::from_str::<Task>(&response)?
-            } else if recovery || has_channel {
-                let response =
-                    control_from_chat(standing.wrap(magi::chat_control::Operation::Add {
-                        filing: Box::new(magi::chat_control::Filing {
-                            title,
-                            instruction: text,
-                            repo,
-                            source,
-                            issue,
-                            sources: selected,
-                            hold,
-                            priority,
-                            solo,
-                            urgent,
-                            implementers,
-                            build_cache,
-                            attach: absolute_paths(&attach, &cwd),
-                        }),
-                    }))
-                    .await?;
+            let task = if recovery || has_channel {
+                let filing = Box::new(magi::chat_control::Filing {
+                    title,
+                    instruction: text,
+                    repo,
+                    source,
+                    issue,
+                    sources: selected,
+                    hold,
+                    priority,
+                    solo,
+                    urgent,
+                    implementers,
+                    build_cache,
+                    attach: absolute_paths(&attach, &cwd),
+                });
+                let operation = if let Some(request) = immediate_request {
+                    magi::chat_control::Operation::AddImmediate {
+                        request,
+                        filing,
+                        force,
+                    }
+                } else {
+                    standing.wrap(magi::chat_control::Operation::Add { filing })
+                };
+                let response = Box::pin(control_from_chat(operation)).await?;
                 serde_json::from_str::<Task>(&response)?
             } else {
                 let mut task = Task::new(title, text, repo, source);
@@ -7624,8 +7608,12 @@ mod tests {
         assert!(Cli::try_parse_from(["magi", "task", "implementers", "abcd", "-1"]).is_err());
     }
 
-    #[tokio::test]
-    async fn task_add_attach_copies_and_edit_attach_only_keeps_the_text() {
+    #[test]
+    fn task_add_attach_copies_and_edit_attach_only_keeps_the_text() {
+        on_cli_stack(task_add_attach_case);
+    }
+
+    async fn task_add_attach_case() {
         let dir = tempfile::tempdir().unwrap();
         let q = Queue::at(dir.path().join("queue"));
         let shot = dir.path().join("shot.png");
@@ -8758,8 +8746,12 @@ done
         assert!(q.list().is_empty(), "no task must be left in the queue");
     }
 
-    #[tokio::test]
-    async fn task_add_accepts_a_real_repo_and_queues_the_task() {
+    #[test]
+    fn task_add_accepts_a_real_repo_and_queues_the_task() {
+        on_cli_stack(task_add_real_repo_case);
+    }
+
+    async fn task_add_real_repo_case() {
         let (_repo_dir, repo) = scratch_repo().await;
         let queue_dir = tempfile::tempdir().unwrap();
         let q = Queue::at(queue_dir.path().join("queue"));
@@ -8797,15 +8789,19 @@ done
 
     #[test]
     fn task_add_refuses_a_duplicate_until_forced() {
-        // Exercise the CLI dispatcher with the same stack budget as main.
+        on_cli_stack(task_add_duplicate_case);
+    }
+
+    // Construct and poll CLI futures with the same stack budget as main.
+    fn on_cli_stack<F: Future<Output = ()>>(test: impl FnOnce() -> F + Send + 'static) {
         std::thread::Builder::new()
             .stack_size(STACK_SIZE)
-            .spawn(|| {
+            .spawn(move || {
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .unwrap()
-                    .block_on(task_add_duplicate_case())
+                    .block_on(test())
             })
             .unwrap()
             .join()
