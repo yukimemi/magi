@@ -1309,7 +1309,18 @@ async fn find_open_release_pr(repo: &Path) -> Result<Option<(String, String)>> {
 /// escalation path itself never raises one, so suppressing it would leave the
 /// operator with nothing.
 pub async fn after_merge(state: &mut RunState, pr_url: &str) -> Result<()> {
-    after_merge_at(state, pr_url, None, None).await
+    after_merge_at(state, pr_url, None, None).await?;
+    if crate::daemon::standalone_release_monitor(&crate::run::home())?
+        && let Some(url) = state
+            .release_bump
+            .as_ref()
+            .filter(|b| b.landing_queued)
+            .and_then(|b| b.pr_url.clone())
+    {
+        state.save()?;
+        crate::release_watch::watch_standalone(&state.repo, &url).await;
+    }
+    Ok(())
 }
 
 /// What one attempt had settled by the time it failed.
@@ -1959,10 +1970,10 @@ async fn after_merge_inner(
         )
         .await?;
     let local = outcome == AutomergeOutcome::LocalGate;
-    let (automerge_warning, merged_detail) = match outcome {
-        AutomergeOutcome::Enabled | AutomergeOutcome::LocalGate => (None, None),
-        AutomergeOutcome::MergedDirectly { detail } => (None, Some(detail)),
-        AutomergeOutcome::Failed { reason } => (Some(reason), None),
+    let queued = outcome == AutomergeOutcome::Queued;
+    let watch_warning = match outcome {
+        AutomergeOutcome::Queued | AutomergeOutcome::LocalGate => None,
+        AutomergeOutcome::Failed { reason } => Some(reason),
     };
 
     // The pull request exists on the forge the moment `open_bump_pr` returns
@@ -2003,21 +2014,14 @@ async fn after_merge_inner(
     state.release_bump = Some(run::ReleaseBump {
         pr_url: Some(pr_url_opened.clone()),
         version: Some(next.clone()),
-        automerge_enabled: automerge_warning.is_none() && merged_detail.is_none() && !local,
-        merged_directly: merged_detail.is_some(),
+        landing_queued: queued,
         local,
         ..run::ReleaseBump::default()
     });
-    if let Some(detail) = merged_detail {
-        // Merged already: a pending marker would make the next merge wait on
-        // a pull request that is gone.
-        clear_marker(&marker);
-        state.event("bump", format!("merged v{next} directly: {detail}"));
-    }
-    if let Some(warning) = automerge_warning {
+    if let Some(warning) = watch_warning {
         state.event(
             "bump",
-            format!("could not enable automerge on {pr_url_opened}: {warning}; merge it by hand"),
+            format!("could not register landing for {pr_url_opened}: {warning}; merge it by hand"),
         );
         report_problem(state, Some(&pr_url_opened), Some(&next), &warning).await;
     }
@@ -2505,11 +2509,8 @@ where
     Ok(())
 }
 
-/// Edit the version, let the lockfile follow, commit, push, and open the pull
-/// request with automerge enabled. Returns the opened pull request's URL and,
-/// when enabling automerge itself failed, a note of why - the pull request
-/// still exists on the forge either way, and the caller must not lose track
-/// of its URL over that failure alone.
+/// Edit the version, commit, push and register the release pull request
+/// with the watcher. Never leave an independent auto-merge reservation.
 async fn open_bump_pr(
     state: &mut RunState,
     worktree: &Path,
@@ -2551,15 +2552,12 @@ async fn open_bump_pr(
         crate::release_watch::register(&crate::run::home(), &state.repo, &url, &state.id);
         return Ok((url, AutomergeOutcome::LocalGate));
     }
-    let outcome = match gh_enable_automerge(worktree, &url).await {
-        Ok(()) => AutomergeOutcome::Enabled,
-        Err(e) => {
-            let reason = e.to_string();
-            if is_clean_status_refusal(&reason) {
-                gh_merge_directly(worktree, &url, &title, reason).await
-            } else {
-                AutomergeOutcome::Failed { reason }
-            }
+    let outcome = if crate::release_watch::register_actions(&crate::run::home(), &state.repo, &url)
+    {
+        AutomergeOutcome::Queued
+    } else {
+        AutomergeOutcome::Failed {
+            reason: "could not persist the release landing registration".into(),
         }
     };
     Ok((url, outcome))
@@ -2568,10 +2566,8 @@ async fn open_bump_pr(
 /// What became of the release pull request's path to `main`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum AutomergeOutcome {
-    /// Automerge is armed; CI green will merge it.
-    Enabled,
-    /// CI beat us to it, so magi merged the pull request itself.
-    MergedDirectly { detail: String },
+    /// The release watcher will merge after green CI and landing admission.
+    Queued,
     /// `[release] mode = "local"`: automerge was deliberately not armed.
     LocalGate,
     /// Neither worked; a human has to merge it.
@@ -2602,65 +2598,6 @@ pub(crate) fn bump_merge_argv(pr_url: &str, subject: &str) -> Vec<String> {
     ]
     .map(str::to_owned)
     .to_vec()
-}
-
-/// Decide what a direct merge amounted to. No I/O. A zero exit is a merge; a
-/// non-zero one is judged by the forge (`after`), never by the exit code, and
-/// an unreadable forge is not evidence of success.
-fn resolve_direct_merge(
-    refusal: &str,
-    argv: &[String],
-    merge_ok: bool,
-    stderr: &str,
-    after: Option<land::PrLifecycle>,
-) -> AutomergeOutcome {
-    if merge_ok {
-        return AutomergeOutcome::MergedDirectly {
-            detail: format!("automerge was refused ({refusal}); gh {}", argv.join(" ")),
-        };
-    }
-    match land::merged_after_all(argv, stderr, after) {
-        Some(m) => AutomergeOutcome::MergedDirectly { detail: m.detail },
-        None => AutomergeOutcome::Failed {
-            reason: format!("{refusal}; merging directly failed too: {}", stderr.trim()),
-        },
-    }
-}
-
-/// Merge the pull request directly after automerge was refused as clean.
-/// Every failure lands in [`AutomergeOutcome::Failed`] so the caller keeps the
-/// warning-and-comment path.
-async fn gh_merge_directly(
-    cwd: &Path,
-    pr_url: &str,
-    subject: &str,
-    refusal: String,
-) -> AutomergeOutcome {
-    let argv = bump_merge_argv(pr_url, subject);
-    let out = match tokio::process::Command::new("gh")
-        .args(&argv)
-        .current_dir(cwd)
-        .quiet()
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await
-    {
-        Ok(o) => o,
-        Err(e) => {
-            return AutomergeOutcome::Failed {
-                reason: format!("{refusal}; could not spawn gh to merge directly: {e}"),
-            };
-        }
-    };
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    // jj keeps HEAD detached, so `--delete-branch` exits non-zero after the
-    // merge has happened; ask the forge.
-    let after = if out.status.success() {
-        None
-    } else {
-        land::lifecycle(cwd, pr_url).await.ok()
-    };
-    resolve_direct_merge(&refusal, &argv, out.status.success(), &stderr, after)
 }
 
 /// Put `version` into the repository's release files in `worktree`: the
@@ -2811,35 +2748,6 @@ async fn gh_pr_create(
     } else {
         bail!(
             "gh pr create: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )
-    }
-}
-
-/// Enable automerge, mirroring `AGENTS.md`'s `gh pr merge --auto --squash
-/// --delete-branch`. Never `git tag`: `auto-tag.yml` mints the tag once this
-/// merges, and a manual tag would collide with its push.
-async fn gh_enable_automerge(cwd: &Path, pr_url: &str) -> Result<()> {
-    let out = tokio::process::Command::new("gh")
-        .args([
-            "pr",
-            "merge",
-            pr_url,
-            "--auto",
-            "--squash",
-            "--delete-branch",
-        ])
-        .current_dir(cwd)
-        .quiet()
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await
-        .context("spawn gh pr merge --auto")?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        bail!(
-            "gh pr merge --auto: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         )
     }
@@ -4009,33 +3917,6 @@ mod tests {
         assert_eq!(a[..2], l[..2]);
         assert_eq!(a[3..], l[3..]);
         assert_eq!(a[2], "https://github.com/o/r/pull/9");
-    }
-
-    #[test]
-    fn a_direct_merge_is_judged_by_the_forge_not_the_exit_code() {
-        let argv = bump_merge_argv("u", "t");
-        let merged = |o: &AutomergeOutcome| matches!(o, AutomergeOutcome::MergedDirectly { .. });
-        assert!(merged(&resolve_direct_merge(CLEAN, &argv, true, "", None)));
-        let detached = "not on any branch";
-        assert!(merged(&resolve_direct_merge(
-            CLEAN,
-            &argv,
-            false,
-            detached,
-            Some(PrLifecycle::Merged)
-        )));
-        for after in [Some(PrLifecycle::Open), None] {
-            let o = resolve_direct_merge(CLEAN, &argv, false, "boom", after);
-            match o {
-                AutomergeOutcome::Failed { reason } => {
-                    assert!(
-                        reason.contains("clean status") && reason.contains("boom"),
-                        "{reason}"
-                    )
-                }
-                other => panic!("expected Failed, got {other:?}"),
-            }
-        }
     }
 
     #[test]

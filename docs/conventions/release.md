@@ -56,7 +56,12 @@ check in `drive`) and `branch_version` all take the version-of-record path from
 For repositories whose Actions never run (private, no minutes): the release
 PR's checks never report, so nothing merges it and `auto-tag.yml` /
 `release.yml` never fire. `[release]` in `magi.toml` is opt-in per repository;
-**the default `mode = "actions"` changes nothing**.
+**The default `mode = "actions"` waits for green checks in the release watcher
+and lands through the repository integration turn.** It does not arm forge
+auto-merge; the release workflows still run from the resulting tag.
+Standalone runs drive the same watcher in the foreground for up to the
+ordinary landing wait budget; if still pending, the registration survives
+for `magi serve`. Daemon workers leave monitoring to the maintenance watcher.
 
 ```toml
 [release]

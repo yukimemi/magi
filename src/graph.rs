@@ -1069,7 +1069,15 @@ impl Runner {
         if state.stale_pr_recovery {
             state.event("recovery", "stale public PR: a content conflict requires an explicit base-conflict repair grant");
         }
-        Self::open_selected(repo, state, roles, max_parallel, base_commit, selection).await
+        Box::pin(Self::open_selected(
+            repo,
+            state,
+            roles,
+            max_parallel,
+            base_commit,
+            selection,
+        ))
+        .await
     }
 
     async fn open_selected(
@@ -1111,7 +1119,14 @@ impl Runner {
                 task_instruction: Some(selection.instruction.clone()),
             };
             state.save()?;
-            Self::open_review(repo, &branch, &mut state, base_commit, &takeover).await
+            Box::pin(Self::open_review(
+                repo,
+                &branch,
+                &mut state,
+                base_commit,
+                &takeover,
+            ))
+            .await
         }
         .await;
         startup.finish(&mut state, opened)?;
@@ -10579,13 +10594,8 @@ impl Runner {
     /// Enter `land`.
     ///
     /// Shared between a fresh run's first pass through [`Runner::merge`] and
-    /// a resumed run's re-entry. `land::land` itself is what serialises the
-    /// two git-mutating moments inside the loop — the rebase push and
-    /// `gh pr merge` — per repository (see its own doc); nothing here needs
-    /// to hold a lock across the whole call, and doing so would serialise
-    /// this run's CI wait against a *different* run's land-approval resume
-    /// in the same repository, which is exactly the "must not wait on
-    /// another task" property the daemon's slot-freeing exists to give.
+    /// a resumed run's re-entry. `land::land` coordinates the final integration
+    /// turn; ordinary development and verification never take that turn.
     fn run_land(&mut self) -> impl std::future::Future<Output = Result<()>> + '_ {
         Box::pin(self.run_land_inner())
     }
@@ -10643,7 +10653,7 @@ impl Runner {
                     // (the decision call, `gh`, `cargo`) is recorded and never
                     // turns a landed run into a failed one.
                     if bump::should_release_bump(self.state.status)
-                        && let Err(e) = bump::after_merge(&mut self.state, &pr.url).await
+                        && let Err(e) = Box::pin(bump::after_merge(&mut self.state, &pr.url)).await
                     {
                         // The event is the run's own record. Not-eligible cases
                         // (disabled, no `Cargo.toml`, ...) return `Ok`, so an

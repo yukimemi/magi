@@ -2887,6 +2887,17 @@ struct TaskWorker {
     standalone: bool,
 }
 
+/// Distinguish standalone task workers from scheduler-owned workers.
+pub(crate) fn standalone_release_monitor(home: &Path) -> Result<bool> {
+    match crate::worker::current_job(home)? {
+        None => Ok(true),
+        Some(job) if job.kind == "task" => {
+            Ok(serde_json::from_value::<TaskWorker>(job.payload)?.standalone)
+        }
+        Some(_) => Ok(false),
+    }
+}
+
 #[doc(hidden)]
 pub struct TaskWorkerLease {
     pub job: crate::worker::Job,
@@ -3104,6 +3115,11 @@ pub async fn run_task_worker(home: &Path, payload: serde_json::Value) -> Result<
                         .and_then(|body| serde_json::from_slice(&body).ok())
                         .unwrap_or(crate::run::ParkCause::Operator);
                     stop.park(cause);
+                    // Distinguish delivery to the pause handle from publication
+                    // of the control, which can precede it by a polling interval.
+                    if let Err(error) = std::fs::write(park_path.with_extension("ack"), "") {
+                        tracing::warn!("could not record park delivery: {error}");
+                    }
                     return;
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
@@ -3125,6 +3141,8 @@ pub async fn run_task_worker(home: &Path, payload: serde_json::Value) -> Result<
         .await
     };
     watcher.abort();
+    let _ = watcher.await;
+    let _ = std::fs::remove_file(park_path.with_extension("ack"));
     let _ = std::fs::remove_file(park_path);
     persist_cooldown(home, &quota).await?;
     Ok(())
@@ -3484,6 +3502,8 @@ enum LandResume {
     /// request and park again, spending a `gh` call on a decision that has
     /// not changed since the last time this was checked.
     StillWaiting,
+    /// Parked for an integration ticket, without a worker reservation.
+    WaitingTurn,
     /// Parked in `land`, and the question is settled - answered or
     /// abandoned. Resuming this is the one kind of candidate that must not
     /// wait on a free [`Config::daemon`] concurrency slot: see [`poll`].
@@ -3505,6 +3525,14 @@ fn land_resume_state(task: &Task) -> LandResume {
     };
     if !state.parked {
         return LandResume::NotLanding;
+    }
+    if state.land_turn_waiting {
+        // Final integration may run verification, unlike a decision-only resume.
+        return if land::landing_turn_ready(&crate::run::home(), &state).unwrap_or(false) {
+            LandResume::NotLanding
+        } else {
+            LandResume::WaitingTurn
+        };
     }
     if state.status == RunStatus::Landing
         && state.land_approval.as_ref().is_some_and(|binding| {
@@ -4069,7 +4097,7 @@ fn skip_reason_label(key: &str) -> String {
         "claim_unavailable" => "claimed by another process".to_owned(),
         "reread_failed" => "could not re-read task".to_owned(),
         "no_longer_runnable" => "no longer runnable".to_owned(),
-        "waiting_on_landing" => "waiting on merge/posting approval".to_owned(),
+        "waiting_on_landing" => "waiting on integration turn or merge/posting approval".to_owned(),
         "cooling_down" => "quota cooldown".to_owned(),
         "ordinary_capacity" => "no free ordinary slot".to_owned(),
         "urgent_capacity" => "urgent slot busy".to_owned(),
@@ -4092,6 +4120,13 @@ fn land_resume_state_readonly(task: &Task, home: &Path, now: Timestamp) -> LandR
     };
     if !state.parked {
         return LandResume::NotLanding;
+    }
+    if state.land_turn_waiting {
+        return if land::landing_turn_ready(home, &state).unwrap_or(false) {
+            LandResume::NotLanding
+        } else {
+            LandResume::WaitingTurn
+        };
     }
     let store = ask::Questions::at(home.join("questions"));
     if state.status == RunStatus::Landing
@@ -4415,8 +4450,14 @@ impl AdmissionSnapshot {
         }
 
         let resume = land_resume_state_readonly(task, home, self.now);
-        if resume == LandResume::StillWaiting {
-            let reason = "waiting on merge/posting approval".to_owned();
+        if matches!(resume, LandResume::StillWaiting | LandResume::WaitingTurn) {
+            let reason = if resume == LandResume::WaitingTurn {
+                task.park_reason
+                    .clone()
+                    .unwrap_or_else(|| "waiting for integration turn".into())
+            } else {
+                "waiting on merge/posting approval".to_owned()
+            };
             return TaskAdmission {
                 mode,
                 reservation_lane: None,
@@ -4651,7 +4692,7 @@ fn claim_dispatch(
         return Err(SkipReason::NoLongerRunnable);
     }
     let resume = land_resume_state(&task);
-    if resume == LandResume::StillWaiting {
+    if matches!(resume, LandResume::StillWaiting | LandResume::WaitingTurn) {
         return Err(SkipReason::WaitingOnLanding);
     }
     let priority = resume == LandResume::Ready;
@@ -5458,6 +5499,17 @@ async fn poll(
             .await?;
         }
         let latest = crate::worker::active(home)?;
+        let settles_claims = |job: &crate::worker::Job| {
+            job.kind == "daemon-service"
+                && matches!(
+                    job.key.as_str(),
+                    "service:daemon-housekeeping"
+                        | "service:daemon-conductor"
+                        | "service:daemon-maintenance"
+                        | "service:daemon-decisions"
+                )
+        };
+        let settling_claims = latest.iter().any(settles_claims);
         if latest.iter().any(|job| job.key == "service:daemon-cache")
             || latest
                 .iter()
@@ -5617,19 +5669,18 @@ async fn poll(
             continue;
         }
         if owned.is_empty() && opts.once {
+            let first_settle = !settling_once_services;
             settling_once_services = true;
             // These finite services can own queue claims or publish answers.
             // A skipped claim is not an idle queue until they have finished;
             // scan again afterwards so their changes are actually scheduled.
-            if crate::worker::active(home)?.iter().any(|job| {
-                job.kind == "daemon-service"
-                    && matches!(
-                        job.key.as_str(),
-                        "service:daemon-housekeeping"
-                            | "service:daemon-conductor"
-                            | "service:daemon-maintenance"
-                    )
-            }) {
+            // A service can finish between the candidate scan and this
+            // observation, releasing a claim that just prevented dispatch.
+            // Always perform a service-free scan before declaring idle.
+            if first_settle
+                || settling_claims
+                || crate::worker::active(home)?.iter().any(settles_claims)
+            {
                 stop.idle(RECHECK_WHILE_BUSY.min(opts.poll)).await;
                 continue;
             }
@@ -6332,7 +6383,7 @@ async fn attempt(
         Starter::Review(_) if task.pr_recovery.is_some() => {
             let selected = task.pr_recovery.clone().expect("selected recovery");
             match selected.check_retained_task(task, &crate::run::home()) {
-                Ok(()) => Runner::recover_pr(&repo, &task.id, selected, config)
+                Ok(()) => Box::pin(Runner::recover_pr(&repo, &task.id, selected, config))
                     .await
                     .map(|mut r| {
                         r.state.attachments = attachments.clone();

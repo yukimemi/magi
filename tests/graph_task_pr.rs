@@ -661,6 +661,61 @@ fn stale_ready_pr_recovery_requires_owner_grant_for_conflicts() {
     );
 }
 
+fn assert_unfinished_delivery(
+    runner: &Runner,
+    queue: &magi::queue::Queue,
+    task: &magi::queue::Task,
+) {
+    for status in [magi::run::RunStatus::Ready, magi::run::RunStatus::Merged] {
+        let mut snapshot = runner.state.clone();
+        snapshot.parked = false;
+        snapshot.status = status;
+        let mut unfinished = task.clone();
+        magi::daemon::finish_attempt(3, queue, &mut unfinished, &snapshot, &[], Ok(()));
+        assert_eq!(unfinished.status, magi::queue::TaskStatus::Held);
+    }
+}
+
+fn assert_stale_delivery_evidence(runner: &Runner, head: &str) {
+    for stale in [
+        "gate",
+        "e2e",
+        "review",
+        "missing-commands",
+        "missing-reviewer",
+    ] {
+        let mut snapshot = runner.state.clone();
+        match stale {
+            "gate" => snapshot.gate_head = Some("old".into()),
+            "e2e" => snapshot.reviews.last_mut().unwrap().verified_head = Some("old".into()),
+            "review" => snapshot.reviews.last_mut().unwrap().head = "old".into(),
+            "missing-commands" => snapshot.gate.clear(),
+            _ => snapshot.reviews.last_mut().unwrap().answered = 0,
+        }
+        assert!(snapshot.check_delivery_evidence(head).is_err(), "{stale}");
+    }
+    let mut unapproved = runner.state.clone();
+    unapproved.status = magi::run::RunStatus::Merged;
+    unapproved.pr.as_mut().unwrap().state = "merged".into();
+    unapproved.pr_merged_head = Some(head.to_owned());
+    assert!(
+        !unapproved.public_delivery_complete(),
+        "an unanswered question is not consent"
+    );
+}
+
+fn assert_incomplete_merge(resumed: &Runner, head: &str) {
+    let mut incomplete = resumed.state.clone();
+    incomplete.pr_merged_head = Some("another-head".into());
+    assert!(!incomplete.public_delivery_complete());
+    incomplete.pr_merged_head = Some(head.to_owned());
+    incomplete.merge.as_mut().unwrap().empty = true;
+    assert!(
+        !incomplete.public_delivery_complete(),
+        "no-op success is not delivery"
+    );
+}
+
 common::e2e! {
 async fn selected_delivery_reconciles_review_override_preserves_fix_and_waits_for_fresh_approval() {
     let (fx, mut task, selected, bin) = Box::pin(selected_fixture()).await;
@@ -697,35 +752,13 @@ async fn selected_delivery_reconciles_review_override_preserves_fix_and_waits_fo
     let result = Ok(());
     assert!(runner.state.parked, "{:?}", runner.state.events);
     assert!(!runner.state.public_delivery_complete());
-    for status in [magi::run::RunStatus::Ready, magi::run::RunStatus::Merged] {
-        let mut snapshot = runner.state.clone();
-        snapshot.parked = false;
-        snapshot.status = status;
-        let mut unfinished = task.clone();
-        magi::daemon::finish_attempt(3, &queue, &mut unfinished, &snapshot, &[], Ok(()));
-        assert_eq!(unfinished.status, magi::queue::TaskStatus::Held);
-    }
+    assert_unfinished_delivery(&runner, &queue, &task);
     let approval = runner.state.land_approval.clone().expect("fresh approval");
     let head = runner.state.pr_pushed_head.clone().unwrap();
     assert_eq!(approval.head, head);
     assert_ne!(head, selected.head);
     runner.state.check_delivery_evidence(&head).unwrap();
-    for stale in ["gate", "e2e", "review", "missing-commands", "missing-reviewer"] {
-        let mut snapshot = runner.state.clone();
-        match stale {
-            "gate" => snapshot.gate_head = Some("old".into()),
-            "e2e" => snapshot.reviews.last_mut().unwrap().verified_head = Some("old".into()),
-            "review" => snapshot.reviews.last_mut().unwrap().head = "old".into(),
-            "missing-commands" => snapshot.gate.clear(),
-            _ => snapshot.reviews.last_mut().unwrap().answered = 0,
-        }
-        assert!(snapshot.check_delivery_evidence(&head).is_err(), "{stale}");
-    }
-    let mut unapproved = runner.state.clone();
-    unapproved.status = magi::run::RunStatus::Merged;
-    unapproved.pr.as_mut().unwrap().state = "merged".into();
-    unapproved.pr_merged_head = Some(head.clone());
-    assert!(!unapproved.public_delivery_complete(), "an unanswered question is not consent");
+    assert_stale_delivery_evidence(&runner, &head);
     assert_eq!(git::remote_head(&fx.repo, "origin", &selected.branch).await.unwrap(), Some(head.clone()));
     magi::daemon::finish_attempt(3, &queue, &mut task, &runner.state, &[], result);
     assert_ne!(task.status, magi::queue::TaskStatus::Done);
@@ -743,12 +776,7 @@ async fn selected_delivery_reconciles_review_override_preserves_fix_and_waits_fo
     let result = resumed.execute().await;
     assert!(result.is_ok(), "{result:?}");
     assert!(resumed.state.public_delivery_complete(), "{:?}", resumed.state.events);
-    let mut incomplete = resumed.state.clone();
-    incomplete.pr_merged_head = Some("another-head".into());
-    assert!(!incomplete.public_delivery_complete());
-    incomplete.pr_merged_head = Some(head.clone());
-    incomplete.merge.as_mut().unwrap().empty = true;
-    assert!(!incomplete.public_delivery_complete(), "no-op success is not delivery");
+    assert_incomplete_merge(&resumed, &head);
     magi::daemon::finish_attempt(3, &queue, &mut task, &resumed.state, &[], result);
     assert_eq!(task.status, magi::queue::TaskStatus::Done);
     let merges = std::fs::read_to_string(bin.join("merges")).unwrap();

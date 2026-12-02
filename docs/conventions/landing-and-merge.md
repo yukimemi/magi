@@ -15,6 +15,56 @@ redundant:
   instruction to merge as the approval agent judges it (see the deputy
   section: it no longer has to be the single word), merges.
 
+## Final integration turns
+
+Run-backed landing uses a durable ticket order under `MAGI_HOME/landing-turns`,
+keyed by the forge repository and case-sensitive target branch. The turn's
+OS file lock survives scheduler restarts while the worker is alive; a stale
+file is not itself a live lock. A task waiting for the turn parks before
+synchronization, so it spends neither an implementation slot nor a sync attempt.
+The scheduler checks admission before restarting it. Ordinary CI and fix rounds
+do not require the turn.
+
+An owner question reserves the older ticket for a two-minute grace period.
+The deadline is persisted with the question ID and does not renew on restart.
+After that period an unanswered question yields to the next eligible ticket;
+an answered question still grants authority only for its original HEAD.
+Operator or resource holds make a queued task ineligible without deleting its
+ticket.
+
+External base updates remain subject to the existing landing synchronization
+budget, including when GitHub describes the PR as CLEAN. The fresh base is
+checked before approval and again before the final merge. The normal owner,
+HEAD and check safeguards still apply.
+
+Standing-chat direct merges and release merges share the ticket order.
+An auxiliary ticket remains eligible for a finite retry window (two minutes
+for chat, one release-watcher lap plus one minute for release). It keeps its
+original number when it becomes eligible again but cannot reserve a turn
+indefinitely if its caller never retries. New Actions release bumps are
+watched until green CI instead of arming forge auto-merge. Before
+integration, recorded release reservations are disarmed and confirmed or
+the turn stops.
+Another run's recorded legacy auto-merge arm is not disarmed on its behalf:
+resume its existing owner or confirm that its forge reservation is disabled.
+The target remains stopped while that arm is present.
+The ticket order is local to one magi home. Other merge clients, legacy
+workers, and unrecorded forge-side reservations can still cause external
+base updates. Do not remove lock files to recover a live worker. Stop or
+resume the worker through the existing execution controls instead.
+
+The ledger also retains the exact PR and HEAD before each merge submission.
+A process exit releases its OS lock, not that reservation. A later turn
+checks the forge for a terminal lifecycle and the submitted HEAD before
+retiring it. An unreadable, still-open or mismatched outcome stops the
+target branch instead of guessing that a queued merge cannot fire. Resolve
+the outstanding forge merge or explicitly close that PR before retrying;
+do not delete the ledger to bypass an uncertain submission.
+
+`magi land-queue` displays the target lanes, current lock holders, ticket
+order, eligibility and unresolved merge submissions. An unlocked historical
+holder is not an active reservation. Unreadable ledgers are reported as held.
+
 **CI failures are attributed before spending a fix round.** A red check with
 unreadable (`UNKNOWN`) merge state waits up to three minutes per head, persisted
 across resumes; rerunning CI does not extend that deadline. If a red check would

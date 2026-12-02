@@ -162,6 +162,14 @@ struct Snapshot {
 
 trait Forge {
     async fn view(&self, cwd: &Path, url: &str) -> Result<Snapshot>;
+    async fn landing_turn(
+        &self,
+        _home: &Path,
+        _cwd: &Path,
+        _url: &str,
+    ) -> Result<Option<crate::land::LandingTurn>> {
+        Ok(None)
+    }
     async fn merge(&self, cwd: &Path, url: &str, head: &str, title: &str)
     -> Result<(bool, String)>;
 }
@@ -204,6 +212,16 @@ impl Gh {
 impl Forge for Gh {
     async fn view(&self, cwd: &Path, url: &str) -> Result<Snapshot> {
         self.view_with(Path::new("gh"), cwd, url).await
+    }
+    async fn landing_turn(
+        &self,
+        home: &Path,
+        cwd: &Path,
+        url: &str,
+    ) -> Result<Option<crate::land::LandingTurn>> {
+        crate::land::auxiliary_landing_turn(home, cwd, url, std::time::Duration::from_secs(120))
+            .await
+            .map(Some)
     }
     async fn merge(
         &self,
@@ -336,6 +354,9 @@ async fn merge_admitted_with(
 ) -> Result<String> {
     let url = action.url();
     let path = &admission.path;
+    let mut turn = None;
+    let mut refused = false;
+    let mut settled = false;
     let mut receipt = if let Some(prior) = admission.receipt.take() {
         if prior.status == "merged" {
             return Ok(prior.detail);
@@ -365,12 +386,33 @@ async fn merge_admitted_with(
         }
         .await
         .map_err(BeforeMergeWrite)?;
+        turn = forge
+            .landing_turn(home, &admission.repo, &url)
+            .await
+            .map_err(BeforeMergeWrite)?;
+        if let Some(turn) = &turn {
+            turn.begin_submission(&url, &action.head)
+                .await
+                .map_err(BeforeMergeWrite)?;
+        }
         let mut rec = Receipt {
             action,
             status: "started".into(),
             detail: "merge started; outcome unknown".into(),
         };
-        save(path, &rec)?;
+        if let Err(error) = save(path, &rec) {
+            if let Some(turn) = &turn {
+                turn.settle_submission(&url, &rec.action.head).await?;
+            }
+            return Err(error);
+        }
+        if let Some(turn) = &turn
+            && let Err(error) = turn.verify_target(&admission.repo, &url).await
+        {
+            turn.settle_submission(&url, &rec.action.head).await?;
+            std::fs::remove_file(path)?;
+            return Err(BeforeMergeWrite(error).into());
+        }
         match forge
             .merge(&admission.repo, &url, &rec.action.head, &seen.title)
             .await
@@ -383,6 +425,7 @@ async fn merge_admitted_with(
                 save(path, &rec)?;
             }
             Ok((false, output)) => {
+                refused = true;
                 rec.detail = format!("forge refused or outcome unknown: {output}")
             }
             Err(e) => rec.detail = format!("merge outcome unknown: {e:#}"),
@@ -397,6 +440,7 @@ async fn merge_admitted_with(
                     .head_ref_oid
                     .eq_ignore_ascii_case(&receipt.action.head) =>
         {
+            settled = true;
             receipt.status = "merged".into();
             receipt.detail = format!("merged {url} at head {}", receipt.action.head);
         }
@@ -410,6 +454,7 @@ async fn merge_admitted_with(
             );
         }
         Ok(after) if canonical(&after.url) == canonical(&url) && after.state != "MERGED" => {
+            settled = after.state == "CLOSED" || refused && after.state == "OPEN";
             if receipt.status != "refused" {
                 receipt.detail = format!(
                     "merge not applied ({}) : {}; no retry will be issued",
@@ -427,6 +472,9 @@ async fn merge_admitted_with(
                 receipt.detail
             );
         }
+    }
+    if settled && let Some(turn) = &turn {
+        turn.settle_submission(&url, &receipt.action.head).await?;
     }
     save(path, &receipt)?;
     Ok(receipt.detail)
