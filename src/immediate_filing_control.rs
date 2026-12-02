@@ -286,6 +286,27 @@ fn normalize_binding(talk_id: &str, filing: &Filing, force: bool) -> Result<Requ
     })
 }
 
+fn verify_copied_attachments(queue: &Queue, task: &Task, binding: &RequestBinding) -> Result<()> {
+    ensure!(
+        task.attachments.len() == binding.attachments.len(),
+        "immediate filing attachment count changed"
+    );
+    for (path, expected) in queue
+        .attachment_paths(task)
+        .iter()
+        .zip(&binding.attachments)
+    {
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("read copied attachment {}", path.display()))?;
+        ensure!(
+            sha256_hex(&bytes) == expected.sha256,
+            "immediate filing attachment `{}` changed after request binding",
+            expected.name
+        );
+    }
+    Ok(())
+}
+
 fn stored_matches_binding(stored: &Task, expected_id: &str, binding: &RequestBinding) -> bool {
     let repo_matches = std::fs::canonicalize(&stored.repo)
         .ok()
@@ -396,7 +417,9 @@ pub(crate) async fn file(
                 let attach = filing.attach.clone();
                 let mut task = build_task(filing, true);
                 task.id = prior.task_id.clone();
-                let created = queue.file_with_exact_id(&mut task, &attach, true)?;
+                let created = queue.file_with_exact_id(&mut task, &attach, true, |task| {
+                    verify_copied_attachments(queue, task, &binding)
+                })?;
                 let final_task = if created {
                     task
                 } else {
@@ -464,7 +487,9 @@ pub(crate) async fn file(
     let attach = filing.attach.clone();
     let mut task = build_task(filing, true);
     task.id = task_id.clone();
-    let created = queue.file_with_exact_id(&mut task, &attach, false)?;
+    let created = queue.file_with_exact_id(&mut task, &attach, false, |task| {
+        verify_copied_attachments(queue, task, &receipt.binding)
+    })?;
     ensure!(
         created,
         "uncertain immediate filing: reserved task id {task_id} appeared concurrently"
@@ -1178,7 +1203,9 @@ mod tests {
         already.id = post_id.clone();
         assert!(
             fx.queue
-                .file_with_exact_id(&mut already, &[], false)
+                .file_with_exact_id(&mut already, &[], false, |task| {
+                    verify_copied_attachments(&fx.queue, task, &post_binding)
+                })
                 .unwrap()
         );
         save_receipt(
@@ -1239,6 +1266,38 @@ mod tests {
         assert!(err.to_string().contains("corrupt JSON"), "{err:#}");
         assert_eq!(fx.queue.list().len(), 4);
 
+        // A crash after publication, followed by an owner deletion, must
+        // never turn a prepared receipt into a second immediate filing.
+        let mut interrupted = after_post;
+        interrupted.phase = Phase::Prepared;
+        interrupted.applied_at = None;
+        interrupted.filed_task = None;
+        save_receipt(&path_post, &interrupted).unwrap();
+        fx.queue
+            .remove(
+                &post_id,
+                false,
+                &crate::ask::Questions::at(fx.home().join("questions")),
+            )
+            .unwrap();
+        let err = execute_authenticated(
+            &fx.queue,
+            fx.home(),
+            &fx.talks,
+            &fx.talk.id,
+            TurnSource::Input { turn },
+            Operation::AddImmediate {
+                request: "req-recover-post".into(),
+                filing: Box::new(fx.filing(&fx.repo_b, "shun #340", "Recover after queue write")),
+                force: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("was deleted"), "{err:#}");
+        assert!(!fx.queue.path_of(&post_id).exists());
+        assert_eq!(fx.queue.list().len(), 3);
+
         // 9. Reusing request ID in a NEW owner turn fails closed (different authorization boundary).
         let replay_filing = make_filing(&fx.repo_b, "Fix shun #339");
         let next_turn = fx.record_owner("Another owner turn");
@@ -1260,6 +1319,43 @@ mod tests {
             err.to_string()
                 .contains("different owner authorization boundary"),
             "{err:#}"
+        );
+    }
+
+    #[test]
+    fn changed_attachment_after_binding_cannot_be_published() {
+        let fx = Fixture::new();
+        let path = fx.home().join("shot.png");
+        std::fs::write(&path, b"original").unwrap();
+        let mut filing = fx.filing(&fx.repo_b, "task", "File with attachment");
+        filing.attach.push(path.clone());
+        let binding = normalize_binding(&fx.talk.id, &filing, false).unwrap();
+        let sources = filing.attach.clone();
+        let mut task = build_task(filing, true);
+        task.id = fx.queue.reserve_unused_id().unwrap();
+
+        std::fs::write(&path, b"changed during duplicate screening").unwrap();
+        let error = fx
+            .queue
+            .file_with_exact_id(&mut task, &sources, false, |task| {
+                verify_copied_attachments(&fx.queue, task, &binding)
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("changed after request binding"));
+        assert!(!fx.queue.path_of(&task.id).exists());
+        assert!(!fx.queue.attachments_dir(&task.id).exists());
+
+        std::fs::write(&path, b"original").unwrap();
+        assert!(
+            fx.queue
+                .file_with_exact_id(&mut task, &sources, true, |task| {
+                    verify_copied_attachments(&fx.queue, task, &binding)
+                })
+                .unwrap()
+        );
+        assert_eq!(
+            std::fs::read(&fx.queue.attachment_paths(&task)[0]).unwrap(),
+            b"original"
         );
     }
 

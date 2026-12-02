@@ -3444,7 +3444,10 @@ impl Queue {
         let mut chosen = String::new();
         self.ids.reserve(None, "task", |id| {
             let _lock = self.lock_task(id)?;
-            if path_exists(&self.path_of(id))? || self.id_in_use(id, true)? {
+            if path_exists(&self.path_of(id))?
+                || path_exists(&self.tombstone_path(id))?
+                || self.id_in_use(id, true)?
+            {
                 return Ok(false);
             }
             std::fs::File::create_new(self.filing_reservation_path(id))?.sync_all()?;
@@ -3461,11 +3464,14 @@ impl Queue {
     /// When `allow_clean_unfiled_attachments` is true (Phase 1 receipt recovery
     /// with no `<id>.json` yet), an incomplete `<id>.attachments/` directory
     /// from an interrupted copy is removed before re-copying validated sources.
+    /// `verify_attachments` checks the copied files under the reservation
+    /// before publishing the task record; failure rolls back the copies.
     pub(crate) fn file_with_exact_id(
         &self,
         task: &mut Task,
         sources: &[PathBuf],
         allow_clean_unfiled_attachments: bool,
+        verify_attachments: impl FnOnce(&Task) -> Result<()>,
     ) -> Result<bool> {
         let wanted = validate_attachments(sources)?;
         let _lock = self.lock_task(&task.id)?;
@@ -3477,6 +3483,12 @@ impl Queue {
         if path_exists(&self.path_of(&task.id))? {
             return Ok(false);
         }
+        // Removal publishes its tombstone before deleting the record.
+        anyhow::ensure!(
+            !path_exists(&self.tombstone_path(&task.id))?,
+            "reserved task {} was deleted; refusing to file it again",
+            task.id
+        );
         if path_exists(&self.lock_path(&task.id))? {
             bail!(
                 "reserved task id {} is claimed; cannot finish filing",
@@ -3498,7 +3510,7 @@ impl Queue {
         if !wanted.is_empty() {
             let before = task.attachments.len();
             let names = self.copy_attachments(task, &wanted)?;
-            if let Err(e) = self.write_record(task) {
+            if let Err(e) = verify_attachments(task).and_then(|()| self.write_record(task)) {
                 for name in &names {
                     let _ = std::fs::remove_file(dir.join(name));
                 }
@@ -3507,6 +3519,7 @@ impl Queue {
                 return Err(e);
             }
         } else {
+            verify_attachments(task)?;
             self.write_record(task)?;
         }
         task.unfiled = false;
