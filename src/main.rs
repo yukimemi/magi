@@ -839,6 +839,14 @@ enum ControlCmd {
     },
     /// Reconcile an uncertain task-local effect without replaying it.
     ReconcileDecision { inquiry: String },
+    /// On explicit owner request, defer an existing unanswered decision or clear its deferral.
+    DecisionPrerequisite {
+        /// Full inquiry ID.
+        inquiry: String,
+        /// Full linked prerequisite task ID. Omit to restore actionable display.
+        #[arg(long = "until-task")]
+        task: Option<String>,
+    },
     /// Explicitly confirm no effect remains, including accepted legacy choices.
     SettleDecision {
         inquiry: String,
@@ -4652,6 +4660,9 @@ async fn task_cmd_inner(command: TaskCmd, q: Queue) -> Result<()> {
                 ControlCmd::GrantRepair { request } => cc::Operation::GrantRepair { request },
                 ControlCmd::ReconcileDecision { inquiry } => {
                     cc::Operation::ReconcileDecision { inquiry }
+                }
+                ControlCmd::DecisionPrerequisite { inquiry, task } => {
+                    cc::Operation::DecisionPrerequisite { inquiry, task }
                 }
                 ControlCmd::SettleDecision {
                     inquiry,

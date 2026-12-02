@@ -395,7 +395,7 @@ pub enum Command {
     },
 }
 
-fn owner_input(talk: &Talk, source: &Source) -> Result<(usize, String)> {
+pub(crate) fn owner_input(talk: &Talk, source: &Source) -> Result<(usize, String)> {
     let Source::Input { turn } = source else {
         bail!("goal authorization requires the current actual owner input");
     };
