@@ -552,13 +552,15 @@ pub async fn verdict(run: &RunState, limits: Limits) -> (State, String) {
     )
 }
 
-/// The run audited for a completed change task, if any.
-/// Investigations and explicitly discarded tasks are exempt.
+/// The run audited for a completed change task, if any. A change task that
+/// completed without any execution run yields the empty run id, which can
+/// never be confirmed landed. Investigations and explicitly discarded tasks
+/// are exempt.
 pub(crate) fn audited_run(task: &Task) -> Option<&str> {
     if task.status != TaskStatus::Done || task.investigation || task.completed_by_discard() {
         return None;
     }
-    task.execution_runs().last().map(String::as_str)
+    Some(task.execution_runs().last().map_or("", String::as_str))
 }
 
 /// The retained run of a task held for awaiting landing, if it still matches
@@ -723,7 +725,13 @@ pub async fn audit_pass(home: &Path, limits: Limits, max: usize) -> Summary {
         let Some(run) = target_run(&task) else {
             continue;
         };
-        let loaded = load_run(home, &task, run);
+        let loaded = if run.is_empty() {
+            Err(anyhow::anyhow!(
+                "the task completed without an execution run, so no landing evidence exists"
+            ))
+        } else {
+            load_run(home, &task, run)
+        };
         let (state, reason) = match &loaded {
             Ok(run_state) => {
                 match tokio::time::timeout(limits.per_item, verdict(run_state, limits)).await {

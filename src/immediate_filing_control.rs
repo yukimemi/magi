@@ -578,6 +578,7 @@ mod tests {
                 implementers: None,
                 build_cache: None,
                 attach: Vec::new(),
+                investigation: false,
             }
         }
     }
