@@ -715,14 +715,25 @@ impl Talks {
         id: &str,
         change: impl FnOnce(&mut Talk) -> Result<R>,
     ) -> Result<R> {
+        self.mutate_if(id, |talk| change(talk).map(Some))?
+            .context("unconditional talk mutation did not run")
+    }
+
+    pub(crate) fn mutate_if<R>(
+        &self,
+        id: &str,
+        change: impl FnOnce(&mut Talk) -> Result<Option<R>>,
+    ) -> Result<Option<R>> {
         let _guard = self.guard()?;
         let mut talk = self.get(id)?;
-        let result = change(&mut talk)?;
+        let Some(result) = change(&mut talk)? else {
+            return Ok(None);
+        };
         for goal in &mut talk.goals {
             goal.rev = goal.rev.checked_add(1).context("goal revision exhausted")?;
         }
         self.put(&mut talk)?;
-        Ok(result)
+        Ok(Some(result))
     }
 
     /// Inject candidate ids for deterministic collision tests.

@@ -5240,6 +5240,17 @@ fn task_worker_spawn_error(home: &Path, request: &TaskWorker, error: anyhow::Err
     })
 }
 
+fn once_queue_service(job: &crate::worker::Job) -> bool {
+    job.kind == "daemon-service"
+        && matches!(
+            job.key.as_str(),
+            "service:daemon-housekeeping"
+                | "service:daemon-conductor"
+                | "service:daemon-maintenance"
+                | "service:daemon-decisions"
+        )
+}
+
 async fn poll(
     opts: &Opts,
     queue: &Queue,
@@ -5260,7 +5271,9 @@ async fn poll(
     let mut previous = std::collections::BTreeSet::<String>::new();
     let mut previous_skips = DispatchSkips::new();
     while !stop.stopped() {
-        let jobs: Vec<_> = crate::worker::active(home)?
+        let active = crate::worker::active(home)?;
+        let settling_queue_service = opts.once && active.iter().any(once_queue_service);
+        let jobs: Vec<_> = active
             .into_iter()
             .filter(|job| job.kind == "task")
             .collect();
@@ -5541,20 +5554,16 @@ async fn poll(
             continue;
         }
         if owned.is_empty() && opts.once {
+            let first_settlement = !settling_once_services;
             settling_once_services = true;
-            // These finite services can own queue claims or publish answers.
-            // A skipped claim is not an idle queue until they have finished;
-            // scan again afterwards so their changes are actually scheduled.
-            if crate::worker::active(home)?.iter().any(|job| {
-                job.kind == "daemon-service"
-                    && matches!(
-                        job.key.as_str(),
-                        "service:daemon-housekeeping"
-                            | "service:daemon-conductor"
-                            | "service:daemon-maintenance"
-                    )
-            }) {
+            // A service may release its claim after the dispatch scan but
+            // before the final liveness check. Even if it is already gone,
+            // scan once more with no new periodic service launches.
+            if crate::worker::active(home)?.iter().any(once_queue_service) {
                 stop.idle(RECHECK_WHILE_BUSY.min(opts.poll)).await;
+                continue;
+            }
+            if first_settlement || settling_queue_service {
                 continue;
             }
             break;
@@ -13438,7 +13447,7 @@ mod tests {
 
     #[tokio::test]
     async fn once_drain_rechecks_answers_after_queue_services_release_their_claims() {
-        for operation in ["conductor", "maintenance", "housekeeping"] {
+        for operation in ["conductor", "maintenance", "housekeeping", "decisions"] {
             let dir = tempfile::tempdir().unwrap();
             let (mut opts, queue, _, home, worktrees) = idle_loop(dir.path());
             opts.once = true;

@@ -839,28 +839,40 @@ Guarded goal transitions advance per-goal revisions. Whole-conversation saves
 retain missing goals and prefer durable state at equal or newer revisions, so
 a stale reply cannot erase progress, execution receipts or an owner's stop.
 
-The scheduler reserves an independent finite goal-observation service; slow
-forge and Git reads never run on its task-admission loop. Each service lap
-checks at most eight goals, reading every associated task, run and watch
-without truncating completion evidence. A related task contributes only its
-latest execution run; listing an earlier attempt explicitly does not bring it
-back into observation. Every distinct observed PR is refreshed
-once per lap with a bounded lookup, including PRs beyond the first four; its
-result remains associated with every referring run. Changed evidence reserves
-one finite conversation worker; unchanged evidence spends no agent turn.
 A timed-out candidate HEAD lookup still records an unknown HEAD. A previous
 HEAD for the same run, checkout and branch can suppress a redundant wake, but
 it cannot validate a gate result or complete a goal. A confirmed missing
 branch clears the comparison baseline.
 Goals saved by older versions use the prior comparison for the same run until
 the observer can record the target. This comparison never becomes evidence.
-Waiting releases the CLI and turn lease.
-Goal input is separate from drafts and never sends an unsent owner message.
-Fresh, resumed and fallback seats receive the saved goals and current evidence.
-Repairs use existing controls and their effect receipts, not replacement tasks.
-Uncertain interrupted execution pauses for reconciliation instead of replaying it.
-Automatic continuations are capped at 32 and evidence probes at 240 per
-authorization; exhaustion is visible rather than an indefinite polling loop.
+The scheduler observes the eight oldest due goals per service pass. It reads
+local task, run, watch, and decision evidence at most once a minute per goal.
+A related task contributes only its current execution run. The observer does
+not hold a CLI or turn lease while waiting and never sends an unsent draft.
+
+Forge lookups use batches of up to four distinct pull requests per goal per
+pass. The scheduler shares a lookup across references to the same repository
+and pull request in that pass. It persists progress through each batch, so
+later pull requests are checked after restart. Unchanged or unavailable
+results back off to a five-minute maximum between rounds. A changed pull
+request or recorded head makes the next local check eligible to start a
+lookup sooner. Unavailable or deferred results are unknown, not merge proof.
+The forge backoff never delays a due check of local task or run progress.
+
+`rechecks` counts completed passive observations across authorizations. It
+does not limit waiting or consume automatic turns. Changed evidence can start
+one finite conversation worker. A goal can spend at most 32 automatic turns
+per owner authorization. If another turn is needed after that, ask in the
+same chat to renew follow-through. The chat can use
+`goal update <id> --purpose <existing-purpose>` from that owner request.
+Landing goals can still confirm a merge without another automatic turn.
+
+If an old goal shows “Evidence recheck budget exhausted,” ask in the same
+chat to keep watching. The chat can use `goal wait <id> --reason <event>` to
+resume observation without renewing the automatic turn budget. Upgrades do
+not resume paused, stopped, or owner-wait goals. If a continuation was
+interrupted with an uncertain effect, reconcile its existing receipt before
+retrying. Goal observation does not execute or replace that effect.
 
 The compact Chat progress area shows purpose, state, target repository, current
 step/wait reason and the relevant existing Run (or Task before a run exists).

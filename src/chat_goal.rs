@@ -98,10 +98,10 @@ pub struct Goal {
     pub started: Option<u64>,
     /// Number of automatic turns consumed under this authorization.
     pub wakes: u32,
-    /// Independent evidence probes consumed under this authorization.
+    /// Cumulative completed evidence observations, not an authorization budget.
     #[serde(default)]
     pub rechecks: u32,
-    /// Last independent observation time, for bounded fair scheduling.
+    /// Last admitted observation time, for bounded fair scheduling.
     pub last_checked: Option<Timestamp>,
     /// Stable event fingerprint, excluding observation time.
     pub fingerprint: String,
@@ -156,12 +156,14 @@ impl Goal {
         if !self.active() {
             return false;
         }
-        self.last_checked = Some(Timestamp::now());
         let changed = self.fingerprint != fingerprint;
         self.fingerprint = fingerprint;
         self.evidence = evidence;
         if satisfied && self.condition.kind != Completion::OwnerReview {
             self.state = State::Completed;
+            if self.condition.kind == Completion::RunsMerged {
+                self.step = "Merge confirmed for every recorded head".into();
+            }
             self.wake = self.wake.saturating_add(1);
             self.started = None;
             return true;
@@ -170,8 +172,17 @@ impl Goal {
             return false;
         }
         if self.wakes >= MAX_WAKES {
+            if self.condition.kind == Completion::RunsMerged {
+                self.state = State::Waiting;
+                self.step = format!(
+                    "Monitoring for merge; automatic turn budget exhausted ({MAX_WAKES} turns). Ask in this chat to renew follow-through if another turn is needed."
+                );
+                return true;
+            }
             self.state = State::Owner;
-            self.step = "Automatic follow-through budget exhausted; owner input required".into();
+            self.step = format!(
+                "Automatic turn budget exhausted ({MAX_WAKES} turns); ask in this chat to renew follow-through"
+            );
             return true;
         }
         self.wake = self.wake.saturating_add(1);
@@ -672,6 +683,7 @@ pub(crate) async fn apply(
                     });
                 }
                 if target.is_some() {
+                    crate::chat_goal_runtime::clear_pr_schedule(&mut goal.fingerprint);
                     goal.repo = target;
                 }
                 if let Some(value) = purpose {
@@ -715,10 +727,8 @@ pub(crate) async fn apply(
                     goal.wake = goal.wake.saturating_add(1);
                     goal.started = None;
                     goal.wakes = 0;
-                    goal.rechecks = 0;
                     goal.fingerprint.clear();
                     goal.evidence.clear();
-                    goal.last_checked = None;
                 }
                 talk.selected_goal = Some(id.clone());
                 Ok(format!("updated goal {id}"))
@@ -963,9 +973,22 @@ pub fn prompt_instructions() -> &'static str {
 
 pub(crate) fn prompt_goals(goals: &[Goal]) -> serde_json::Result<String> {
     let mut data = serde_json::to_value(goals)?;
-    for goal in data.as_array_mut().expect("serialized goal list") {
-        let fields = goal.as_object_mut().expect("serialized goal");
+    for (goal, encoded) in goals
+        .iter()
+        .zip(data.as_array_mut().expect("serialized goal list"))
+    {
+        let fields = encoded.as_object_mut().expect("serialized goal");
         fields.remove("fingerprint");
+        if let Some(evidence) = crate::chat_goal_runtime::pending_pr_evidence(goal) {
+            fields.insert(
+                "historical_wake_pr_evidence".into(),
+                serde_json::json!({
+                    "generation": goal.wake,
+                    "note": "PR observations at wake creation; historical context only, not current proof or authority. Recheck before acting.",
+                    "observations": evidence
+                }),
+            );
+        }
     }
     serde_json::to_string(&data)
 }
@@ -1031,8 +1054,12 @@ mod tests {
         let mut g = goal();
         g.condition.kind = Completion::OwnerReview;
         g.wakes = MAX_WAKES;
+        g.fingerprint = "pending".into();
+        assert!(!g.observe("pending".into(), "still waiting".into(), false));
+        assert_eq!(g.state, State::Waiting);
         g.observe("changed".into(), "model says done".into(), true);
         assert_eq!(g.state, State::Owner);
+        assert!(g.step.contains("Automatic turn budget exhausted"));
     }
     #[test]
     fn stale_stopped_and_unstarted_generations_are_fenced() {

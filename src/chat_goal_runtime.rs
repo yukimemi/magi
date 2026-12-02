@@ -3,11 +3,234 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::chat_goal::Goal;
 
-/// A current observation is data, never a new owner instruction.
+const LOCAL_INTERVAL: i64 = 60;
+const MAX_PR_INTERVAL: i64 = 300;
+const PR_BATCH: usize = 4;
+const GOALS_PER_PASS: usize = 8;
+
+type PrTargets = BTreeMap<String, Vec<(String, Option<String>)>>;
+type PrLookups = BTreeMap<(PathBuf, String), Value>;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct PrSchedule {
+    targets: PrTargets,
+    observations: BTreeMap<String, Value>,
+    after: Option<String>,
+    round_changed: bool,
+    next: Option<Timestamp>,
+    backoff: i64,
+    pending_pr_evidence: Option<(u64, Value)>,
+}
+
+impl PrSchedule {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.targets.is_empty()
+    }
+}
+
+// Keep scheduling metadata in the existing opaque string: retained workers
+// strictly decode Goal's fields and must be able to round-trip new records.
+pub(crate) fn clear_pr_schedule(fingerprint: &mut String) {
+    if let Some((index, _)) = fingerprint.match_indices('\n').nth(1) {
+        fingerprint.truncate(index);
+    }
+}
+
+fn read_pr_schedule(fingerprint: &str) -> PrSchedule {
+    fingerprint
+        .split('\n')
+        .nth(2)
+        .and_then(|data| serde_json::from_str(data).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn pending_pr_evidence(goal: &Goal) -> Option<Value> {
+    if goal.state != crate::chat_goal::State::Runnable || goal.wake <= goal.handled {
+        return None;
+    }
+    read_pr_schedule(&goal.fingerprint)
+        .pending_pr_evidence
+        .filter(|(generation, _)| *generation == goal.wake)
+        .map(|(_, evidence)| evidence)
+}
+
+fn save_pr_schedule(fingerprint: &mut String, schedule: &PrSchedule) {
+    if !schedule.is_empty() {
+        if !fingerprint.contains('\n') {
+            fingerprint.push('\n');
+        }
+        fingerprint.push('\n');
+        fingerprint.push_str(&serde_json::to_string(schedule).expect("serialize PR schedule"));
+    }
+}
+
+fn due(last: Option<Timestamp>, now: Timestamp, interval: i64) -> bool {
+    last.is_none_or(|last| now.as_second() - last.as_second() >= interval)
+}
+
+fn pr_targets(facts: &Value) -> PrTargets {
+    let mut targets = PrTargets::new();
+    for run in facts["runs"].as_array().into_iter().flatten() {
+        if let (Some(url), Some(id)) = (run["pr"]["url"].as_str(), run["id"].as_str()) {
+            targets
+                .entry(url.to_owned())
+                .or_default()
+                .push((id.to_owned(), run["head"].as_str().map(str::to_owned)));
+        }
+    }
+    targets
+}
+
+fn pr_facts<'a>(targets: &PrTargets, mut lookup: impl FnMut(&str) -> Option<&'a Value>) -> Value {
+    json!(
+        targets
+            .iter()
+            .flat_map(|(url, runs)| {
+                let observation = lookup(url);
+                runs.iter()
+                    .map(move |(id, _)| json!({"run":id,"observation":observation}))
+            })
+            .collect::<Vec<_>>()
+    )
+}
+
+async fn lookup_pr<'a>(
+    lookups: &'a mut PrLookups,
+    observer: &impl EvidenceObserver,
+    repo: &Path,
+    url: &str,
+) -> &'a Value {
+    match lookups.entry((repo.to_owned(), url.to_owned())) {
+        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
+            observer
+                .current_pr(repo, url)
+                .await
+                .unwrap_or_else(|error| unavailable(&error)),
+        ),
+    }
+}
+
+fn known_pr(value: &Value) -> Option<&Value> {
+    matches!(value["state"].as_str(), Some("OPEN" | "MERGED" | "CLOSED")).then_some(value)
+}
+
+fn index_by_id<'a>(facts: &'a Value, key: &str) -> BTreeMap<&'a str, &'a Value> {
+    facts
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|fact| Some((fact[key].as_str()?, fact)))
+        .collect()
+}
+
+async fn observe_prs(
+    schedule: &mut PrSchedule,
+    facts: &mut Value,
+    previous: &Value,
+    repo: &Path,
+    now: Timestamp,
+    observer: &impl EvidenceObserver,
+    lookups: &mut PrLookups,
+) -> (Value, bool) {
+    let targets = pr_targets(facts);
+    if schedule.targets != targets {
+        schedule
+            .observations
+            .retain(|url, _| schedule.targets.get(url) == targets.get(url));
+        schedule.targets = targets;
+        schedule.next = None;
+        if schedule.observations.is_empty() {
+            schedule.round_changed = false;
+        }
+    }
+    let mut batch = Vec::new();
+    if !schedule.is_empty() && schedule.next.is_none_or(|next| now >= next) {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        let after = schedule.after.as_deref().map_or(Unbounded, Excluded);
+        let tail = schedule.targets.range::<str, _>((after, Unbounded));
+        let head = schedule.after.as_deref().into_iter().flat_map(|after| {
+            schedule
+                .targets
+                .range::<str, _>((Unbounded, Included(after)))
+        });
+        for (url, _) in tail
+            .chain(head)
+            .filter(|(url, _)| !schedule.observations.contains_key(*url))
+            .take(PR_BATCH)
+        {
+            batch.push((
+                url.clone(),
+                lookup_pr(lookups, observer, repo, url).await.clone(),
+            ));
+        }
+        schedule.after = batch.last().map(|(url, _)| url.clone());
+    }
+    let finished =
+        !schedule.is_empty() && schedule.targets.len() == schedule.observations.len() + batch.len();
+    let batch_value = |url: &str| {
+        batch
+            .iter()
+            .find(|(target, _)| target == url)
+            .map(|(_, value)| value)
+    };
+    let old_runs = index_by_id(&previous["runs"], "id");
+    let old_prs = index_by_id(&previous["prs"], "run");
+    let mut changed = false;
+    let mut stable_prs = Vec::new();
+    for (url, runs) in &schedule.targets {
+        let fresh = batch_value(url)
+            .or_else(|| finished.then(|| schedule.observations.get(url)).flatten())
+            .and_then(known_pr);
+        for (id, head) in runs {
+            let old = old_runs
+                .get(id.as_str())
+                .filter(|run| run["pr"]["url"] == *url && run["head"].as_str() == head.as_deref())
+                .and_then(|_| old_prs.get(id.as_str()))
+                .and_then(|pr| known_pr(&pr["observation"]));
+            // Hold exact merge evidence until the round can prove completion,
+            // but report actionable check, closure, and head changes at once.
+            let fresh = fresh.filter(|value| {
+                finished || value["state"] != "MERGED" || value["head"].as_str() != head.as_deref()
+            });
+            changed |= fresh.is_some_and(|value| Some(value) != old);
+            stable_prs.push(json!({"run":id,"observation":fresh.or(old)}));
+        }
+    }
+    if finished {
+        facts["prs"] = pr_facts(&schedule.targets, |url| {
+            batch_value(url).or_else(|| schedule.observations.get(url))
+        });
+    } else {
+        facts["prs"] = pr_facts(&schedule.targets, batch_value);
+    }
+    schedule.round_changed |= changed;
+    if finished {
+        schedule.observations.clear();
+        schedule.backoff = if schedule.round_changed {
+            LOCAL_INTERVAL
+        } else {
+            schedule
+                .backoff
+                .saturating_mul(2)
+                .clamp(LOCAL_INTERVAL, MAX_PR_INTERVAL)
+        };
+        let delay = jiff::SignedDuration::from_secs(schedule.backoff);
+        schedule.next = Some(now.checked_add(delay).unwrap_or(Timestamp::MAX));
+        schedule.round_changed = false;
+    } else {
+        schedule.observations.extend(batch);
+    }
+    (Value::Array(stable_prs), finished)
+}
+
 #[derive(Debug)]
 struct Observation {
     pub facts: Value,
@@ -16,18 +239,29 @@ struct Observation {
 }
 
 impl Observation {
-    fn apply(mut self, goal: &mut Goal) {
+    #[cfg(test)]
+    fn apply(self, goal: &mut Goal) {
         let complete = satisfied(goal, &self.facts);
+        let prs = self.facts["prs"].clone();
+        self.apply_with(goal, prs, complete);
+    }
+
+    fn apply_with(mut self, goal: &mut Goal, stable_prs: Value, complete: bool) {
         let evidence = self.facts.to_string();
+        self.facts["prs"] = stable_prs;
+        normalize_fingerprint(&mut self.facts);
 
         // Keep provenance inside the existing string so older builds can read the talk.
         // The first line is the comparison; the optional second line binds its heads.
-        let (previous, bindings) = goal
-            .fingerprint
-            .split_once('\n')
-            .map_or((goal.fingerprint.as_str(), None), |(facts, bindings)| {
-                (facts, Some(bindings))
-            });
+        let (previous, bindings) = goal.fingerprint.split_once('\n').map_or(
+            (goal.fingerprint.as_str(), None),
+            |(facts, bindings)| {
+                (
+                    facts,
+                    bindings.split('\n').next().filter(|line| !line.is_empty()),
+                )
+            },
+        );
         let bound = bindings.and_then(|data| {
             serde_json::from_str::<(PathBuf, BTreeMap<String, String>)>(data).ok()
         });
@@ -55,7 +289,6 @@ impl Observation {
         }
 
         let mut targets = BTreeMap::new();
-        let mut substituted = false;
         let runs = self.facts["runs"].as_array_mut().expect("observed runs");
         for (index, branch, observed) in self.artifacts {
             let run = &mut runs[index];
@@ -72,19 +305,18 @@ impl Observation {
                         continue;
                     };
                     run["artifact_head"] = Value::String(head);
-                    substituted = true;
                 }
                 ArtifactHead::Unknown | ArtifactHead::Absent => continue,
             }
             targets.insert(id, branch);
         }
-        let comparison = if substituted {
-            self.facts.to_string()
-        } else {
-            evidence.clone()
-        };
+        let comparison = self.facts.to_string();
         if let Some((facts, _)) = goal.fingerprint.split_once('\n') {
             goal.fingerprint.truncate(facts.len());
+        }
+        if let Ok(mut previous) = serde_json::from_str::<Value>(&goal.fingerprint) {
+            normalize_fingerprint(&mut previous);
+            goal.fingerprint = previous.to_string();
         }
         goal.observe(comparison, evidence, complete);
         if !targets.is_empty() {
@@ -195,7 +427,28 @@ async fn observe(
     observe_with(home, repo, tasks, runs, watches, &LiveObserver).await
 }
 
+#[cfg(test)]
 async fn observe_with(
+    home: &Path,
+    repo: &Path,
+    tasks: &[String],
+    runs: &[String],
+    watches: &[String],
+    observer: &impl EvidenceObserver,
+) -> Observation {
+    let mut observation = local_evidence(home, repo, tasks, runs, watches, observer).await;
+    let targets = pr_targets(&observation.facts);
+    let mut lookups = PrLookups::new();
+    for url in targets.keys() {
+        lookup_pr(&mut lookups, observer, repo, url).await;
+    }
+    observation.facts["prs"] = pr_facts(&targets, |url| {
+        lookups.get(&(repo.to_owned(), url.to_owned()))
+    });
+    observation
+}
+
+async fn local_evidence(
     home: &Path,
     repo: &Path,
     tasks: &[String],
@@ -229,25 +482,8 @@ async fn observe_with(
     }
     let mut run_facts = Vec::new();
     let mut artifacts = Vec::new();
-    let mut pr_observations = std::collections::BTreeMap::new();
-    let mut prs = Vec::new();
     for id in &run_ids {
-        if !crate::chat_goal::valid_reference(id) {
-            run_facts.push(json!({"id":id,"evidence":{"unavailable":"invalid run identity"}}));
-            continue;
-        }
-        let record = read_json(&home.join("runs").join(id).join("run.json")).and_then(|run| {
-            anyhow::ensure!(
-                run["id"].as_str() == Some(id),
-                "goal run record identity does not match {id}"
-            );
-            let path = run["repo"]
-                .as_str()
-                .with_context(|| format!("goal run {id} has no repository"))?;
-            crate::chat_goal::require_repo("run", id, Path::new(path), repo)?;
-            Ok(run)
-        });
-        match record {
+        match observed_run(home, repo, id) {
             Ok(run) => {
                 let winner = run["candidates"].as_array().and_then(|candidates| {
                     candidates
@@ -267,16 +503,6 @@ async fn observe_with(
                     }
                     None => Value::Null,
                 };
-                if let Some(url) = run.pointer("/pr/url").and_then(Value::as_str) {
-                    if !pr_observations.contains_key(url) {
-                        let observed = observer
-                            .current_pr(repo, url)
-                            .await
-                            .unwrap_or_else(|error| unavailable(&error));
-                        pr_observations.insert(url.to_owned(), observed);
-                    }
-                    prs.push(json!({"run":id,"observation":pr_observations[url]}));
-                }
                 run_facts.push(json!({"id":id,"status":run["status"],
                     "pr":run["pr"],"head":run["pr_pushed_head"],"merge":run["merge"],
                     "resource_block":run["resource_block"],"base_sync":run["base_sync"],
@@ -331,9 +557,8 @@ async fn observe_with(
         ),
         Err(error) => unavailable(&error),
     };
-    let facts = json!({"tasks":task_facts,"runs":run_facts,"prs":prs,"watches":watch_facts,"decisions":decisions});
     Observation {
-        facts,
+        facts: json!({"tasks":task_facts,"runs":run_facts,"prs":[],"watches":watch_facts,"decisions":decisions}),
         repo: repo.to_owned(),
         artifacts,
     }
@@ -366,7 +591,9 @@ fn satisfied(goal: &crate::chat_goal::Goal, facts: &Value) -> bool {
                             pr["run"] == run["id"]
                                 && pr["observation"]["state"] == "MERGED"
                                 && pr["observation"]["head"] == head
-                                && !pr["observation"]["merged_at"].is_null()
+                                && pr["observation"]["merged_at"]
+                                    .as_str()
+                                    .is_some_and(|at| !at.is_empty())
                         })
                     })
                 })
@@ -399,45 +626,119 @@ fn satisfied(goal: &crate::chat_goal::Goal, facts: &Value) -> bool {
     }
 }
 
-/// Bounded restart reconciliation. Unchanged evidence never spends another turn.
+fn idle(talk: &crate::talk::Talk) -> bool {
+    talk.status.open()
+        && talk.pending.is_empty()
+        && talk.pending_attachments.is_empty()
+        && talk.pending_messages.is_empty()
+}
+
+fn busy(talks: &crate::talk::Talks, chat: &str) -> bool {
+    talks.turn_held(chat) || crate::chat_worker::turn_worker_active(talks, chat)
+}
+
+fn normalize_fingerprint(facts: &mut Value) {
+    if let Some(prs) = facts.get_mut("prs").and_then(Value::as_array_mut) {
+        for pr in prs.iter_mut() {
+            if known_pr(&pr["observation"]).is_none() {
+                pr["observation"] = Value::Null;
+            }
+        }
+        prs.sort_by(|left, right| left["run"].as_str().cmp(&right["run"].as_str()));
+    }
+}
+
+fn observed_run(home: &Path, repo: &Path, id: &str) -> Result<Value> {
+    anyhow::ensure!(
+        crate::chat_goal::valid_reference(id),
+        "invalid run identity"
+    );
+    let run = read_json(&home.join("runs").join(id).join("run.json"))?;
+    anyhow::ensure!(
+        run["id"].as_str() == Some(id),
+        "goal run record identity does not match {id}"
+    );
+    let path = run["repo"]
+        .as_str()
+        .with_context(|| format!("goal run {id} has no repository"))?;
+    crate::chat_goal::require_repo("run", id, Path::new(path), repo)?;
+    Ok(run)
+}
+
+fn task_scope_current(home: &Path, repo: &Path, facts: &Value) -> bool {
+    let queue = crate::queue::Queue::at(home.join("queue"));
+    facts["tasks"].as_array().into_iter().flatten().all(|task| {
+        task["id"].as_str().is_some_and(|id| {
+            crate::chat_goal::task_record(&queue, id, repo).is_ok_and(|current| {
+                current.execution_runs().last().map(String::as_str) == task["current_run"].as_str()
+            })
+        })
+    })
+}
+
+fn pr_scope_current(home: &Path, repo: &Path, facts: &Value) -> bool {
+    let observed = index_by_id(&facts["prs"], "run");
+    facts["runs"].as_array().into_iter().flatten().all(|run| {
+        let Some(id) = run["id"].as_str().filter(|id| {
+            observed
+                .get(id)
+                .is_some_and(|pr| known_pr(&pr["observation"]).is_some())
+        }) else {
+            return true;
+        };
+        observed_run(home, repo, id).is_ok_and(|current| {
+            current["pr"]["url"] == run["pr"]["url"] && current["pr_pushed_head"] == run["head"]
+        })
+    })
+}
+
 pub(crate) async fn sweep(talks: &crate::talk::Talks, parking: bool) {
     if parking {
         return;
     }
-    use crate::chat_goal::State;
+    let now = Timestamp::now();
     let mut pending = Vec::new();
     for talk in talks.list() {
-        if !talk.status.open() || !talk.pending.is_empty() || !talk.pending_attachments.is_empty() {
-            continue;
-        }
-        if talks.turn_held(&talk.id) || crate::chat_worker::turn_worker_active(talks, &talk.id) {
+        if !idle(&talk) || busy(talks, &talk.id) {
             continue;
         }
         for goal in &talk.goals {
-            if matches!(goal.state, State::Runnable | State::Waiting) {
+            if goal.active()
+                && (goal.started.is_some() || due(goal.last_checked, now, LOCAL_INTERVAL))
+            {
                 pending.push((goal.last_checked, talk.id.clone(), goal.id.clone()));
             }
         }
     }
-    pending.sort_by_key(|entry| entry.0);
-    for (_, chat, id) in pending.into_iter().take(8) {
-        if let Err(error) = reconcile(talks, &chat, &id).await {
+    pending.sort_unstable();
+    let mut lookups = PrLookups::new();
+    for (_, chat, id) in pending.into_iter().take(GOALS_PER_PASS) {
+        let result = async {
+            let generation = reconcile_with(
+                talks,
+                &chat,
+                &id,
+                &LiveObserver,
+                &mut lookups,
+                Timestamp::now(),
+            )
+            .await?;
+            if let Some(generation) = generation {
+                crate::worker::spawn(
+                    talks.home(),
+                    "chat",
+                    &format!("goal:{chat}:{id}:{generation}"),
+                    json!({"talk":chat,"goal_wake":{"id":id,"generation":generation}}),
+                )
+                .await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        if let Err(error) = result {
             tracing::warn!("chat goal {id}: reconciliation deferred: {error:#}");
         }
     }
-}
-
-async fn reconcile(talks: &crate::talk::Talks, chat: &str, id: &str) -> Result<()> {
-    if let Some(generation) = reconcile_with(talks, chat, id, &LiveObserver).await? {
-        crate::worker::spawn(
-            talks.home(),
-            "chat",
-            &format!("goal:{chat}:{id}:{generation}"),
-            json!({"talk":chat,"goal_wake":{"id":id,"generation":generation}}),
-        )
-        .await?;
-    }
-    Ok(())
 }
 
 async fn reconcile_with(
@@ -445,79 +746,109 @@ async fn reconcile_with(
     chat: &str,
     id: &str,
     observer: &impl EvidenceObserver,
+    lookups: &mut PrLookups,
+    now: Timestamp,
 ) -> Result<Option<u64>> {
-    use crate::chat_goal::State;
-    let talk = talks.get(chat)?;
-    let Some(goal) = talk.goals.iter().find(|goal| goal.id == id) else {
+    use crate::chat_goal::{Completion, State};
+    if busy(talks, chat) {
+        return Ok(None);
+    }
+    let claim = talks.mutate_if(chat, |talk| {
+        if !idle(talk) || talks.turn_held(chat) {
+            return Ok(None);
+        }
+        let Some(goal) = talk
+            .goals
+            .iter_mut()
+            .find(|goal| goal.id == id && goal.active())
+        else {
+            return Ok(None);
+        };
+        if goal.started.is_some() {
+            goal.state = State::Paused;
+            goal.step =
+                "Interrupted continuation; reconcile accepted effects before retrying".into();
+            return Ok(Some(None));
+        }
+        if !due(goal.last_checked, now, LOCAL_INTERVAL) {
+            return Ok(None);
+        }
+        goal.last_checked = Some(now);
+        Ok(Some(Some((
+            goal.clone(),
+            talk.repo.clone(),
+            talk.turns.len(),
+        ))))
+    })?;
+    let Some(Some((goal, chat_repo, turns))) = claim else {
         return Ok(None);
     };
-    if crate::chat_worker::turn_worker_active(talks, chat) || talks.turn_held(chat) {
-        return Ok(None);
-    }
-    if goal.started.is_some() {
-        talks.mutate(chat, |talk| {
-            if let Some(fresh) = talk.goals.iter_mut().find(|fresh| fresh.id == id)
-                && fresh.rev == goal.rev
-                && fresh.active()
-                && fresh.started == goal.started
-            {
-                fresh.state = State::Paused;
-                fresh.step =
-                    "Interrupted continuation; reconcile accepted effects before retrying".into();
-            }
-            Ok(())
-        })?;
-        return Ok(None);
-    }
-    if goal.rechecks >= 240 {
-        talks.mutate(chat, |talk| {
-            if let Some(goal) = talk.goals.iter_mut().find(|goal| goal.id == id)
-                && goal.rechecks >= 240 && goal.active() {
-                goal.state = State::Paused;
-                goal.step = "Evidence recheck budget exhausted; owner input is required to continue observing".into();
-            }
-            Ok(())
-        })?;
-        return Ok(None);
-    }
-    let now = jiff::Timestamp::now();
-    if goal
-        .last_checked
-        .is_some_and(|last| now.as_second() - last.as_second() < 60)
-    {
-        return Ok(None);
-    }
-    let observation = observe_with(
+    let repo = goal.repo.as_deref().unwrap_or(&chat_repo);
+    let mut observation = local_evidence(
         talks.home(),
-        goal.effective_repo(&talk.repo),
+        repo,
         &goal.tasks,
         &goal.runs,
         &goal.watches,
         observer,
     )
     .await;
-    talks.mutate(chat, |fresh| {
-        let repo = &fresh.repo;
+    let comparison = goal
+        .fingerprint
+        .split_once('\n')
+        .map_or(goal.fingerprint.as_str(), |(facts, _)| facts);
+    let mut previous = serde_json::from_str(comparison).unwrap_or(Value::Null);
+    let mut schedule = read_pr_schedule(&goal.fingerprint);
+    normalize_fingerprint(&mut previous);
+    let (stable_prs, all_fresh) = observe_prs(
+        &mut schedule,
+        &mut observation.facts,
+        &previous,
+        repo,
+        now,
+        observer,
+        lookups,
+    )
+    .await;
+    if !pr_scope_current(talks.home(), repo, &observation.facts) {
+        return Ok(None);
+    }
+    let landing = goal.condition.kind == Completion::RunsMerged;
+    let complete = (!landing || all_fresh)
+        && satisfied(&goal, &observation.facts)
+        && (!landing || task_scope_current(talks.home(), repo, &observation.facts));
+    if busy(talks, chat) {
+        return Ok(None);
+    }
+    let result = talks.mutate_if(chat, |fresh| {
+        if !idle(fresh) || fresh.turns.len() != turns || talks.turn_held(chat) {
+            return Ok(None);
+        }
         let Some(current) = fresh.goals.iter_mut().find(|goal| goal.id == id) else {
             return Ok(None);
         };
-        if !fresh.status.open()
-            || current.started.is_some()
-            || current.rev != goal.rev
-            || current.effective_repo(repo) != goal.effective_repo(&talk.repo)
+        if current.rev != goal.rev + 1
+            || current.effective_repo(&fresh.repo) != repo
             || !current.active()
         {
             return Ok(None);
         }
-        let goal = current;
-        goal.rechecks += 1;
-        observation.apply(goal);
-        if goal.wake > goal.handled && goal.state == State::Runnable {
-            Ok(Some(goal.wake))
-        } else {
-            Ok(None)
+        current.rechecks = current.rechecks.saturating_add(1);
+        let prior_wake = current.wake;
+        let fresh_prs = observation.facts["prs"].clone();
+        observation.apply_with(current, stable_prs, complete);
+        if current.state != State::Runnable || current.wake <= current.handled {
+            schedule.pending_pr_evidence = None;
+        } else if current.wake != prior_wake {
+            schedule.pending_pr_evidence = Some((current.wake, fresh_prs));
         }
-    })
+        save_pr_schedule(&mut current.fingerprint, &schedule);
+        Ok(Some(
+            (current.wake > current.handled && current.state == State::Runnable)
+                .then_some(current.wake),
+        ))
+    })?;
+    Ok(result.flatten())
 }
 
 /// Separate reserved input: no draft is promoted, cleared, or implicitly sent.
@@ -528,9 +859,7 @@ pub(crate) async fn run_wake(
     generation: u64,
 ) -> Result<()> {
     let talk = talks.get(chat)?;
-    if !talk.status.open()
-        || !talk.pending.is_empty()
-        || !talk.pending_attachments.is_empty()
+    if !idle(&talk)
         || !talk.goals.iter().any(|goal| {
             goal.id == id
                 && goal.state == crate::chat_goal::State::Runnable
@@ -561,9 +890,7 @@ async fn run_wake_with_config(
     };
     let publication = crate::chat_worker::publication_guard(talks, chat).await?;
     let ready = talks.get(chat)?;
-    if !ready.status.open()
-        || !ready.pending.is_empty()
-        || !ready.pending_attachments.is_empty()
+    if !idle(&ready)
         || !ready.goals.iter().any(|goal| {
             goal.id == id
                 && goal.state == State::Runnable
@@ -586,7 +913,7 @@ async fn run_wake_with_config(
         return Ok(());
     }
     let admitted = talks.mutate(chat, |talk| {
-        if !talk.status.open() || !talk.pending.is_empty() || !talk.pending_attachments.is_empty() {
+        if !idle(talk) {
             return Ok(false);
         }
         let Some(goal) = talk.goals.iter_mut().find(|goal| goal.id == id) else {
@@ -596,6 +923,7 @@ async fn run_wake_with_config(
             || goal.handled >= generation
             || goal.started.is_some()
             || goal.state != State::Runnable
+            || goal.wakes >= crate::chat_goal::MAX_WAKES
         {
             return Ok(false);
         }
@@ -666,11 +994,389 @@ mod tests {
         })).unwrap()
     }
 
+    async fn reconcile_at(
+        talks: &crate::talk::Talks,
+        chat: &str,
+        observer: &impl EvidenceObserver,
+        seconds: i64,
+    ) -> Result<Option<u64>> {
+        reconcile_with(
+            talks,
+            chat,
+            "goal",
+            observer,
+            &mut PrLookups::new(),
+            Timestamp::from_second(seconds).unwrap(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn legacy_paused_wait_continues_for_days_without_spending_turns() {
+        use crate::chat_goal::{Command, Source};
+        use crate::talk::{Talks, record, seeded_for_test};
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let (mut goal, observer, urls) = pr_goal_fixture(home);
+        goal.runs.truncate(1);
+        let url = &urls[0];
+        let pending =
+            json!({"state":"OPEN","head":format!("{:040x}",1),"checks":[{"verdict":"pending"}]});
+        observer
+            .replies
+            .lock()
+            .unwrap()
+            .insert(url.clone(), pending.clone());
+        let baseline = observe_with(home, home, &[], &goal.runs, &[], &observer).await;
+        observer.assert_one_lookup_per_pr(std::slice::from_ref(url));
+        goal.state = State::Paused;
+        goal.step =
+            "Evidence recheck budget exhausted; owner input is required to continue observing"
+                .into();
+        goal.fingerprint = baseline.facts.to_string();
+        goal.evidence = baseline.facts.to_string();
+        goal.rechecks = 240;
+        goal.wakes = 14;
+        goal.wake = 14;
+        goal.handled = 14;
+        let talks = Talks::at(home.join("talks"));
+        let mut talk = seeded_for_test("waiting", home.into());
+        talk.goals.push(goal);
+        talks.put(&mut talk).unwrap();
+        let tick = |second| reconcile_at(&talks, &talk.id, &observer, second);
+        assert_eq!(tick(0).await.unwrap(), None);
+        assert_eq!(talks.get(&talk.id).unwrap().goals[0].state, State::Paused);
+        assert!(observer.calls.lock().unwrap().is_empty());
+
+        let queue = crate::queue::Queue::at(home.join("queue"));
+        let wait = || Command::Wait {
+            id: "goal".into(),
+            reason: "watching CI".into(),
+        };
+        assert!(
+            crate::chat_goal::apply(&queue, home, &talks, &talk.id, &Source::Automatic, wait())
+                .await
+                .is_err()
+        );
+        let mut talk = talks.get(&talk.id).unwrap();
+        record(
+            &mut talk,
+            &talks,
+            "Keep watching the existing PR",
+            Vec::new(),
+        )
+        .unwrap();
+        crate::chat_goal::apply(
+            &queue,
+            home,
+            &talks,
+            &talk.id,
+            &Source::Input { turn: 0 },
+            wait(),
+        )
+        .await
+        .unwrap();
+
+        for second in [0, 59, 60, 120] {
+            assert_eq!(tick(second).await.unwrap(), None);
+        }
+        assert_eq!(observer.calls.lock().unwrap().len(), 2);
+        observer.replies.lock().unwrap().remove(url);
+        let reopened = Talks::at(home.join("talks"));
+        for second in [180, 240, 300, 360, 420, 480, 540, 600, 660] {
+            assert_eq!(
+                reconcile_at(&reopened, &talk.id, &observer, second)
+                    .await
+                    .unwrap(),
+                None
+            );
+        }
+        assert_eq!(observer.calls.lock().unwrap().len(), 4);
+        let unknown: Value =
+            serde_json::from_str(&reopened.get(&talk.id).unwrap().goals[0].evidence).unwrap();
+        assert!(unknown["prs"][0]["observation"].is_null());
+        observer
+            .replies
+            .lock()
+            .unwrap()
+            .insert(url.clone(), pending);
+        for index in 0..300 {
+            assert_eq!(tick(720 + index * 900).await.unwrap(), None);
+        }
+        let saved = reopened.get(&talk.id).unwrap();
+        let goal = &saved.goals[0];
+        assert_eq!(goal.state, State::Waiting);
+        assert_eq!(goal.step, "watching CI");
+        assert_eq!(goal.rechecks, 240 + 12 + 300);
+        assert_eq!((goal.wakes, goal.wake, goal.handled), (14, 14, 14));
+        assert!(goal.started.is_none());
+        assert_eq!(saved.turns.len(), 1);
+        assert!(crate::worker::active(home).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn local_run_progress_wakes_during_persisted_forge_backoff() {
+        use crate::talk::{Talks, seeded_for_test};
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let (mut goal, observer, urls) = pr_goal_fixture(home);
+        goal.runs.truncate(1);
+        let url = &urls[0];
+        let head = format!("{:040x}", 1);
+        observer
+            .replies
+            .lock()
+            .unwrap()
+            .insert(url.clone(), json!({"state":"OPEN","head":head}));
+        goal.fingerprint = observe_with(home, home, &[], &goal.runs, &[], &observer)
+            .await
+            .facts
+            .to_string();
+        observer.assert_one_lookup_per_pr(std::slice::from_ref(url));
+        let talks = Talks::at(home.join("talks"));
+        let mut talk = seeded_for_test("backoff", home.into());
+        talk.goals.push(goal);
+        talks.put(&mut talk).unwrap();
+        for second in [0, 60] {
+            assert_eq!(
+                reconcile_at(&talks, &talk.id, &observer, second)
+                    .await
+                    .unwrap(),
+                None
+            );
+            observer.assert_one_lookup_per_pr(std::slice::from_ref(url));
+        }
+
+        let path = home.join("runs/run-0/run.json");
+        let mut run = read_json(&path).unwrap();
+        run["status"] = json!("gating");
+        std::fs::write(path, run.to_string()).unwrap();
+        let reopened = Talks::at(home.join("talks"));
+        assert_eq!(
+            reconcile_at(&reopened, &talk.id, &observer, 120)
+                .await
+                .unwrap(),
+            Some(1)
+        );
+        assert!(observer.calls.lock().unwrap().is_empty());
+        let saved = reopened.get(&talk.id).unwrap();
+        let evidence: Value = serde_json::from_str(&saved.goals[0].evidence).unwrap();
+        assert_eq!(evidence["runs"][0]["status"], "gating");
+        assert!(evidence["prs"][0]["observation"].is_null());
+    }
+
+    #[tokio::test]
+    async fn capped_forge_round_reaches_tail_and_issues_one_wake_after_restart() {
+        use crate::talk::{Talks, seeded_for_test};
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let (mut goal, observer, urls) = pr_goal_fixture(home);
+        let tail = &urls[4];
+        let head = format!("{:040x}", 5);
+        observer.replies.lock().unwrap().insert(
+            tail.clone(),
+            json!({"state":"OPEN","head":head,"checks":[{"verdict":"pending"}]}),
+        );
+        let baseline = observe_with(home, home, &[], &goal.runs, &[], &observer).await;
+        observer.assert_one_lookup_per_pr(&urls);
+        goal.fingerprint = baseline.facts.to_string();
+        goal.evidence = baseline.facts.to_string();
+        let talks = Talks::at(home.join("talks"));
+        let mut talk = seeded_for_test("rotating", home.into());
+        talk.goals.push(goal);
+        talks.put(&mut talk).unwrap();
+        // Failure on the first PR must not hide an actionable change at the tail.
+        observer.replies.lock().unwrap().remove(&urls[0]);
+        assert_eq!(
+            reconcile_at(&talks, &talk.id, &observer, 0).await.unwrap(),
+            None
+        );
+        assert_eq!(*observer.calls.lock().unwrap(), urls[..4]);
+        let reopened = Talks::at(home.join("talks"));
+        let lease = reopened.claim_turn(&talk.id).unwrap().unwrap();
+        assert_eq!(
+            reconcile_at(&reopened, &talk.id, &observer, 60)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(observer.calls.lock().unwrap().len(), 4);
+        drop(lease);
+        observer.replies.lock().unwrap().insert(
+            tail.clone(),
+            json!({"state":"OPEN","head":head,"checks":[{"verdict":"failed"}]}),
+        );
+        let (entered, mut at_forge) = tokio::sync::oneshot::channel();
+        let (release, resume) = tokio::sync::oneshot::channel();
+        *observer.in_flight.lock().unwrap() = Some((entered, resume));
+        let first = reconcile_at(&reopened, &talk.id, &observer, 60);
+        tokio::pin!(first);
+        let probing =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(first.as_mut().poll(cx).is_pending()))
+                .await;
+        assert!(probing);
+        at_forge.try_recv().unwrap();
+        assert_eq!(
+            reconcile_at(&talks, &talk.id, &observer, 60).await.unwrap(),
+            None
+        );
+        release.send(()).unwrap();
+        assert_eq!(first.await.unwrap(), Some(1));
+        observer.assert_one_lookup_per_pr(&urls);
+        let saved = reopened.get(&talk.id).unwrap();
+        assert_eq!(saved.goals[0].state, State::Runnable);
+        assert_eq!(saved.goals[0].wakes, 0);
+        assert_eq!(
+            reconcile_at(&reopened, &talk.id, &observer, 61)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(observer.calls.lock().unwrap().is_empty());
+
+        // No worker was started for generation 1. After restart the next
+        // round has not reached the failed tail PR yet.
+        let restarted = Talks::at(home.join("talks"));
+        assert_eq!(
+            reconcile_at(&restarted, &talk.id, &observer, 120)
+                .await
+                .unwrap(),
+            Some(1)
+        );
+        let saved = restarted.get(&talk.id).unwrap();
+        let goal = &saved.goals[0];
+        let current: Value = serde_json::from_str(&goal.evidence).unwrap();
+        assert!(current["prs"][4]["observation"].is_null());
+        let prompt: Value =
+            serde_json::from_str(&crate::chat_goal::prompt_goals(&saved.goals).unwrap()).unwrap();
+        assert_eq!(
+            prompt[0]["historical_wake_pr_evidence"]["observations"][4]["observation"]["checks"][0]
+                ["verdict"],
+            "failed"
+        );
+        assert_eq!(goal.wakes, 0);
+    }
+
+    #[tokio::test]
+    async fn merge_completion_requires_a_fresh_observation_of_the_whole_round() {
+        use crate::talk::{Talks, seeded_for_test};
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let (mut goal, observer, urls) = pr_goal_fixture(home);
+        let old_observed_at = "2026-01-02T03:04:05Z";
+        observer.replies.lock().unwrap().get_mut(&urls[0]).unwrap()["merged_at"] =
+            json!(old_observed_at);
+        let baseline = observe_with(home, home, &[], &goal.runs, &[], &observer).await;
+        goal.fingerprint = baseline.facts.to_string();
+        let talks = Talks::at(home.join("talks"));
+        let mut talk = seeded_for_test("merge", home.into());
+        talk.goals.push(goal);
+        talks.put(&mut talk).unwrap();
+
+        let known_merge = observer.replies.lock().unwrap().remove(&urls[0]).unwrap();
+        for second in [0, 60] {
+            assert_eq!(
+                reconcile_at(&talks, &talk.id, &observer, second)
+                    .await
+                    .unwrap(),
+                None
+            );
+            assert_eq!(talks.get(&talk.id).unwrap().goals[0].state, State::Waiting);
+        }
+        let prompt = crate::chat_goal::prompt_goals(&talks.get(&talk.id).unwrap().goals).unwrap();
+        assert!(!prompt.contains(old_observed_at));
+        observer
+            .replies
+            .lock()
+            .unwrap()
+            .insert(urls[0].clone(), known_merge);
+        assert_eq!(
+            reconcile_at(&talks, &talk.id, &observer, 420)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(talks.get(&talk.id).unwrap().goals[0].state, State::Waiting);
+        assert_eq!(
+            reconcile_at(&talks, &talk.id, &observer, 780)
+                .await
+                .unwrap(),
+            None
+        );
+        let saved = talks.get(&talk.id).unwrap();
+        assert_eq!(saved.goals[0].state, State::Completed);
+        assert_eq!(saved.goals[0].wakes, 0);
+    }
+
+    #[tokio::test]
+    async fn exhausted_turn_budget_does_not_stop_passive_landing_confirmation() {
+        use crate::talk::{Talks, seeded_for_test};
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let (mut goal, observer, urls) = pr_goal_fixture(home);
+        let proof = observer.replies.lock().unwrap().clone();
+        for reply in observer.replies.lock().unwrap().values_mut() {
+            reply["state"] = json!("OPEN");
+            reply["merged_at"] = Value::Null;
+        }
+        goal.fingerprint = observe_with(home, home, &[], &goal.runs, &[], &observer)
+            .await
+            .facts
+            .to_string();
+        observer.assert_one_lookup_per_pr(&urls);
+        goal.wakes = crate::chat_goal::MAX_WAKES;
+        goal.wake = u64::from(goal.wakes);
+        goal.handled = goal.wake;
+        let talks = Talks::at(home.join("talks"));
+        let mut talk = seeded_for_test("exhausted", home.into());
+        talk.goals.push(goal);
+        talks.put(&mut talk).unwrap();
+
+        let path = home.join("runs/run-0/run.json");
+        let mut run = read_json(&path).unwrap();
+        run["status"] = json!("merged");
+        std::fs::write(path, run.to_string()).unwrap();
+        *observer.replies.lock().unwrap() = proof;
+
+        assert_eq!(
+            reconcile_at(&talks, &talk.id, &observer, 0).await.unwrap(),
+            None
+        );
+        let reopened = Talks::at(home.join("talks"));
+        assert_eq!(
+            reopened.get(&talk.id).unwrap().goals[0].state,
+            State::Waiting
+        );
+        assert_eq!(*observer.calls.lock().unwrap(), urls[..4]);
+        assert_eq!(
+            reconcile_at(&reopened, &talk.id, &observer, 60)
+                .await
+                .unwrap(),
+            None
+        );
+        observer.assert_one_lookup_per_pr(&urls);
+        let saved = reopened.get(&talk.id).unwrap();
+        assert_eq!(saved.goals[0].state, State::Completed);
+        assert_eq!(saved.goals[0].wakes, crate::chat_goal::MAX_WAKES);
+        assert!(saved.turns.is_empty());
+    }
+
     #[derive(Default)]
     struct FakeObserver {
         replies: std::sync::Mutex<std::collections::BTreeMap<String, Value>>,
         calls: std::sync::Mutex<Vec<String>>,
         repos: std::sync::Mutex<Vec<std::path::PathBuf>>,
+        in_flight: std::sync::Mutex<
+            Option<(
+                tokio::sync::oneshot::Sender<()>,
+                tokio::sync::oneshot::Receiver<()>,
+            )>,
+        >,
         artifact_heads: std::sync::Mutex<std::collections::BTreeMap<String, ArtifactHead>>,
         artifact_calls: std::sync::Mutex<Vec<(std::path::PathBuf, String)>>,
     }
@@ -679,6 +1385,11 @@ mod tests {
         async fn current_pr(&self, repo: &Path, url: &str) -> Result<Value> {
             self.calls.lock().unwrap().push(url.to_owned());
             self.repos.lock().unwrap().push(repo.to_path_buf());
+            let in_flight = self.in_flight.lock().unwrap().take();
+            if let Some((entered, resume)) = in_flight {
+                entered.send(()).unwrap();
+                resume.await.unwrap();
+            }
             self.replies
                 .lock()
                 .unwrap()
@@ -786,9 +1497,7 @@ mod tests {
                 .insert(branch.into(), head.clone());
             let reopened = crate::talk::Talks::at(talks_path.clone());
             assert_eq!(
-                reconcile_with(&reopened, chat, "goal", &observer)
-                    .await
-                    .unwrap(),
+                reconcile_at(&reopened, chat, &observer, 0).await.unwrap(),
                 expected,
                 "{head:?}, gate_passed={gate_passed}"
             );
@@ -1071,7 +1780,7 @@ mod tests {
         );
         let reopened = crate::talk::Talks::at(home.join("talks"));
         assert_eq!(
-            reconcile_with(&reopened, &talk.id, "goal", &observer)
+            reconcile_at(&reopened, &talk.id, &observer, 0)
                 .await
                 .unwrap(),
             None
@@ -1127,7 +1836,9 @@ mod tests {
         goal.started = Some(1);
         talk.goals.push(goal);
         talks.put(&mut talk).unwrap();
-        reconcile(&talks, "chat", "goal").await.unwrap();
+        reconcile_at(&talks, "chat", &FakeObserver::default(), 0)
+            .await
+            .unwrap();
         let saved = talks.get("chat").unwrap();
         assert_eq!(saved.goals[0].state, State::Paused);
         assert_eq!(saved.goals[0].started, Some(1));
@@ -1560,33 +2271,5 @@ mod worker_tests {
         assert!(input.contains("current head checks failed"));
         assert_eq!(reopened.get(&talk.id).unwrap().persona, "asuka");
         assert_eq!(reopened.get(&talk.id).unwrap().goals[0].handled, 2);
-    }
-}
-
-#[cfg(test)]
-mod budget_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn unchanged_wait_has_a_finite_probe_budget_without_agent_calls() {
-        let temp = tempfile::tempdir().unwrap();
-        let talks = crate::talk::Talks::at(temp.path().join("talks"));
-        let mut talk = crate::talk::seeded_for_test("bounded-wait", temp.path().into());
-        let goal = serde_json::from_value(json!({
-            "id":"wait","purpose":"observe the existing job","scope":"one job",
-            "condition":{"description":"owner reviews result","kind":"owner_review"},
-            "state":"waiting","step":"waiting for evidence","source_turn":0,"owner_input":"follow this job",
-            "tasks":[],"runs":[],"watches":[],"evidence":"","wake":0,"handled":0,
-            "started":null,"wakes":0,"rechecks":240,"last_checked":null,"fingerprint":""
-        })).unwrap();
-        talk.goals.push(goal);
-        talks.put(&mut talk).unwrap();
-        reconcile(&talks, &talk.id, "wait").await.unwrap();
-        let saved = talks.get(&talk.id).unwrap();
-        assert_eq!(saved.goals[0].state, crate::chat_goal::State::Paused);
-        assert_eq!(saved.goals[0].rechecks, 240);
-        assert_eq!(saved.goals[0].wakes, 0);
-        assert!(saved.turns.is_empty());
-        assert!(crate::worker::active(temp.path()).unwrap().is_empty());
     }
 }
