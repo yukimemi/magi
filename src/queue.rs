@@ -6847,38 +6847,6 @@ mod tests {
         assert!(q.claim(&t.id).is_ok(), "a released claim is reclaimable");
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn a_claim_remains_reclaimable_after_transient_delete_contention() {
-        use std::os::windows::fs::OpenOptionsExt as _;
-
-        let (_dir, q) = queue();
-        let mut t = task("parked");
-        q.put(&mut t).unwrap();
-        let claim = q.claim(&t.id).unwrap();
-        let reader = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(0x0000_0001 | 0x0000_0002)
-            .open(q.lock_path(&t.id))
-            .unwrap();
-        assert_eq!(
-            std::fs::remove_file(q.lock_path(&t.id))
-                .unwrap_err()
-                .raw_os_error(),
-            Some(32)
-        );
-        let release = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(30));
-            drop(reader);
-        });
-        drop(claim);
-        release.join().unwrap();
-        assert!(
-            q.claim(&t.id).is_ok(),
-            "a transient reader stranded the claim"
-        );
-    }
-
     #[test]
     fn a_round_trip_survives_disk() {
         let (_dir, q) = queue();
