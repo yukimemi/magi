@@ -4841,12 +4841,7 @@ pub struct Claim {
 
 impl Drop for Claim {
     fn drop(&mut self) {
-        let retry = crate::lock_file::Retry::new(None);
-        if let Err(error) = retry.run(|| std::fs::remove_file(&self.path))
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!(path = %self.path.display(), %error, "could not release task claim");
-        }
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 

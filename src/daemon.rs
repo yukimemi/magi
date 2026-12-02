@@ -9880,65 +9880,6 @@ mod tests {
         assert_eq!(dispatched, Interrupt::Idle);
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn interrupt_resume_hands_off_claim_despite_transient_delete_contention() {
-        use std::os::windows::fs::OpenOptionsExt as _;
-
-        let dir = tempfile::tempdir().unwrap();
-        let queue = Queue::at(dir.path().join("queue"));
-        let mut parked = task_with_id("ordinary");
-        parked.start("run".into());
-        parked.park("interrupt");
-        queue.put(&mut parked).unwrap();
-        let mut fresh = task_with_id("fresh");
-        fresh.priority = 100;
-        queue.put(&mut fresh).unwrap();
-
-        let candidates = runnable(&queue);
-        let state = advance_interrupt(
-            Interrupt::Running {
-                parked: vec![parked.id.clone()],
-                interrupt_task: "marked".into(),
-            },
-            &[],
-            &candidates,
-        );
-        let allowed = interrupt_gate(&state, &[], candidates);
-        assert_eq!(allowed.len(), 1);
-        assert_eq!(allowed[0].id, parked.id);
-        let ordinary = Arc::new(tokio::sync::Semaphore::new(1));
-        let urgent = Arc::new(tokio::sync::Semaphore::new(1));
-        let dispatch = claim_dispatch(&queue, &allowed[0], false, &ordinary, &urgent).unwrap();
-
-        let lock = queue.root().join(format!("{}.lock", parked.id));
-        let reader = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(0x0000_0001 | 0x0000_0002)
-            .open(&lock)
-            .unwrap();
-        assert_eq!(
-            std::fs::remove_file(&lock).unwrap_err().raw_os_error(),
-            Some(32)
-        );
-        let release = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(30));
-            drop(reader);
-        });
-        // poll drops the dispatch claim after reservation; run_task_worker
-        // must acquire it before it can start the refunded attempt.
-        drop(dispatch);
-        release.join().unwrap();
-        assert!(sweep_stale_claims(&queue, STALE_CLAIM).is_empty());
-        let _worker_claim = queue
-            .claim(&parked.id)
-            .expect("resume worker cannot claim parked task");
-        let saved = queue.get(&parked.id).unwrap();
-        assert_eq!(saved.status, TaskStatus::Parked);
-        assert_eq!(saved.attempts, 0);
-        assert_eq!(saved.runs, vec!["run".to_owned()]);
-    }
-
     /// R1-2-1: an interrupt task that stops being runnable - held, blocked,
     /// or otherwise moved on by an operator with no claim standing in the
     /// way - must not wedge the sequence (and so the whole loop's dispatch,

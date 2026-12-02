@@ -51,9 +51,7 @@ impl Retry {
     }
 
     fn pause(self, error: &io::Error, now: Instant) -> Option<Duration> {
-        let transient = error.kind() == io::ErrorKind::PermissionDenied
-            || cfg!(windows) && error.raw_os_error() == Some(32);
-        if !self.permission_denied || !transient {
+        if !self.permission_denied || error.kind() != io::ErrorKind::PermissionDenied {
             return None;
         }
         let remaining = self.deadline.saturating_duration_since(now);
