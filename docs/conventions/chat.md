@@ -307,6 +307,17 @@ existing transition (`resume::pin_queued`, extracted from the daemon's
   question or consultation never widens a turn's access (`talk::turn` takes
   `allow_write` from `[talk] allow_write` alone). Terminal, deputy and other seats write
   directly. `--say` stays direct.
+- `Operation::AddImmediate` is separate from `Operation::Add` / `Filing`
+  (ordinary `Filing` has no `immediate` flag) and is strictly bridge-only, with
+  no `MAGI_ALLOW_WRITE` local fallback. `src/immediate_filing_control.rs`
+  verifies `Source::Input { turn }`, explicit `Sender::Operator` provenance with
+  `owner_send_boundary`, no external or undated messages, no superseded operator
+  turn, and durable `OwnerBinding` for `talk_external` CLI turns. It persists a
+  two-phase locked receipt under `<home>/immediate-filing-controls/<talk>/<request>.json`
+  with a pre-allocated task id, canonical repository, and attachment SHA-256
+  digests, runs launcher-side duplicate screening after receipt lookup so exact
+  replays never self-collide, and reconciles interrupted `prepared` receipts to
+  the exact reserved task id.
 - The Question system is untouched and keeps working in parallel.
 
 ## Telling the chat how a command it watched ended

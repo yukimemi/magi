@@ -3213,7 +3213,7 @@ impl Queue {
     /// reservation or an interrupted filing? Only a definite "not found" is
     /// free; any other answer is an error, never "free".
     fn id_in_use(&self, id: &str, check_attachments: bool) -> Result<bool> {
-        if path_exists(&self.lock_path(id))? {
+        if path_exists(&self.lock_path(id))? || path_exists(&self.filing_reservation_path(id))? {
             return Ok(true);
         }
         Ok(check_attachments && path_exists(&self.attachments_dir(id))?)
@@ -3422,10 +3422,106 @@ impl Queue {
     /// started running or finished.
     pub fn create_new(&self, task: &mut Task) -> Result<bool> {
         let _lock = self.lock_task(&task.id)?;
-        if path_exists(&self.path_of(&task.id))? {
+        if path_exists(&self.path_of(&task.id))?
+            || path_exists(&self.filing_reservation_path(&task.id))?
+        {
             return Ok(false);
         }
         self.write_record(task)?;
+        task.unfiled = false;
+        Ok(true)
+    }
+
+    fn filing_reservation_path(&self, id: &str) -> PathBuf {
+        self.root.join(format!("{id}.filing-reservation"))
+    }
+
+    /// Durably reserve a fresh id before a two-phase receipt is saved. The
+    /// marker survives crashes and task deletion, so neither a prepared nor
+    /// an applied receipt can ever refer to an unrelated later filing.
+    /// A crash before receipt publication may leave an unused reserved id.
+    pub(crate) fn reserve_unused_id(&self) -> Result<String> {
+        let mut chosen = String::new();
+        self.ids.reserve(None, "task", |id| {
+            let _lock = self.lock_task(id)?;
+            if path_exists(&self.path_of(id))?
+                || path_exists(&self.tombstone_path(id))?
+                || self.id_in_use(id, true)?
+            {
+                return Ok(false);
+            }
+            std::fs::File::create_new(self.filing_reservation_path(id))?.sync_all()?;
+            chosen = id.to_owned();
+            Ok(true)
+        })?;
+        Ok(chosen)
+    }
+
+    /// File `task` under its exact pre-allocated `task.id` (with optional
+    /// attachments) without redrawing an id or replacing an existing record.
+    ///
+    /// Returns `Ok(false)` when a record for `task.id` already exists on disk.
+    /// When `allow_clean_unfiled_attachments` is true (Phase 1 receipt recovery
+    /// with no `<id>.json` yet), an incomplete `<id>.attachments/` directory
+    /// from an interrupted copy is removed before re-copying validated sources.
+    /// `verify_attachments` checks the copied files under the reservation
+    /// before publishing the task record; failure rolls back the copies.
+    pub(crate) fn file_with_exact_id(
+        &self,
+        task: &mut Task,
+        sources: &[PathBuf],
+        allow_clean_unfiled_attachments: bool,
+        verify_attachments: impl FnOnce(&Task) -> Result<()>,
+    ) -> Result<bool> {
+        let wanted = validate_attachments(sources)?;
+        let _lock = self.lock_task(&task.id)?;
+        anyhow::ensure!(
+            path_exists(&self.filing_reservation_path(&task.id))?,
+            "task id {} has no durable filing reservation",
+            task.id
+        );
+        if path_exists(&self.path_of(&task.id))? {
+            return Ok(false);
+        }
+        // Removal publishes its tombstone before deleting the record.
+        anyhow::ensure!(
+            !path_exists(&self.tombstone_path(&task.id))?,
+            "reserved task {} was deleted; refusing to file it again",
+            task.id
+        );
+        if path_exists(&self.lock_path(&task.id))? {
+            bail!(
+                "reserved task id {} is claimed; cannot finish filing",
+                task.id
+            );
+        }
+        let dir = self.attachments_dir(&task.id);
+        if path_exists(&dir)? {
+            if allow_clean_unfiled_attachments {
+                std::fs::remove_dir_all(&dir)
+                    .with_context(|| format!("clean partial attachments {}", dir.display()))?;
+            } else {
+                bail!(
+                    "reserved task id {} already has an attachment directory",
+                    task.id
+                );
+            }
+        }
+        if !wanted.is_empty() {
+            let before = task.attachments.len();
+            let names = self.copy_attachments(task, &wanted)?;
+            if let Err(e) = verify_attachments(task).and_then(|()| self.write_record(task)) {
+                for name in &names {
+                    let _ = std::fs::remove_file(dir.join(name));
+                }
+                let _ = std::fs::remove_dir(&dir);
+                task.attachments.truncate(before);
+                return Err(e);
+            }
+        } else {
+            verify_attachments(task)?;
+            self.write_record(task)?;
+        }
         task.unfiled = false;
         Ok(true)
     }

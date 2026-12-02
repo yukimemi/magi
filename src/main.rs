@@ -1080,6 +1080,12 @@ enum TaskCmd {
         /// and merge approvals) still apply. Independent of `--urgent`.
         #[arg(long)]
         immediate: bool,
+        /// Durable idempotency key required when filing `--immediate` from an
+        /// explicit owner chat turn over the authenticated control channel.
+        /// Reuse the exact same ID and arguments after an uncertain result;
+        /// never reuse with changed arguments or repository.
+        #[arg(long, requires = "immediate")]
+        request: Option<String>,
         /// Attach a file (typically a screenshot). Repeatable. Copied into the
         /// task's own storage, so it outlives the original; the implementer is
         /// handed its absolute path and told to open images first.
@@ -1518,6 +1524,7 @@ fn guard_standing_chat_command(command: &Command) -> Result<()> {
                             issue: None,
                             build_cache: None,
                             immediate: false,
+                            request: None,
                             ..
                         }
                 }
@@ -3798,6 +3805,7 @@ fn task_cmd_on(
             solo,
             urgent,
             immediate,
+            request,
             attach,
             force,
             json,
@@ -3805,20 +3813,59 @@ fn task_cmd_on(
             build_cache,
         } => Box::pin(async move {
             let recovery = standing.standing_task.is_some();
-            ensure!(
-                !immediate
-                    || (!recovery
-                        && !chat_has_control_channel()
-                        && std::env::var_os("MAGI_RUN").is_none()
-                        && std::env::var_os("MAGI_NODE").is_none()),
-                "--immediate is owner-only and cannot be enabled by agent seats, chats, or standing recovery"
-            );
+            let has_channel = chat_has_control_channel();
+            let chat_immediate = immediate
+                && !recovery
+                && !magi::chat_control::standing_turn()
+                && has_channel
+                && std::env::var("MAGI_RUN")
+                    .ok()
+                    .is_some_and(|v| !v.is_empty());
+            let terminal_owner = !recovery
+                && !has_channel
+                && !magi::chat_control::standing_turn()
+                && !magi::chat_control::has_channel()
+                && std::env::var_os("MAGI_RUN").is_none()
+                && std::env::var_os("MAGI_NODE").is_none()
+                && std::env::var_os("MAGI_SEAT").is_none()
+                && !magi::worker::INVOCATION_ENV
+                    .iter()
+                    .any(|key| std::env::var_os(key).is_some());
+            let immediate_request = if immediate {
+                if chat_immediate {
+                    let req = request.context(
+                        "immediate task filing from an owner chat requires --request <id> over the authenticated chat control channel; reuse the exact same ID and arguments after an uncertain result",
+                    )?;
+                    ensure!(
+                        magi::ask::valid_asset_name(&req),
+                        "immediate filing --request must be a safe filename of at most 64 bytes"
+                    );
+                    Some(req)
+                } else {
+                    ensure!(
+                        terminal_owner,
+                        "--immediate is owner-only and cannot be enabled by agent seats, chats, or standing recovery"
+                    );
+                    ensure!(
+                        request.is_none(),
+                        "--request is only supported for immediate task filing over an authenticated chat control channel"
+                    );
+                    None
+                }
+            } else {
+                ensure!(
+                    request.is_none(),
+                    "--request requires --immediate in an authenticated owner chat turn"
+                );
+                None
+            };
             ensure!(
                 !recovery
                     || (!force
                         && issue.is_none()
                         && build_cache.is_none()
                         && !immediate
+                        && immediate_request.is_none()
                         && std::env::var("MAGI_NODE").as_deref() == Ok(queue::CHAT_NODE)),
                 "standing fix filing requires a chat turn and cannot use --force, --issue, --build-cache, or --immediate"
             );
@@ -3852,7 +3899,7 @@ fn task_cmd_on(
             } else {
                 resolve_repo(&repo, &cwd, Some(&text)).await?
             };
-            if !force && !recovery {
+            if !force && !recovery && !chat_immediate {
                 let home = q
                     .root()
                     .parent()
@@ -3878,26 +3925,32 @@ fn task_cmd_on(
             } else {
                 Default::default()
             };
-            let task = if recovery || chat_has_control_channel() {
-                let response =
-                    control_from_chat(standing.wrap(magi::chat_control::Operation::Add {
-                        filing: Box::new(magi::chat_control::Filing {
-                            title,
-                            instruction: text,
-                            repo,
-                            source,
-                            issue,
-                            sources: selected,
-                            hold,
-                            priority,
-                            solo,
-                            urgent,
-                            implementers,
-                            build_cache,
-                            attach: absolute_paths(&attach, &cwd),
-                        }),
-                    }))
-                    .await?;
+            let task = if recovery || has_channel {
+                let filing = Box::new(magi::chat_control::Filing {
+                    title,
+                    instruction: text,
+                    repo,
+                    source,
+                    issue,
+                    sources: selected,
+                    hold,
+                    priority,
+                    solo,
+                    urgent,
+                    implementers,
+                    build_cache,
+                    attach: absolute_paths(&attach, &cwd),
+                });
+                let operation = if let Some(request) = immediate_request {
+                    magi::chat_control::Operation::AddImmediate {
+                        request,
+                        filing,
+                        force,
+                    }
+                } else {
+                    standing.wrap(magi::chat_control::Operation::Add { filing })
+                };
+                let response = Box::pin(control_from_chat(operation)).await?;
                 serde_json::from_str::<Task>(&response)?
             } else {
                 let mut task = Task::new(title, text, repo, source);
@@ -4645,8 +4698,14 @@ async fn task_cmd_inner(command: TaskCmd, q: Queue) -> Result<()> {
         TaskCmd::Immediate { id, clear } => {
             anyhow::ensure!(
                 !chat_has_control_channel()
+                    && !magi::chat_control::has_channel()
+                    && !magi::chat_control::standing_turn()
                     && std::env::var_os("MAGI_RUN").is_none()
-                    && std::env::var_os("MAGI_NODE").is_none(),
+                    && std::env::var_os("MAGI_NODE").is_none()
+                    && std::env::var_os("MAGI_SEAT").is_none()
+                    && !magi::worker::INVOCATION_ENV
+                        .iter()
+                        .any(|key| std::env::var_os(key).is_some()),
                 "magi task immediate is owner-only and cannot be used from agent seats or chats"
             );
             let t = set_task_immediate(&q, &id, clear)?;
@@ -7549,8 +7608,12 @@ mod tests {
         assert!(Cli::try_parse_from(["magi", "task", "implementers", "abcd", "-1"]).is_err());
     }
 
-    #[tokio::test]
-    async fn task_add_attach_copies_and_edit_attach_only_keeps_the_text() {
+    #[test]
+    fn task_add_attach_copies_and_edit_attach_only_keeps_the_text() {
+        on_cli_stack(task_add_attach_case);
+    }
+
+    async fn task_add_attach_case() {
         let dir = tempfile::tempdir().unwrap();
         let q = Queue::at(dir.path().join("queue"));
         let shot = dir.path().join("shot.png");
@@ -7569,6 +7632,7 @@ mod tests {
                 hold: None,
                 urgent: false,
                 immediate: false,
+                request: None,
                 attach: vec![shot.clone()],
                 force: false,
                 json: false,
@@ -7719,6 +7783,7 @@ mod tests {
                 hold: None,
                 urgent: true,
                 immediate: false,
+                request: None,
                 attach: Vec::new(),
                 force: false,
                 json: false,
@@ -7744,6 +7809,7 @@ mod tests {
                 hold: None,
                 urgent: false,
                 immediate: false,
+                request: None,
                 attach: Vec::new(),
                 force: false,
                 json: false,
@@ -7794,11 +7860,52 @@ mod tests {
         let plain = Cli::try_parse_from(["magi", "task", "add", "do it"]).unwrap();
         match plain.command {
             Some(Command::Task {
-                command: TaskCmd::Add { immediate, .. },
+                command: TaskCmd::Add {
+                    immediate, request, ..
+                },
                 ..
-            }) => assert!(!immediate, "omitting --immediate must not turn it on"),
+            }) => {
+                assert!(!immediate, "omitting --immediate must not turn it on");
+                assert!(request.is_none());
+            }
             other => panic!("expected TaskCmd::Add, got {other:?}"),
         }
+
+        let with_req = Cli::try_parse_from([
+            "magi",
+            "task",
+            "add",
+            "--immediate",
+            "--request",
+            "req-shun-339",
+            "do it now",
+        ])
+        .unwrap();
+        match with_req.command {
+            Some(Command::Task {
+                command: TaskCmd::Add {
+                    immediate, request, ..
+                },
+                ..
+            }) => {
+                assert!(immediate);
+                assert_eq!(request.as_deref(), Some("req-shun-339"));
+            }
+            other => panic!("expected TaskCmd::Add, got {other:?}"),
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "magi",
+                "task",
+                "add",
+                "--request",
+                "req-without-immediate",
+                "do it",
+            ])
+            .is_err(),
+            "--request must require --immediate"
+        );
     }
 
     #[tokio::test]
@@ -7885,6 +7992,7 @@ mod tests {
                 hold: None,
                 urgent: false,
                 immediate: false,
+                request: None,
                 attach: Vec::new(),
                 force: false,
                 build_cache: None,
@@ -7910,6 +8018,7 @@ mod tests {
                 hold: None,
                 urgent: false,
                 immediate: false,
+                request: None,
                 attach: Vec::new(),
                 force: false,
                 build_cache: None,
@@ -7956,6 +8065,7 @@ mod tests {
                 hold: None,
                 urgent: false,
                 immediate: false,
+                request: None,
                 attach: Vec::new(),
                 force: false,
                 json: false,
@@ -7983,6 +8093,7 @@ mod tests {
                 hold: None,
                 urgent: false,
                 immediate: false,
+                request: None,
                 attach: Vec::new(),
                 force: false,
                 json: false,
@@ -8026,6 +8137,7 @@ mod tests {
                 hold: None,
                 urgent: false,
                 immediate: false,
+                request: None,
                 attach: Vec::new(),
                 force: false,
                 json: false,
@@ -8619,6 +8731,7 @@ done
                 hold: None,
                 urgent: false,
                 immediate: false,
+                request: None,
                 attach: Vec::new(),
                 force: false,
                 json: false,
@@ -8633,8 +8746,12 @@ done
         assert!(q.list().is_empty(), "no task must be left in the queue");
     }
 
-    #[tokio::test]
-    async fn task_add_accepts_a_real_repo_and_queues_the_task() {
+    #[test]
+    fn task_add_accepts_a_real_repo_and_queues_the_task() {
+        on_cli_stack(task_add_real_repo_case);
+    }
+
+    async fn task_add_real_repo_case() {
         let (_repo_dir, repo) = scratch_repo().await;
         let queue_dir = tempfile::tempdir().unwrap();
         let q = Queue::at(queue_dir.path().join("queue"));
@@ -8653,6 +8770,7 @@ done
                 hold: None,
                 urgent: false,
                 immediate: false,
+                request: None,
                 attach: Vec::new(),
                 force: false,
                 json: false,
@@ -8671,15 +8789,19 @@ done
 
     #[test]
     fn task_add_refuses_a_duplicate_until_forced() {
-        // Exercise the CLI dispatcher with the same stack budget as main.
+        on_cli_stack(task_add_duplicate_case);
+    }
+
+    // Construct and poll CLI futures with the same stack budget as main.
+    fn on_cli_stack<F: Future<Output = ()>>(test: impl FnOnce() -> F + Send + 'static) {
         std::thread::Builder::new()
             .stack_size(STACK_SIZE)
-            .spawn(|| {
+            .spawn(move || {
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .unwrap()
-                    .block_on(task_add_duplicate_case())
+                    .block_on(test())
             })
             .unwrap()
             .join()
@@ -8739,6 +8861,7 @@ command = ['sh', '-c', 'cat >/dev/null; printf "%s" "{\"duplicate\":true,\"reaso
             hold: None,
             urgent: false,
             immediate: false,
+            request: None,
             attach: Vec::new(),
             force,
             json: false,

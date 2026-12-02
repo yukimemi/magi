@@ -1857,20 +1857,21 @@ impl TalkTurnGuard {
     }
 
     #[cfg(test)]
-    /// `talk::respond` while renewing the on-disk lease, so a turn longer
+    /// `talk::respond_at` while renewing the on-disk lease, so a turn longer
     /// than the lease's TTL still reads as held to other processes.
-    async fn respond(
+    async fn respond_at(
         &self,
         talk: &mut Talk,
         talks: &Talks,
         cfg: &Config,
         text: &str,
+        submitted_input: Option<usize>,
     ) -> anyhow::Result<()> {
         let lease = self
             .lease
             .as_ref()
             .context("the turn guard no longer holds its lease")?;
-        talk::respond(lease, talk, talks, cfg, text).await
+        talk::respond_at(lease, talk, talks, cfg, text, submitted_input).await
     }
 
     /// Release while the caller already holds the claim mutex, closing the
@@ -10224,7 +10225,11 @@ async fn talk_say(
             // exactly as it would have for a caller that stayed connected.
             let _ = tx.send(Ok((queued, thinking)));
 
-            if let Err(e) = turn_guard.respond(&mut talk, &talks, &cfg, &text).await {
+            let turn_index = talk.turns.len() - 1;
+            if let Err(e) = turn_guard
+                .respond_at(&mut talk, &talks, &cfg, &text, Some(turn_index))
+                .await
+            {
                 // `respond` records the failure in the transcript itself,
                 // which is what the phone reads; this line is for the
                 // operator's terminal.
@@ -10425,7 +10430,7 @@ async fn drain_loop_started(
         let drained = blocking({
             let talks = talks.clone();
             move || {
-                let result = talk::drain(&mut talk, &talks);
+                let result = talk::drain_indexed(&mut talk, &talks);
                 Ok((talk, result))
             }
         })
@@ -10446,7 +10451,7 @@ async fn drain_loop_started(
             }
         };
         talk = next_talk;
-        let drained = match result {
+        let (drained, drained_index) = match result {
             Ok(Some(drained)) => drained,
             Ok(None) => {
                 let mut live = live_set.lock().unwrap_or_else(PoisonError::into_inner);
@@ -10471,7 +10476,10 @@ async fn drain_loop_started(
             let _ = started.send(true);
         }
         let responded = match turn.as_ref() {
-            Some(turn) => turn.respond(&mut talk, &talks, &cfg, &drained).await,
+            Some(turn) => {
+                turn.respond_at(&mut talk, &talks, &cfg, &drained, Some(drained_index))
+                    .await
+            }
             None => Err(anyhow::anyhow!("the turn guard was released")),
         };
         if let Err(e) = responded {

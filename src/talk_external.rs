@@ -100,6 +100,44 @@ fn owner_input(
     Ok(owner.is_some())
 }
 
+/// Verify that `turn_index` is either not a CLI submission or carries a valid,
+/// uncorrupted durable [`OwnerBinding`] matching the persisted transcript turn.
+///
+/// Returns `Ok(Some(request_id))` for a verified `send-owner` turn, `Ok(None)`
+/// when `turn_index` was not submitted via CLI ingress, and `Err` for external
+/// or unbound/tampered CLI turns.
+pub(crate) fn verify_owner_turn(
+    store: &Talks,
+    talk: &Talk,
+    turn_index: usize,
+) -> Result<Option<String>> {
+    let matches: Vec<&Request> = talk
+        .external_requests
+        .iter()
+        .filter(|r| r.input_turn == turn_index)
+        .collect();
+    if matches.is_empty() {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        matches.len() == 1,
+        "ambiguous CLI submission provenance for this turn"
+    );
+    let record = matches[0];
+    let binding = read_binding(store, &record.request)?;
+    let is_owner = owner_input(
+        &talk.id,
+        talk.turns.get(turn_index),
+        record,
+        binding.as_ref(),
+    )?;
+    anyhow::ensure!(
+        is_owner,
+        "external CLI submissions cannot authorize immediate task filing"
+    );
+    Ok(Some(record.request.clone()))
+}
+
 fn ingress(owner: bool) -> &'static str {
     if owner { "owner" } else { "external" }
 }
