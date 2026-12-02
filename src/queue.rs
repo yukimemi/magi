@@ -150,7 +150,11 @@ use crate::id_reserve::{IdSource, path_exists};
 ///
 /// 26: typed conclusive `head_e2e` machine hold cause.
 /// 27: issue provenance independent of filing attribution.
-pub const SCHEMA: u32 = 27;
+///
+/// 28: a completed task that no chat filed (a person's, an issue's) owes its
+/// completion report to its linked task chat. Eligibility belongs to the
+/// completion event, not the mutable task schema.
+pub const SCHEMA: u32 = 28;
 
 const RECOVERY_HOLD_SCHEMA: u32 = 24;
 
@@ -505,6 +509,9 @@ pub struct CompletionEvent {
     pub occurrence: String,
     /// Kind of transition.
     pub action: CompletionAction,
+    /// This completion occurred with linked task chat reporting enabled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) linked_chat_notice: bool,
     /// Decision origin.
     pub actor: CompletionActor,
     /// Explanation retained verbatim.
@@ -559,6 +566,10 @@ pub struct Task {
     /// Durable destination for task decision messages (including tasks filed outside chat).
     #[serde(default)]
     pub chat: Option<String>,
+    /// None for existing links; false while a new destination is reserved but
+    /// not yet created; true once creation has succeeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) chat_destination_ready: Option<bool>,
     /// Higher runs first; ties break oldest-first so nothing starves.
     #[serde(default)]
     pub priority: i32,
@@ -1270,6 +1281,7 @@ impl Task {
             source,
             issue: None,
             chat: None,
+            chat_destination_ready: None,
             priority: 0,
             solo: false,
             status: TaskStatus::Queued,
@@ -1624,8 +1636,21 @@ impl Task {
     }
 
     /// A chat-filed task owes each material final outcome at most one notice.
+    /// A completed task filed by a person or an issue owes its completion to
+    /// the task chat if the completion event opted into linked reporting.
     pub fn chat_notice_due(&self) -> Option<String> {
-        self.filed_by_chat()?;
+        if self.filed_by_chat().is_none()
+            && !(self.status == TaskStatus::Done
+                && self
+                    .completion_history
+                    .iter()
+                    .rev()
+                    .find(|event| event.action == CompletionAction::Complete)
+                    .is_some_and(|event| event.linked_chat_notice)
+                && !matches!(self.source, Source::Agent { .. }))
+        {
+            return None;
+        }
         if self.schema < 13 {
             return None;
         }
@@ -1794,6 +1819,7 @@ impl Task {
                 crate::rng::entropy()
             ),
             action,
+            linked_chat_notice: action == CompletionAction::Complete,
             actor: context.actor,
             reason: context.reason,
             discard: context.discard,
@@ -3824,6 +3850,9 @@ impl Queue {
             if task.issue.is_none() {
                 task.issue = stored.issue.clone();
             }
+            task.chat_destination_ready = task
+                .chat_destination_ready
+                .max(stored.chat_destination_ready);
             append_missing(&mut task.chat_notices, stored.chat_notices);
             for failure in stored.startup_failures {
                 task.record_startup_failure(failure);
@@ -7781,15 +7810,34 @@ mod tests {
     }
 
     #[test]
-    fn a_chat_notice_needs_a_chat_source_and_a_current_schema() {
+    fn a_chat_notice_needs_a_chat_source_or_an_eligible_completion() {
         let mut human = task("h");
         human.succeed(completion(&human));
-        assert_eq!(human.chat_notice_due(), None);
-        // A follow-up only inherits the chat; it did not file the task.
-        let mut inherited = task("i");
-        inherited.origin_chat = Some("20260902-000000-beef".to_owned());
-        inherited.succeed(completion(&inherited));
-        assert_eq!(inherited.chat_notice_due(), None);
+        assert!(human.chat_notice_due().is_some(), "owed to the task chat");
+        let mut historical = task("o");
+        historical.succeed(completion(&historical));
+        historical.schema = SCHEMA - 1;
+        historical
+            .completion_history
+            .last_mut()
+            .unwrap()
+            .linked_chat_notice = false;
+        assert_eq!(
+            historical.chat_notice_due(),
+            None,
+            "history is not replayed"
+        );
+        let mut agent = task("a");
+        agent.source = Source::Agent {
+            run: "r".into(),
+            node: "implement".into(),
+        };
+        agent.succeed(completion(&agent));
+        assert_eq!(
+            agent.chat_notice_due(),
+            None,
+            "a run's task is not chat-owed"
+        );
         let mut old = chat_task();
         old.schema = 12;
         old.status = TaskStatus::Done;

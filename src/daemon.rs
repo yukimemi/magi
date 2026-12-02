@@ -13449,6 +13449,14 @@ mod tests {
             state.reserve_under(&home).unwrap();
             state.save_under(&home).unwrap();
             let mut task = task();
+            // Keep completion delivery real but do not launch a native chat
+            // worker from this control-only fixture. An unsent owner draft
+            // must remain unsent when the outcome report is appended.
+            let talks = crate::talk::Talks::at(home.join("talks"));
+            let mut chat = crate::talk::seeded_for_test("task-chat", opts.repo.clone());
+            talks.put(&mut chat).unwrap();
+            crate::talk::queue(&mut chat, &talks, "unsent owner draft", Vec::new()).unwrap();
+            task.chat = Some(chat.id.clone());
             task.runs.push(state.id.clone());
             queue.put(&mut task).unwrap();
             let claim = queue.claim(&task.id).unwrap();
@@ -13530,6 +13538,10 @@ mod tests {
             let after = queue.get(&task.id).unwrap();
             assert_eq!(after.status, TaskStatus::Done, "answer after {operation}");
             assert!(after.action_applied(&q.id));
+            assert!(after.chat_notice_due().is_none());
+            let chat = talks.get(&chat.id).unwrap();
+            assert_eq!(chat.pending_messages.len(), 2);
+            assert!(crate::chat_notify::talks_to_start(&talks).is_empty());
             for service in [operation, "housekeeping"] {
                 assert_eq!(
                     std::fs::read(home.join("service-ticks").join(format!("daemon-{service}")))
