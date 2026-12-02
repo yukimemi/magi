@@ -71,6 +71,16 @@ pub struct Request {
     #[arg(long)]
     #[serde(default)]
     pub evidence_digest: Option<String>,
+    /// Reopen audit occurrence (see `task show`) whose manual hold this owner-approved
+    /// grant may lift for the same retained run. Review and gate grants only.
+    #[arg(long)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reopen_occurrence: Option<String>,
+    /// Explicit approval of the current ambiguous legacy hold, as
+    /// <held_at>/<operator_decided_at> from `task show --json`.
+    #[arg(long, requires = "reopen_occurrence")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_legacy_reopen_hold: Option<String>,
 }
 
 /// Durably proven single-commit mechanical `verify.pre_gate` transition from
@@ -656,6 +666,10 @@ pub(crate) async fn grant_with_claim(
         "only base-conflict grants support --replace-request"
     );
     ensure!(
+        request.confirm_legacy_reopen_hold.is_none() || request.reopen_occurrence.is_some(),
+        "legacy reopen hold confirmation requires --reopen-occurrence"
+    );
+    ensure!(
         !request.reason.trim().is_empty() && request.reason.len() <= 4096,
         "reason must contain 1..=4096 bytes"
     );
@@ -716,7 +730,40 @@ pub(crate) async fn grant_with_claim(
         && matches!(request.kind, Kind::Review | Kind::Gate)
         && owner_requested_at.is_some_and(|at| task.held_at.is_some_and(|held| at >= held))
         && task.held_for_recovery_budget(&state);
-    controls(home, &task, &state, request.kind, explicit_budget_override)?;
+    let reopen_override = match request.reopen_occurrence.as_deref() {
+        None => false,
+        Some(occurrence) => {
+            ensure!(
+                matches!(request.kind, Kind::Review | Kind::Gate),
+                "repair grant refused: --reopen-occurrence applies to review and gate grants only"
+            );
+            ensure!(
+                owner_requested_at.is_some_and(|at| {
+                    task.held_at.is_some_and(|held| at >= held)
+                        && task
+                            .operator_decided_at
+                            .is_some_and(|decision| at >= decision)
+                }),
+                "repair grant refused: lifting a reopen hold requires a current owner request"
+            );
+            ensure!(
+                task.held_by_reopen(
+                    occurrence,
+                    &state.id,
+                    request.confirm_legacy_reopen_hold.as_deref()
+                ),
+                "repair grant refused: the task hold is not the unchanged hold of reopen occurrence {occurrence} for this run"
+            );
+            true
+        }
+    };
+    controls(
+        home,
+        &task,
+        &state,
+        request.kind,
+        explicit_budget_override || reopen_override,
+    )?;
     owner_effects_settled(home, &task, &state)?;
     unique_owner(queue, &task, &state)?;
     ensure!(
@@ -1359,6 +1406,8 @@ mod tests {
                 instruction: None,
                 replace_request: None,
                 evidence_digest: None,
+                reopen_occurrence: None,
+                confirm_legacy_reopen_hold: None,
             },
             at: "2026-06-01T00:00:03Z".parse().unwrap(),
             decision: None,
@@ -1405,6 +1454,8 @@ mod tests {
                     instruction: None,
                     replace_request: None,
                     evidence_digest: None,
+                    reopen_occurrence: None,
+                    confirm_legacy_reopen_hold: None,
                 },
                 at: "2026-06-01T00:00:00Z".parse().unwrap(),
                 decision: None,
@@ -1496,6 +1547,8 @@ mod tests {
                     instruction: Some("keep both".into()),
                     replace_request: None,
                     evidence_digest: None,
+                    reopen_occurrence: None,
+                    confirm_legacy_reopen_hold: None,
                 },
                 at: "2026-06-01T00:00:00Z".parse().unwrap(),
                 decision: None,

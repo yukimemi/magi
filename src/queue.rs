@@ -150,9 +150,11 @@ use crate::id_reserve::{IdSource, path_exists};
 ///
 /// 26: typed conclusive `head_e2e` machine hold cause.
 /// 27: issue provenance independent of filing attribution.
-pub const SCHEMA: u32 = 27;
+/// 28: distinguish a recorded reopen hold from an ambiguous legacy snapshot.
+pub const SCHEMA: u32 = 28;
 
 const RECOVERY_HOLD_SCHEMA: u32 = 24;
+const REOPEN_HOLD_SCHEMA: u32 = 28;
 
 /// Candidate order only: all claims, lanes and eligibility gates still apply.
 /// Upgrade-parked runs retain their pass-start order ahead of ordinary work,
@@ -392,6 +394,16 @@ pub enum CompletionAction {
     Reopen,
 }
 
+/// The manual hold created by one reopen occurrence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ReopenHold {
+    occurrence: String,
+    held_at: Timestamp,
+    decision: Option<Timestamp>,
+    #[serde(default)]
+    legacy: bool,
+}
+
 /// Run and publication evidence observed when a task decision was made.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompletionRunSnapshot {
@@ -615,6 +627,10 @@ pub struct Task {
     pub hold_source: Option<HoldSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     recovery_budget_hold: Option<RecoveryBudgetHold>,
+    /// Identity of the manual hold a reopen produced; stale once any later hold or
+    /// owner decision changes `held_at` or `operator_decided_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reopen_hold: Option<ReopenHold>,
     /// Disk resource wait recorded by the admission gate; never owner consent.
     #[serde(default)]
     pub machine_hold_cause: Option<MachineHoldCause>,
@@ -1282,6 +1298,7 @@ impl Task {
             hold_reason: None,
             hold_source: None,
             recovery_budget_hold: None,
+            reopen_hold: None,
             machine_hold_cause: None,
             disk_resume_run: None,
             disk_checked_at: None,
@@ -1826,6 +1843,15 @@ impl Task {
         self.record_completion(CompletionAction::Reopen, context);
         self.hold_manual(reason);
         self.resume_override = None;
+        self.reopen_hold =
+            self.held_at
+                .zip(self.completion_history.last())
+                .map(|(held_at, event)| ReopenHold {
+                    occurrence: event.occurrence.clone(),
+                    held_at,
+                    decision: self.operator_decided_at,
+                    legacy: false,
+                });
         self.fresh_start = false;
         self.last_error = None;
         self.diagnostic = None;
@@ -1911,6 +1937,7 @@ impl Task {
         if self.schema < RECOVERY_HOLD_SCHEMA && self.recovery_budget_hold.is_none() {
             self.recovery_budget_hold = self.legacy_recovery_budget_hold();
         }
+        self.snapshot_legacy_reopen_hold();
         self.schema = self.schema.max(SCHEMA);
     }
 
@@ -1919,6 +1946,7 @@ impl Task {
     fn note_held(&mut self) {
         self.stamp_schema();
         self.recovery_budget_hold = None;
+        self.reopen_hold = None;
         let continuing = self.status == TaskStatus::Held
             || (self.status == TaskStatus::Blocked
                 && (self.blocked_from == Some(TaskStatus::Held)
@@ -2842,6 +2870,7 @@ impl Task {
         self.hold_reason = None;
         self.held_at = None;
         self.recovery_budget_hold = None;
+        self.reopen_hold = None;
         self.resume_override = Some(OperatorResume {
             question_id: String::new(),
             at: receipt.at,
@@ -2849,6 +2878,72 @@ impl Task {
             forced: true,
             pinned_run: Some(receipt.request.run.clone()),
         });
+    }
+
+    /// A legacy record can identify the current hold, but cannot prove that
+    /// it was never replaced. Preserve that distinction across schema upgrades.
+    fn snapshot_legacy_reopen_hold(&mut self) {
+        if self.schema >= REOPEN_HOLD_SCHEMA || self.reopen_hold.is_some() {
+            return;
+        }
+        let Some(event) = self.completion_history.last() else {
+            return;
+        };
+        if event.action == CompletionAction::Reopen
+            && self.status == TaskStatus::Held
+            && self.hold_source == Some(HoldSource::Manual)
+            && event.reason.is_some()
+            && self.hold_reason == event.reason
+            && let (Some(held_at), Some(decision)) = (self.held_at, self.operator_decided_at)
+            && held_at >= event.at
+            && decision >= event.at
+        {
+            self.reopen_hold = Some(ReopenHold {
+                occurrence: event.occurrence.clone(),
+                held_at,
+                decision: Some(decision),
+                legacy: true,
+            });
+        }
+    }
+
+    /// A legacy snapshot additionally requires explicit approval of the
+    /// current hold timestamps, not an inference from temporal proximity.
+    pub(crate) fn held_by_reopen(
+        &self,
+        occurrence: &str,
+        run: &str,
+        legacy_confirmation: Option<&str>,
+    ) -> bool {
+        let Some(event) = self.completion_history.last() else {
+            return false;
+        };
+        if self.status != TaskStatus::Held
+            || self.hold_source != Some(HoldSource::Manual)
+            || !self.blocked_by.is_empty()
+            || self.resume_override.is_some()
+            || self.fresh_start
+            || event.action != CompletionAction::Reopen
+            || event.occurrence != occurrence
+            || event.run.as_ref().map(|r| r.id.as_str()) != Some(run)
+            || event.reason.is_none()
+            || self.hold_reason != event.reason
+        {
+            return false;
+        }
+        let (Some(held_at), Some(decided), Some(hold)) =
+            (self.held_at, self.operator_decided_at, &self.reopen_hold)
+        else {
+            return false;
+        };
+        hold.occurrence == occurrence
+            && hold.held_at == held_at
+            && hold.decision == Some(decided)
+            && if hold.legacy {
+                legacy_confirmation == Some(format!("{held_at}/{decided}").as_str())
+            } else {
+                legacy_confirmation.is_none()
+            }
     }
 
     /// Put a held or finished task back in line, with its attempt count reset
@@ -3731,6 +3826,7 @@ impl Queue {
             if task.updated_at < stored.updated_at
                 && (task.sync_only != stored.sync_only
                     || stored.sync_only.is_some()
+                    || (task.reopen_hold.is_some() && task.reopen_hold != stored.reopen_hold)
                     || stored
                         .recovery_budget_hold
                         .as_ref()
@@ -4607,6 +4703,7 @@ fn read_path(path: &Path) -> Result<Task> {
         );
     }
     task.preserve_legacy_build_cache();
+    task.snapshot_legacy_reopen_hold();
     if task.schema < 22
         && task.status == TaskStatus::Held
         && task.hold_source == Some(HoldSource::Machine)
