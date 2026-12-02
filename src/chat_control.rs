@@ -110,6 +110,17 @@ pub enum Operation {
         /// Validated filing inputs, without task state or a caller-selected id.
         filing: Box<Filing>,
     },
+    /// File a new immediate task through the authenticated bridge on an
+    /// explicit owner chat turn, bound by a durable per-request receipt.
+    AddImmediate {
+        /// Durable idempotency key; reuse only for identical arguments in this turn.
+        request: String,
+        /// Validated filing inputs; only this path enables `Task::immediate`.
+        filing: Box<Filing>,
+        /// Skip launcher duplicate screening only when explicitly forced.
+        #[serde(default)]
+        force: bool,
+    },
     /// Mark a task complete using the terminal's transition.
     Done {
         /// Task id or unambiguous prefix.
@@ -323,6 +334,7 @@ pub async fn dispatch(
             | Operation::SyncBaseOnly { .. }
             | Operation::Goal { .. }
             | Operation::Standing { .. }
+            | Operation::AddImmediate { .. }
     ) {
         #[cfg(unix)]
         {
@@ -369,7 +381,7 @@ pub async fn dispatch(
 }
 
 /// The transport supplies immutable launcher authority, never the CLI frame.
-async fn execute_authenticated(
+pub(crate) async fn execute_authenticated(
     queue: &Queue,
     home: &Path,
     talks: &Talks,
@@ -509,6 +521,16 @@ async fn execute(
             );
             serde_json::to_string(&file_task(queue, *filing)?)?
         }
+        Operation::AddImmediate {
+            request,
+            filing,
+            force,
+        } => serde_json::to_string(
+            &Box::pin(crate::immediate_filing_control::file(
+                queue, home, talks, talk, &request, *filing, force,
+            ))
+            .await?,
+        )?,
         Operation::Done {
             task,
             reason,
@@ -793,7 +815,7 @@ async fn execute(
     })
 }
 
-fn file_task(queue: &Queue, filing: Filing) -> Result<Task> {
+pub(crate) fn build_task(filing: Filing, immediate: bool) -> Task {
     let mut task = Task::new(filing.title, filing.instruction, filing.repo, filing.source);
     task.issue = filing.issue;
     task.sources = filing.sources;
@@ -803,6 +825,7 @@ fn file_task(queue: &Queue, filing: Filing) -> Result<Task> {
     task.priority = filing.priority;
     task.solo = filing.solo;
     task.urgent = filing.urgent;
+    task.immediate = immediate;
     if filing.implementers.is_some() || filing.build_cache.is_some() {
         task.overrides = Some(crate::queue::RunOverrides {
             inherit_daemon_options: filing.implementers.is_none(),
@@ -811,10 +834,16 @@ fn file_task(queue: &Queue, filing: Filing) -> Result<Task> {
             ..Default::default()
         });
     }
-    if filing.attach.is_empty() {
+    task
+}
+
+fn file_task(queue: &Queue, filing: Filing) -> Result<Task> {
+    let attach = filing.attach.clone();
+    let mut task = build_task(filing, false);
+    if attach.is_empty() {
         queue.put(&mut task)?;
     } else {
-        queue.attach_and_put(&mut task, &filing.attach)?;
+        queue.attach_and_put(&mut task, &attach)?;
     }
     Ok(task)
 }
@@ -875,6 +904,11 @@ fn admit_goal_operation(
                     if run == talk_id && node == crate::queue::CHAT_NODE),
                 "goal filing must retain this conversation's provenance"
             );
+        }
+        Operation::AddImmediate { .. } => {
+            bail!(
+                "automatic goal turns cannot file immediate tasks; explicit owner input is required"
+            )
         }
         Operation::Done { discard: true, .. } | Operation::Reopen { .. } => {
             anyhow::bail!("task discard and reopen require an explicit owner turn");

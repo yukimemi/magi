@@ -465,10 +465,17 @@ consuming ordinary or urgent concurrency slots.
   Dependencies (`blocked`), manual/machine holds, the active interrupt gate,
   quota cooldown, disk admission, repository coordination, resource waits,
   merge approvals, and claim exclusivity remain enforced.
-- **Owner-only & independent of urgent:** agent seats, chats, and standing
-  recovery cannot enable `--immediate`. `immediate` and `urgent` are stored
-  independently so both may be set on the same task; clearing immediate leaves
-  a saved `urgent` setting intact.
+- **Owner-only & independent of urgent:** ordinary agent seats, external
+  messages, automatic/goal turns, and standing recovery cannot enable
+  `--immediate`. From an explicit owner chat turn (Web Chat or local
+  `magi talk send-owner`), `magi task add --immediate --request <id> ...`
+  dispatches `Operation::AddImmediate` exclusively over the authenticated chat
+  control bridge (never falling back to local store writes), binds the durable
+  request receipt to the conversation, owner turn occurrence, normalized
+  repository, and complete filing parameters, and preserves idempotency across
+  exact retries. `magi task immediate <ID>` remains terminal-owner-only.
+  `immediate` and `urgent` are stored independently so both may be set on the
+  same task; clearing immediate leaves a saved `urgent` setting intact.
 - **Persisted mode, reservation lane, and admission status:** immediate tasks
   reserve the dedicated `immediate` lane (separate from `ordinary`, `urgent`,
   and decision-only `decision` resumes) across scheduler replacement and

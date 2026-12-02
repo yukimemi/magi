@@ -2294,6 +2294,12 @@ pub fn posts_since_last_reply(talk: &Talk) -> Option<String> {
 
 /// Promote the current durable draft to one operator turn.
 pub fn drain(talk: &mut Talk, store: &Talks) -> Result<Option<String>> {
+    Ok(drain_indexed(talk, store)?.map(|(text, _)| text))
+}
+
+/// [`drain`], also returning the exact transcript index of the promoted turn so
+/// concurrent task posts cannot shift turn identification.
+pub(crate) fn drain_indexed(talk: &mut Talk, store: &Talks) -> Result<Option<(String, usize)>> {
     let _guard = store.guard()?;
     let mut fresh = store
         .get(&talk.id)
@@ -2306,6 +2312,7 @@ pub fn drain(talk: &mut Talk, store: &Talks) -> Result<Option<String>> {
     let attachments = std::mem::take(&mut fresh.pending_attachments);
     let breaks = fresh.pending_breaks.take();
     let messages = std::mem::take(&mut fresh.pending_messages);
+    let index = fresh.turns.len();
     fresh.turns.push(Turn {
         sender: Some(Sender::Operator),
         who: Who::Operator,
@@ -2319,7 +2326,7 @@ pub fn drain(talk: &mut Talk, store: &Talks) -> Result<Option<String>> {
     });
     store.put(&mut fresh)?;
     *talk = fresh;
-    Ok(Some(text))
+    Ok(Some((text, index)))
 }
 
 /// One operator turn and one agent turn, appended - the synchronous form, used
@@ -2334,7 +2341,8 @@ pub async fn say(
 ) -> Result<()> {
     check_lease(lease, talk)?;
     let text = record(talk, store, text, attachments)?;
-    respond(lease, talk, store, cfg, &text).await
+    let index = talk.turns.len() - 1;
+    respond_at(lease, talk, store, cfg, &text, Some(index)).await
 }
 
 /// The agent's half of a turn: invoke, append, flush. Pairs with [`record`].
@@ -2352,7 +2360,7 @@ pub async fn respond(
     respond_at(lease, talk, store, cfg, text, None).await
 }
 
-async fn respond_at(
+pub(crate) async fn respond_at(
     lease: &TurnLease,
     talk: &mut Talk,
     store: &Talks,
@@ -2900,7 +2908,7 @@ async fn turn(
 
     let source = if external_input {
         crate::chat_goal::Source::External
-    } else if cfg.talk.standing_authorization && crate::chat_goal::automatic_input() {
+    } else if crate::chat_goal::automatic_input() {
         crate::chat_goal::Source::Automatic
     } else if let Some(index) = input_turn {
         if input.is_some_and(|turn| {
@@ -3718,6 +3726,18 @@ pub fn briefing_for(
          decide. Write <instruction> so that an implementer who has \
          never seen this conversation can act on it alone - it is everything \
          they get. {shape}\n\n\
+         Only when the owner explicitly asks in the current owner chat turn \
+         to file a task as immediate, run:\n\n\
+         magi task add --immediate --request <unique-id> {flag} --repo {repo} <instruction>\n\n\
+         Never infer `--immediate` from general urgency, and never use it on \
+         external messages, automatic notices, goal wakes, or standing \
+         recovery. Generate a fresh `--request <unique-id>` for each explicit \
+         owner request, reuse the exact same `--request` ID and identical \
+         arguments after an interrupted or uncertain call, and never reuse an \
+         ID with changed arguments, attachments, or repository. Immediate \
+         filing requires the authenticated control channel; if it is refused, \
+         report the refusal to the owner and do not silently downgrade to \
+         `--urgent` or ordinary filing without asking.\n\n\
          If the operator asks for something in a different repository, \
          --repo does not have to be a full path: --repo owner/repo (or just \
          repo, when that is unambiguous) is resolved against local checkouts \
@@ -5842,16 +5862,43 @@ mod tests {
         assert_eq!(solo, briefing(repo, "", false));
         assert!(solo.contains("magi task add --solo --repo"));
         assert!(solo.contains("magi task add --solo --attach"));
+        assert!(solo.contains("magi task add --immediate --request <unique-id> --solo --repo"));
+        assert!(solo.contains("do not silently downgrade to `--urgent`"));
         for n in [2u8, 3] {
             let b = briefing_for(repo, "", false, None, None, n);
             assert!(
                 b.contains(&format!("magi task add --implementers {n} --repo")),
                 "{b}"
             );
+            assert!(
+                b.contains(&format!(
+                    "magi task add --immediate --request <unique-id> --implementers {n} --repo"
+                )),
+                "{b}"
+            );
             assert!(b.contains(&format!("magi task add --implementers {n} --attach")));
             assert!(!b.contains("task add --solo"), "{b}");
             assert!(!b.contains("Use --solo"), "{b}");
         }
+    }
+
+    #[test]
+    fn drain_indexed_returns_exact_turn_index_across_concurrent_posts() {
+        let (tmp, talks) = store();
+        let spec = mock_agent(tmp.path(), ECHO, BTreeMap::new());
+        let cfg = config(spec);
+        let mut talk = begin(&talks, &cfg, tmp.path().to_owned(), None).expect("begin");
+        queue(&mut talk, &talks, "owner queued text", Vec::new()).unwrap();
+        let (drained, index) = drain_indexed(&mut talk, &talks).unwrap().unwrap();
+        assert_eq!(drained, "owner queued text");
+        assert_eq!(index, 0);
+        // A concurrent task post appends at index 1 without changing the drained turn's index.
+        post(&talks, &talk.id, "task progress update", "run-123").unwrap();
+        let fresh = talks.get(&talk.id).unwrap();
+        assert_eq!(fresh.turns.len(), 2);
+        assert_eq!(fresh.turns[index].body, "owner queued text");
+        assert_eq!(fresh.turns[index].who, Who::Operator);
+        assert_eq!(fresh.turns[1].posted_by.as_deref(), Some("run-123"));
     }
 
     #[test]

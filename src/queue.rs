@@ -3430,6 +3430,76 @@ impl Queue {
         Ok(true)
     }
 
+    /// Pick a fresh task id that currently has no task record, claim, or
+    /// attachment directory on disk. Used by two-phase durable receipts that
+    /// persist the reserved id before writing to the queue.
+    pub(crate) fn reserve_unused_id(&self) -> Result<String> {
+        let mut chosen = String::new();
+        self.ids.reserve(None, "task", |id| {
+            let _lock = self.lock_task(id)?;
+            if path_exists(&self.path_of(id))? || self.id_in_use(id, true)? {
+                return Ok(false);
+            }
+            chosen = id.to_owned();
+            Ok(true)
+        })?;
+        Ok(chosen)
+    }
+
+    /// File `task` under its exact pre-allocated `task.id` (with optional
+    /// attachments) without redrawing an id or replacing an existing record.
+    ///
+    /// Returns `Ok(false)` when a record for `task.id` already exists on disk.
+    /// When `allow_clean_unfiled_attachments` is true (Phase 1 receipt recovery
+    /// with no `<id>.json` yet), an incomplete `<id>.attachments/` directory
+    /// from an interrupted copy is removed before re-copying validated sources.
+    pub(crate) fn file_with_exact_id(
+        &self,
+        task: &mut Task,
+        sources: &[PathBuf],
+        allow_clean_unfiled_attachments: bool,
+    ) -> Result<bool> {
+        let wanted = validate_attachments(sources)?;
+        let _lock = self.lock_task(&task.id)?;
+        if path_exists(&self.path_of(&task.id))? {
+            return Ok(false);
+        }
+        if path_exists(&self.lock_path(&task.id))? {
+            bail!(
+                "reserved task id {} is claimed; cannot finish filing",
+                task.id
+            );
+        }
+        let dir = self.attachments_dir(&task.id);
+        if path_exists(&dir)? {
+            if allow_clean_unfiled_attachments {
+                std::fs::remove_dir_all(&dir)
+                    .with_context(|| format!("clean partial attachments {}", dir.display()))?;
+            } else {
+                bail!(
+                    "reserved task id {} already has an attachment directory",
+                    task.id
+                );
+            }
+        }
+        if !wanted.is_empty() {
+            let before = task.attachments.len();
+            let names = self.copy_attachments(task, &wanted)?;
+            if let Err(e) = self.write_record(task) {
+                for name in &names {
+                    let _ = std::fs::remove_file(dir.join(name));
+                }
+                let _ = std::fs::remove_dir(&dir);
+                task.attachments.truncate(before);
+                return Err(e);
+            }
+        } else {
+            self.write_record(task)?;
+        }
+        task.unfiled = false;
+        Ok(true)
+    }
+
     /// [`Queue::put`] for a caller already holding [`Queue::lock_task`].
     fn put_unlocked(&self, task: &mut Task) -> Result<()> {
         self.merge_stored(task);
