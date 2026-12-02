@@ -2715,6 +2715,10 @@ pub struct ConductTask {
     /// The latest durable explicit approval, or a legacy transient resume
     /// override. Historical waiting premises yield to the approved instruction.
     pub operator_resume: Option<String>,
+    /// Structured build-cache contention, disk headroom, active writer
+    /// reservations, isolated pool capacity, command/setup compatibility,
+    /// retained-run state and deterministic admission evaluation.
+    pub cache_isolation: Option<String>,
 }
 
 /// One answered question, for [`ConductTask::answers`] and
@@ -2840,6 +2844,9 @@ fn conduct_task_block(t: &ConductTask) -> String {
     }
     if let Some(note) = &t.operator_resume {
         let _ = writeln!(s, "  operator_resume: {note}");
+    }
+    if let Some(cache) = &t.cache_isolation {
+        let _ = writeln!(s, "  cache_isolation: {cache}");
     }
     let _ = writeln!(
         s,
@@ -3142,6 +3149,19 @@ never `agent:`.\n\n",
          Leave `missing_dependencies` empty or omit it for any independent \
          question, consent requirement, or hold reason, even when dependencies \
          also exist. Never mark a mixed decision as missing-only.\n\n",
+    );
+
+    s.push_str(
+        "Build-cache isolation authority is bounded by each task's `cache_isolation` \
+         evidence block. Only when `evaluation.outcome` is `\"isolate\"` and the target is \
+         `new_runs` may you return a standalone decision for this task:\n\
+         `{\"id\":\"<task id>\",\"build_cache\":{\"action\":\"isolate_new_runs\",\
+         \"fingerprint\":\"<exact fingerprint from evaluation>\"},\"reason\":\"<one line>\"}`.\n\
+         This selects a cache for future runs only. Do not combine it with a question, \
+         dependency or recovery. When waiting or refused, omit the cache decision; \
+         Magi reports actionable refusals. Never requeue, re-compete, clear locks, \
+         change a hold or change a retained run's saved mode to work around contention. \
+         Leave same-run recovery intact. Magi revalidates under the task claim.\n\n",
     );
 
     s.push_str(
@@ -3959,6 +3979,7 @@ mod tests {
             blocked_by: Vec::new(),
             answers: Vec::new(),
             operator_resume: None,
+            cache_isolation: None,
         }
     }
 

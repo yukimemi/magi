@@ -91,6 +91,20 @@ fn cleared(n: &Notice, task: Option<&Task>, run: Option<&serde_json::Value>) -> 
     {
         return true;
     }
+    if n.key
+        .starts_with(crate::cache_isolation::REFUSAL_NOTICE_PREFIX)
+        && task.is_some_and(|t| {
+            t.status == crate::queue::TaskStatus::Done
+                || t.operator_held()
+                || (n.related_run.is_none()
+                    && (t.overrides.as_ref().and_then(|o| o.build_cache).is_some()
+                        || t.conductor_build_cache
+                            .as_ref()
+                            .is_some_and(crate::cache_isolation::ConductorBuildCache::active)))
+        })
+    {
+        return true;
+    }
     // A completed run alone does not prove its post-merge release problem cleared.
     if n.key.starts_with("release-bump:")
         && let Some(run) = run
@@ -137,7 +151,16 @@ fn reconcile(n: &Notice, queue: &Queue, talks: &Talks, home: &Path, repo: &Path)
     if cleared(n, task, None) {
         return acknowledge(&store, n, None);
     }
-    let run = run_of(n).map(|id| read_run(home, id)).transpose()?;
+    // An unreadable retained run can itself be the reason isolation was
+    // refused. The explicit task link owns this report.
+    let run = if task.is_some()
+        && n.key
+            .starts_with(crate::cache_isolation::REFUSAL_NOTICE_PREFIX)
+    {
+        run_of(n).and_then(|id| read_run(home, id).ok())
+    } else {
+        run_of(n).map(|id| read_run(home, id)).transpose()?
+    };
     if n.key.starts_with("merged-unrecorded:")
         && let (Some(id), Some(run)) = (run_of(n), run.as_ref())
         && (crate::external_merge_attention::historical_reason(home, id, run).is_some()

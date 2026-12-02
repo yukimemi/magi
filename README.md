@@ -2152,14 +2152,18 @@ magi chooses the mode in this order:
 2. `isolated` for an immediate or urgent task, so its concurrent run does not
    wait on the shared cache (reported as source `immediate` when immediate is
    enabled, else `urgent`). This applies only when the repository has a shared
-   cache and its verification commands are ones isolated mode can run;
+   cache and its verification and worktree setup commands fit isolated mode;
    otherwise the task keeps the configured mode rather than stopping on an
    unsupported command.
-3. The layered `[verify] build_cache` setting, which defaults to `shared`.
+3. Before a task's first run in its current repository assignment, Conductor
+   may select `isolated` when another run's sustained wait identifies the
+   current live shared-cache holder and disk admission passes. `conductor`
+   is a separate source, not an edit to the task override.
+4. The layered `[verify] build_cache` setting, which defaults to `shared`.
 
 Use `magi task build-cache <id> shared|isolated|default` while the task is
 unclaimed and queued or held. `default` clears the override and restores the
-immediate/urgent/config rules. `magi task show <id>` and `--json` show the choice for a
+normal selection rules. `magi task show <id>` and `--json` show the choice for a
 new run and its source. Historical tasks retain their shared choice until
 changed. A resumed run always uses its saved mode; `magi run --resume` does
 not accept `--build-cache`.

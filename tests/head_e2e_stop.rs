@@ -210,6 +210,7 @@ async fn conclusive_head_e2e_stop_holds_once_suppresses_automatic_retries_and_al
                         choices: Vec::new(),
                         actions: Default::default(),
                         question_decision: None,
+                        build_cache: None,
                         reason: Some("try again".into()),
                         evidence: Vec::new(),
                     }],

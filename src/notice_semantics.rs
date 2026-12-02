@@ -241,6 +241,17 @@ pub(crate) fn attention(
     run: Option<&str>,
     n: &Notice,
 ) -> Option<String> {
+    if n.cause.is_some()
+        && (n
+            .key
+            .starts_with(crate::cache_isolation::ISOLATION_NOTICE_PREFIX)
+            || n.key
+                .starts_with(crate::cache_isolation::REFUSAL_NOTICE_PREFIX))
+    {
+        // Already bound by the producer to the task, target, holder and
+        // admission band. An unrelated pass or changed raw bytes is not news.
+        return Some(json!([n.key, n.cause, n.severity, n.link, n.related_run]).to_string());
+    }
     let held = task
         .and_then(crate::notices::task_held)
         .is_some_and(|held| held.key == n.key && held.message == n.message);

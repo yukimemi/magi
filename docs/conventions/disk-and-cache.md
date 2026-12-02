@@ -364,17 +364,35 @@ authority or approval. See `docs/checkout-eviction.md` for limits and accounting
 ## Build cache policy and isolated outputs
 
 New task runs select `[verify] build_cache` at admission: explicit task
-choice first (including `shared` on urgent work), then `isolated` for urgent
-tasks, then the layered config (default `shared`). The urgent rule applies only
-where it helps and works (`build_target::urgent_isolation`): the repository
-has a shared cache to wait behind and its verification commands fit the
-grammar isolated mode accepts. Otherwise an urgent task keeps the configured
-mode, because isolation must never be what stops urgent work; only an explicit
-`isolated` is strict. Historical tasks retain
+choice first (including `shared` on urgent work), then `isolated` for immediate
+or urgent tasks, then an admitted Conductor selection, then layered config
+(default `shared`). The automatic rules apply only where isolation helps and
+works: the repository has a shared cache to wait behind and its shell,
+verification commands and worktree setup commands fit isolated mode.
+An unsupported urgent task keeps its configured mode. Historical tasks retain
 their shared choice until changed. The resolved mode belongs to
 `RunState.config.verify`; resumes use it regardless of later task or config
 edits. Non-config selections are recorded in the run's `build-cache` events.
 Use the same precedence for startup disk recovery and the task-show preview.
+
+**Conductor can select a target before the first execution in the current
+repository assignment, not change a retained run's mode.** Match the waiting
+run's holder to the current named lease on the same cache. Require at least
+half of `timeout_resource_wait`, or a recorded timeout from that lease.
+A long build without a matching waiter is not enough. Before selecting isolation,
+check the repository, worktree root, run home and isolated pool volumes.
+Count active writer reservations once per volume, allow for one more writer,
+and preserve the admission floor, reclaim threshold and isolated pool cap.
+For the isolated pool cap, estimate the next target as the larger of the
+1 GiB writer reservation and the largest measured existing generation.
+These checks estimate headroom; they do not reserve the entire future build.
+
+The typed decision identifies the observed evidence. Application rechecks it
+under the task claim; dispatch checks admission again. Short waits remain
+waits. A refusal reports the failing check, without repeating a notice as
+seconds or free bytes fluctuate within the same decision band. An unreadable
+lease, unnamed output owner, incompatible command or unknown capacity is not
+permission to isolate, reclaim outputs or clear a lock.
 
 In shared mode, keep the configured shared-path wave lease and existing
 source freshness behavior. In isolated mode, never lease the configured shared

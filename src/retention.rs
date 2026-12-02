@@ -198,31 +198,52 @@ impl OutputLease {
         Self::take(worktree, false).map(Some)
     }
     pub(crate) fn cache(home: &Path, cache: &Path, exclusive: bool) -> Result<Self> {
-        use std::hash::{Hash, Hasher};
-        let mut hash = std::collections::hash_map::DefaultHasher::new();
-        let mut normalized = cache.to_owned();
-        let mut missing = Vec::new();
-        while !normalized.exists() {
-            let Some(name) = normalized.file_name() else {
-                break;
-            };
-            missing.push(name.to_owned());
-            if !normalized.pop() {
-                break;
-            }
+        let path = cache_output_lock_path(home, cache);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
         }
-        normalized = normalized.canonicalize().unwrap_or(normalized);
-        for part in missing.into_iter().rev() {
-            normalized.push(part);
-        }
-        normalized.hash(&mut hash);
-        let dir = home.join("cache-leases");
-        std::fs::create_dir_all(&dir)?;
-        Self::lock(
-            &dir.join(format!("outputs-{:x}.lock", hash.finish())),
-            exclusive,
-        )
+        Self::lock(&path, exclusive)
     }
+
+    /// Read-only probe of whether an existing OS output lease protects `cache`.
+    /// Never creates directories or lock files; OS/I/O failures stay errors.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn probe_cache_outputs(home: &Path, cache: &Path) -> Result<bool> {
+        existing_volume_path(cache)?;
+        let home = home.canonicalize()?;
+        let dir = home.join("cache-leases");
+        match std::fs::symlink_metadata(&dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+            Ok(_) => ensure!(
+                plain_dir(&dir) && dir.canonicalize()? == dir,
+                "noncanonical cache lease directory"
+            ),
+        }
+        let path = cache_output_lock_path(&home, cache);
+        let file = match open_lock_file(&path, false) {
+            Ok(file) => OutputFile(file),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => {
+                return Err(e).with_context(|| format!("open output lease {}", path.display()));
+            }
+        };
+        match crate::pr_head::try_lock_file(&file) {
+            Ok(()) => Ok(false),
+            Err(e) if lock_contended(&e) => Ok(true),
+            Err(e) => Err(e).with_context(|| format!("inspect output lease {}", path.display())),
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    pub(crate) fn probe_cache_outputs(_home: &Path, _cache: &Path) -> Result<bool> {
+        anyhow::bail!("output lease inspection unavailable on this platform")
+    }
+
+    /// Per-writer reservation estimate charged per affected volume when
+    /// `[disk] min_free_bytes` is enabled (1 GiB).
+    pub(crate) const WRITER_RESERVATION_BYTES: u64 = 1024 * 1024 * 1024;
+
     /// Reserve headroom once per volume while admitting a managed writer.
     /// These are estimates, not filesystem quotas. The ordinary emergency
     /// monitor remains necessary for writes exceeding the reservation.
@@ -252,14 +273,10 @@ impl OutputLease {
         min_free: u64,
         free_bytes: impl Fn(&Path) -> Result<u64>,
     ) -> Result<Vec<Self>> {
-        #[cfg(unix)]
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-        #[cfg(windows)]
-        use std::os::windows::fs::OpenOptionsExt;
         if min_free == 0 {
             return Ok(Vec::new());
         }
-        const RESERVE: u64 = 1024 * 1024 * 1024;
+        let reserve = Self::WRITER_RESERVATION_BYTES;
         std::fs::create_dir_all(home)?;
         let dir = home.canonicalize()?.join("disk-admission");
         std::fs::create_dir_all(&dir)?;
@@ -270,84 +287,27 @@ impl OutputLease {
         let mut devices = std::collections::BTreeSet::new();
         let mut reservations = Vec::new();
         for path in paths {
-            let probe = path
-                .ancestors()
-                .find(|p| p.exists())
-                .context("disk admission path missing")?;
-            #[cfg(unix)]
-            let device = std::fs::metadata(probe)?.dev();
-            #[cfg(windows)]
-            let device = windows_volume(probe)?;
+            let probe = existing_volume_path(path)?;
+            let device = volume_device_id(probe)?;
             if !devices.insert(device) {
                 continue;
             }
-            let open = |path: &Path| -> Result<File> {
-                let mut opts = OpenOptions::new();
-                opts.read(true).write(true).create(true).truncate(false);
-                #[cfg(unix)]
-                opts.custom_flags(libc::O_NOFOLLOW);
-                #[cfg(windows)]
-                opts.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
-                let file = opts.open(path)?;
-                #[cfg(windows)]
-                {
-                    use std::os::windows::fs::MetadataExt as _;
-                    ensure!(
-                        file.metadata()?.file_attributes() & 0x400 == 0,
-                        "disk admission lock is a reparse point"
-                    );
-                }
-                Ok(file)
-            };
             // Explicitly unlock on return. A concurrent fork can briefly
             // inherit this descriptor before exec closes it; closing only the
             // parent's copy would leave the namespace spuriously busy.
-            let admission = Self {
-                _file: std::sync::Arc::new(OutputFile(open(&dir.join(format!("{device}.lock")))?)),
-                _activity: false,
-            };
-            let started = std::time::Instant::now();
-            loop {
-                match crate::pr_head::try_lock_file(&admission._file) {
-                    Ok(()) => break,
-                    Err(error)
-                        if lock_contended(&error)
-                            && started.elapsed() < std::time::Duration::from_secs(1) =>
-                    {
-                        std::thread::sleep(std::time::Duration::from_millis(5));
-                    }
-                    Err(error) => {
-                        return Err(error)
-                            .context("disk admission busy or unavailable; retry without dispatch");
-                    }
-                }
-            }
-            let mut active = 0u64;
-            let mut available = None;
-            for slot in 0..1024 {
-                let file = dir.join(format!("{device}-{slot}.reserve"));
-                if !file.exists() {
-                    if available.is_none() {
-                        available = Some(file);
-                    }
-                    continue;
-                }
-                let file = open(&file)?;
-                match crate::pr_head::try_lock_file(&file) {
-                    Ok(()) if available.is_none() => {
-                        available = Some(dir.join(format!("{device}-{slot}.reserve")))
-                    }
-                    Ok(()) => {}
-                    Err(_) => active = active.saturating_add(RESERVE),
-                }
-            }
+            let _admission = acquire_volume_admission_lock(&dir, device, true)?;
+            let (active_writers, available) = scan_volume_reservations(&dir, device)?;
+            let active = (active_writers as u64) * reserve;
             let free = free_bytes(probe)?;
-            let required = min_free.saturating_add(active).saturating_add(RESERVE);
+            let required = min_free
+                .checked_add(active)
+                .and_then(|n| n.checked_add(reserve));
             ensure!(
-                free >= required,
-                "disk admission blocked: {free} bytes free; floor {min_free}, active writer reservations {active}, next writer reservation {RESERVE} bytes (estimates, not quotas)"
+                required.is_some_and(|n| free >= n),
+                "disk admission blocked: {free} bytes free; floor {min_free}, active writer reservations {active}, next writer reservation {reserve} bytes (estimates, not quotas)"
             );
-            let file = open(&available.context("disk admission reservation slots exhausted")?)?;
+            let slot = available.context("disk admission reservation slots exhausted")?;
+            let file = open_lock_file(&dir.join(format!("{device}-{slot}.reserve")), true)?;
             crate::pr_head::try_lock_file(&file)?;
             reservations.push(Self {
                 _file: std::sync::Arc::new(OutputFile(file)),
@@ -355,6 +315,86 @@ impl OutputLease {
             });
         }
         Ok(reservations)
+    }
+
+    /// Read-only observation of deduplicated volume headroom and active writer
+    /// reservations using the same volume identity and reservation slots as
+    /// [`Self::admit_isolated`]. Never creates reservation slots; unknown or
+    /// noncanonical paths fail closed.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn probe_volume_admission(
+        home: &Path,
+        paths: &[PathBuf],
+        free_bytes: impl Fn(&Path) -> Result<u64>,
+    ) -> Result<Vec<VolumeAdmissionProbe>> {
+        let canonical_home = home
+            .canonicalize()
+            .with_context(|| format!("canonicalize magi home {}", home.display()))?;
+        let dir = canonical_home.join("disk-admission");
+        let dir_present = match std::fs::symlink_metadata(&dir) {
+            Ok(_) => {
+                ensure!(
+                    plain_dir(&dir) && dir.canonicalize()? == dir,
+                    "disk admission directory is not canonical"
+                );
+                true
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("inspect disk admission directory {}", dir.display())
+                });
+            }
+        };
+
+        let mut grouped = std::collections::BTreeMap::<u128, (&Path, Vec<String>)>::new();
+        for path in paths {
+            let probe = existing_volume_path(path)?;
+            let device = volume_device_id(probe)?;
+            let listed = &mut grouped
+                .entry(device)
+                .or_insert_with(|| (probe, Vec::new()))
+                .1;
+            let display = path.display().to_string();
+            if !listed.contains(&display) {
+                listed.push(display);
+            }
+        }
+
+        let mut out = Vec::with_capacity(grouped.len());
+        for (device, (probe, listed)) in grouped {
+            let (active_writers, slot_available) = if dir_present {
+                let lock = acquire_volume_admission_lock(&dir, device, false)?;
+                let (active, available) = scan_volume_reservations(&dir, device)?;
+                ensure!(
+                    lock.is_some() || active == 0,
+                    "missing writer admission lock"
+                );
+                (active, available.is_some())
+            } else {
+                (0, true)
+            };
+            let free = free_bytes(probe)?;
+            out.push(VolumeAdmissionProbe {
+                volume_id: device.to_string(),
+                paths: listed,
+                free_bytes: free,
+                active_writers,
+                active_reserved_bytes: (active_writers as u64)
+                    .saturating_mul(Self::WRITER_RESERVATION_BYTES),
+                slot_available,
+            });
+        }
+        Ok(out)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    pub(crate) fn probe_volume_admission(
+        _home: &Path,
+        _paths: &[PathBuf],
+        _free_bytes: impl Fn(&Path) -> Result<u64>,
+    ) -> Result<Vec<VolumeAdmissionProbe>> {
+        anyhow::bail!("disk admission is unavailable on this platform")
     }
 
     #[cfg(not(any(unix, windows)))]
@@ -429,12 +469,181 @@ impl OutputLease {
     }
 }
 
+/// Read-only headroom and active writer reservation snapshot for one deduplicated
+/// volume, computed with the same volume identity and reservation slots as
+/// [`OutputLease::admit_isolated`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VolumeAdmissionProbe {
+    /// Stable OS volume identifier (Unix `dev_t` or Windows volume GUID).
+    pub volume_id: String,
+    /// Affected paths mapped onto this volume.
+    pub paths: Vec<String>,
+    /// Measured caller-available free bytes on this volume.
+    pub free_bytes: u64,
+    /// Number of active managed writers holding reservations on this volume.
+    pub active_writers: usize,
+    /// Active writer reservation total in bytes (`active_writers * WRITER_RESERVATION_BYTES`).
+    pub active_reserved_bytes: u64,
+    /// Whether at least one reservation slot (< 1024) is currently free.
+    pub slot_available: bool,
+}
+
+fn cache_output_lock_path(home: &Path, cache: &Path) -> PathBuf {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    let mut normalized = cache.to_owned();
+    let mut missing = Vec::new();
+    while !normalized.exists() {
+        let Some(name) = normalized.file_name() else {
+            break;
+        };
+        missing.push(name.to_owned());
+        if !normalized.pop() {
+            break;
+        }
+    }
+    normalized = normalized.canonicalize().unwrap_or(normalized);
+    for part in missing.into_iter().rev() {
+        normalized.push(part);
+    }
+    normalized.hash(&mut hash);
+    home.join("cache-leases")
+        .join(format!("outputs-{:x}.lock", hash.finish()))
+}
+
+/// Only a confirmed absent suffix can inherit a parent's volume. Do not
+/// silently measure a parent through a permission error or dangling link.
+fn existing_volume_path(path: &Path) -> Result<&Path> {
+    for probe in path.ancestors() {
+        match std::fs::symlink_metadata(probe) {
+            Ok(_) => {
+                ensure!(
+                    std::fs::metadata(probe)?.is_dir(),
+                    "not a volume directory: {}",
+                    probe.display()
+                );
+                return Ok(probe);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && probe.file_name().is_some() => {}
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("inspect admission path {}", probe.display()));
+            }
+        }
+    }
+    anyhow::bail!("disk admission path missing: {}", path.display())
+}
+
+#[cfg(any(unix, windows))]
+fn volume_device_id(probe: &Path) -> Result<u128> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Ok(u128::from(std::fs::metadata(probe)?.dev()))
+    }
+    #[cfg(windows)]
+    {
+        windows_volume(probe)
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn open_lock_file(path: &Path, create: bool) -> std::io::Result<File> {
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt as _;
+    #[cfg(windows)]
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(create).create(create).truncate(false);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    #[cfg(windows)]
+    opts.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::other("lock is not a regular file"));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err(std::io::Error::other("lock is a reparse point"));
+        }
+    }
+    Ok(file)
+}
+
+#[cfg(any(unix, windows))]
+fn acquire_volume_admission_lock(
+    dir: &Path,
+    device: u128,
+    create: bool,
+) -> Result<Option<OutputFile>> {
+    let path = dir.join(format!("{device}.lock"));
+    let file = match open_lock_file(&path, create) {
+        Ok(file) => OutputFile(file),
+        Err(err) if !create && err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    let started = std::time::Instant::now();
+    loop {
+        match crate::pr_head::try_lock_file(&file) {
+            Ok(()) => return Ok(Some(file)),
+            Err(error)
+                if create
+                    && lock_contended(&error)
+                    && started.elapsed() < std::time::Duration::from_secs(1) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(error) => {
+                return Err(error)
+                    .context("disk admission busy or unavailable; retry without dispatch");
+            }
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn scan_volume_reservations(dir: &Path, device: u128) -> Result<(usize, Option<usize>)> {
+    // Inspect the slots that actually exist, not 1,024 speculative opens.
+    // A stale free slot can be reused; held slots must never be unlinked.
+    let prefix = format!("{device}-");
+    let mut held = [false; 1024];
+    let mut active = 0;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(slot) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(&prefix))
+            .and_then(|n| n.strip_suffix(".reserve"))
+        else {
+            continue;
+        };
+        let index: usize = slot.parse().context("invalid disk reservation slot")?;
+        ensure!(
+            index < held.len() && index.to_string() == slot,
+            "invalid disk reservation slot"
+        );
+        let file = OutputFile(open_lock_file(&entry.path(), false)?);
+        match crate::pr_head::try_lock_file(&file) {
+            Ok(()) => {}
+            Err(error) if lock_contended(&error) => {
+                held[index] = true;
+                active += 1;
+            }
+            Err(error) => return Err(error).context("could not inspect disk reservation slot"),
+        }
+    }
+    Ok((active, held.iter().position(|&busy| !busy)))
+}
+
 #[cfg(any(unix, windows))]
 fn lock_contended(error: &std::io::Error) -> bool {
-    matches!(
-        error.kind(),
-        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-    ) || cfg!(windows) && error.raw_os_error() == Some(33)
+    error.kind() == std::io::ErrorKind::WouldBlock
+        || cfg!(windows) && error.raw_os_error() == Some(33)
 }
 
 #[cfg(windows)]
@@ -476,6 +685,47 @@ fn windows_volume(path: &Path) -> Result<u128> {
         "invalid volume GUID"
     );
     Ok(u128::from_str_radix(&id.replace('-', ""), 16)?)
+}
+
+#[cfg(all(test, any(unix, windows)))]
+#[test]
+fn volume_probe_observes_real_writers_without_allocating_slots() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("disk-admission");
+    std::fs::create_dir(&dir).unwrap();
+    let paths = [home.path().to_owned(), home.path().join("future-target")];
+    let probe =
+        || OutputLease::probe_volume_admission(home.path(), &paths, |_| Ok(u64::MAX)).unwrap();
+    let volumes = probe();
+    assert_eq!(volumes.len(), 1);
+    assert_eq!(volumes[0].active_writers, 0);
+    assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+    let writer = OutputLease::admit_with(home.path(), &paths, 1, |_| Ok(u64::MAX)).unwrap();
+    assert_eq!(
+        probe()[0].active_reserved_bytes,
+        OutputLease::WRITER_RESERVATION_BYTES
+    );
+    drop(writer);
+    assert_eq!(probe()[0].active_reserved_bytes, 0);
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn dangling_volume_or_reservation_is_not_free_space() {
+    use std::os::unix::fs::symlink;
+    let home = tempfile::tempdir().unwrap();
+    let link = home.path().join("dangling");
+    symlink(home.path().join("gone"), &link).unwrap();
+    let probe = |paths: &[PathBuf]| {
+        OutputLease::probe_volume_admission(home.path(), paths, |_| Ok(u64::MAX))
+    };
+    assert!(probe(&[link.join("target")]).is_err());
+    let paths = [home.path().to_owned()];
+    let id = &probe(&paths).unwrap()[0].volume_id;
+    let dir = home.path().join("disk-admission");
+    std::fs::create_dir(&dir).unwrap();
+    symlink(&link, dir.join(format!("{id}-2.reserve"))).unwrap();
+    assert!(probe(&paths).is_err());
 }
 
 #[cfg(all(test, windows))]

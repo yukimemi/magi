@@ -122,15 +122,16 @@ pub enum Busy {
     Outputs,
 }
 
+pub(crate) fn named_holder_description(run: &str, node: &str, seat: &str, pid: u32) -> String {
+    format!("held by run {run} node {node} seat {seat} (pid {pid})")
+}
+
 impl Busy {
     /// One line for an event log or an error message.
     #[must_use]
     pub fn describe(&self) -> String {
         match self {
-            Busy::Active(o) => format!(
-                "held by run {} node {} seat {} (pid {})",
-                o.run, o.node, o.seat, o.pid
-            ),
+            Busy::Active(o) => named_holder_description(&o.run, &o.node, &o.seat, o.pid),
             Busy::Unknown => {
                 "an unreadable lease is present; refusing to guess who holds it".to_owned()
             }
@@ -516,6 +517,152 @@ pub fn in_use(home: &Path, cache_dir: &Path) -> bool {
     let path = lease_path(home, cache_dir);
     matches!(classify(&path), Status::Active(_) | Status::Unknown)
         || crate::retention::OutputLease::cache(home, cache_dir, true).is_err()
+}
+
+/// Read-only lease observation distinguishing active named holders, unnamed
+/// OS output-lease ownership, stale PIDs, free caches, and unreadable leases.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeaseInspection {
+    /// No active lease file and no OS output lease held.
+    Free,
+    /// Confirmed live named holder with recorded acquisition timestamp.
+    Active {
+        /// Live borrower.
+        owner: Owner,
+        /// When the lease file was written.
+        acquired_at: Timestamp,
+        /// Whether an OS output lease is also held on this cache.
+        outputs_held: bool,
+    },
+    /// Lease file names a confirmed-dead PID and OS output lease is free.
+    Stale {
+        /// Former borrower whose PID is confirmed dead.
+        owner: Owner,
+        /// When the stale lease file was written.
+        acquired_at: Timestamp,
+    },
+    /// No active named holder, yet an OS output lease still protects outputs
+    /// (e.g. descendant process cleanup). Never treated as named contention.
+    UnnamedOutputs {
+        /// Last recorded borrower from a stale lease or catalog, if any.
+        last_owner: Option<Owner>,
+    },
+    /// Corrupt/unreadable lease file or failed output-lease probe. Fail closed.
+    Unknown {
+        /// Diagnostic detail.
+        detail: String,
+    },
+}
+
+/// Inspect `cache_dir`'s lease and OS output ownership without mutating or
+/// clearing any lock.
+#[must_use]
+pub fn inspect(home: &Path, cache_dir: &Path) -> LeaseInspection {
+    inspect_with(
+        home,
+        cache_dir,
+        |pid, acquired| {
+            if !proc::pid_status(pid)? {
+                return Some(false);
+            }
+            // A reused PID does not establish that the named borrower is alive.
+            let started: i64 = proc::process_started_at(pid)?.parse().ok()?;
+            (started <= acquired.as_second()).then_some(true)
+        },
+        crate::retention::OutputLease::probe_cache_outputs,
+    )
+}
+
+fn inspect_with<F, O>(home: &Path, cache_dir: &Path, alive: F, outputs_probe: O) -> LeaseInspection
+where
+    F: Fn(u32, Timestamp) -> Option<bool>,
+    O: Fn(&Path, &Path) -> Result<bool>,
+{
+    if !cache_dir.is_absolute() {
+        return LeaseInspection::Unknown {
+            detail: "shared cache does not name an absolute filesystem path".into(),
+        };
+    }
+    let outputs_held = match outputs_probe(home, cache_dir) {
+        Ok(held) => held,
+        Err(error) => {
+            return LeaseInspection::Unknown {
+                detail: format!("output lease probe failed: {error:#}"),
+            };
+        }
+    };
+    let path = lease_path(home, cache_dir);
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if outputs_held {
+                let last_owner = read_catalog(&catalog_path(home, cache_dir)).map(|c| c.last_owner);
+                return LeaseInspection::UnnamedOutputs { last_owner };
+            }
+            return LeaseInspection::Free;
+        }
+        Err(error) => {
+            return LeaseInspection::Unknown {
+                detail: format!("inspect lease file {}: {error}", path.display()),
+            };
+        }
+        Ok(meta) if !meta.is_file() => {
+            return LeaseInspection::Unknown {
+                detail: format!("cache lease is not a regular file: {}", path.display()),
+            };
+        }
+        Ok(_) => {}
+    }
+    let body = match std::fs::read_to_string(&path) {
+        Ok(body) => body,
+        Err(error) => {
+            return LeaseInspection::Unknown {
+                detail: format!("read lease file {}: {error}", path.display()),
+            };
+        }
+    };
+    let lease = match serde_json::from_str::<LeaseFile>(&body) {
+        Ok(lease) => lease,
+        Err(error) => {
+            return LeaseInspection::Unknown {
+                detail: format!("unreadable lease file {}: {error}", path.display()),
+            };
+        }
+    };
+    let recorded = Path::new(&lease.cache_dir);
+    if recorded != cache_dir
+        && !recorded
+            .canonicalize()
+            .ok()
+            .zip(cache_dir.canonicalize().ok())
+            .is_some_and(|(a, b)| a == b)
+    {
+        return LeaseInspection::Unknown {
+            detail: format!("lease names a different cache: {}", recorded.display()),
+        };
+    }
+    match alive(lease.owner.pid, lease.acquired_at) {
+        Some(true)
+            if crate::run::is_run_id(&lease.owner.run)
+                && !lease.owner.node.trim().is_empty()
+                && !lease.owner.seat.trim().is_empty() =>
+        {
+            LeaseInspection::Active {
+                owner: lease.owner,
+                acquired_at: lease.acquired_at,
+                outputs_held,
+            }
+        }
+        Some(false) if outputs_held => LeaseInspection::UnnamedOutputs {
+            last_owner: Some(lease.owner),
+        },
+        Some(false) => LeaseInspection::Stale {
+            owner: lease.owner,
+            acquired_at: lease.acquired_at,
+        },
+        _ => LeaseInspection::Unknown {
+            detail: "cannot confirm the identity of the named cache borrower".into(),
+        },
+    }
 }
 
 /// Prefix of a resource machine hold. `triage` uses it when rechecking
@@ -1146,6 +1293,33 @@ mod tests {
             worktree: "/w".to_owned(),
             head: "deadbeef".to_owned(),
         }
+    }
+
+    #[test]
+    fn inspecting_ownership_requires_the_named_cache_and_a_confirmed_live_run() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("cache");
+        let mut who = owner(321);
+        who.run = "20260904-014540-88c0".into();
+        let _lease = match try_acquire(home.path(), &cache, &who).unwrap() {
+            AcquireOutcome::Acquired(guard) => guard,
+            AcquireOutcome::Busy(busy) => panic!("{busy:?}"),
+        };
+        let probe = |live| inspect_with(home.path(), &cache, |_, _| live, |_, _| Ok(true));
+        assert!(matches!(probe(None), LeaseInspection::Unknown { .. }));
+        assert!(matches!(
+            probe(Some(false)),
+            LeaseInspection::UnnamedOutputs { .. }
+        ));
+        assert!(matches!(probe(Some(true)), LeaseInspection::Active { owner, .. } if owner == who));
+
+        let path = lease_path(home.path(), &cache);
+        let mut record = read_lease(&path).unwrap();
+        record.cache_dir = home.path().join("other").display().to_string();
+        let raw = serde_json::to_vec(&record).unwrap();
+        std::fs::write(&path, &raw).unwrap();
+        assert!(matches!(probe(Some(true)), LeaseInspection::Unknown { .. }));
+        assert_eq!(std::fs::read(path).unwrap(), raw);
     }
 
     #[test]

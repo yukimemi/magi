@@ -64,20 +64,155 @@ pub(crate) fn supports(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
+/// Result of checking whether a repository's shell, verification commands, and
+/// worktree setup commands fit isolated build targets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum IsolationCompatibility {
+    /// A shared cache is configured and every verification and setup command
+    /// fits the isolated command grammar.
+    Supported,
+    /// No shared build cache (`CARGO_TARGET_DIR`) is configured.
+    NoSharedCache,
+    /// Shell, verification command, or worktree setup command is incompatible.
+    Unsupported {
+        /// Concrete reason isolation is not supported.
+        reason: String,
+    },
+}
+
+/// Shared compatibility check used by both urgent/immediate auto-isolation and
+/// Conductor's bounded cache-isolation evaluation.
+pub(crate) fn isolation_compatibility(cfg: &Config) -> IsolationCompatibility {
+    if cfg.verify.cache_dir().is_none() {
+        return IsolationCompatibility::NoSharedCache;
+    }
+    if let Err(err) = supports(cfg) {
+        return IsolationCompatibility::Unsupported {
+            reason: format!("{err:#}"),
+        };
+    }
+    for step in &cfg.worktree.setup {
+        if let Some(cmd) = step.run.as_deref()
+            && let Err(err) = command::normalize(cmd)
+        {
+            return IsolationCompatibility::Unsupported {
+                reason: format!("unsupported isolated worktree setup command: {cmd} ({err:#})"),
+            };
+        }
+    }
+    for step in &cfg.worktree.pre_clean {
+        if let Err(err) = command::normalize(&step.run) {
+            return IsolationCompatibility::Unsupported {
+                reason: format!(
+                    "unsupported isolated worktree pre-clean command: {} ({err:#})",
+                    step.run
+                ),
+            };
+        }
+    }
+    IsolationCompatibility::Supported
+}
+
 /// Should an urgent task take isolated outputs by default here? Only when
 /// there is a shared cache to wait behind and every command isolated mode
 /// would have to run fits it: verification and `[worktree] setup` commands.
 /// An urgent task must never be the one that stops on a command isolated mode
 /// cannot run; an explicit `isolated` stays strict and says so.
 pub(crate) fn urgent_isolation(cfg: &Config) -> bool {
-    cfg.verify.cache_dir().is_some()
-        && supports(cfg).is_ok()
-        && cfg
-            .worktree
-            .setup
-            .iter()
-            .filter_map(|step| step.run.as_deref())
-            .all(|cmd| command::normalize(cmd).is_ok())
+    matches!(
+        isolation_compatibility(cfg),
+        IsolationCompatibility::Supported
+    )
+}
+
+/// Measured or unknown capacity of `MAGI_HOME/isolated-builds`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum IsolatedPoolCapacity {
+    /// Pool usage and limit are known.
+    Measured {
+        /// Logical bytes currently occupied under `MAGI_HOME/isolated-builds`.
+        used_bytes: u64,
+        /// Logical bytes in the largest existing generation directory.
+        largest_generation_bytes: u64,
+        /// Configured `[disk] cache_limit_bytes` cap (`0` = cap disabled).
+        limit_bytes: u64,
+        /// Top-level generation directories present in the pool.
+        generations: usize,
+    },
+    /// Pool root or entries could not be measured reliably; fail closed.
+    Unknown {
+        /// Diagnostic detail.
+        detail: String,
+    },
+}
+
+/// Fallible measurement of the isolated-build pool under `home`.
+/// Unlike best-effort [`crate::disk::dir_size`], any unreadable directory,
+/// noncanonical/reparse pool root, or metadata failure returns [`IsolatedPoolCapacity::Unknown`].
+pub(crate) fn measure_isolated_pool(home: &Path, limit_bytes: u64) -> IsolatedPoolCapacity {
+    fn measure(home: &Path) -> Result<(u64, u64, usize)> {
+        // Resolve home as the allocator does, not the pool root: resolving a
+        // linked pool itself would silently inventory an unrelated directory.
+        let base = root(&home.canonicalize()?);
+        match fs::symlink_metadata(&base) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0, 0)),
+            result => result?,
+        };
+        plain(&base, true)?;
+        let mut used = 0u64;
+        let mut largest = 0u64;
+        let mut generations = 0;
+        let mut stack = Vec::new();
+        for entry in fs::read_dir(&base)? {
+            let path = entry?.path();
+            let mut size = 0u64;
+            let mut generation = false;
+            stack.push(path);
+            while let Some(path) = stack.pop() {
+                let meta = fs::symlink_metadata(&path)?;
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt as _;
+                    ensure!(
+                        meta.file_attributes() & 0x400 == 0,
+                        "reparse point: {}",
+                        path.display()
+                    );
+                }
+                if meta.is_dir() {
+                    generation = true;
+                    for entry in fs::read_dir(&path)? {
+                        stack.push(entry?.path());
+                    }
+                } else {
+                    ensure!(meta.is_file(), "non-regular pool entry: {}", path.display());
+                    size = size.checked_add(meta.len()).context("pool size overflow")?;
+                }
+            }
+            used = used.checked_add(size).context("pool size overflow")?;
+            if generation {
+                generations += 1;
+                largest = largest.max(size);
+            }
+        }
+        Ok((used, largest, generations))
+    }
+    match measure(home) {
+        Ok((used_bytes, largest_generation_bytes, generations)) => IsolatedPoolCapacity::Measured {
+            used_bytes,
+            largest_generation_bytes,
+            limit_bytes,
+            generations,
+        },
+        Err(error) => IsolatedPoolCapacity::Unknown {
+            detail: format!(
+                "could not measure isolated build pool under {}: {error:#}",
+                home.display()
+            ),
+        },
+    }
 }
 
 pub(crate) fn root(home: &Path) -> PathBuf {
@@ -524,6 +659,72 @@ impl Operation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn isolated_pool_never_borrows_capacity_from_a_link_target() {
+        use std::os::unix::fs::symlink;
+        let home = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        symlink(other.path(), root(home.path())).unwrap();
+        assert!(matches!(
+            measure_isolated_pool(home.path(), 1024),
+            IsolatedPoolCapacity::Unknown { .. }
+        ));
+        fs::remove_file(root(home.path())).unwrap();
+        fs::create_dir(root(home.path())).unwrap();
+        symlink(other.path(), root(home.path()).join("generation")).unwrap();
+        assert!(matches!(
+            measure_isolated_pool(home.path(), 1024),
+            IsolatedPoolCapacity::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn isolated_pool_measures_largest_generation_not_largest_file_or_total() {
+        let home = tempfile::tempdir().unwrap();
+        let pool = root(home.path());
+        assert_eq!(
+            measure_isolated_pool(home.path(), 100),
+            IsolatedPoolCapacity::Measured {
+                used_bytes: 0,
+                largest_generation_bytes: 0,
+                limit_bytes: 100,
+                generations: 0,
+            }
+        );
+        fs::create_dir_all(pool.join("first/nested")).unwrap();
+        fs::create_dir(pool.join("second")).unwrap();
+        fs::write(pool.join("first/a"), [0; 5]).unwrap();
+        fs::write(pool.join("first/nested/b"), [0; 6]).unwrap();
+        fs::write(pool.join("second/a"), [0; 8]).unwrap();
+        fs::write(pool.join("metadata"), [0; 12]).unwrap();
+        assert_eq!(
+            measure_isolated_pool(home.path(), 100),
+            IsolatedPoolCapacity::Measured {
+                used_bytes: 31,
+                largest_generation_bytes: 11,
+                limit_bytes: 100,
+                generations: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn isolated_compatibility_includes_cleanup_before_reusing_worktrees() {
+        let mut cfg = Config::default();
+        cfg.verify.shell = Some(vec!["sh".into(), "-c".into()]);
+        cfg.verify
+            .gate
+            .push("CARGO_TARGET_DIR=/cache cargo test".into());
+        cfg.worktree.pre_clean.push(crate::config::PreCleanStep {
+            run: "cargo test | tee results".into(),
+            timeout_secs: None,
+        });
+        assert!(
+            matches!(isolation_compatibility(&cfg), IsolationCompatibility::Unsupported { reason } if reason.contains("pre-clean"))
+        );
+    }
 
     #[test]
     fn retention_recognises_only_this_modules_admin_files() {
