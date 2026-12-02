@@ -19,6 +19,15 @@ pub const CHANNEL_ENV: &str = "MAGI_CHAT_CONTROL_PIPE";
 const CAP_ENV: &str = "MAGI_CHAT_CONTROL_CAP";
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
+fn operation_timeout(operation: &Operation) -> Duration {
+    // Immediate filing includes duplicate lookup and a 45-second judge budget.
+    if matches!(operation, Operation::AddImmediate { .. }) {
+        Duration::from_secs(90)
+    } else {
+        IO_TIMEOUT
+    }
+}
+
 #[link(name = "bcrypt")]
 unsafe extern "system" {
     fn BCryptGenRandom(algorithm: *mut c_void, buffer: *mut u8, length: u32, flags: u32) -> i32;
@@ -149,31 +158,36 @@ impl Bridge {
                             let active = active.clone();
                             let source = source.clone();
                             connections.spawn(async move {
-                                let _ = tokio::time::timeout(IO_TIMEOUT, async {
-                                    // Authenticate before parsing or executing an operation.
-                                    let mut supplied = [0; 64];
-                                    pipe.read_exact(&mut supplied).await?;
-                                    ensure!(super::constant_eq(&supplied, token.as_bytes()), "invalid control capability");
-                                    let len = pipe.read_u32().await? as usize;
-                                    ensure!(len <= MAX_FRAME, "control request too large");
-                                    let mut body = vec![0; len];
-                                    pipe.read_exact(&mut body).await?;
-                                    let Request { id, operation } = serde_json::from_slice(&body)?;
+                                let _ = async {
+                                    let Request { id, operation } = tokio::time::timeout(IO_TIMEOUT, async {
+                                        // Authenticate before parsing or executing an operation.
+                                        let mut supplied = [0; 64];
+                                        pipe.read_exact(&mut supplied).await?;
+                                        ensure!(super::constant_eq(&supplied, token.as_bytes()), "invalid control capability");
+                                        let len = pipe.read_u32().await? as usize;
+                                        ensure!(len <= MAX_FRAME, "control request too large");
+                                        let mut body = vec![0; len];
+                                        pipe.read_exact(&mut body).await?;
+                                        Ok::<Request, anyhow::Error>(serde_json::from_slice(&body)?)
+                                    }).await??;
                                     ensure!(active.load(Ordering::Acquire), "control capability revoked");
-                                    let talks = crate::talk::Talks::at(home.join("talks"));
-                                    let result = super::super::execute_authenticated(
-                                        &crate::queue::Queue::at(home.join("queue")),
-                                        &home, &talks, &talk, source, operation,
-                                    ).await.map_err(|e| format!("{e:#}"));
-                                    let response = serde_json::to_vec(&Response { id, result })?;
-                                    ensure!(response.len() <= MAX_FRAME, "control response too large");
-                                    pipe.write_u32(response.len() as u32).await?;
-                                    pipe.write_all(&response).await?;
-                                    // Keep the server handle alive until the client reads the response.
-                                    let mut done = [0];
-                                    let _ = pipe.read(&mut done).await?;
-                                    Ok::<_, anyhow::Error>(())
-                                }).await;
+                                    let timeout = operation_timeout(&operation);
+                                    tokio::time::timeout(timeout, async {
+                                        let talks = crate::talk::Talks::at(home.join("talks"));
+                                        let result = super::super::execute_authenticated(
+                                            &crate::queue::Queue::at(home.join("queue")),
+                                            &home, &talks, &talk, source, operation,
+                                        ).await.map_err(|e| format!("{e:#}"));
+                                        let response = serde_json::to_vec(&Response { id, result })?;
+                                        ensure!(response.len() <= MAX_FRAME, "control response too large");
+                                        pipe.write_u32(response.len() as u32).await?;
+                                        pipe.write_all(&response).await?;
+                                        // Keep the server handle alive until the client reads the response.
+                                        let mut done = [0];
+                                        let _ = pipe.read(&mut done).await?;
+                                        Ok::<_, anyhow::Error>(())
+                                    }).await?
+                                }.await;
                             });
                         }
                         _ = connections.join_next(), if !connections.is_empty() => {}
@@ -215,7 +229,12 @@ pub async fn request(operation: &Operation) -> Result<String> {
 }
 
 async fn request_at(name: &str, token: &str, operation: &Operation) -> Result<String> {
-    tokio::time::timeout(IO_TIMEOUT, async {
+    let timeout = if matches!(operation, Operation::AddImmediate { .. }) {
+        IO_TIMEOUT + operation_timeout(operation)
+    } else {
+        IO_TIMEOUT
+    };
+    tokio::time::timeout(timeout, async {
         let mut pipe = loop {
             match connect(name) {
                 Ok(pipe) => break pipe,

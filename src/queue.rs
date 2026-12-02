@@ -3213,7 +3213,7 @@ impl Queue {
     /// reservation or an interrupted filing? Only a definite "not found" is
     /// free; any other answer is an error, never "free".
     fn id_in_use(&self, id: &str, check_attachments: bool) -> Result<bool> {
-        if path_exists(&self.lock_path(id))? {
+        if path_exists(&self.lock_path(id))? || path_exists(&self.filing_reservation_path(id))? {
             return Ok(true);
         }
         Ok(check_attachments && path_exists(&self.attachments_dir(id))?)
@@ -3422,7 +3422,9 @@ impl Queue {
     /// started running or finished.
     pub fn create_new(&self, task: &mut Task) -> Result<bool> {
         let _lock = self.lock_task(&task.id)?;
-        if path_exists(&self.path_of(&task.id))? {
+        if path_exists(&self.path_of(&task.id))?
+            || path_exists(&self.filing_reservation_path(&task.id))?
+        {
             return Ok(false);
         }
         self.write_record(task)?;
@@ -3430,9 +3432,14 @@ impl Queue {
         Ok(true)
     }
 
-    /// Pick a fresh task id that currently has no task record, claim, or
-    /// attachment directory on disk. Used by two-phase durable receipts that
-    /// persist the reserved id before writing to the queue.
+    fn filing_reservation_path(&self, id: &str) -> PathBuf {
+        self.root.join(format!("{id}.filing-reservation"))
+    }
+
+    /// Durably reserve a fresh id before a two-phase receipt is saved. The
+    /// marker survives crashes and task deletion, so neither a prepared nor
+    /// an applied receipt can ever refer to an unrelated later filing.
+    /// A crash before receipt publication may leave an unused reserved id.
     pub(crate) fn reserve_unused_id(&self) -> Result<String> {
         let mut chosen = String::new();
         self.ids.reserve(None, "task", |id| {
@@ -3440,6 +3447,7 @@ impl Queue {
             if path_exists(&self.path_of(id))? || self.id_in_use(id, true)? {
                 return Ok(false);
             }
+            std::fs::File::create_new(self.filing_reservation_path(id))?.sync_all()?;
             chosen = id.to_owned();
             Ok(true)
         })?;
@@ -3461,6 +3469,11 @@ impl Queue {
     ) -> Result<bool> {
         let wanted = validate_attachments(sources)?;
         let _lock = self.lock_task(&task.id)?;
+        anyhow::ensure!(
+            path_exists(&self.filing_reservation_path(&task.id))?,
+            "task id {} has no durable filing reservation",
+            task.id
+        );
         if path_exists(&self.path_of(&task.id))? {
             return Ok(false);
         }

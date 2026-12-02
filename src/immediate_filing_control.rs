@@ -1123,6 +1123,23 @@ mod tests {
         };
         save_receipt(&path, &prepared).unwrap();
 
+        // A normal filing and a deterministic producer must both skip the
+        // reservation even if the first attachment copy never started.
+        std::fs::remove_dir_all(&partial_dir).unwrap();
+        let collision = reserved_id.clone();
+        let alternate = "other-filing".to_owned();
+        let competing = Queue::at(fx.queue.root().to_owned()).with_id_source({
+            let ids = std::sync::Mutex::new([collision, alternate.clone()].into_iter());
+            move || ids.lock().unwrap().next().unwrap()
+        });
+        let mut other = build_task(fx.filing(&fx.repo_b, "other", "Other filing"), false);
+        other.id = reserved_id.clone();
+        assert!(!competing.create_new(&mut other).unwrap());
+        competing.put(&mut other).unwrap();
+        assert_eq!(other.id, alternate);
+        std::fs::create_dir_all(&partial_dir).unwrap();
+        std::fs::write(partial_dir.join("shot.png"), b"half").unwrap();
+
         let recovered: Task = serde_json::from_str(
             &execute_authenticated(
                 &fx.queue,
@@ -1197,7 +1214,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reconciled.id, post_id);
-        assert_eq!(fx.queue.list().len(), 3);
+        assert_eq!(fx.queue.list().len(), 4);
         let after_post: Receipt =
             serde_json::from_slice(&std::fs::read(&path_post).unwrap()).unwrap();
         assert_eq!(after_post.phase, Phase::Applied);
@@ -1220,7 +1237,7 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("corrupt JSON"), "{err:#}");
-        assert_eq!(fx.queue.list().len(), 3);
+        assert_eq!(fx.queue.list().len(), 4);
 
         // 9. Reusing request ID in a NEW owner turn fails closed (different authorization boundary).
         let replay_filing = make_filing(&fx.repo_b, "Fix shun #339");
