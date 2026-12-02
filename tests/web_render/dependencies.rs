@@ -174,6 +174,16 @@ async fn dependencies_page_vertical_explorer_dense_fixture_and_states() {
         )
         .await
         .unwrap();
+    // The endpoint recovers without another revision or a manual Retry.
+    dep_tx.send_replace(DependencyRead::Pass);
+    browser
+        .wait_for(
+            &empty,
+            "!document.querySelector('#dependencies-empty').hidden && document.querySelector('#dependencies-status').hidden",
+            WAIT,
+        )
+        .await
+        .unwrap();
     browser.close_page(&empty).await;
 
     // 2. Seed a dense, realistic multi-repo fixture covering:

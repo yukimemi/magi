@@ -4656,6 +4656,7 @@ const dependenciesState = {
   lastOkAt: null,
   generation: 0,
   controller: null,
+  retryTimer: null,
   expandedRoots: new Set(),
   showAllRoots: new Set(),
   trail: [],
@@ -4752,6 +4753,8 @@ function focusDependencyItem(key, { clearTrail = false } = {}) {
 }
 
 async function loadDependencies({ background = false } = {}) {
+  clearTimeout(dependenciesState.retryTimer);
+  dependenciesState.retryTimer = null;
   const generation = ++dependenciesState.generation;
   if (dependenciesState.controller) dependenciesState.controller.abort();
   const controller = new AbortController();
@@ -4786,6 +4789,13 @@ async function loadDependencies({ background = false } = {}) {
     dependenciesState.error = error.message || "Request failed";
     if (!background) failBackground(`Could not load dependencies: ${dependenciesState.error}`, error);
     if (state.route.name === "dependencies") renderDependencies();
+    // Recover even if the failed refresh followed the final change event.
+    if (state.route.name === "dependencies") {
+      dependenciesState.retryTimer = setTimeout(() => {
+        dependenciesState.retryTimer = null;
+        if (state.route.name === "dependencies") loadDependencies({ background: true });
+      }, 3000);
+    }
   }
 }
 
