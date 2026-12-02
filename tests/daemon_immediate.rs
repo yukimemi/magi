@@ -767,7 +767,10 @@ fn progress_check_detects_absolute_timeout_despite_interrupt_changes() {
     // Every sample observes progress, including the sample at the deadline.
     for ms in [0, 40, 80, 120, 160, 200, 239] {
         std::fs::write(home.join("scheduler-interrupt.json"), format!("{ms}")).unwrap();
-        assert_eq!(check(start + Duration::from_millis(ms)), PollOutcome::Pending);
+        assert_eq!(
+            check(start + Duration::from_millis(ms)),
+            PollOutcome::Pending
+        );
     }
     std::fs::write(home.join("scheduler-interrupt.json"), "240").unwrap();
     let PollOutcome::Failed(reason) = check(start + Duration::from_millis(240)) else {
