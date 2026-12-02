@@ -8070,12 +8070,19 @@ function renderTalkGoal(talk) {
   const context = talk?.display_context;
   // A newer owner topic can supersede a finished goal for display only.
   // Automatic notices must never displace an active authorization.
-  const ownerTurn = (talk?.turns || []).findLastIndex(turn => turn.messages?.length
+  const isOwner = turn => turn.messages?.length
     ? turn.messages.some(message => turnWho({ ...turn, ...message }) === "operator")
-    : turnWho(turn) === "operator");
-  // A stopped goal stays visible: the owner's stop request is itself a later turn.
-  if (goal && context?.purpose && goal.state === "completed"
-      && Number.isInteger(goal.source_turn) && ownerTurn > goal.source_turn) goal = null;
+    : turnWho(turn) === "operator";
+  const ownerIndex = (talk?.turns || []).findLastIndex(isOwner);
+  // A completed goal is superseded only by owner input after it completed; a
+  // progress question asked while it ran must not hide its Completed state.
+  // Goals without a completion time fall back to the originating turn.
+  const completedAt = Date.parse(goal?.last_checked || "");
+  const ownerAt = Date.parse(talk?.turns?.[ownerIndex]?.at || "");
+  const movedOn = Number.isFinite(completedAt) && Number.isFinite(ownerAt)
+    ? ownerAt > completedAt
+    : Number.isInteger(goal?.source_turn) && ownerIndex > goal.source_turn;
+  if (goal && context?.purpose && goal.state === "completed" && movedOn) goal = null;
   const link = $("talk-goal-open");
   const details = $("talk-summary-details");
   if (details.dataset.talkId !== String(talk?.id || "")) {
