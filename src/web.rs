@@ -75,6 +75,7 @@
 //! Stop ends scheduling; explicit park additionally asks task workers to stop
 //! at their next node boundary. Updating never requests a park.
 
+mod dependencies;
 #[cfg(test)]
 pub(crate) mod request_cost;
 
@@ -1715,6 +1716,7 @@ impl Ui {
             .route("/api/runs/{id}/resume", post(run_resume))
             .route("/api/queue", get(queue_list))
             .route("/api/queue/page", get(queue_page))
+            .route("/api/dependencies", get(dependencies::dependencies_get))
             .route("/api/search", get(search_get))
             .route("/api/queue/{id}", get(task_detail).delete(queue_delete))
             .route("/api/queue/{id}/core", get(task_core))
@@ -5185,7 +5187,8 @@ impl TaskView {
 
     fn with_recovery_decisions(mut self, questions: &ask::Questions) -> Self {
         if matches!(self.task.status, TaskStatus::Held | TaskStatus::Blocked) {
-            let pending = crate::blockers::Inventory::recovery_views(&self.task, questions);
+            let recovery = crate::triage::RecoveryIndex::load(questions);
+            let pending = crate::blockers::Inventory::recovery_views(&self.task, &recovery);
             if !pending.is_empty() {
                 self.recovery = Some(format!(
                     "Recovery decisions are pending. Resolve or apply them through the existing controls below before triage can reconsider recovery. Disk recovery alone will not resume this task. {}",
@@ -22103,10 +22106,13 @@ mod tests {
         );
         assert!(land.contains("append(box, ["));
         // Tabs are hash routes; the run id alone decides a reload.
-        assert!(body("function parseRoute").contains("RUN_TABS.includes(parts[2])"));
+        let parse_route = APP_JS.split_once("function parseRoute").unwrap().1;
+        let parse_route = parse_route.split_once("/* ---- two-pane layout").unwrap().0;
+        assert!(parse_route.contains("RUN_TABS.includes(parts[2])"));
         assert!(
-            body("function applyRoute")
-                .contains("route.name !== state.route.name || route.id !== state.route.id")
+            body("function applyRoute").contains("const prevRoute = state.route;")
+                && body("function applyRoute")
+                    .contains("route.name !== prevRoute.name || route.id !== prevRoute.id")
         );
         // The decorative diagram is gone, the strip and its guards stay.
         assert!(!APP_JS.contains("adviseConvergeDiagram"));
@@ -22519,11 +22525,11 @@ mod tests {
         // on a task a hold or a dead daemon just moved off `blocked`.
         assert!(APP_JS.contains("if (status === \"blocked\") {"));
 
-        // A question a task is blocked on gets its own node in the same
-        // dependency graph, not just a task-shaped node with nothing known
-        // about it. The web_render browser test checks the actual destination.
-        assert!(APP_JS.contains("function depNode(id, byId, questionNodes)"));
-        assert!(APP_JS.contains("questionNodes.set(dep, questionsById.get(dep));"));
+        // The dedicated Dependencies view uses the server-projected
+        // `/api/dependencies` explorer rather than the obsolete client SVG.
+        assert!(APP_JS.contains("dependencies: \"/api/dependencies\""));
+        assert!(!APP_JS.contains("function depNode("));
+        assert!(!APP_JS.contains("function dependencyRanks("));
 
         // `Task::answers` - decisions already made - are shown as a record on
         // the card, the same disclosure style as the full instruction.

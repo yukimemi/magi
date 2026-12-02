@@ -421,15 +421,40 @@
       <p class="view-sub" id="dependencies-count" hidden></p>
     </div>
     <p class="view-sub" id="dependencies-help">
-      Arrows point from a blocked task to the task or question it waits on.
-      Scroll the graph to explore it, or select a node to open its details.
+      Grouped by upstream root blockers holding back downstream tasks.
+      Inspect any blocker or task to trace what it waits on and what waits on it.
     </p>
-    <div id="dependencies-status">
+    <div class="dep-status" id="dependencies-status">
       <span role="status" id="dependencies-message">Loading dependencies…</span>
       <button class="btn btn-quiet" id="dependencies-retry" type="button" hidden>Retry</button>
     </div>
-    <div class="dep-graph-wrap" id="dependencies-graph" role="region" tabindex="0"
-         aria-label="Dependency graph" aria-describedby="dependencies-help" hidden></div>
+    <p class="dep-partial" id="dependencies-partial" role="status" hidden></p>
+    <p class="empty" id="dependencies-empty" hidden>
+      No active task or question dependencies. Blocked tasks and the upstream tasks or questions holding them back appear here.
+    </p>
+    <div class="dep-explorer" id="dependencies-explorer" hidden>
+      <div class="dep-toolbar" id="dependencies-toolbar">
+        <div class="state-chips dep-groups" id="dependencies-groups" role="radiogroup" aria-label="Filter blockers by actionability"></div>
+        <div class="dep-controls-row">
+          <div class="queue-search dep-search">
+            <label class="sr-only" for="dependencies-search-input">Search dependencies</label>
+            <input type="search" id="dependencies-search-input" placeholder="Search title, repo, ID, reason, question…" autocomplete="off" spellcheck="false" enterkeyhint="search">
+            <button class="btn btn-quiet" type="button" id="dependencies-search-clear" hidden>Clear</button>
+          </div>
+          <div class="dep-selects" id="dependencies-selects" hidden>
+            <label class="sr-only" for="dependencies-repo">Repository</label>
+            <select id="dependencies-repo" hidden></select>
+            <label class="sr-only" for="dependencies-component">Component</label>
+            <select id="dependencies-component" hidden></select>
+          </div>
+        </div>
+        <p class="dep-filter-note" id="dependencies-filter-note" role="status" hidden></p>
+      </div>
+      <div class="dep-layout" id="dependencies-layout">
+        <div class="dep-overview" id="dependencies-overview" role="region" aria-label="Root blockers overview"></div>
+        <aside class="dep-inspector" id="dependencies-inspector" aria-label="Dependency chain inspector" hidden></aside>
+      </div>
+    </div>
   </section>
 
   <!-- STATS --------------------------------------------------------------- -->
