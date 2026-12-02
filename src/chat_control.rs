@@ -96,6 +96,13 @@ pub enum Operation {
         /// Existing typed task/run command.
         command: Box<Operation>,
     },
+    /// Change only the display timing of an existing unanswered inquiry.
+    DecisionPrerequisite {
+        /// Stable inquiry ID.
+        inquiry: String,
+        /// Exact prerequisite task ID; none restores actionable display.
+        task: Option<String>,
+    },
     /// Explicitly confirm no effect remains, including accepted legacy choices.
     SettleDecision {
         /// Stable inquiry id.
@@ -488,6 +495,16 @@ async fn execute(
                 queue, home, talks, talk, &inquiry, *command,
             ))
             .await?
+        }
+        Operation::DecisionPrerequisite { inquiry, task } => {
+            crate::chat_goal::owner_input(&talks.get(talk)?, &crate::chat_goal::current_source())?;
+            crate::task_inquiry::Outbox::at(home).set_prerequisite(
+                queue,
+                talk,
+                &inquiry,
+                task.as_deref(),
+            )?;
+            format!("decision {inquiry} display timing updated; it remains unanswered")
         }
         Operation::SettleDecision {
             inquiry,
@@ -1028,6 +1045,9 @@ fn admit_goal_operation(
         | Operation::RecoverBase { run, .. }
         | Operation::Abandon { run }
         | Operation::RerunChecks { run, .. } => run_allowed(run)?,
+        Operation::DecisionPrerequisite { .. } => {
+            bail!("decision timing changes require an explicit owner turn");
+        }
         Operation::ForDecision { inquiry, .. }
         | Operation::ReconcileDecision { inquiry }
         | Operation::SettleDecision { inquiry, .. } => {
