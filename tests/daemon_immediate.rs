@@ -90,24 +90,27 @@ fn progress_check<'a>(
     stall: Duration,
     outcome: impl Fn(usize, &Task) -> PollOutcome + 'a,
 ) -> impl FnMut() -> PollOutcome + 'a {
-    progress_check_with_interval(
+    let mut check = progress_check_at(
         home,
         queue,
         tasks,
         Duration::from_millis(250),
         stall,
+        Instant::now(),
         outcome,
-    )
+    );
+    move || check(Instant::now())
 }
 
-fn progress_check_with_interval<'a>(
+fn progress_check_at<'a>(
     home: &'a Path,
     queue: &'a Queue,
     tasks: &'a [&Task],
     sample_interval: Duration,
     stall: Duration,
+    start: Instant,
     outcome: impl Fn(usize, &Task) -> PollOutcome + 'a,
-) -> impl FnMut() -> PollOutcome + 'a {
+) -> impl FnMut(Instant) -> PollOutcome + 'a {
     #[derive(Debug, Default)]
     struct Progress {
         task: Option<(TaskStatus, usize, usize, usize)>,
@@ -117,10 +120,9 @@ fn progress_check_with_interval<'a>(
     }
     let mut observed: Vec<_> = tasks.iter().map(|_| Progress::default()).collect();
     let mut interrupt_state: Option<String> = None;
-    let mut last_progress = Instant::now();
-    let mut next_sample = last_progress;
-    move || {
-        let now = Instant::now();
+    let mut last_progress = start;
+    let mut next_sample = start;
+    move |now| {
         if now < next_sample {
             return PollOutcome::Pending;
         }
@@ -684,41 +686,43 @@ fn progress_check_detects_stall_despite_daemon_heartbeats_and_reports_diagnostic
     let key = format!("task:{}", task.id);
 
     let tasks = [&task];
-    let mut check = progress_check_with_interval(
+    let start = Instant::now();
+    let mut check = progress_check_at(
         home,
         &queue,
         &tasks,
         Duration::from_millis(5),
         Duration::from_millis(60),
+        start,
         |_, _| PollOutcome::Pending,
     );
 
-    assert_eq!(check(), PollOutcome::Pending);
+    let mut poll_at = |ms| check(start + Duration::from_millis(ms));
+    assert_eq!(poll_at(0), PollOutcome::Pending);
 
     // Durable interrupt/control transitions count as progress and reset the stall timer.
-    std::thread::sleep(Duration::from_millis(25));
     std::fs::write(home.join("scheduler-interrupt.json"), r#"{"Parking":{}}"#).unwrap();
-    assert_eq!(check(), PollOutcome::Pending);
+    assert_eq!(poll_at(40), PollOutcome::Pending);
+    assert_eq!(poll_at(70), PollOutcome::Pending);
 
-    std::thread::sleep(Duration::from_millis(25));
     magi::worker::request(home, &key, magi::worker::Control::Park).unwrap();
-    assert_eq!(check(), PollOutcome::Pending);
+    assert_eq!(poll_at(80), PollOutcome::Pending);
+    assert_eq!(poll_at(110), PollOutcome::Pending);
 
     // Pure daemon heartbeat updates (incrementing `polls`) must NOT mask a stall.
-    let mut failed = None;
-    for poll in 1..=20 {
+    let heartbeat = |poll| {
         std::fs::write(
             home.join("daemon.json"),
             format!(r#"{{"polls":{poll},"idle":false,"current":[]}}"#),
         )
         .unwrap();
-        std::thread::sleep(Duration::from_millis(10));
-        if let PollOutcome::Failed(reason) = check() {
-            failed = Some(reason);
-            break;
-        }
-    }
-    let reason = failed.expect("stall should fail even when daemon.json polls keep advancing");
+    };
+    heartbeat(1);
+    assert_eq!(poll_at(135), PollOutcome::Pending);
+    heartbeat(2);
+    let PollOutcome::Failed(reason) = poll_at(140) else {
+        panic!("stall should fail even when daemon.json polls keep advancing");
+    };
     assert!(reason.contains("interrupt="), "{reason}");
     assert!(reason.contains("Parking"), "{reason}");
     assert!(reason.contains("daemon=Some("), "{reason}");
