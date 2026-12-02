@@ -1043,6 +1043,9 @@ enum TaskCmd {
         /// Repository the task applies to.
         #[arg(long, default_value = ".")]
         repo: PathBuf,
+        /// Investigation only: completion requires recorded findings, not a merge.
+        #[arg(long)]
+        investigation: bool,
         /// File the task already held, with this reason, so it cannot run
         /// before someone releases it - for work that waits on something (a
         /// pull request that has not merged yet). Held by hand, so only
@@ -1207,6 +1210,16 @@ enum TaskCmd {
         #[arg(long)]
         clear: bool,
     },
+    /// Mark a task as an investigation: its result is a finding, not a change
+    /// to land, so it may be `done` with nonblank findings and is exempt from
+    /// the landing audit.
+    Investigation {
+        /// Task id or unambiguous prefix/suffix.
+        id: String,
+        /// Return the task to an ordinary change task.
+        #[arg(long)]
+        clear: bool,
+    },
     /// Change how urgently a queued or held task should run next.
     ///
     /// Refused once the task is running: priority only affects which task the
@@ -1272,6 +1285,9 @@ enum TaskCmd {
         /// Explain why the task is being closed.
         #[arg(long)]
         reason: Option<String>,
+        /// Nonblank findings required to complete an investigation.
+        #[arg(long)]
+        result: Option<String>,
         /// Explicitly close unmerged work; preserves runs and branches.
         #[arg(long)]
         discard: bool,
@@ -1593,20 +1609,43 @@ fn spawn_update_check(command: &Command) -> Option<updater::Pending> {
 /// Read off the parser rather than listed by hand: a hand-written copy would
 /// be one refactor away from disagreeing with the command it is meant to
 /// describe, and a guard that silently stops guarding is worse than none.
-fn subcommand_words() -> std::collections::BTreeSet<String> {
-    fn walk(cmd: &clap::Command, into: &mut std::collections::BTreeSet<String>) {
-        for sub in cmd.get_subcommands() {
-            into.insert(sub.get_name().to_owned());
-            for alias in sub.get_all_aliases() {
-                into.insert(alias.to_owned());
+fn subcommand_words() -> &'static std::collections::BTreeSet<String> {
+    // Building the clap command tree needs roughly 2 MiB of stack in a debug
+    // build: the derived builder for the whole command set keeps every
+    // subcommand's temporaries in one frame. Every added subcommand or flag
+    // grows it, and callers (a test thread, an async poll already some frames
+    // deep) must not be the ones to pay for that. It is read once, on a thread
+    // sized for exactly this, instead of on whatever stack the caller has.
+    static WORDS: std::sync::OnceLock<std::collections::BTreeSet<String>> =
+        std::sync::OnceLock::new();
+    WORDS.get_or_init(|| {
+        fn walk(cmd: &clap::Command, into: &mut std::collections::BTreeSet<String>) {
+            for sub in cmd.get_subcommands() {
+                into.insert(sub.get_name().to_owned());
+                for alias in sub.get_all_aliases() {
+                    into.insert(alias.to_owned());
+                }
+                walk(sub, into);
             }
-            walk(sub, into);
         }
-    }
-    let mut words = std::collections::BTreeSet::new();
-    walk(&<Cli as clap::CommandFactory>::command(), &mut words);
-    words
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("subcommand-words".into())
+                .stack_size(COMMAND_TREE_STACK)
+                .spawn_scoped(scope, || {
+                    let mut words = std::collections::BTreeSet::new();
+                    walk(&<Cli as clap::CommandFactory>::command(), &mut words);
+                    words
+                })
+                .expect("spawn the command-tree thread")
+                .join()
+                .expect("the command tree builds")
+        })
+    })
 }
+
+/// Stack for the thread that builds the clap command tree (see [`subcommand_words`]).
+const COMMAND_TREE_STACK: usize = 8 * 1024 * 1024;
 
 /// Refuse an instruction that is really a mistyped command, and say how to
 /// insist.
@@ -1817,7 +1856,7 @@ async fn dispatch(command: Command) -> Result<()> {
                 "magi run",
                 &instruction,
                 had_separator(),
-                &subcommand_words(),
+                subcommand_words(),
             ) {
                 bail!(why);
             }
@@ -3805,6 +3844,7 @@ fn task_cmd_on(
             title,
             priority,
             repo,
+            investigation,
             hold,
             solo,
             urgent,
@@ -3877,7 +3917,7 @@ fn task_cmd_on(
                 "magi task add",
                 &instruction,
                 had_separator(),
-                &subcommand_words(),
+                subcommand_words(),
             ) {
                 bail!(why);
             }
@@ -3887,7 +3927,7 @@ fn task_cmd_on(
                 // given, so `task_text` fell back to stdin, and the same
                 // command-shaped mistake reaches here just as easily piped in
                 // (`echo list | magi task add --solo`) as typed on the argv.
-                guard_free_form_text("magi task add", &text, had_separator(), &subcommand_words())?;
+                guard_free_form_text("magi task add", &text, had_separator(), subcommand_words())?;
             }
             let title = title.unwrap_or_else(|| queue::title_from(&text, 72));
             let source = task_source();
@@ -3934,6 +3974,7 @@ fn task_cmd_on(
                     title,
                     instruction: text,
                     repo,
+                    investigation,
                     source,
                     issue,
                     sources: selected,
@@ -3959,6 +4000,7 @@ fn task_cmd_on(
             } else {
                 let mut task = Task::new(title, text, repo, source);
                 task.issue = issue;
+                task.investigation = investigation;
                 task.sources = selected;
                 if let Some(reason) = hold {
                     task.hold_manual(Some(reason));
@@ -4013,7 +4055,7 @@ fn task_cmd_on(
                 &format!("magi task edit {id}"),
                 &instruction,
                 had_separator(),
-                &subcommand_words(),
+                subcommand_words(),
             ) {
                 bail!(why);
             }
@@ -4044,7 +4086,7 @@ fn task_cmd_on(
                     &format!("magi task edit {id}"),
                     &text,
                     had_separator(),
-                    &subcommand_words(),
+                    subcommand_words(),
                 )?;
             }
             let title = title.unwrap_or_else(|| queue::title_from(&text, 72));
@@ -4193,8 +4235,11 @@ async fn task_cmd_inner(command: TaskCmd, q: Queue) -> Result<()> {
                 } else {
                     format!("  [blocked on {} - STUCK]", waits.join(", "))
                 };
+                let landing = magi::landing::annotation(t)
+                    .map(|n| format!("  [{n}]"))
+                    .unwrap_or_default();
                 println!(
-                    "{}  {:<9}{:<4} {:<14} {}{immediate}{urgent}{admission_tag}{question}{waits}",
+                    "{}  {:<9}{:<4} {:<14} {}{immediate}{urgent}{admission_tag}{question}{waits}{landing}",
                     t.short(),
                     t.status.as_str(),
                     attempts,
@@ -4271,6 +4316,15 @@ async fn task_cmd_inner(command: TaskCmd, q: Queue) -> Result<()> {
                 println!("build cache (new run)  unknown (configuration unavailable)");
             }
             println!("attempts  {}", t.attempts);
+            if t.investigation {
+                println!("kind      investigation (no landing required)");
+            }
+            if let Some(result) = t.current_investigation_result() {
+                println!("result    {result}");
+            }
+            if let Some(note) = magi::landing::annotation(&t) {
+                println!("landing   {note}");
+            }
             let attachments = q.attachment_paths(&t);
             if !attachments.is_empty() {
                 println!("attachments:");
@@ -4722,6 +4776,45 @@ async fn task_cmd_inner(command: TaskCmd, q: Queue) -> Result<()> {
             Ok(())
         }
 
+        TaskCmd::Investigation { id, clear } => {
+            let resolved = q.resolve_id(&id)?;
+            let _claim = q.claim(&resolved).with_context(|| {
+                format!("task {resolved} is claimed; wait until the daemon releases it, then retry")
+            })?;
+            q.modify(&resolved, |t| {
+                t.investigation = !clear;
+                t.landing = None;
+                if t.investigation
+                    && t.status == queue::TaskStatus::Done
+                    && t.current_investigation_result().is_none()
+                {
+                    let context = queue::CompletionContext::new(
+                        queue::CompletionActor::Cli,
+                        Some("Investigation requires findings for the current instruction".into()),
+                        &magi::run::home(),
+                        t,
+                    );
+                    t.reopen(context).expect("done task with a nonblank reason");
+                }
+                if t.investigation && t.has_awaiting_landing_cause() {
+                    t.hold_manual(t.hold_reason.clone());
+                }
+                true
+            })?;
+            let t = q.get(&resolved)?;
+            println!(
+                "{} is now {} - {}",
+                t.short(),
+                if t.investigation {
+                    "an investigation (no landing required)"
+                } else {
+                    "a change task (landing is audited)"
+                },
+                t.title
+            );
+            Ok(())
+        }
+
         TaskCmd::Priority { id, priority } => {
             if chat_has_control_channel() {
                 println!(
@@ -4758,6 +4851,7 @@ async fn task_cmd_inner(command: TaskCmd, q: Queue) -> Result<()> {
         TaskCmd::Done {
             id,
             reason,
+            result,
             discard,
         } => {
             if chat_has_control_channel() {
@@ -4766,7 +4860,8 @@ async fn task_cmd_inner(command: TaskCmd, q: Queue) -> Result<()> {
                     control_from_chat(magi::chat_control::Operation::Done {
                         task: id,
                         reason,
-                        discard
+                        result,
+                        discard,
                     })
                     .await?
                 );
@@ -4778,9 +4873,16 @@ async fn task_cmd_inner(command: TaskCmd, q: Queue) -> Result<()> {
                 }
                 _ => magi::queue::CompletionActor::Cli,
             };
-            let t =
-                magi::task_completion::close(&q, &magi::run::home(), &id, actor, reason, discard)
-                    .await?;
+            let t = magi::task_completion::close_with_result(
+                &q,
+                &magi::run::home(),
+                &id,
+                actor,
+                reason,
+                result,
+                discard,
+            )
+            .await?;
             println!("{}", magi::task_completion::describe(&t));
             Ok(())
         }
@@ -7139,7 +7241,7 @@ mod tests {
         let instruction =
             ["worker", "processes", "must", "survive", "web", "restart"].map(str::to_owned);
         assert!(
-            mistyped_command("magi task add", &instruction, false, &subcommand_words(),).is_none()
+            mistyped_command("magi task add", &instruction, false, subcommand_words(),).is_none()
         );
     }
 
@@ -7156,7 +7258,7 @@ mod tests {
         assert!(words.contains("task"));
 
         let typo: Vec<String> = ["show", "3cbf"].iter().map(|s| (*s).to_owned()).collect();
-        let why = mistyped_command("magi run", &typo, false, &words).expect("refused");
+        let why = mistyped_command("magi run", &typo, false, words).expect("refused");
         assert!(why.contains("`show` names a magi subcommand"), "{why}");
         assert!(
             why.contains("magi run -- show 3cbf"),
@@ -7164,17 +7266,17 @@ mod tests {
         );
 
         // `--` is the way through, and it is honoured.
-        assert!(mistyped_command("magi run", &typo, true, &words).is_none());
+        assert!(mistyped_command("magi run", &typo, true, words).is_none());
 
         // A real instruction is untouched, whatever it says about runs.
         let real: Vec<String> = "delete the runs nobody wants any more"
             .split(' ')
             .map(ToOwned::to_owned)
             .collect();
-        assert!(mistyped_command("magi run", &real, false, &words).is_none());
+        assert!(mistyped_command("magi run", &real, false, words).is_none());
 
         // Nothing to run is not this guard's business; clap already says so.
-        assert!(mistyped_command("magi run", &[], false, &words).is_none());
+        assert!(mistyped_command("magi run", &[], false, words).is_none());
     }
 
     #[test]
@@ -7185,7 +7287,7 @@ mod tests {
         let words = subcommand_words();
 
         let list: Vec<String> = vec!["list".to_owned()];
-        let why = mistyped_command("magi task add", &list, false, &words).expect("refused");
+        let why = mistyped_command("magi task add", &list, false, words).expect("refused");
         assert!(why.contains("`list` names a magi subcommand"), "{why}");
         assert!(why.contains("magi task add -- list"), "{why}");
 
@@ -7193,7 +7295,7 @@ mod tests {
         // by the id shape, not the first word.
         let info: Vec<String> = vec!["info".to_owned(), "20260912-114326-d3b8".to_owned()];
         assert!(!words.contains("info"));
-        let why = mistyped_command("magi task add", &info, false, &words).expect("refused");
+        let why = mistyped_command("magi task add", &info, false, words).expect("refused");
         assert!(
             why.contains("looks like the arguments to a magi query command"),
             "{why}"
@@ -7204,7 +7306,7 @@ mod tests {
         );
 
         // `--` is honoured here too.
-        assert!(mistyped_command("magi task add", &info, true, &words).is_none());
+        assert!(mistyped_command("magi task add", &info, true, words).is_none());
 
         // A real instruction that merely mentions an id is untouched - only a
         // bare verb-and-id instruction is short enough to trip the guard.
@@ -7212,7 +7314,7 @@ mod tests {
             .split(' ')
             .map(ToOwned::to_owned)
             .collect();
-        assert!(mistyped_command("magi task add", &real, false, &words).is_none());
+        assert!(mistyped_command("magi task add", &real, false, words).is_none());
     }
 
     #[test]
@@ -7224,7 +7326,7 @@ mod tests {
         assert!(!words.contains("magi"));
 
         let prefixed: Vec<String> = vec!["magi".to_owned(), "list".to_owned()];
-        let why = mistyped_command("magi task add", &prefixed, false, &words).expect("refused");
+        let why = mistyped_command("magi task add", &prefixed, false, words).expect("refused");
         assert!(why.contains("`list` names a magi subcommand"), "{why}");
 
         // The same stripping has to feed the id-shape check too.
@@ -7233,7 +7335,7 @@ mod tests {
             "info".to_owned(),
             "20260912-114326-d3b8".to_owned(),
         ];
-        let why = mistyped_command("magi task add", &prefixed_id, false, &words).expect("refused");
+        let why = mistyped_command("magi task add", &prefixed_id, false, words).expect("refused");
         assert!(
             why.contains("looks like the arguments to a magi query command"),
             "{why}"
@@ -7241,8 +7343,8 @@ mod tests {
 
         // `--` still bypasses it, and a bare "magi" alone has nothing left to
         // check once stripped.
-        assert!(mistyped_command("magi task add", &prefixed, true, &words).is_none());
-        assert!(mistyped_command("magi task add", &["magi".to_owned()], false, &words).is_none());
+        assert!(mistyped_command("magi task add", &prefixed, true, words).is_none());
+        assert!(mistyped_command("magi task add", &["magi".to_owned()], false, words).is_none());
     }
 
     #[test]
@@ -7260,16 +7362,16 @@ mod tests {
             "add retries to the client, with exponential backoff and a cap \
              on attempts so a flaky endpoint cannot spin forever",
             false,
-            &words,
+            words,
         )
         .expect("a real multi-word document must never be refused");
 
         // The two live incidents are still caught when they arrive this way.
-        let err = guard_free_form_text("magi task add", "list", false, &words)
+        let err = guard_free_form_text("magi task add", "list", false, words)
             .expect_err("a bare query verb piped in is still a mistake");
         assert!(err.to_string().contains("names a magi subcommand"));
 
-        let err = guard_free_form_text("magi task add", "info 20260912-114326-d3b8", false, &words)
+        let err = guard_free_form_text("magi task add", "info 20260912-114326-d3b8", false, words)
             .expect_err("a bare id lookup piped in is still a mistake");
         assert!(
             err.to_string()
@@ -7277,7 +7379,7 @@ mod tests {
         );
 
         // `--` on the argv side still bypasses it, body untouched.
-        guard_free_form_text("magi task add", "list", true, &words)
+        guard_free_form_text("magi task add", "list", true, words)
             .expect("the -- escape hatch must still work for a piped body");
     }
 
@@ -7632,6 +7734,7 @@ mod tests {
                 title: None,
                 priority: 0,
                 repo: PathBuf::from("."),
+                investigation: false,
                 solo: true,
                 hold: None,
                 urgent: false,
@@ -7783,6 +7886,7 @@ mod tests {
                 title: None,
                 priority: 0,
                 repo: PathBuf::from("."),
+                investigation: false,
                 solo: false,
                 hold: None,
                 urgent: true,
@@ -7809,6 +7913,7 @@ mod tests {
                 title: None,
                 priority: 0,
                 repo: PathBuf::from("."),
+                investigation: false,
                 solo: false,
                 hold: None,
                 urgent: false,
@@ -7992,6 +8097,7 @@ mod tests {
                 title: None,
                 priority: 0,
                 repo: PathBuf::from("."),
+                investigation: false,
                 solo: true,
                 hold: None,
                 urgent: false,
@@ -8018,6 +8124,7 @@ mod tests {
                 title: None,
                 priority: 0,
                 repo: PathBuf::from("."),
+                investigation: false,
                 solo: false,
                 hold: None,
                 urgent: false,
@@ -8065,6 +8172,7 @@ mod tests {
                 title: None,
                 priority: 0,
                 repo: PathBuf::from("."),
+                investigation: false,
                 solo: false,
                 hold: None,
                 urgent: false,
@@ -8093,6 +8201,7 @@ mod tests {
                 title: None,
                 priority: 0,
                 repo: PathBuf::from("."),
+                investigation: false,
                 solo: false,
                 hold: None,
                 urgent: false,
@@ -8137,6 +8246,7 @@ mod tests {
                 title: None,
                 priority: 0,
                 repo: PathBuf::from("."),
+                investigation: false,
                 solo: false,
                 hold: None,
                 urgent: false,
@@ -8731,6 +8841,7 @@ done
                 title: None,
                 priority: 0,
                 repo: missing,
+                investigation: false,
                 solo: false,
                 hold: None,
                 urgent: false,
@@ -8770,6 +8881,7 @@ done
                 title: None,
                 priority: 0,
                 repo: repo.clone(),
+                investigation: false,
                 solo: false,
                 hold: None,
                 urgent: false,
@@ -8861,6 +8973,7 @@ command = ['sh', '-c', 'cat >/dev/null; printf "%s" "{\"duplicate\":true,\"reaso
             title: None,
             priority: 0,
             repo: repo.clone(),
+            investigation: false,
             solo: false,
             hold: None,
             urgent: false,
@@ -9276,6 +9389,19 @@ command = ['sh', '-c', 'cat >/dev/null; printf "%s" "{\"duplicate\":true,\"reaso
             "old instruction",
             "a refused edit must not touch the stored task"
         );
+    }
+
+    #[test]
+    fn subcommand_words_do_not_depend_on_the_callers_stack() {
+        // The clap tree needs ~2 MiB in a debug build; a caller this small
+        // (or any test thread already some frames deep) must still get it.
+        let found = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| subcommand_words().contains("task"))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(found);
     }
 
     #[test]
