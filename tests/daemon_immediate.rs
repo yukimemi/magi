@@ -84,8 +84,27 @@ fn file_task(
 /// A scheduler milestone can span several real runs and Git operations. Bound
 /// a stall, not their cumulative runtime under concurrent test load.
 fn progress_check<'a>(
+    home: &'a Path,
     queue: &'a Queue,
     tasks: &'a [&Task],
+    stall: Duration,
+    outcome: impl Fn(usize, &Task) -> PollOutcome + 'a,
+) -> impl FnMut() -> PollOutcome + 'a {
+    progress_check_with_interval(
+        home,
+        queue,
+        tasks,
+        Duration::from_millis(250),
+        stall,
+        outcome,
+    )
+}
+
+fn progress_check_with_interval<'a>(
+    home: &'a Path,
+    queue: &'a Queue,
+    tasks: &'a [&Task],
+    sample_interval: Duration,
     stall: Duration,
     outcome: impl Fn(usize, &Task) -> PollOutcome + 'a,
 ) -> impl FnMut() -> PollOutcome + 'a {
@@ -93,8 +112,11 @@ fn progress_check<'a>(
     struct Progress {
         task: Option<(TaskStatus, usize, usize, usize)>,
         run: Option<(String, RunStatus, usize)>,
+        control: Option<magi::worker::Control>,
+        worker: Option<(String, magi::worker::Status)>,
     }
     let mut observed: Vec<_> = tasks.iter().map(|_| Progress::default()).collect();
+    let mut interrupt_state: Option<String> = None;
     let mut last_progress = Instant::now();
     let mut next_sample = last_progress;
     move || {
@@ -102,7 +124,16 @@ fn progress_check<'a>(
         if now < next_sample {
             return PollOutcome::Pending;
         }
-        next_sample = now + Duration::from_millis(250);
+        next_sample = now + sample_interval;
+        // Only track durable state transitions (never wall-clock heartbeats or
+        // poll counters like `updated_at` / `daemon.polls`) so a wedged
+        // scheduler still triggers the stall bound.
+        let current_interrupt = std::fs::read_to_string(home.join("scheduler-interrupt.json")).ok();
+        if current_interrupt != interrupt_state {
+            interrupt_state = current_interrupt;
+            last_progress = now;
+        }
+        let active_workers = magi::worker::observe_active(home).ok();
         let mut result = PollOutcome::Ready;
         for (i, (task, previous)) in tasks.iter().zip(&mut observed).enumerate() {
             let Ok(task) = queue.get(&task.id) else {
@@ -130,15 +161,114 @@ fn progress_check<'a>(
                     last_progress = now;
                 }
             }
+            let key = format!("task:{}", task.id);
+            if let Ok(control) = magi::worker::control(home, &key)
+                && previous.control != control
+            {
+                previous.control = control;
+                last_progress = now;
+            }
+            if let Some(jobs) = active_workers.as_ref() {
+                let worker = jobs
+                    .iter()
+                    .find(|job| job.key == key)
+                    .map(|job| (job.id.clone(), job.status));
+                if previous.worker != worker {
+                    previous.worker = worker;
+                    last_progress = now;
+                }
+            }
             result = result.and(outcome(i, &task));
         }
         if result == PollOutcome::Pending && now.duration_since(last_progress) >= stall {
-            return PollOutcome::Failed(format!(
-                "no scheduler progress for {stall:?}: {observed:?}"
+            return PollOutcome::Failed(format_stall_diagnostic(
+                home,
+                queue,
+                tasks,
+                stall,
+                &observed,
+                interrupt_state.as_deref(),
             ));
         }
         result
     }
+}
+
+fn format_stall_diagnostic(
+    home: &Path,
+    queue: &Queue,
+    tasks: &[&Task],
+    stall: Duration,
+    observed: &[impl std::fmt::Debug],
+    interrupt_state: Option<&str>,
+) -> String {
+    let workers = match magi::worker::observe_active(home) {
+        Ok(jobs) => jobs
+            .into_iter()
+            .map(|job| {
+                format!(
+                    "{}(kind={}, key={}, status={}, pid={:?})",
+                    job.id, job.kind, job.key, job.status, job.pid
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+        Err(err) => format!("<error: {err:#}>"),
+    };
+    let daemon_status = daemon::read_status(home).map(|r| {
+        format!(
+            "pid={:?} polls={} idle={} current={:?} skips={:?} wait={:?}",
+            r.pid, r.polls, r.idle, r.current, r.dispatch_skips, r.dispatch_wait
+        )
+    });
+    let task_details = tasks
+        .iter()
+        .map(|spec| {
+            let key = format!("task:{}", spec.id);
+            let control = magi::worker::control(home, &key)
+                .map(|c| format!("{c:?}"))
+                .unwrap_or_else(|err| format!("<error: {err:#}>"));
+            match queue.get(&spec.id) {
+                Ok(task) => {
+                    let run_summary = match task.runs.last() {
+                        Some(id) => match RunState::load(id) {
+                            Ok(run) => format!(
+                                "run={} status={:?} parked={} driver_exited={} events={} last_event={:?}",
+                                run.id,
+                                run.status,
+                                run.parked,
+                                run.driver_exited,
+                                run.events.len(),
+                                run.events.last()
+                            ),
+                            Err(err) => format!("run={id} <load error: {err:#}>"),
+                        },
+                        None => "run=<none>".to_owned(),
+                    };
+                    format!(
+                        "{}({}) status={:?} attempts={} runs={:?} passes={:?} control={} last_error={:?} park_reason={:?} hold_reason={:?} block_reason={:?} ({run_summary})",
+                        task.title,
+                        task.id,
+                        task.status,
+                        task.attempts,
+                        task.runs,
+                        task.passes,
+                        control,
+                        task.last_error,
+                        task.park_reason,
+                        task.hold_reason,
+                        task.block_reason
+                    )
+                }
+                Err(err) => format!("{}({}) <queue error: {err:#}> control={control}", spec.title, spec.id),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    format!(
+        "no scheduler progress for {stall:?}: observed={observed:?}; interrupt={}; daemon={daemon_status:?}; active_workers=[{workers}]; tasks=[{task_details}]",
+        interrupt_state.unwrap_or("<missing>"),
+    )
 }
 
 fn done(_: usize, task: &Task) -> PollOutcome {
@@ -243,7 +373,7 @@ async fn multiple_immediate_tasks_dispatch_while_ordinary_and_urgent_lanes_are_s
     let all_tasks = [&ordinary_1, &urgent_1, &ordinary_2, &urgent_2, &imm_1, &imm_2];
     poll_while_running(
         &mut serve,
-        progress_check(&queue, &all_tasks, Duration::from_secs(180), done),
+        progress_check(&magi_home, &queue, &all_tasks, Duration::from_secs(180), done),
         "task failed after release",
     )
     .await;
@@ -320,6 +450,10 @@ async fn interrupt_rescans_after_first_ordinary_reservation() {
     let mut fx = fixture(home, Judges::Unanimous, false);
     let block = SeatBlock::install(&mut fx, "impl-A", "implement");
     let mut config = daemon_config(&fx);
+    // This scenario verifies interrupt rescan, park/refund, exclusive interrupt
+    // execution, and ordinary resume rather than review rounds; skipping review
+    // avoids redundant reviewer worktrees and shell startup per run.
+    config.graph.review_rounds = 0;
     config.daemon.max_concurrent_runs = 2;
     config.daemon.pause_for_interrupts = true;
     let config_path = write_config(fx.tmp.path(), &config);
@@ -343,41 +477,64 @@ async fn interrupt_rescans_after_first_ordinary_reservation() {
     let mut serve = tokio::spawn(daemon::serve_until(opts, stop.clone()));
     let interrupt_state = magi_home.join("scheduler-interrupt.json");
     let ordinary_key = format!("task:{}", ordinary.id);
-    let park_requested = || {
-        // Publication precedes delivery. A fast worker may already have
-        // consumed its control and settled the parked pass.
-        let control = magi::worker::control(&magi_home, &ordinary_key).unwrap();
-        if control == Some(magi::worker::Control::Park)
-            || queue.get(&ordinary.id).unwrap().status == TaskStatus::Parked
-        {
-            PollOutcome::Ready
-        } else if !interrupt_state.exists()
-            && queue.get(&marked.id).unwrap().status == TaskStatus::Running
-        {
-            PollOutcome::Failed("interrupt dispatched without parking ordinary".into())
-        } else {
-            PollOutcome::Pending
-        }
-    };
-    tokio::time::timeout(
+    let tasks = [&ordinary, &marked];
+    let park_requested = progress_check(
+        &magi_home,
+        &queue,
+        &tasks,
         Duration::from_secs(90),
-        poll_while_running(&mut serve, park_requested, "ordinary park request"),
-    )
-    .await
-    .expect("ordinary was not asked to park");
+        |i, task| {
+            if i == 0 {
+                // Publication precedes delivery. A fast worker may already have
+                // consumed its control and settled the parked pass.
+                let control = magi::worker::control(&magi_home, &ordinary_key).unwrap();
+                if control == Some(magi::worker::Control::Park)
+                    || task.status == TaskStatus::Parked
+                {
+                    PollOutcome::Ready
+                } else if matches!(task.status, TaskStatus::Queued | TaskStatus::Running) {
+                    PollOutcome::Pending
+                } else {
+                    PollOutcome::Failed(format!(
+                        "ordinary settled before park request: {:?}: {:?}",
+                        task.status, task.last_error
+                    ))
+                }
+            } else if !interrupt_state.exists() && task.status == TaskStatus::Running {
+                PollOutcome::Failed("interrupt dispatched without parking ordinary".into())
+            } else if matches!(task.status, TaskStatus::Queued | TaskStatus::Running) {
+                PollOutcome::Ready
+            } else {
+                PollOutcome::Failed(format!(
+                    "interrupt settled before park request: {:?}: {:?}",
+                    task.status, task.last_error
+                ))
+            }
+        },
+    );
+    poll_while_running(&mut serve, park_requested, "ordinary park request").await;
     assert!(interrupt_state.exists(), "interrupt dispatched without a park sequence");
     block.release();
-    let tasks = [&ordinary, &marked];
-    let completion = progress_check(&queue, &tasks, Duration::from_secs(90), |i, task| {
-        if i == 1 {
-            return done(i, task);
-        }
-        match task.status {
-            TaskStatus::Done => PollOutcome::Ready,
-            TaskStatus::Running | TaskStatus::Queued | TaskStatus::Parked => PollOutcome::Pending,
-            status => PollOutcome::Failed(format!("ordinary: {status:?}: {:?}", task.last_error)),
-        }
-    });
+    let completion = progress_check(
+        &magi_home,
+        &queue,
+        &tasks,
+        Duration::from_secs(90),
+        |i, task| {
+            if i == 1 {
+                return done(i, task);
+            }
+            match task.status {
+                TaskStatus::Done => PollOutcome::Ready,
+                TaskStatus::Running | TaskStatus::Queued | TaskStatus::Parked => {
+                    PollOutcome::Pending
+                }
+                status => {
+                    PollOutcome::Failed(format!("ordinary: {status:?}: {:?}", task.last_error))
+                }
+            }
+        },
+    );
     poll_while_running(&mut serve, completion, "interrupt completion and ordinary resume").await;
     stop.stop();
     tokio::time::timeout(Duration::from_secs(60), serve)
@@ -427,7 +584,7 @@ async fn scheduler_restart_preserves_immediate_and_ordinary_lanes_without_duplic
     let starting = [&ordinary, &imm_1];
     wait_for_scheduler(
         &mut old,
-        progress_check(&queue, &starting, Duration::from_secs(90), |_, task| {
+        progress_check(&magi_home, &queue, &starting, Duration::from_secs(90), |_, task| {
             task_completion_outcome(task, |t| {
                 block.started_path().exists()
                     && t.status == TaskStatus::Running
@@ -468,7 +625,7 @@ async fn scheduler_restart_preserves_immediate_and_ordinary_lanes_without_duplic
     let adopting = [&ordinary, &imm_1, &imm_2];
     wait_for_scheduler(
         &mut new,
-        progress_check(&queue, &adopting, Duration::from_secs(90), |_, task| {
+        progress_check(&magi_home, &queue, &adopting, Duration::from_secs(90), |_, task| {
             task_completion_outcome(task, |t| {
                 t.status == TaskStatus::Running
                     && daemon::read_status(&magi_home).is_some_and(|r| {
@@ -499,7 +656,7 @@ async fn scheduler_restart_preserves_immediate_and_ordinary_lanes_without_duplic
     let tasks = [&ordinary, &imm_1, &ordinary_after, &imm_2];
     wait_for_scheduler(
         &mut new,
-        progress_check(&queue, &tasks, Duration::from_secs(90), done),
+        progress_check(&magi_home, &queue, &tasks, Duration::from_secs(90), done),
         "all tasks to finish cleanly after restart",
     )
     .await;
@@ -510,4 +667,62 @@ async fn scheduler_restart_preserves_immediate_and_ordinary_lanes_without_duplic
         assert_eq!(saved.runs.len(), 1);
     }
 }
+}
+
+#[test]
+fn progress_check_detects_stall_despite_daemon_heartbeats_and_reports_diagnostics() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let queue = Queue::at(home.join("queue"));
+    let mut task = Task::new(
+        "ordinary".to_owned(),
+        "create note.txt".to_owned(),
+        home.to_path_buf(),
+        Source::Human,
+    );
+    queue.put(&mut task).unwrap();
+    let key = format!("task:{}", task.id);
+
+    let tasks = [&task];
+    let mut check = progress_check_with_interval(
+        home,
+        &queue,
+        &tasks,
+        Duration::from_millis(5),
+        Duration::from_millis(60),
+        |_, _| PollOutcome::Pending,
+    );
+
+    assert_eq!(check(), PollOutcome::Pending);
+
+    // Durable interrupt/control transitions count as progress and reset the stall timer.
+    std::thread::sleep(Duration::from_millis(25));
+    std::fs::write(home.join("scheduler-interrupt.json"), r#"{"Parking":{}}"#).unwrap();
+    assert_eq!(check(), PollOutcome::Pending);
+
+    std::thread::sleep(Duration::from_millis(25));
+    magi::worker::request(home, &key, magi::worker::Control::Park).unwrap();
+    assert_eq!(check(), PollOutcome::Pending);
+
+    // Pure daemon heartbeat updates (incrementing `polls`) must NOT mask a stall.
+    let mut failed = None;
+    for poll in 1..=20 {
+        std::fs::write(
+            home.join("daemon.json"),
+            format!(r#"{{"polls":{poll},"idle":false,"current":[]}}"#),
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        if let PollOutcome::Failed(reason) = check() {
+            failed = Some(reason);
+            break;
+        }
+    }
+    let reason = failed.expect("stall should fail even when daemon.json polls keep advancing");
+    assert!(reason.contains("interrupt="), "{reason}");
+    assert!(reason.contains("Parking"), "{reason}");
+    assert!(reason.contains("daemon=Some("), "{reason}");
+    assert!(reason.contains("active_workers=["), "{reason}");
+    assert!(reason.contains("control=Some(Park)"), "{reason}");
+    assert!(reason.contains(&task.id), "{reason}");
 }
