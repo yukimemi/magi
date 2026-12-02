@@ -676,7 +676,7 @@ async fn dependencies_page_vertical_explorer_dense_fixture_and_states() {
             &phone,
             &format!(
                 r#"performance.timeOrigin !== {prev_origin}
-                && !document.querySelector('#dependencies-inspector').hidden
+                && document.querySelector('#dependencies-inspector')?.hidden === false
                 && document.querySelector('#dependencies-inspector').textContent.includes('after refresh')"#
             ),
             WAIT,

@@ -9847,6 +9847,19 @@ async fn chat_unread_only_toggle_filters_list_and_tracks_updates() {
         )
         .await
         .expect("mobile detail opened");
+    // Rendering the turns precedes the paint barrier that marks them read.
+    // Stay on the conversation until that read is reflected in the list.
+    browser
+        .wait_for(
+            &mobile,
+            &format!(
+                "document.querySelector('#talks-list a[data-talk-id=\"{}\"]') === null",
+                unread_open_older.id
+            ),
+            w,
+        )
+        .await
+        .expect("mobile conversation marked read");
     browser
         .eval(
             &mobile,

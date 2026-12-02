@@ -82,7 +82,7 @@ fn file_task(
 }
 
 /// A scheduler milestone can span several real runs and Git operations. Bound
-/// a stall, not their cumulative runtime under concurrent test load.
+/// stalls tightly, but allow more total time under concurrent test load.
 fn progress_check<'a>(
     home: &'a Path,
     queue: &'a Queue,
@@ -120,10 +120,11 @@ fn progress_check_at<'a>(
     }
     let mut observed: Vec<_> = tasks.iter().map(|_| Progress::default()).collect();
     let mut interrupt_state: Option<String> = None;
+    let absolute_limit = stall * 4;
     let mut last_progress = start;
     let mut next_sample = start;
     move |now| {
-        if now < next_sample {
+        if now < next_sample && now.duration_since(start) < absolute_limit {
             return PollOutcome::Pending;
         }
         next_sample = now + sample_interval;
@@ -182,12 +183,19 @@ fn progress_check_at<'a>(
             }
             result = result.and(outcome(i, &task));
         }
-        if result == PollOutcome::Pending && now.duration_since(last_progress) >= stall {
-            return PollOutcome::Failed(format_stall_diagnostic(
+        if result == PollOutcome::Pending {
+            let reason = if now.duration_since(start) >= absolute_limit {
+                format!("scheduler wait exceeded absolute limit of {absolute_limit:?}")
+            } else if now.duration_since(last_progress) >= stall {
+                format!("no scheduler progress for {stall:?}")
+            } else {
+                return result;
+            };
+            return PollOutcome::Failed(format_progress_diagnostic(
                 home,
                 queue,
                 tasks,
-                stall,
+                &reason,
                 &observed,
                 interrupt_state.as_deref(),
             ));
@@ -196,11 +204,11 @@ fn progress_check_at<'a>(
     }
 }
 
-fn format_stall_diagnostic(
+fn format_progress_diagnostic(
     home: &Path,
     queue: &Queue,
     tasks: &[&Task],
-    stall: Duration,
+    reason: &str,
     observed: &[impl std::fmt::Debug],
     interrupt_state: Option<&str>,
 ) -> String {
@@ -268,7 +276,7 @@ fn format_stall_diagnostic(
         .collect::<Vec<_>>()
         .join("; ");
     format!(
-        "no scheduler progress for {stall:?}: observed={observed:?}; interrupt={}; daemon={daemon_status:?}; active_workers=[{workers}]; tasks=[{task_details}]",
+        "{reason}: observed={observed:?}; interrupt={}; daemon={daemon_status:?}; active_workers=[{workers}]; tasks=[{task_details}]",
         interrupt_state.unwrap_or("<missing>"),
     )
 }
@@ -723,10 +731,54 @@ fn progress_check_detects_stall_despite_daemon_heartbeats_and_reports_diagnostic
     let PollOutcome::Failed(reason) = poll_at(140) else {
         panic!("stall should fail even when daemon.json polls keep advancing");
     };
+    assert!(reason.contains("no scheduler progress"), "{reason}");
     assert!(reason.contains("interrupt="), "{reason}");
     assert!(reason.contains("Parking"), "{reason}");
     assert!(reason.contains("daemon=Some("), "{reason}");
     assert!(reason.contains("active_workers=["), "{reason}");
     assert!(reason.contains("control=Some(Park)"), "{reason}");
+    assert!(reason.contains(&task.id), "{reason}");
+}
+
+#[test]
+fn progress_check_detects_absolute_timeout_despite_interrupt_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let queue = Queue::at(home.join("queue"));
+    let mut task = Task::new(
+        "ordinary".to_owned(),
+        "create note.txt".to_owned(),
+        home.to_path_buf(),
+        Source::Human,
+    );
+    queue.put(&mut task).unwrap();
+    let tasks = [&task];
+    let start = Instant::now();
+    let mut check = progress_check_at(
+        home,
+        &queue,
+        &tasks,
+        Duration::from_millis(5),
+        Duration::from_millis(60),
+        start,
+        |_, _| PollOutcome::Pending,
+    );
+
+    // Every sample observes progress, including the sample at the deadline.
+    for ms in [0, 40, 80, 120, 160, 200, 239] {
+        std::fs::write(home.join("scheduler-interrupt.json"), format!("{ms}")).unwrap();
+        assert_eq!(
+            check(start + Duration::from_millis(ms)),
+            PollOutcome::Pending
+        );
+    }
+    std::fs::write(home.join("scheduler-interrupt.json"), "240").unwrap();
+    let PollOutcome::Failed(reason) = check(start + Duration::from_millis(240)) else {
+        panic!("absolute timeout should fail despite continuous progress");
+    };
+    assert!(reason.contains("absolute limit of 240ms"), "{reason}");
+    assert!(reason.contains("interrupt="), "{reason}");
+    assert!(reason.contains("daemon="), "{reason}");
+    assert!(reason.contains("active_workers=["), "{reason}");
     assert!(reason.contains(&task.id), "{reason}");
 }
