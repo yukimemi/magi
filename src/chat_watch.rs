@@ -600,15 +600,15 @@ fn reconcile(dir: &Path, talks: &Talks) -> Result<()> {
 
 fn launch_snapshot(
     dir: &Path,
-    mut load_job: impl FnMut(&Path) -> Result<Job>,
+    load_job: impl FnOnce(&Path) -> Result<Job>,
     pid_status: impl FnOnce(u32) -> Option<bool>,
     started_at: impl FnOnce(u32) -> Option<String>,
 ) -> Result<Option<Job>> {
-    let job = load_job(dir)?;
+    // The supervisor saves the child identity before publishing armed.
+    // Observe the marker first so authorization uses a single post-arm
+    // snapshot. Publication during the load must wait for the next probe.
     let armed = dir.join("armed").exists();
-    // Registration may have committed between the first read and observing
-    // armed. Only a snapshot read after publication can authorize execution.
-    let job = if armed { load_job(dir)? } else { job };
+    let job = load_job(dir)?;
     let (pid, started) = job.supervisor.as_ref().context("missing supervisor")?;
     if job.result.is_some()
         || pid_status(*pid) == Some(false)
@@ -1006,7 +1006,7 @@ mod tests {
     }
 
     #[test]
-    fn launch_reads_registration_published_after_initial_load() {
+    fn launch_defers_registration_published_during_load() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         let registered = launch_job();
@@ -1024,24 +1024,30 @@ mod tests {
             .is_none()
         );
 
-        let mut first = true;
-        let job = launch_snapshot(
-            dir,
-            |dir| {
-                let snapshot = load(dir)?;
-                if first {
-                    first = false;
+        assert!(
+            launch_snapshot(
+                dir,
+                |dir| {
+                    let snapshot = load(dir)?;
                     assert!(snapshot.child.is_none());
                     save(dir, &registered)?;
                     std::fs::write(dir.join("armed"), b"ready")?;
-                }
-                Ok(snapshot)
-            },
+                    Ok(snapshot)
+                },
+                |_| Some(true),
+                |_| Some("supervisor-start".into()),
+            )
+            .unwrap()
+            .is_none()
+        );
+        let job = launch_snapshot(
+            dir,
+            load,
             |_| Some(true),
             |_| Some("supervisor-start".into()),
         )
         .unwrap()
-        .expect("registered wrapper authorized");
+        .expect("registered wrapper authorized on the next probe");
         assert_eq!(job.child, registered.child);
     }
 
