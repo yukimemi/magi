@@ -253,10 +253,24 @@ fn owner_effects_settled_except(
     failed_repair: Option<&str>,
 ) -> Result<()> {
     let queue = Queue::at(home.join("queue"));
-    for q in crate::ask::Questions::at(home.join("questions")).snapshot()? {
-        // Only the decision this receipt recovers is exempt; its repair already
-        // failed, so its effect can never be confirmed, and it is not replayed.
-        if failed_repair == Some(q.id.as_str()) {
+    let questions = crate::ask::Questions::at(home.join("questions")).snapshot()?;
+    // A completed recovery supersedes the failure for admission only. The
+    // original decision's failed effect receipt remains untouched.
+    let recovered = |q: &crate::ask::Question| {
+        q.run == state.id
+            && q.node == crate::land::APPROVAL_NODE
+            && q.status == crate::ask::QuestionStatus::Answered
+            && crate::land::approval(q.resolution().as_deref()) == crate::land::Approval::Repair
+            && state.merge_repairs.iter().any(|repair| {
+                repair.question == q.id
+                    && q.merge_target
+                        .as_ref()
+                        .is_none_or(|target| target.pr == repair.pr && target.head == repair.head)
+                    && contested::repair_recovered(state, repair)
+            })
+    };
+    for q in &questions {
+        if failed_repair == Some(q.id.as_str()) || recovered(q) {
             continue;
         }
         if (q.run == task.id || q.run == state.id || q.routed_task.as_deref() == Some(&task.id))
@@ -264,7 +278,7 @@ fn owner_effects_settled_except(
             && crate::task_chat::awaits_decision(&q)
         {
             ensure!(
-                crate::task_chat::effect_receipt(home, &queue, &q, Some(&task.id))?.is_some(),
+                crate::task_chat::effect_receipt(home, &queue, q, Some(&task.id))?.is_some(),
                 "repair grant refused: owner effect {} is pending; wait for its durable application receipt, then retry the same request",
                 q.id
             );
@@ -274,7 +288,10 @@ fn owner_effects_settled_except(
         if inquiry.task == task.id
             && let Some(d) = inquiry.decision
         {
-            if failed_repair == Some(inquiry.id.as_str()) {
+            if failed_repair == Some(inquiry.id.as_str())
+                || (inquiry.run.as_deref() == Some(state.id.as_str())
+                    && questions.iter().any(|q| q.id == inquiry.id && recovered(q)))
+            {
                 ensure!(
                     matches!(
                         d.status,
@@ -1970,6 +1987,17 @@ mod tests {
         s.reviews[0].clean = true;
         s.reviews[0].e2e[0].code = Some(0);
         refuse(&s, &home, "no unresolved blocking finding");
+        // Failed round status alone does not prove that E2E actually ran.
+        for code in [None, Some(126), Some(127)] {
+            s.reviews[0].e2e[0].code = code;
+            refuse(&s, &home, "no unresolved blocking finding");
+        }
+        s.reviews[0].e2e[0].code = Some(1);
+        s.reviews[0].e2e[0].resource_blocked = true;
+        refuse(&s, &home, "no unresolved blocking finding");
+        s.reviews[0].e2e[0].resource_blocked = false;
+        assert!(contested_evidence(&home, &s, &request).is_ok());
+        s.reviews[0].e2e[0].code = Some(0);
         // An unknown or infrastructure gate result is not a confirmed failure.
         s.gate_ran = true;
         s.gate_head = Some(request.head.clone());
@@ -2073,6 +2101,62 @@ mod tests {
         );
         let error = contested_evidence(&home, &state, &request).unwrap_err();
         assert!(format!("{error:#}").contains("already recovered"));
+
+        // A new failed repair must not be blocked by the prior failed
+        // decision, whose successful recovery is independently recorded.
+        let queue = Queue::at(home.join("queue"));
+        let mut task = Task::new(
+            "t".into(),
+            "work".into(),
+            state.repo.clone(),
+            crate::queue::Source::Human,
+        );
+        task.runs.push(state.id.clone());
+        queue.put(&mut task).unwrap();
+        let questions = crate::ask::Questions::at(home.join("questions"));
+        let original = questions.get(&pinned.question).unwrap();
+        let outbox = crate::task_inquiry::Outbox::at(&home);
+        let inquiry = crate::task_chat::live_record(&home, &task, &original);
+        outbox.enqueue(inquiry).unwrap();
+        outbox
+            .update_decision(&original.id, |d| {
+                d.accept("fix findings and re-review")?;
+                d.status = crate::task_decision::Status::RetryNeeded;
+                Ok(true)
+            })
+            .unwrap();
+        let prior = outbox.get(&original.id).unwrap();
+        let mut next = crate::ask::Question::new(
+            state.id.clone(),
+            crate::land::APPROVAL_NODE.into(),
+            "land".into(),
+            "Repair again".into(),
+            String::new(),
+            vec![crate::land::REPAIR.into()],
+        );
+        next.answer(crate::ask::Answer::Choice(crate::land::REPAIR.into()))
+            .unwrap();
+        questions.put(&mut next).unwrap();
+        let mut second = state.merge_repairs[0].clone();
+        second.question = next.id.clone();
+        state.merge_repairs.push(second);
+        state.reserve_under(&home).unwrap();
+        state.save_under(&home).unwrap();
+        assert!(merge_repair_open(&state));
+        assert!(owner_effects_settled_except(&home, &task, &state, Some(&next.id)).is_ok());
+        assert!(owner_effects_settled(&home, &task, &state).is_err());
+        assert_eq!(outbox.get(&original.id).unwrap(), prior);
+        assert!(
+            crate::task_chat::effect_receipt(&home, &queue, &original, Some(&task.id)).is_err()
+        );
+        // An in-progress historical decision still needs reconciliation.
+        outbox
+            .update_decision(&original.id, |d| {
+                d.status = crate::task_decision::Status::InProgress;
+                Ok(true)
+            })
+            .unwrap();
+        assert!(owner_effects_settled_except(&home, &task, &state, Some(&next.id)).is_err());
     }
 
     #[tokio::test]

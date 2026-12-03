@@ -7,26 +7,30 @@ use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 
 use super::{Applied, ContestedRepair, Kind, Phase, Request, head_and_public};
-use crate::run::{CommandOutcome, E2eStatus, MergeRepairPhase, RunState};
+use crate::run::{CommandOutcome, E2eStatus, MergeRepair, MergeRepairPhase, RunState};
 
 /// The last merge repair is unfinished: neither `Complete` nor a `Failed` one
 /// that a later successful `merge-repair` recovery resolved. The failed record
 /// itself is never rewritten.
 pub(crate) fn merge_repair_open(state: &RunState) -> bool {
     state.merge_repairs.last().is_some_and(|repair| {
-        repair.phase != MergeRepairPhase::Complete
-            && !(repair.phase == MergeRepairPhase::Failed
-                && state.repair_grants.iter().any(|grant| {
-                    grant.receipt.request.kind == Kind::MergeRepair
-                        && grant.phase == Phase::Complete
-                        && grant.succeeded
-                        && grant
-                            .receipt
-                            .contested
-                            .as_ref()
-                            .is_some_and(|c| c.question == repair.question)
-                }))
+        repair.phase != MergeRepairPhase::Complete && !repair_recovered(state, repair)
     })
+}
+
+pub(super) fn repair_recovered(state: &RunState, repair: &MergeRepair) -> bool {
+    repair.phase == MergeRepairPhase::Failed
+        && state.repair_grants.iter().any(|grant| {
+            grant.receipt.request.kind == Kind::MergeRepair
+                && grant.receipt.request.run == state.id
+                && grant.phase == Phase::Complete
+                && grant.succeeded
+                && grant
+                    .receipt
+                    .contested
+                    .as_ref()
+                    .is_some_and(|c| c.question == repair.question && c.pr == repair.pr)
+        })
 }
 
 /// Failed, non-infrastructure gate outcomes recorded for exactly `head`.
@@ -92,7 +96,7 @@ pub(super) fn contested_evidence(
         .last()
         .context("merge-repair recovery refused: no review evidence of the failed repair")?;
     let findings = !last.clean && last.blocking > 0;
-    let e2e = last.e2e_status() == E2eStatus::Failed;
+    let e2e = last.e2e_status() == E2eStatus::Failed && crate::graph::gate_fixable(&last.e2e);
     let gate = !gate_failure_at(state, &request.head).is_empty();
     ensure!(
         findings || e2e || gate,

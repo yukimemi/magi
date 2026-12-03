@@ -252,6 +252,10 @@ publisher push that head with the recorded lease, and **a fresh owner landing
 decision is required**: the recovery never merges, closes or approves anything.
 If the recovery attempt fails, the run stays blocked with its history intact;
 another attempt needs a new request ID and a new inspection.
+A later failed contested repair may receive its own grant. A prior successful
+recovery exempts only its matching failed decision from admission checks; the
+original failure and `retry_needed` receipt remain historical evidence. Other
+pending or uncertain decisions still block admission.
 
 ## Repairing a retained textual base conflict
 
