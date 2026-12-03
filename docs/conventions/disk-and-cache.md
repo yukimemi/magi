@@ -390,6 +390,9 @@ agent seats get no target write grant. Launcher-run setup still uses the
 checkout's target. Do not bypass the managed Cargo shim or relax repository
 coordination, admission, registry or incremental-cache locks.
 
+Deputies write only control-plane stores and never receive or lease the shared
+cache, since their answer waits can outlast verification resource deadlines.
+
 Isolated targets are full build outputs outside source trees under
 `MAGI_HOME/isolated-builds`. Probe source, worktree and output volumes; charge
 one 1 GiB reservation per active managed writer per affected volume when
