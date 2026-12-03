@@ -119,6 +119,18 @@ fn save_receipt(path: &Path, receipt: &Receipt) -> Result<()> {
     Ok(())
 }
 
+fn request_lock(home: &Path, talk_id: &str, request: &str) -> Result<crate::pr_head::OwnerLock> {
+    let dir = home.join("immediate-filing-controls").join(talk_id);
+    std::fs::create_dir_all(&dir)?;
+    let lock_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(format!("{request}.lock")))?;
+    crate::pr_head::OwnerLock::acquire(lock_file)
+        .context("immediate admission request is already in progress")
+}
+
 /// Verify that the launcher's current turn source is an explicit, active,
 /// non-legacy owner turn — including durable `OwnerBinding` verification when
 /// the turn arrived via CLI `magi talk send-owner`.
@@ -348,15 +360,11 @@ pub(crate) async fn file(
     let occurrence = verify_owner_occurrence(talks, &talk)?;
     let binding = normalize_binding(talk_id, &filing, force)?;
 
-    let dir = home.join("immediate-filing-controls").join(talk_id);
-    std::fs::create_dir_all(&dir)?;
-    let lock_file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join(format!("{request}.lock")))?;
-    let _lock = crate::pr_head::OwnerLock::acquire(lock_file)
-        .context("immediate filing request is already in progress")?;
+    let _lock = request_lock(home, talk_id, request)?;
+    ensure!(
+        !set_receipt_path(home, talk_id, request).try_exists()?,
+        "request ID `{request}` already binds an immediate setting change"
+    );
 
     let path = receipt_path(home, talk_id, request);
     let prior = if path.try_exists()? {
@@ -499,6 +507,133 @@ pub(crate) async fn file(
     receipt.applied_at = Some(Timestamp::now());
     receipt.filed_task = Some(task.clone());
     save_receipt(&path, &receipt)?;
+    Ok(task)
+}
+
+/// Receipt of one owner-authorized change of an existing task's `immediate`
+/// setting, kept apart from filing receipts so their schema is untouched.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetReceipt {
+    schema: u32,
+    request: String,
+    occurrence: OwnerOccurrence,
+    /// Full resolved id; a short reference is never re-resolved to a new target.
+    task_id: String,
+    immediate: bool,
+    phase: Phase,
+    created_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    applied_at: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task: Option<Task>,
+}
+
+fn set_receipt_path(home: &Path, talk_id: &str, request: &str) -> PathBuf {
+    home.join("immediate-set-controls")
+        .join(talk_id)
+        .join(format!("{request}.json"))
+}
+
+fn save_set_receipt(path: &Path, receipt: &SetReceipt) -> Result<()> {
+    let tmp = path.with_extension(format!("tmp.{}", crate::rng::entropy()));
+    std::fs::write(&tmp, serde_json::to_vec_pretty(receipt)?)
+        .with_context(|| format!("write immediate setting receipt {}", tmp.display()))?;
+    std::fs::rename(&tmp, path)
+        .with_context(|| format!("replace immediate setting receipt {}", path.display()))?;
+    Ok(())
+}
+
+/// Enable or clear `immediate` on exactly one existing queued or held task for
+/// an explicit owner chat turn. Nothing else on the task changes: no hold
+/// release, no urgent/priority/attempt edits, no new filing. A request whose
+/// application cannot be proven (interrupted after its receipt was prepared)
+/// fails closed, so a stale enable can never override a later owner clear.
+pub(crate) fn set(
+    queue: &Queue,
+    home: &Path,
+    talks: &Talks,
+    talk_id: &str,
+    request: &str,
+    task_ref: &str,
+    clear: bool,
+) -> Result<Task> {
+    ensure!(
+        crate::ask::valid_asset_name(talk_id) && crate::ask::valid_asset_name(request),
+        "immediate talk and request IDs must be safe filenames of at most 64 bytes"
+    );
+    let talk = crate::chat_control::authorize(talks, talk_id, crate::queue::CHAT_NODE)?;
+    let occurrence = verify_owner_occurrence(talks, &talk)?;
+    let task_id = queue.resolve_id(task_ref)?;
+    let immediate = !clear;
+
+    let _lock = request_lock(home, talk_id, request)?;
+    ensure!(
+        !receipt_path(home, talk_id, request).try_exists()?,
+        "request ID `{request}` already binds an immediate task filing"
+    );
+    let dir = home.join("immediate-set-controls").join(talk_id);
+    std::fs::create_dir_all(&dir)?;
+
+    let path = set_receipt_path(home, talk_id, request);
+    if path.try_exists()? {
+        let bytes = std::fs::read(&path).with_context(|| {
+            format!(
+                "uncertain immediate setting receipt: could not read {}; inspect before retrying",
+                path.display()
+            )
+        })?;
+        let prior: SetReceipt = serde_json::from_slice(&bytes).with_context(|| {
+            format!(
+                "uncertain immediate setting receipt: corrupt JSON in {}; inspect before retrying",
+                path.display()
+            )
+        })?;
+        ensure!(
+            prior.schema == SCHEMA && prior.request == request,
+            "uncertain immediate setting receipt: unexpected schema or request identity in {}",
+            path.display()
+        );
+        ensure!(
+            prior.occurrence == occurrence,
+            "request ID `{request}` already binds a different owner authorization boundary"
+        );
+        ensure!(
+            prior.task_id == task_id && prior.immediate == immediate,
+            "request ID `{request}` already binds a different immediate setting change"
+        );
+        return match prior.phase {
+            Phase::Applied => prior
+                .task
+                .context("uncertain immediate setting receipt: applied task snapshot is missing"),
+            Phase::Prepared => bail!(
+                "uncertain immediate setting receipt: request `{request}` was interrupted before it was confirmed applied; inspect task {task_id} and retry with a new request ID"
+            ),
+        };
+    }
+
+    let _claim = queue.claim(&task_id).with_context(|| {
+        format!("task {task_id} is claimed; wait until the daemon releases it, then retry while queued or held")
+    })?;
+    let mut task = queue.get(&task_id)?;
+    task.set_immediate(immediate)?;
+    let mut receipt = SetReceipt {
+        schema: SCHEMA,
+        request: request.to_owned(),
+        occurrence,
+        task_id,
+        immediate,
+        phase: Phase::Prepared,
+        created_at: Timestamp::now(),
+        applied_at: None,
+        task: None,
+    };
+    save_set_receipt(&path, &receipt)?;
+    queue.put(&mut task)?;
+    receipt.phase = Phase::Applied;
+    receipt.applied_at = Some(Timestamp::now());
+    receipt.task = Some(task.clone());
+    save_set_receipt(&path, &receipt)?;
     Ok(task)
 }
 
@@ -1503,5 +1638,218 @@ mod tests {
             "{err:#}"
         );
         assert!(fx.queue.list().is_empty());
+    }
+
+    fn set_op(request: &str, task: &str, clear: bool) -> Operation {
+        Operation::SetImmediate {
+            request: request.into(),
+            task: task.into(),
+            clear,
+        }
+    }
+
+    fn existing(fx: &Fixture, status: TaskStatus) -> Task {
+        let mut task = Task::new(
+            "existing".into(),
+            "existing work".into(),
+            fx.repo_b.clone(),
+            TaskSource::Human,
+        );
+        task.status = status;
+        task.urgent = true;
+        task.priority = 4;
+        task.attempts = 2;
+        if status == TaskStatus::Held {
+            task.hold_reason = Some("wait".into());
+        }
+        fx.queue.put(&mut task).unwrap();
+        task
+    }
+
+    #[tokio::test]
+    async fn owner_turn_enables_and_clears_existing_task_across_repos_preserving_fields() {
+        let mut fx = Fixture::new();
+        let turn = fx.record_owner("promote that task");
+        for status in [TaskStatus::Queued, TaskStatus::Held] {
+            let before = existing(&fx, status);
+            for (n, clear) in [(0, false), (1, true)] {
+                let request = format!("req-{}-{n}", status.as_str());
+                let response = execute_authenticated(
+                    &fx.queue,
+                    fx.home(),
+                    &fx.talks,
+                    &fx.talk.id,
+                    TurnSource::Input { turn },
+                    set_op(&request, before.short(), clear),
+                )
+                .await
+                .unwrap();
+                let done: Task = serde_json::from_str(&response).unwrap();
+                assert_eq!(done.immediate, !clear);
+                let saved = fx.queue.get(&before.id).unwrap();
+                assert_eq!(saved.immediate, !clear);
+                assert_eq!(saved.status, status);
+                assert!(saved.urgent);
+                assert_eq!(saved.priority, 4);
+                assert_eq!(saved.attempts, 2);
+                assert_eq!(saved.hold_reason, before.hold_reason);
+            }
+        }
+        assert_eq!(fx.queue.list().len(), 2, "no task is filed");
+    }
+
+    #[tokio::test]
+    async fn non_owner_turns_cannot_change_immediate() {
+        let mut fx = Fixture::new();
+        let turn = fx.record_owner("hello");
+        let task = existing(&fx, TaskStatus::Queued);
+        for source in [
+            TurnSource::External,
+            TurnSource::Automatic,
+            TurnSource::Goal {
+                id: "g".into(),
+                generation: 1,
+            },
+        ] {
+            let err = execute_authenticated(
+                &fx.queue,
+                fx.home(),
+                &fx.talks,
+                &fx.talk.id,
+                source,
+                set_op("req-denied", &task.id, false),
+            )
+            .await;
+            assert!(err.is_err());
+        }
+        // Local dispatch without a bridge fails closed.
+        let err = crate::chat_control::dispatch(
+            &fx.queue,
+            fx.home(),
+            &fx.talks,
+            &fx.talk.id,
+            set_op("req-local", &task.id, false),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("requires the authenticated chat control channel"),
+            "{err:#}"
+        );
+        assert!(!fx.queue.get(&task.id).unwrap().immediate);
+        assert!(!set_receipt_path(fx.home(), &fx.talk.id, "req-denied").exists());
+        let _ = turn;
+    }
+
+    #[tokio::test]
+    async fn replay_is_idempotent_and_does_not_undo_a_later_clear() {
+        let mut fx = Fixture::new();
+        let turn = fx.record_owner("promote");
+        let task = existing(&fx, TaskStatus::Queued);
+        let run = |request: &'static str, clear: bool, task: String| {
+            let (queue, home, talks, talk) = (
+                fx.queue.clone(),
+                fx.home().to_path_buf(),
+                fx.talks.clone(),
+                fx.talk.id.clone(),
+            );
+            async move {
+                execute_authenticated(
+                    &queue,
+                    &home,
+                    &talks,
+                    &talk,
+                    TurnSource::Input { turn },
+                    set_op(request, &task, clear),
+                )
+                .await
+            }
+        };
+        run("req-a", false, task.id.clone()).await.unwrap();
+        let mut stored = fx.queue.get(&task.id).unwrap();
+        stored.set_immediate(false).unwrap();
+        fx.queue.put(&mut stored).unwrap();
+        let replay: Task =
+            serde_json::from_str(&run("req-a", false, task.short().to_owned()).await.unwrap())
+                .unwrap();
+        assert!(replay.immediate, "replay returns the saved result");
+        assert!(
+            !fx.queue.get(&task.id).unwrap().immediate,
+            "replay must not re-apply"
+        );
+        // Same request, different setting or target is refused.
+        assert!(run("req-a", true, task.id.clone()).await.is_err());
+        let other = existing(&fx, TaskStatus::Queued);
+        assert!(run("req-a", false, other.id.clone()).await.is_err());
+        // A filing receipt id cannot be reused for a setting change.
+        let filed = execute_authenticated(
+            &fx.queue,
+            fx.home(),
+            &fx.talks,
+            &fx.talk.id,
+            TurnSource::Input { turn },
+            Operation::AddImmediate {
+                request: "req-file".into(),
+                filing: Box::new(fx.filing(&fx.repo_a, "t", "filed work")),
+                force: true,
+            },
+        )
+        .await;
+        assert!(filed.is_ok());
+        assert!(run("req-file", false, task.id.clone()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn stale_state_and_interrupted_requests_fail_closed() {
+        let mut fx = Fixture::new();
+        let turn = fx.record_owner("promote");
+        let go = |request: &str, task: &str| {
+            execute_authenticated(
+                &fx.queue,
+                fx.home(),
+                &fx.talks,
+                &fx.talk.id,
+                TurnSource::Input { turn },
+                set_op(request, task, false),
+            )
+        };
+        for status in [TaskStatus::Running, TaskStatus::Done] {
+            let task = existing(&fx, status);
+            assert!(
+                go(&format!("req-{}", status.as_str()), &task.id)
+                    .await
+                    .is_err()
+            );
+            assert!(!fx.queue.get(&task.id).unwrap().immediate);
+        }
+        assert!(go("req-missing", "no-such-task").await.is_err());
+        let task = existing(&fx, TaskStatus::Queued);
+        let claim = fx.queue.claim(&task.id).unwrap();
+        assert!(go("req-claimed", &task.id).await.is_err());
+        drop(claim);
+        assert!(!fx.queue.get(&task.id).unwrap().immediate);
+
+        // A prepared receipt without proof of application fails closed.
+        let occurrence = verify_owner_occurrence_for_test(&fx.talks, &fx.talk.id, turn).await;
+        let dir = fx.home().join("immediate-set-controls").join(&fx.talk.id);
+        std::fs::create_dir_all(&dir).unwrap();
+        save_set_receipt(
+            &set_receipt_path(fx.home(), &fx.talk.id, "req-prep"),
+            &SetReceipt {
+                schema: SCHEMA,
+                request: "req-prep".into(),
+                occurrence,
+                task_id: task.id.clone(),
+                immediate: true,
+                phase: Phase::Prepared,
+                created_at: Timestamp::now(),
+                applied_at: None,
+                task: None,
+            },
+        )
+        .unwrap();
+        assert!(go("req-prep", &task.id).await.is_err());
+        assert!(!fx.queue.get(&task.id).unwrap().immediate);
     }
 }

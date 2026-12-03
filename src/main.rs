@@ -1209,6 +1209,9 @@ enum TaskCmd {
         /// Disable immediate instead of enabling it (preserves any saved urgent setting).
         #[arg(long)]
         clear: bool,
+        /// Durable idempotency key; required (and only accepted) inside an owner chat turn.
+        #[arg(long)]
+        request: Option<String>,
     },
     /// Mark a task as an investigation: its result is a finding, not a change
     /// to land, so it may be `done` with nonblank findings and is exempt from
@@ -4755,20 +4758,47 @@ async fn task_cmd_inner(command: TaskCmd, q: Queue) -> Result<()> {
             );
             Ok(())
         }
-        TaskCmd::Immediate { id, clear } => {
-            anyhow::ensure!(
-                !chat_has_control_channel()
-                    && !magi::chat_control::has_channel()
-                    && !magi::chat_control::standing_turn()
-                    && std::env::var_os("MAGI_RUN").is_none()
-                    && std::env::var_os("MAGI_NODE").is_none()
-                    && std::env::var_os("MAGI_SEAT").is_none()
-                    && !magi::worker::INVOCATION_ENV
-                        .iter()
-                        .any(|key| std::env::var_os(key).is_some()),
-                "magi task immediate is owner-only and cannot be used from agent seats or chats"
-            );
-            let t = set_task_immediate(&q, &id, clear)?;
+        TaskCmd::Immediate { id, clear, request } => {
+            let owner_chat = chat_has_control_channel()
+                && !magi::chat_control::standing_turn()
+                && std::env::var("MAGI_RUN")
+                    .ok()
+                    .is_some_and(|v| !v.is_empty());
+            let t = if owner_chat {
+                let request = request.context(
+                    "changing immediate from an owner chat requires --request <id> over the authenticated chat control channel; reuse the exact same ID and arguments after an uncertain result",
+                )?;
+                ensure!(
+                    magi::ask::valid_asset_name(&request),
+                    "immediate --request must be a safe filename of at most 64 bytes"
+                );
+                let response = Box::pin(control_from_chat(
+                    magi::chat_control::Operation::SetImmediate {
+                        request,
+                        task: id,
+                        clear,
+                    },
+                ))
+                .await?;
+                serde_json::from_str::<Task>(&response)?
+            } else {
+                anyhow::ensure!(
+                    request.is_none(),
+                    "--request is only supported for immediate changes over an authenticated chat control channel"
+                );
+                anyhow::ensure!(
+                    !magi::chat_control::has_channel()
+                        && !magi::chat_control::standing_turn()
+                        && std::env::var_os("MAGI_RUN").is_none()
+                        && std::env::var_os("MAGI_NODE").is_none()
+                        && std::env::var_os("MAGI_SEAT").is_none()
+                        && !magi::worker::INVOCATION_ENV
+                            .iter()
+                            .any(|key| std::env::var_os(key).is_some()),
+                    "magi task immediate is owner-only and can be used only from the terminal or an authenticated owner chat turn"
+                );
+                set_task_immediate(&q, &id, clear)?
+            };
             println!(
                 "{} immediate now {} - {}",
                 t.short(),
@@ -8023,8 +8053,12 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn task_immediate_cli_updates_preserves_urgent_and_refuses_claimed_or_ineligible_tasks() {
+    #[test]
+    fn task_immediate_cli_updates_preserves_urgent_and_refuses_claimed_or_ineligible_tasks() {
+        on_cli_stack(task_immediate_cli_case);
+    }
+
+    async fn task_immediate_cli_case() {
         let dir = tempfile::tempdir().unwrap();
         let q = Queue::at(dir.path().join("queue"));
         let mut t = Task::new(
@@ -8047,7 +8081,7 @@ mod tests {
                 }
                 let cli = Cli::try_parse_from(args).unwrap();
                 let Some(Command::Task {
-                    command: TaskCmd::Immediate { id, clear },
+                    command: TaskCmd::Immediate { id, clear, .. },
                     ..
                 }) = cli.command
                 else {

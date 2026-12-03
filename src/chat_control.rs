@@ -121,6 +121,17 @@ pub enum Operation {
         #[serde(default)]
         force: bool,
     },
+    /// Enable or clear `immediate` on one existing queued or held task through
+    /// the authenticated bridge on an explicit owner chat turn.
+    SetImmediate {
+        /// Durable idempotency key; reuse only for identical arguments in this turn.
+        request: String,
+        /// Task id or unambiguous prefix/suffix.
+        task: String,
+        /// Disable instead of enable.
+        #[serde(default)]
+        clear: bool,
+    },
     /// Mark a task complete using the terminal's transition.
     Done {
         /// Task id or unambiguous prefix.
@@ -341,6 +352,7 @@ pub async fn dispatch(
             | Operation::Goal { .. }
             | Operation::Standing { .. }
             | Operation::AddImmediate { .. }
+            | Operation::SetImmediate { .. }
     ) {
         #[cfg(unix)]
         {
@@ -537,6 +549,13 @@ async fn execute(
             ))
             .await?,
         )?,
+        Operation::SetImmediate {
+            request,
+            task,
+            clear,
+        } => serde_json::to_string(&crate::immediate_filing_control::set(
+            queue, home, talks, talk, &request, &task, clear,
+        )?)?,
         Operation::Done {
             task,
             reason,
@@ -913,6 +932,11 @@ fn admit_goal_operation(
                     if run == talk_id && node == crate::queue::CHAT_NODE),
                 "goal filing must retain this conversation's provenance"
             );
+        }
+        Operation::SetImmediate { .. } => {
+            bail!(
+                "automatic goal turns cannot change immediate settings; explicit owner input is required"
+            )
         }
         Operation::AddImmediate { .. } => {
             bail!(

@@ -473,7 +473,13 @@ consuming ordinary or urgent concurrency slots.
   control bridge (never falling back to local store writes), binds the durable
   request receipt to the conversation, owner turn occurrence, normalized
   repository, and complete filing parameters, and preserves idempotency across
-  exact retries. `magi task immediate <ID>` remains terminal-owner-only.
+  exact retries. `magi task immediate <ID> [--clear]` changes an existing
+  unclaimed queued or held task from the terminal; in an explicit owner chat
+  turn, `magi task immediate <ID> [--clear] --request <id>` does the same
+  through `Operation::SetImmediate` over the authenticated bridge only (any
+  repository; no hold release, urgent or priority change; running/done/claimed
+  tasks refused; the receipt is bound to the owner turn, full task id and
+  value; replays return the saved result; an interrupted request fails closed).
   `immediate` and `urgent` are stored independently so both may be set on the
   same task; clearing immediate leaves a saved `urgent` setting intact.
 - **Persisted mode, reservation lane, and admission status:** immediate tasks
