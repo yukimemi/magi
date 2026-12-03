@@ -2351,6 +2351,19 @@ impl Runner {
             self.state.save()?;
             return Ok(());
         }
+        if let Some(repair) = self.state.merge_repairs.last()
+            && repair.phase == crate::run::MergeRepairPhase::Failed
+            && crate::repair_budget::merge_repair_open(&self.state)
+        {
+            let detail = format!(
+                "merge repair {} failed; ordinary resume cannot authorize another repair or landing. Inspect the retained winner and decision receipt before requesting an explicit merge-repair grant",
+                repair.question
+            );
+            self.state.status = RunStatus::Blocked;
+            self.state.event("repair", detail);
+            self.state.save()?;
+            return Ok(());
+        }
         // Preservation may invalidate an old empty classification. Resolve it
         // before any resume shortcut can reuse a verdict or publish a branch.
         self.persist_candidates().await?;
@@ -21304,6 +21317,33 @@ esac
                 })
             );
             assert!(runner.state.merge.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_merge_repair_resume_stays_blocked() {
+        crate::run::pin_test_home();
+        for status in [RunStatus::Landing, RunStatus::Blocked] {
+            let mut runner = runner_at(status);
+            let mut repair = merge_repair_request(crate::run::MergeRepairPhase::Failed);
+            repair.failure = Some("updated review or gate did not pass".into());
+            runner.state.merge_repairs.push(repair);
+            runner.state.save().unwrap();
+            runner.execute_graph().await.unwrap();
+            let disk = RunState::load(&runner.state.id).unwrap();
+            assert_eq!(disk.status, RunStatus::Blocked);
+            assert_eq!(
+                disk.merge_repairs[0].phase,
+                crate::run::MergeRepairPhase::Failed
+            );
+            assert!(disk.merge.is_none());
+            assert!(
+                disk.events
+                    .last()
+                    .unwrap()
+                    .message
+                    .contains("explicit merge-repair grant")
+            );
         }
     }
 
