@@ -275,7 +275,7 @@ fn owner_effects_settled_except(
         }
         if (q.run == task.id || q.run == state.id || q.routed_task.as_deref() == Some(&task.id))
             && q.status == crate::ask::QuestionStatus::Answered
-            && crate::task_chat::awaits_decision(&q)
+            && crate::task_chat::awaits_decision(q)
         {
             ensure!(
                 crate::task_chat::effect_receipt(home, &queue, q, Some(&task.id))?.is_some(),
