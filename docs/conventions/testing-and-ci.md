@@ -40,6 +40,18 @@ node-timeout flakes. Each shard recompiles the integration binaries (~100 s), so
 more shards give diminishing returns; the three ~80 s `graph_seat_handover*`
 tests are a floor per shard.
 
+## Test CLI futures with the production stack budget
+
+Windows debug builds of the filing dispatcher can exhaust the default test
+thread stack while constructing or polling a large future. Bin tests that
+exercise `task_cmd_on(TaskCmd::Add { .. }, ...)` use `on_cli_stack` in
+`src/main.rs` rather than `#[tokio::test]`. It constructs and polls the
+future in a current-thread runtime on a thread sized with the same `STACK_SIZE`
+as the CLI, and propagates assertion failures to the test harness.
+Do not enlarge the test harness stack globally or skip the filing tests.
+The command-tree builder has its own stack contract; its small-stack
+regression test must invoke the uncached builder regardless of test order.
+
 ## Integration tests that mint runs must take `home_lock`
 
 `run::set_home` is a process-global `OnceLock`, so every test in one

@@ -1618,29 +1618,31 @@ fn subcommand_words() -> &'static std::collections::BTreeSet<String> {
     // sized for exactly this, instead of on whatever stack the caller has.
     static WORDS: std::sync::OnceLock<std::collections::BTreeSet<String>> =
         std::sync::OnceLock::new();
-    WORDS.get_or_init(|| {
-        fn walk(cmd: &clap::Command, into: &mut std::collections::BTreeSet<String>) {
-            for sub in cmd.get_subcommands() {
-                into.insert(sub.get_name().to_owned());
-                for alias in sub.get_all_aliases() {
-                    into.insert(alias.to_owned());
-                }
-                walk(sub, into);
+    WORDS.get_or_init(build_subcommand_words)
+}
+
+fn build_subcommand_words() -> std::collections::BTreeSet<String> {
+    fn walk(cmd: &clap::Command, into: &mut std::collections::BTreeSet<String>) {
+        for sub in cmd.get_subcommands() {
+            into.insert(sub.get_name().to_owned());
+            for alias in sub.get_all_aliases() {
+                into.insert(alias.to_owned());
             }
+            walk(sub, into);
         }
-        std::thread::scope(|scope| {
-            std::thread::Builder::new()
-                .name("subcommand-words".into())
-                .stack_size(COMMAND_TREE_STACK)
-                .spawn_scoped(scope, || {
-                    let mut words = std::collections::BTreeSet::new();
-                    walk(&<Cli as clap::CommandFactory>::command(), &mut words);
-                    words
-                })
-                .expect("spawn the command-tree thread")
-                .join()
-                .expect("the command tree builds")
-        })
+    }
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("subcommand-words".into())
+            .stack_size(COMMAND_TREE_STACK)
+            .spawn_scoped(scope, || {
+                let mut words = std::collections::BTreeSet::new();
+                walk(&<Cli as clap::CommandFactory>::command(), &mut words);
+                words
+            })
+            .expect("spawn the command-tree thread")
+            .join()
+            .expect("the command tree builds")
     })
 }
 
@@ -7871,8 +7873,12 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn task_add_urgent_flag_is_what_sets_the_queued_tasks_urgent_field() {
+    #[test]
+    fn task_add_urgent_flag_is_what_sets_the_queued_tasks_urgent_field() {
+        on_cli_stack(task_add_urgent_case);
+    }
+
+    async fn task_add_urgent_case() {
         let dir = tempfile::tempdir().unwrap();
         let q = Queue::at(dir.path().join("queue"));
 
@@ -8082,8 +8088,12 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn task_add_solo_flag_is_what_sets_the_queued_tasks_solo_field() {
+    #[test]
+    fn task_add_solo_flag_is_what_sets_the_queued_tasks_solo_field() {
+        on_cli_stack(task_add_solo_case);
+    }
+
+    async fn task_add_solo_case() {
         let dir = tempfile::tempdir().unwrap();
         let q = Queue::at(dir.path().join("queue"));
 
@@ -8153,8 +8163,12 @@ mod tests {
         assert!(!plain.solo, "no --solo must leave the task as false");
     }
 
-    #[tokio::test]
-    async fn task_add_refuses_a_query_that_looks_like_a_command() {
+    #[test]
+    fn task_add_refuses_a_query_that_looks_like_a_command() {
+        on_cli_stack(task_add_query_case);
+    }
+
+    async fn task_add_query_case() {
         // The two live incidents this guard exists for: a standing talk's
         // agent ran `magi task add --solo` with the operator's own
         // command-shaped words as the instruction, and each filed a full
@@ -8226,8 +8240,12 @@ mod tests {
         assert!(q.list().is_empty(), "neither refusal may reach the queue");
     }
 
-    #[tokio::test]
-    async fn task_add_from_a_file_is_never_second_guessed() {
+    #[test]
+    fn task_add_from_a_file_is_never_second_guessed() {
+        on_cli_stack(task_add_file_case);
+    }
+
+    async fn task_add_file_case() {
         // `--file` is a deliberate document, not a stray word someone typed
         // or piped - the guard's job is catching a query's argv arriving as
         // an instruction, not judging what an explicitly named file contains.
@@ -8825,8 +8843,12 @@ done
         assert!(err.to_string().contains("does not exist"), "{err:#}");
     }
 
-    #[tokio::test]
-    async fn task_add_rejects_a_broken_repo_without_queuing_anything() {
+    #[test]
+    fn task_add_rejects_a_broken_repo_without_queuing_anything() {
+        on_cli_stack(task_add_broken_repo_case);
+    }
+
+    async fn task_add_broken_repo_case() {
         let dir = tempfile::tempdir().unwrap();
         let q = Queue::at(dir.path().join("queue"));
         let missing = dir.path().join("nowhere");
@@ -9397,7 +9419,7 @@ command = ['sh', '-c', 'cat >/dev/null; printf "%s" "{\"duplicate\":true,\"reaso
         // (or any test thread already some frames deep) must still get it.
         let found = std::thread::Builder::new()
             .stack_size(256 * 1024)
-            .spawn(|| subcommand_words().contains("task"))
+            .spawn(|| build_subcommand_words().contains("task"))
             .unwrap()
             .join()
             .unwrap();
