@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 use crate::proc::Quiet as _;
 use crate::queue::{HoldSource, Queue, Task, TaskStatus};
-use crate::run::{CommandOutcome, MergeRepairPhase, RunState, RunStatus};
+use crate::run::{CommandOutcome, RunState, RunStatus};
 
 fn short(commit: &str) -> String {
     commit.chars().take(7).collect()
@@ -168,10 +168,7 @@ pub fn conclusive(state: &RunState) -> Option<Stop> {
         || state.released_to.is_some()
         || state.retired_to.is_some()
         || state.pr_taken_over_by.is_some()
-        || state
-            .merge_repairs
-            .last()
-            .is_some_and(|r| r.phase != MergeRepairPhase::Complete)
+        || crate::repair_budget::merge_repair_open(state)
         || state
             .repair_grants
             .last()
@@ -805,6 +802,7 @@ mod tests {
                 stop: None,
                 legacy: None,
                 review_transition: None,
+                contested: None,
             },
             spent: 0,
             phase: crate::repair_budget::Phase::Pending,

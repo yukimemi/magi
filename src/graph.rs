@@ -2012,6 +2012,14 @@ impl Runner {
                         crate::repair_budget::verify_initial_review_grant(&self.state, &grant)
                             .await?;
                     }
+                    if grant.spent == 0 && grant.receipt.request.kind == Kind::MergeRepair {
+                        crate::repair_budget::verify_initial_contested_grant(
+                            &crate::run::home(),
+                            &self.state,
+                            &grant,
+                        )
+                        .await?;
+                    }
                     // Reserve before dispatch. A crash can consume an attempt,
                     // but can never duplicate it or reset saved fixer history.
                     self.state.repair_grants[index].spent += 1;
@@ -2023,7 +2031,8 @@ impl Runner {
                             let failed = self.state.gate.clone();
                             let _ = self.gate_fix_round(&winner, &failed).await?;
                         }
-                        Kind::Review => {
+                        Kind::Review | Kind::MergeRepair => {
+                            let contested = grant.receipt.request.kind == Kind::MergeRepair;
                             let mut record = self
                                 .state
                                 .reviews
@@ -2031,8 +2040,24 @@ impl Runner {
                                 .cloned()
                                 .context("review failure missing")?;
                             let round = record.round;
-                            let step = self.run_fix_round(&winner, &mut record).await?;
-                            self.state.reviews[round - 1] = record;
+                            let context = contested.then(|| {
+                                contested_repair_context(&self.state, &grant.receipt, &record)
+                            });
+                            // The failed repair's own fix record is history: the
+                            // recovery attempt is recorded only when the round
+                            // carries none yet.
+                            let kept_fix = contested.then(|| record.fix.take()).flatten();
+                            let step = self
+                                .run_fix_round_with(&winner, &mut record, context)
+                                .await?;
+                            if kept_fix.is_none() {
+                                self.state.reviews[round - 1] = record;
+                            } else {
+                                self.state.event(
+                                    "repair-grant",
+                                    "recovery fixer attempt finished; the earlier fix record of that review round is retained",
+                                );
+                            }
                             if matches!(step, FixStep::Recorded { report_lost: true }) {
                                 self.state.repair_grants[index].phase = Phase::Complete;
                                 self.state.status = RunStatus::Blocked;
@@ -8608,6 +8633,17 @@ impl Runner {
         winner: &Candidate,
         round_record: &mut ReviewRound,
     ) -> Result<FixStep> {
+        self.run_fix_round_with(winner, round_record, None).await
+    }
+
+    /// [`Self::run_fix_round`] with caller-supplied verification context that
+    /// replaces the round's own summary (a recovery whose evidence is newer).
+    async fn run_fix_round_with(
+        &mut self,
+        winner: &Candidate,
+        round_record: &mut ReviewRound,
+        verification: Option<crate::run::VerificationSummary>,
+    ) -> Result<FixStep> {
         let round = round_record.round;
         let max_rounds = self.state.config.graph.review_rounds;
         let run_id = self.state.id.clone();
@@ -8618,7 +8654,8 @@ impl Runner {
         let base = self.landing_base();
         let patch = git::diff(&winner.worktree, &base, "HEAD").await?;
         let head = git::rev_parse(&winner.worktree, "HEAD").await?;
-        let this_round_verification = round_record.verification_summary(&head);
+        let this_round_verification =
+            verification.or_else(|| round_record.verification_summary(&head));
         let all_findings: Vec<_> = round_record
             .reviews
             .iter()
@@ -11616,6 +11653,49 @@ fn verified_noop_claim(
 
 fn short(commit: &str) -> String {
     commit.chars().take(7).collect()
+}
+
+/// What the fixer of a `merge-repair` recovery is told about the retained head:
+/// the old findings may predate a rebase or gate repair, and a failed gate
+/// at the retained head is the verification to fix.
+fn contested_repair_context(
+    state: &RunState,
+    receipt: &crate::repair_budget::Receipt,
+    record: &ReviewRound,
+) -> crate::run::VerificationSummary {
+    let head = &receipt.request.head;
+    let gate = crate::repair_budget::gate_failure_at(state, head);
+    let label = format!(
+        "Recovery of a failed repair on the retained commit {} (round {} reviewed commit {}). \
+         The findings above were raised against that reviewed commit; the retained commit may be \
+         a rebased or gate-repaired descendant, so re-check each finding against the current \
+         tree before changing code, and reject any that no longer apply with an argument.{}",
+        short(head),
+        record.round,
+        short(&record.head),
+        if gate.is_empty() {
+            String::new()
+        } else {
+            format!(" The verification gate FAILED on {}.", short(head))
+        }
+    );
+    let tail = if gate.is_empty() {
+        record
+            .verification_summary(head)
+            .and_then(|summary| summary.tail)
+    } else {
+        Some(
+            gate.iter()
+                .map(|o| {
+                    crate::verify_evidence::format_command_prompt_section(
+                        o,
+                        crate::run::VERIFY_SUMMARY,
+                    )
+                })
+                .collect(),
+        )
+    };
+    crate::run::VerificationSummary { label, tail }
 }
 
 fn make_executable(path: &Path) -> Result<()> {
