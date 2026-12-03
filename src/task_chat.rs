@@ -1183,12 +1183,13 @@ pub(crate) fn effect_receipt(
                 q.run, q.id, repair.pr, repair.head
             ))),
             crate::run::MergeRepairPhase::Failed => anyhow::bail!(
-                "repair {} failed: {}",
+                "repair {} failed: {}. If blocking findings or a failed verification remain on the retained head, the owner may authorize one bounded recovery with `magi task grant-repair <task> --run {} --kind merge-repair` (docs/repair-budget.md); this decision is never replayed",
                 q.id,
                 repair
                     .failure
                     .as_deref()
-                    .unwrap_or("inspect the run's repair evidence before retrying")
+                    .unwrap_or("inspect the run's repair evidence before retrying"),
+                q.run
             ),
             // A Resume pass is only transport; even a finished fixer still
             // owes the requested fresh review and gate.

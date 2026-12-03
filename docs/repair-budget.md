@@ -180,6 +180,83 @@ execution. Imported receipts and foreign-review/base-conflict selections require
 their own recovery workflow. Do not edit store JSON, issue duplicate grants or
 merge retained feature branches to recover this ordering failure.
 
+## Recovering a failed contested-PR repair (`--kind merge-repair`)
+
+A `fix findings and re-review` decision on a contested PR starts a repair on the
+run's retained winner. When that repair ends `Failed` (the repair record's
+`failure` says why; its decision stays `retry_needed`), neither ordinary
+`resume` nor `--kind review` can continue it: resume returns to the same blocked
+state, a review grant requires the exact reviewed HEAD or a proven mechanical
+transition, and the repair budgets exclude an unfinished or failed merge repair.
+The retained head is often a rebased or gate-repaired descendant of the head the
+panel reviewed, and the pull request still shows a third (published) head.
+
+`merge-repair` is the explicit, owner-authorized, **single-attempt** recovery of
+exactly that state. Inspect first:
+
+```sh
+magi task show <task> --json
+magi show <run> --json
+# merge_repairs[-1] must be phase Failed; note its question and failure.
+# reviews[-1] shows the unresolved findings, gate/gate_head the verification result.
+# Read the retained HEAD from the winner worktree, the last pass from passes[-1].index.
+magi task grant-repair <task> --run <run> --kind merge-repair --rounds 1 \
+  --head <full-retained-sha> --expect-pass <last-pass-index> \
+  --request recover-1 --reason "Recover the failed contested repair on its retained head"
+magi serve
+magi task show <task> --json
+magi show <run> --json
+```
+
+`--rounds` must be 1. The request takes no `--tip`, `--instruction`,
+`--evidence-digest` or `--reopen-occurrence`, and resets no budget. Authorized
+standing chats use `magi task control grant-repair` with the same arguments.
+Repeating the identical request ID and arguments returns the original receipt;
+a different argument set under the same ID is an error.
+
+Admission, and again the worker before importing the receipt and before the
+fixer is reserved, require all of the following. Anything else refuses with an
+actionable message and changes nothing:
+
+| Evidence | Requirement |
+|---|---|
+| Failed repair | The run's last `merge_repairs` entry is `Failed` with a recorded failure and has not already been recovered. |
+| Original decision | Its question is answered `fix findings and re-review` for this run and is readable. Its decision may be `retry_needed`; any other unresolved decision, hold, dependency or open question still refuses. |
+| Unresolved failure | The last review has blocking findings or a failed E2E, **or** the gate failed (not a resource block or timeout) at exactly the retained head. Unknown or infrastructure failures stay held. |
+| Retained head | `--head` equals the clean winner worktree HEAD and its branch. It may differ from the reviewed head and from the published head. |
+| Public lease | The PR is the one this run owns, is `OPEN`, same-repository, has auto-merge off and its head equals the recorded published head. |
+| Ownership | Same task, run and pass; no live or unknown driver; no other grant queued or unfinished. |
+
+The receipt pins the failed repair's record, the last review, verification
+outcomes and the reviewed, retained and published heads in a digest. If any of
+them change after acceptance (a new owner decision, a moved PR head, new
+commits, unreadable evidence) the worker refuses to spend the receipt and
+starts no replacement run.
+After inspecting the new retained head and evidence, explicitly replace a stale
+**unimported** `merge-repair` grant using the same command with the current
+`--head` and `--expect-pass`, a new `--request` ID, and
+`--replace-request <old-request-id>`. The old receipt stays in history and
+cannot dispatch. Imported grants cannot be replaced; unresolved owner decisions
+and changed PR ownership still refuse admission.
+
+Execution reserves the single attempt before the fixer runs, so a crash never
+dispatches it twice (see "Attempts are reserved before the fixer runs" above).
+The fixer is shown the earlier findings together with the failed gate output,
+and is told they may predate the retained head. It works locally and pushes
+nothing. The old failed repair record and decision are never rewritten, replayed
+or marked applied; only a *successful* recovery lets later logic stop treating
+that failed repair as blocking. Then the same rules as every grant apply: a
+complete fresh review of the resulting exact HEAD, configured E2E and the final
+gate. Red work is never published. Only after all three pass does the existing
+publisher push that head with the recorded lease, and **a fresh owner landing
+decision is required**: the recovery never merges, closes or approves anything.
+If the recovery attempt fails, the run stays blocked with its history intact;
+another attempt needs a new request ID and a new inspection.
+A later failed contested repair may receive its own grant. A prior successful
+recovery exempts only its matching failed decision from admission checks; the
+original failure and `retry_needed` receipt remain historical evidence. Other
+pending or uncertain decisions still block admission.
+
 ## Repairing a retained textual base conflict
 
 A generic `retry`, release, resume or `--recover-base` does not authorize editing

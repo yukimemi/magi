@@ -6,8 +6,12 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+mod contested;
 pub mod legacy;
 pub mod reconcile;
+
+use contested::contested_evidence;
+pub(crate) use contested::{gate_failure_at, merge_repair_open, verify_initial_contested_grant};
 
 pub use crate::base_sync_recovery::{Stop, StopKind, ensure_generic_release};
 
@@ -27,6 +31,9 @@ pub enum Kind {
     Review,
     /// Resolve one retained textual base conflict without rewriting history.
     BaseConflict,
+    /// Recover a failed contested-PR repair (`fix findings and re-review`) on its
+    /// retained head with one fresh bounded fixer attempt.
+    MergeRepair,
 }
 
 /// Immutable request identity, also retained in the task's durable receipt.
@@ -100,6 +107,29 @@ pub struct ReviewTransition {
     pub evidence_digest: String,
 }
 
+/// Evidence pinned by a [`Kind::MergeRepair`] grant. The reviewed, retained and
+/// published heads are recorded independently: the retained head may be a rebased
+/// or gate-repaired descendant of what the panel reviewed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContestedRepair {
+    /// Approval question whose repair ended `Failed`; stays `Failed` in the history.
+    pub question: String,
+    /// Failure recorded by that repair.
+    pub failure: String,
+    /// Existing pull request that keeps its owner and push lease.
+    pub pr: String,
+    /// 1-based round of the last review, whose findings are unresolved.
+    pub review_round: usize,
+    /// Commit that last review examined.
+    pub reviewed_head: String,
+    /// Retained winner commit the new repair starts from.
+    pub retained_head: String,
+    /// Commit last published to the pull request, the push lease.
+    pub published_head: String,
+    /// Digest of the failed repair record, last review, verification outcomes and heads.
+    pub digest: String,
+}
+
 /// Accepted grant and the control state against which it was authorized.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipt {
@@ -120,6 +150,9 @@ pub struct Receipt {
     /// Proven mechanical `pre_gate` transition pinned at review-grant acceptance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_transition: Option<ReviewTransition>,
+    /// Failed contested-repair evidence pinned at `merge-repair` acceptance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contested: Option<ContestedRepair>,
 }
 
 /// Durable execution checkpoint; consumed attempts never reset historical counters.
@@ -208,14 +241,44 @@ pub(crate) fn contract(task: &Task, kind: Kind) -> Result<String> {
 /// Admission-only fence: execution must remain able to consume its own decisions.
 /// Caller holds the task claim, shared with answer recording and effect writers.
 pub(crate) fn owner_effects_settled(home: &Path, task: &Task, state: &RunState) -> Result<()> {
+    owner_effects_settled_except(home, task, state, None)
+}
+
+/// [`owner_effects_settled`], exempting the one failed contested-repair decision
+/// that a `merge-repair` receipt recovers.
+fn owner_effects_settled_except(
+    home: &Path,
+    task: &Task,
+    state: &RunState,
+    failed_repair: Option<&str>,
+) -> Result<()> {
     let queue = Queue::at(home.join("queue"));
-    for q in crate::ask::Questions::at(home.join("questions")).snapshot()? {
+    let questions = crate::ask::Questions::at(home.join("questions")).snapshot()?;
+    // A completed recovery supersedes the failure for admission only. The
+    // original decision's failed effect receipt remains untouched.
+    let recovered = |q: &crate::ask::Question| {
+        q.run == state.id
+            && q.node == crate::land::APPROVAL_NODE
+            && q.status == crate::ask::QuestionStatus::Answered
+            && crate::land::approval(q.resolution().as_deref()) == crate::land::Approval::Repair
+            && state.merge_repairs.iter().any(|repair| {
+                repair.question == q.id
+                    && q.merge_target
+                        .as_ref()
+                        .is_none_or(|target| target.pr == repair.pr && target.head == repair.head)
+                    && contested::repair_recovered(state, repair)
+            })
+    };
+    for q in &questions {
+        if failed_repair == Some(q.id.as_str()) || recovered(q) {
+            continue;
+        }
         if (q.run == task.id || q.run == state.id || q.routed_task.as_deref() == Some(&task.id))
             && q.status == crate::ask::QuestionStatus::Answered
-            && crate::task_chat::awaits_decision(&q)
+            && crate::task_chat::awaits_decision(q)
         {
             ensure!(
-                crate::task_chat::effect_receipt(home, &queue, &q, Some(&task.id))?.is_some(),
+                crate::task_chat::effect_receipt(home, &queue, q, Some(&task.id))?.is_some(),
                 "repair grant refused: owner effect {} is pending; wait for its durable application receipt, then retry the same request",
                 q.id
             );
@@ -225,6 +288,22 @@ pub(crate) fn owner_effects_settled(home: &Path, task: &Task, state: &RunState) 
         if inquiry.task == task.id
             && let Some(d) = inquiry.decision
         {
+            if failed_repair == Some(inquiry.id.as_str())
+                || (inquiry.run.as_deref() == Some(state.id.as_str())
+                    && questions.iter().any(|q| q.id == inquiry.id && recovered(q)))
+            {
+                ensure!(
+                    matches!(
+                        d.status,
+                        crate::task_decision::Status::RetryNeeded
+                            | crate::task_decision::Status::Resolved
+                    ),
+                    "repair grant refused: decision {} is still {:?}; wait for its failed repair to settle, then retry the same request",
+                    inquiry.id,
+                    d.status
+                );
+                continue;
+            }
             ensure!(
                 (d.request.is_none() && d.status == crate::task_decision::Status::AwaitingOwner)
                     || d.status == crate::task_decision::Status::Resolved,
@@ -299,10 +378,14 @@ fn controls(
             && state.merge_decision.is_none()
             && (!state.base_sync_blocked() || kind == Kind::BaseConflict)
             && state.github_text.as_ref().is_none_or(|t| t.resolved)
-            && state
-                .merge_repairs
-                .last()
-                .is_none_or(|r| r.phase == crate::run::MergeRepairPhase::Complete),
+            && if kind == Kind::MergeRepair {
+                state
+                    .merge_repairs
+                    .last()
+                    .is_some_and(|r| r.phase == crate::run::MergeRepairPhase::Failed)
+            } else {
+                !merge_repair_open(state)
+            },
         "repair grant refused: unresolved ownership, continuation or owner decision"
     );
     let questions = crate::ask::Questions::at(home.join("questions"))
@@ -605,6 +688,19 @@ async fn evidence(state: &RunState, request: &Request) -> Result<Option<ReviewTr
                 request.run
             );
         }
+        Kind::MergeRepair => {
+            ensure!(
+                request.rounds == 1,
+                "merge-repair recovery permits exactly one attempt; a further attempt needs another explicit grant"
+            );
+            ensure!(
+                request.tip.is_none()
+                    && request.instruction.is_none()
+                    && request.evidence_digest.is_none()
+                    && request.reopen_occurrence.is_none(),
+                "merge-repair recovery takes no --tip, --instruction, --evidence-digest or --reopen-occurrence"
+            );
+        }
         Kind::Gate => {
             ensure!(
                 state.gate_fixes.len() >= state.config.graph.gate_fix_rounds
@@ -662,8 +758,9 @@ pub(crate) async fn grant_with_claim(
 ) -> Result<Receipt> {
     ensure!((1..=3).contains(&request.rounds), "rounds must be 1..=3");
     ensure!(
-        request.replace_request.is_none() || request.kind == Kind::BaseConflict,
-        "only base-conflict grants support --replace-request"
+        request.replace_request.is_none()
+            || matches!(request.kind, Kind::BaseConflict | Kind::MergeRepair),
+        "only base-conflict and merge-repair grants support --replace-request"
     );
     ensure!(
         request.confirm_legacy_reopen_hold.is_none() || request.reopen_occurrence.is_some(),
@@ -764,7 +861,10 @@ pub(crate) async fn grant_with_claim(
         request.kind,
         explicit_budget_override || reopen_override,
     )?;
-    owner_effects_settled(home, &task, &state)?;
+    let failed_repair = (request.kind == Kind::MergeRepair)
+        .then(|| state.merge_repairs.last().map(|r| r.question.clone()))
+        .flatten();
+    owner_effects_settled_except(home, &task, &state, failed_repair.as_deref())?;
     unique_owner(queue, &task, &state)?;
     ensure!(
         task.status != TaskStatus::Running,
@@ -802,46 +902,53 @@ pub(crate) async fn grant_with_claim(
             queued.len() == 1
                 && queued[0] == old
                 && old.request.request == *replaced
-                && old.request.kind == Kind::BaseConflict,
-            "replacement refused: --replace-request must name the latest unimported base-conflict grant; imported or dispatched grants cannot be replaced"
+                && old.request.kind == request.kind,
+            "replacement refused: --replace-request must name the latest unimported grant of the same kind; imported or dispatched grants cannot be replaced"
         );
-        ensure!(
-            old.request.head == request.head
-                && old.stop.as_ref()
-                    == Some(
-                        &legacy::textual_stop(
-                            &state,
-                            &request.head,
-                            request
-                                .tip
-                                .as_deref()
-                                .context("replacement requires --tip")?
-                        )?
-                        .0
-                    )
-                && old.request.tip != request.tip,
-            "replacement refused: retained stop/head changed or the approved tip has not moved"
-        );
-        let old_tip = old
-            .request
-            .tip
-            .as_deref()
-            .context("replacement refused: old approval has no base tip")?;
-        let new_tip = request
-            .tip
-            .as_deref()
-            .context("replacement requires --tip")?;
-        ensure!(
-            git::is_ancestor(&state.repo, old_tip, new_tip).await,
-            "replacement refused: new base tip must descend from the old approved tip; reconcile rewritten upstream history explicitly"
-        );
+        if request.kind == Kind::BaseConflict {
+            ensure!(
+                old.request.head == request.head
+                    && old.stop.as_ref()
+                        == Some(
+                            &legacy::textual_stop(
+                                &state,
+                                &request.head,
+                                request
+                                    .tip
+                                    .as_deref()
+                                    .context("replacement requires --tip")?
+                            )?
+                            .0
+                        )
+                    && old.request.tip != request.tip,
+                "replacement refused: retained stop/head changed or the approved tip has not moved"
+            );
+            let old_tip = old
+                .request
+                .tip
+                .as_deref()
+                .context("replacement refused: old approval has no base tip")?;
+            let new_tip = request
+                .tip
+                .as_deref()
+                .context("replacement requires --tip")?;
+            ensure!(
+                git::is_ancestor(&state.repo, old_tip, new_tip).await,
+                "replacement refused: new base tip must descend from the old approved tip; reconcile rewritten upstream history explicitly"
+            );
+        }
     } else {
         ensure!(
             queued.is_empty(),
-            "repair grant refused: another grant is queued; a stale unimported base-conflict approval requires explicit --replace-request <old-request-id>"
+            "repair grant refused: another grant is queued; a stale unimported base-conflict or merge-repair approval requires explicit --replace-request <old-request-id>"
         );
     }
     let review_transition = evidence(&state, &request).await?;
+    let contested = if request.kind == Kind::MergeRepair {
+        Some(contested_evidence(home, &state, &request)?)
+    } else {
+        None
+    };
     head_and_public(&state, &request.head).await?;
     conflict_target(&state, &request, None).await?;
     if request.kind == Kind::BaseConflict {
@@ -866,6 +973,7 @@ pub(crate) async fn grant_with_claim(
         stop,
         legacy,
         review_transition,
+        contested,
         request,
         at: jiff::Timestamp::now(),
         decision: task.operator_decided_at,
@@ -947,6 +1055,18 @@ pub(crate) async fn apply(home: &Path, state: &mut RunState, disk: &RunState) ->
         .filter(|g| g.phase != Phase::Complete)
     {
         controls(home, &task, disk, active.receipt.request.kind, false)?;
+        if active.receipt.request.kind == Kind::MergeRepair {
+            owner_effects_settled_except(
+                home,
+                &task,
+                disk,
+                active
+                    .receipt
+                    .contested
+                    .as_ref()
+                    .map(|c| c.question.as_str()),
+            )?;
+        }
         ensure!(
             reconcile::decision_matches(home, &task, &active.receipt)?
                 && contract(&task, active.receipt.request.kind)? == active.receipt.contract,
@@ -957,6 +1077,11 @@ pub(crate) async fn apply(home: &Path, state: &mut RunState, disk: &RunState) ->
             conflict_target(disk, &active.receipt.request, active.receipt.stop.as_ref()).await?;
         }
         if active.phase == Phase::Pending
+            && active.spent == 0
+            && active.receipt.request.kind == Kind::MergeRepair
+        {
+            contested::verify_initial_contested_grant(home, disk, active).await?;
+        } else if active.phase == Phase::Pending
             && active.spent == 0
             && active.receipt.request.kind == Kind::Review
         {
@@ -981,6 +1106,14 @@ pub(crate) async fn apply(home: &Path, state: &mut RunState, disk: &RunState) ->
             continue;
         }
         controls(home, &task, disk, receipt.request.kind, false)?;
+        if receipt.request.kind == Kind::MergeRepair {
+            owner_effects_settled_except(
+                home,
+                &task,
+                disk,
+                receipt.contested.as_ref().map(|c| c.question.as_str()),
+            )?;
+        }
         ensure!(
             reconcile::decision_matches(home, &task, receipt)?
                 && contract(&task, receipt.request.kind)? == receipt.contract,
@@ -991,6 +1124,13 @@ pub(crate) async fn apply(home: &Path, state: &mut RunState, disk: &RunState) ->
             transition == receipt.review_transition,
             "repair grant held: review transition evidence changed after acceptance"
         );
+        if receipt.request.kind == Kind::MergeRepair {
+            ensure!(
+                Some(contested::contested_evidence(home, disk, &receipt.request)?)
+                    == receipt.contested,
+                "repair grant held: failed contested-repair evidence changed after acceptance"
+            );
+        }
         if receipt.request.kind == Kind::BaseConflict {
             ensure!(
                 legacy::textual_stop(
@@ -1415,6 +1555,7 @@ mod tests {
             stop: None,
             legacy: None,
             review_transition: None,
+            contested: None,
         };
         let without = serde_json::to_value(&receipt).unwrap();
         assert!(without.get("review_transition").is_none());
@@ -1463,6 +1604,7 @@ mod tests {
                 stop: None,
                 legacy: None,
                 review_transition: None,
+                contested: None,
             },
             spent: 1,
             phase: Phase::Reviewing,
@@ -1556,6 +1698,7 @@ mod tests {
                 stop: None,
                 legacy: None,
                 review_transition: None,
+                contested: None,
             },
             spent: 1,
             phase: Phase::Complete,
@@ -1707,5 +1850,340 @@ mod tests {
         bad.reviews[0].verified_head = Some(merged.clone());
         bad.events[0].message = crate::graph::pre_gate_commit_event(&merged);
         assert!(prove_review_target(&bad, &merged).await.is_err());
+    }
+
+    /// A failed contested repair whose retained head (`verified`) differs from
+    /// both the reviewed and the published head (`reviewed`).
+    async fn contested_fixture() -> (tempfile::TempDir, std::path::PathBuf, RunState, Request) {
+        let (tmp, mut state, reviewed, verified) = mechanical_fixture().await;
+        let home = tmp.path().join("home");
+        state.reviews[0].blocking = 2;
+        state.pr = Some(crate::run::PrRecord {
+            url: "https://example.test/pull/1".into(),
+            number: 1,
+            state: "open".into(),
+            checks: "unknown".into(),
+            round: 0,
+            rounds: 1,
+            red_at_merge: Vec::new(),
+        });
+        state.pr_pushed_head = Some(reviewed.clone());
+        let mut q = crate::ask::Question::new(
+            state.id.clone(),
+            crate::land::APPROVAL_NODE.into(),
+            "land".into(),
+            "Repair findings".into(),
+            String::new(),
+            vec![crate::land::REPAIR.into()],
+        );
+        q.answer(crate::ask::Answer::Choice(crate::land::REPAIR.into()))
+            .unwrap();
+        crate::ask::Questions::at(home.join("questions"))
+            .put(&mut q)
+            .unwrap();
+        state.merge_repairs.push(crate::run::MergeRepair {
+            question: q.id.clone(),
+            head: reviewed,
+            pr: "https://example.test/pull/1".into(),
+            reviews: Vec::new(),
+            gate: Vec::new(),
+            gate_head: None,
+            gate_fixes: Vec::new(),
+            pre_gate: Vec::new(),
+            phase: crate::run::MergeRepairPhase::Failed,
+            failure: Some("updated review or gate did not pass".into()),
+        });
+        let request = Request {
+            task: "t1".into(),
+            run: state.id.clone(),
+            kind: Kind::MergeRepair,
+            rounds: 1,
+            head: verified,
+            expect_pass: 0,
+            request: "recover-1".into(),
+            reason: "recover the failed repair".into(),
+            tip: None,
+            instruction: None,
+            replace_request: None,
+            evidence_digest: None,
+            reopen_occurrence: None,
+            confirm_legacy_reopen_hold: None,
+        };
+        (tmp, home, state, request)
+    }
+
+    #[tokio::test]
+    async fn merge_repair_pins_reviewed_retained_and_published_heads_separately() {
+        let (_tmp, home, state, request) = contested_fixture().await;
+        let pinned = contested_evidence(&home, &state, &request).unwrap();
+        assert_eq!(pinned.reviewed_head, state.reviews[0].head);
+        assert_eq!(pinned.published_head, state.reviews[0].head);
+        assert_eq!(pinned.retained_head, request.head);
+        assert_ne!(pinned.retained_head, pinned.reviewed_head);
+        assert_eq!(contested_evidence(&home, &state, &request).unwrap(), pinned);
+        // Any change to the evidence the owner inspected changes the pin.
+        let mut changed = state.clone();
+        changed.reviews[0].blocking = 1;
+        assert_ne!(
+            contested_evidence(&home, &changed, &request)
+                .unwrap()
+                .digest,
+            pinned.digest
+        );
+        let mut moved = request.clone();
+        moved.head = state.reviews[0].head.clone();
+        assert_ne!(
+            contested_evidence(&home, &state, &moved).unwrap().digest,
+            pinned.digest
+        );
+        let mut republished = state.clone();
+        republished.pr_pushed_head = Some(request.head.clone());
+        assert_ne!(
+            contested_evidence(&home, &republished, &request)
+                .unwrap()
+                .digest,
+            pinned.digest
+        );
+    }
+
+    #[tokio::test]
+    async fn merge_repair_refuses_everything_but_a_settled_failed_repair() {
+        let (tmp, home, state, request) = contested_fixture().await;
+        let refuse = |state: &RunState, home: &Path, needle: &str| {
+            let error = format!(
+                "{:#}",
+                contested_evidence(home, state, &request).unwrap_err()
+            );
+            assert!(error.contains(needle), "{error}");
+        };
+        for phase in [
+            crate::run::MergeRepairPhase::Requested,
+            crate::run::MergeRepairPhase::Fixing,
+            crate::run::MergeRepairPhase::Reviewing,
+            crate::run::MergeRepairPhase::Complete,
+        ] {
+            let mut s = state.clone();
+            s.merge_repairs[0].phase = phase;
+            refuse(&s, &home, "not in the Failed state");
+        }
+        let mut s = state.clone();
+        s.merge_repairs[0].failure = None;
+        refuse(&s, &home, "recorded no failure");
+        let mut s = state.clone();
+        s.pr = None;
+        refuse(&s, &home, "no longer owns the repaired pull request");
+        let mut s = state.clone();
+        s.pr_pushed_head = None;
+        refuse(&s, &home, "published pull request head is unknown");
+        let mut s = state.clone();
+        s.parked = true;
+        refuse(&s, &home, "stopped for a resource or parked");
+        let mut s = state.clone();
+        s.reviews.clear();
+        refuse(&s, &home, "no review evidence");
+        // Clean review and passing verification: nothing unresolved to repair.
+        let mut s = state.clone();
+        s.reviews[0].blocking = 0;
+        s.reviews[0].clean = true;
+        s.reviews[0].e2e[0].code = Some(0);
+        refuse(&s, &home, "no unresolved blocking finding");
+        // Failed round status alone does not prove that E2E actually ran.
+        for code in [None, Some(126), Some(127)] {
+            s.reviews[0].e2e[0].code = code;
+            refuse(&s, &home, "no unresolved blocking finding");
+        }
+        s.reviews[0].e2e[0].code = Some(1);
+        s.reviews[0].e2e[0].resource_blocked = true;
+        refuse(&s, &home, "no unresolved blocking finding");
+        s.reviews[0].e2e[0].resource_blocked = false;
+        assert!(contested_evidence(&home, &s, &request).is_ok());
+        s.reviews[0].e2e[0].code = Some(0);
+        // An unknown or infrastructure gate result is not a confirmed failure.
+        s.gate_ran = true;
+        s.gate_head = Some(request.head.clone());
+        s.gate = vec![CommandOutcome {
+            command: "cargo make check".into(),
+            code: None,
+            resource_blocked: true,
+            ..Default::default()
+        }];
+        refuse(&s, &home, "no unresolved blocking finding");
+        // A confirmed gate failure at exactly the retained head qualifies,
+        // even with no open findings; one at another head does not.
+        s.gate[0].resource_blocked = false;
+        s.gate[0].output_tail = "partial output before timeout".into();
+        refuse(&s, &home, "no unresolved blocking finding");
+        s.gate[0].code = Some(1);
+        s.gate[0].output_tail = "gate failed".into();
+        assert!(contested_evidence(&home, &s, &request).is_ok());
+        s.gate_head = Some(state.reviews[0].head.clone());
+        refuse(&s, &home, "no unresolved blocking finding");
+        // Decision evidence: missing, or not a repair decision.
+        refuse(&state, &tmp.path().join("elsewhere"), "decision is missing");
+        let mut other = state.clone();
+        other.merge_repairs[0].question = "unknown".into();
+        refuse(&other, &home, "decision is missing");
+        let mut held = crate::ask::Question::new(
+            state.id.clone(),
+            crate::land::APPROVAL_NODE.into(),
+            "land".into(),
+            "Hold".into(),
+            String::new(),
+            vec![crate::land::HOLD.into()],
+        );
+        held.answer(crate::ask::Answer::Choice(crate::land::HOLD.into()))
+            .unwrap();
+        crate::ask::Questions::at(home.join("questions"))
+            .put(&mut held)
+            .unwrap();
+        let mut other = state.clone();
+        other.merge_repairs[0].question = held.id.clone();
+        refuse(&other, &home, "answered `fix findings and re-review`");
+    }
+
+    #[tokio::test]
+    async fn only_a_successful_recovery_settles_the_failed_repair_it_names() {
+        let (_tmp, home, mut state, request) = contested_fixture().await;
+        let pinned = contested_evidence(&home, &state, &request).unwrap();
+        assert!(merge_repair_open(&state));
+        let applied = |succeeded, phase, question: &str| Applied {
+            receipt: Receipt {
+                request: request.clone(),
+                at: jiff::Timestamp::now(),
+                decision: None,
+                contract: String::new(),
+                stop: None,
+                legacy: None,
+                review_transition: None,
+                contested: Some(ContestedRepair {
+                    question: question.into(),
+                    ..pinned.clone()
+                }),
+            },
+            spent: 1,
+            phase,
+            review_start: 0,
+            head: request.head.clone(),
+            succeeded,
+            conflict: None,
+        };
+        state
+            .repair_grants
+            .push(applied(false, Phase::Complete, &pinned.question));
+        assert!(
+            merge_repair_open(&state),
+            "a failed recovery settles nothing"
+        );
+        state
+            .repair_grants
+            .push(applied(true, Phase::Reviewing, &pinned.question));
+        assert!(
+            merge_repair_open(&state),
+            "an unfinished recovery settles nothing"
+        );
+        state.repair_grants.pop();
+        state
+            .repair_grants
+            .push(applied(true, Phase::Complete, "another-question"));
+        assert!(
+            merge_repair_open(&state),
+            "a recovery names exactly one failed repair"
+        );
+        state.repair_grants.pop();
+        state
+            .repair_grants
+            .push(applied(true, Phase::Complete, &pinned.question));
+        assert!(!merge_repair_open(&state));
+        assert_eq!(
+            state.merge_repairs[0].phase,
+            crate::run::MergeRepairPhase::Failed,
+            "the failed record is history, never rewritten"
+        );
+        let error = contested_evidence(&home, &state, &request).unwrap_err();
+        assert!(format!("{error:#}").contains("already recovered"));
+
+        // A new failed repair must not be blocked by the prior failed
+        // decision, whose successful recovery is independently recorded.
+        let queue = Queue::at(home.join("queue"));
+        let mut task = Task::new(
+            "t".into(),
+            "work".into(),
+            state.repo.clone(),
+            crate::queue::Source::Human,
+        );
+        task.runs.push(state.id.clone());
+        queue.put(&mut task).unwrap();
+        let questions = crate::ask::Questions::at(home.join("questions"));
+        let original = questions.get(&pinned.question).unwrap();
+        let outbox = crate::task_inquiry::Outbox::at(&home);
+        let inquiry = crate::task_chat::live_record(&home, &task, &original);
+        outbox.enqueue(inquiry).unwrap();
+        outbox
+            .update_decision(&original.id, |d| {
+                d.accept("fix findings and re-review")?;
+                d.status = crate::task_decision::Status::RetryNeeded;
+                Ok(true)
+            })
+            .unwrap();
+        let prior = outbox.get(&original.id).unwrap();
+        let mut next = crate::ask::Question::new(
+            state.id.clone(),
+            crate::land::APPROVAL_NODE.into(),
+            "land".into(),
+            "Repair again".into(),
+            String::new(),
+            vec![crate::land::REPAIR.into()],
+        );
+        next.answer(crate::ask::Answer::Choice(crate::land::REPAIR.into()))
+            .unwrap();
+        questions.put(&mut next).unwrap();
+        let mut second = state.merge_repairs[0].clone();
+        second.question = next.id.clone();
+        state.merge_repairs.push(second);
+        state.reserve_under(&home).unwrap();
+        state.save_under(&home).unwrap();
+        assert!(merge_repair_open(&state));
+        assert!(owner_effects_settled_except(&home, &task, &state, Some(&next.id)).is_ok());
+        assert!(owner_effects_settled(&home, &task, &state).is_err());
+        assert_eq!(outbox.get(&original.id).unwrap(), prior);
+        assert!(
+            crate::task_chat::effect_receipt(&home, &queue, &original, Some(&task.id)).is_err()
+        );
+        // An in-progress historical decision still needs reconciliation.
+        outbox
+            .update_decision(&original.id, |d| {
+                d.status = crate::task_decision::Status::InProgress;
+                Ok(true)
+            })
+            .unwrap();
+        assert!(owner_effects_settled_except(&home, &task, &state, Some(&next.id)).is_err());
+    }
+
+    #[tokio::test]
+    async fn merge_repair_exempts_only_the_failed_decision_it_recovers() {
+        let (_tmp, home, mut state, request) = contested_fixture().await;
+        state.reserve_under(&home).unwrap();
+        state.save_under(&home).unwrap();
+        let queue = Queue::at(home.join("queue"));
+        let mut task = Task::new(
+            "t".into(),
+            "work".into(),
+            state.repo.clone(),
+            crate::queue::Source::Human,
+        );
+        task.runs.push(state.id.clone());
+        queue.put(&mut task).unwrap();
+        let question = state.merge_repairs[0].question.clone();
+        let error = owner_effects_settled(&home, &task, &state).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("failed"),
+            "a failed repair's decision blocks every other grant kind: {error:#}"
+        );
+        assert!(owner_effects_settled_except(&home, &task, &state, Some(&question)).is_ok());
+        assert!(
+            owner_effects_settled_except(&home, &task, &state, Some("another")).is_err(),
+            "the exemption names exactly one decision"
+        );
+        assert_eq!(request.kind, Kind::MergeRepair);
     }
 }

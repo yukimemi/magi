@@ -416,6 +416,7 @@ mod tests {
             stop: None,
             legacy: None,
             review_transition: None,
+            contested: None,
         };
         // The old worker committed the response and release together, without
         // the modern full-source receipt. This is durable application evidence,
