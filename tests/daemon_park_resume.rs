@@ -153,7 +153,9 @@ async fn park_resume(upgrade: bool) {
         repo: fx.repo.clone(),
         config: Some(config_path),
         once: true,
-        poll: Duration::from_millis(20),
+        // Match the scheduler's normal busy recheck cadence rather than
+        // repeatedly scanning and opening the active worker's run record.
+        poll: Duration::from_millis(200),
         worktrees_root: Some(fx.tmp.path().join("wt")),
         ..Opts::default()
     };

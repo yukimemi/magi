@@ -69,7 +69,7 @@ async fn an_urgent_task_starts_alongside_an_already_running_task() {
         repo: fx.repo.clone(),
         config: Some(config_path),
         once: false,
-        poll: Duration::from_millis(20),
+        poll: Duration::from_millis(200),
         worktrees_root: Some(fx.tmp.path().join("wt")),
         ..Opts::default()
     };
@@ -185,7 +185,7 @@ async fn an_ordinary_task_still_waits_for_the_ordinary_slot_to_free() {
         repo: fx.repo.clone(),
         config: Some(config_path),
         once: false,
-        poll: Duration::from_millis(20),
+        poll: Duration::from_millis(200),
         worktrees_root: Some(fx.tmp.path().join("wt")),
         ..Opts::default()
     };
@@ -206,28 +206,37 @@ async fn an_ordinary_task_still_waits_for_the_ordinary_slot_to_free() {
     );
     queue.put(&mut plain).expect("file the second task");
 
-    // Give the loop several ordinary poll intervals to prove it is *not*
-    // starting the second task, not merely that it has not started it yet.
-    for _ in 0..10 {
-        tokio::select! {
-            biased;
-            out = &mut serve => {
-                panic!("daemon exited while checking plain task stays queued: {out:?}");
+    // Wait for a real dispatch decision, not an assumed number of scans.
+    // A scan includes disk and worker reconciliation and can take longer
+    // than the configured sleep under concurrent test load.
+    poll_for_completion(
+        &mut serve,
+        || {
+            if let Some(reason) =
+                task_ended(&queue, &ordinary.id).or_else(|| task_ended(&queue, &plain.id))
+            {
+                return PollOutcome::Failed(reason);
             }
-            _ = tokio::time::sleep(Duration::from_millis(20)) => {}
-        }
-        if let Some(reason) =
-            task_ended(&queue, &ordinary.id).or_else(|| task_ended(&queue, &plain.id))
-        {
-            panic!("task settled while ordinary run was still blocked: {reason}");
-        }
-        assert_eq!(
-            queue.get(&plain.id).unwrap().status,
-            TaskStatus::Queued,
-            "an ordinary task must not dispatch while the one ordinary slot \
-             is already spent on the blocked task"
-        );
-    }
+            assert_eq!(
+                queue.get(&plain.id).unwrap().status,
+                TaskStatus::Queued,
+                "an ordinary task must not dispatch while the one ordinary slot \
+                 is already spent on the blocked task"
+            );
+            if daemon::read_status(&magi::run::home()).is_some_and(|status| {
+                status
+                    .dispatch_skips
+                    .get(&plain.id)
+                    .is_some_and(|reason| reason == "ordinary_capacity")
+            }) {
+                PollOutcome::Ready
+            } else {
+                PollOutcome::Pending
+            }
+        },
+        "the daemon never observed the second task waiting for ordinary capacity",
+    )
+    .await;
 
     block.release();
 
