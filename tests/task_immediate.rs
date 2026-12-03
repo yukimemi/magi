@@ -270,16 +270,25 @@ case "${TEST_MODE:-}" in
     # 6. Ordinary and urgent task filings stay intact.
     "$TEST_MAGI" task add --solo --repo "$TARGET_REPO" --json "Ordinary chat task" > "$OUT_DIR/ordinary.json"
     "$TEST_MAGI" task add --urgent --solo --repo "$TARGET_REPO" --json "Urgent chat task" > "$OUT_DIR/urgent.json"
-    # 7. Toggling immediate on an existing task from chat stays refused.
+    # 7. Existing tasks require their own request ID.
     if "$TEST_MAGI" task immediate "$EXISTING_TASK" > "$OUT_DIR/toggle.out" 2>&1; then exit 14; fi
+    if "$TEST_MAGI" task immediate "$EXISTING_TASK" --request req-shun; then exit 15; fi
+    "$TEST_MAGI" task immediate "$EXISTING_TASK" --request req-enable > "$OUT_DIR/enable.out"
+    "$TEST_MAGI" task immediate "$EXISTING_TASK" --clear --request req-clear > "$OUT_DIR/clear.out"
+    "$TEST_MAGI" task immediate "$EXISTING_TASK" --request req-enable > "$OUT_DIR/re-enable.out"
+    if "$TEST_MAGI" task immediate "$EXISTING_TASK" --clear --request req-enable; then exit 16; fi
+    if "$TEST_MAGI" task add --immediate --request req-enable --solo --repo "$TARGET_REPO" --json "Conflicting filing"; then exit 17; fi
     printf 'owner turn done\n'
     ;;
   deny)
     if "$TEST_MAGI" task add --immediate --request "$REQ_ID" --solo --repo "$TARGET_REPO" --json "Unauthorized immediate" > "$OUT_DIR/denied.out" 2>&1; then exit 21; fi
+    if "$TEST_MAGI" task immediate "$EXISTING_TASK" --request "$REQ_ID" > "$OUT_DIR/denied-toggle.out" 2>&1; then exit 22; fi
+    if "$TEST_MAGI" task immediate "$EXISTING_TASK" --clear --request "$REQ_ID" > "$OUT_DIR/denied-clear.out" 2>&1; then exit 23; fi
     printf 'denied as expected\n'
     ;;
   cli-owner)
     "$TEST_MAGI" task add --immediate --request req-cli-owner --solo --repo "$TARGET_REPO" --json "CLI owner immediate" > "$OUT_DIR/cli-owner.json"
+    "$TEST_MAGI" task immediate "$EXISTING_TASK" --request req-cli-enable > "$OUT_DIR/cli-enable.out"
     printf 'cli owner ok\n'
     ;;
   *)
@@ -397,6 +406,14 @@ esac
             assert!(!urgent.immediate);
             assert!(urgent.urgent);
             assert!(!queue.get(&existing.id).unwrap().immediate);
+            let enabled = std::fs::read_to_string(out_dir.join("enable.out")).unwrap();
+            let cleared = std::fs::read_to_string(out_dir.join("clear.out")).unwrap();
+            assert!(enabled.contains("immediate now enabled"));
+            assert!(cleared.contains("immediate now disabled"));
+            assert_eq!(
+                enabled,
+                std::fs::read_to_string(out_dir.join("re-enable.out")).unwrap()
+            );
             // Only existing + first + ordinary + urgent exist (no duplicates or leaked tasks).
             assert_eq!(queue.list().len(), 4);
 
@@ -510,6 +527,7 @@ esac
             assert_eq!(ext_json["status"], "replied", "{ext_json}");
             assert_eq!(ext_json["reply"], "denied as expected", "{ext_json}");
             assert_eq!(queue.list().len(), 4);
+            assert!(!queue.get(&existing.id).unwrap().immediate);
 
             // 6. Real CLI owner ingress (`magi talk send-owner`) with OwnerBinding succeeds!
             let cfg_cli_owner = make_cfg("cli-owner", "req-cli-owner", false);
@@ -557,6 +575,7 @@ esac
                 serde_json::from_slice(&std::fs::read(out_dir.join("cli-owner.json")).unwrap())
                     .unwrap();
             assert!(cli_task.immediate);
+            assert!(queue.get(&existing.id).unwrap().immediate);
             assert_eq!(queue.list().len(), 5);
         },
     );

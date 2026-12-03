@@ -119,6 +119,18 @@ fn save_receipt(path: &Path, receipt: &Receipt) -> Result<()> {
     Ok(())
 }
 
+fn request_lock(home: &Path, talk_id: &str, request: &str) -> Result<crate::pr_head::OwnerLock> {
+    let dir = home.join("immediate-filing-controls").join(talk_id);
+    std::fs::create_dir_all(&dir)?;
+    let lock_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(format!("{request}.lock")))?;
+    crate::pr_head::OwnerLock::acquire(lock_file)
+        .context("immediate admission request is already in progress")
+}
+
 /// Verify that the launcher's current turn source is an explicit, active,
 /// non-legacy owner turn — including durable `OwnerBinding` verification when
 /// the turn arrived via CLI `magi talk send-owner`.
@@ -345,22 +357,14 @@ pub(crate) async fn file(
         "immediate filing talk and request IDs must be safe filenames of at most 64 bytes"
     );
     let talk = crate::chat_control::authorize(talks, talk_id, crate::queue::CHAT_NODE)?;
+    let occurrence = verify_owner_occurrence(talks, &talk)?;
+    let binding = normalize_binding(talk_id, &filing, force)?;
+
+    let _lock = request_lock(home, talk_id, request)?;
     ensure!(
         !set_receipt_path(home, talk_id, request).try_exists()?,
         "request ID `{request}` already binds an immediate setting change"
     );
-    let occurrence = verify_owner_occurrence(talks, &talk)?;
-    let binding = normalize_binding(talk_id, &filing, force)?;
-
-    let dir = home.join("immediate-filing-controls").join(talk_id);
-    std::fs::create_dir_all(&dir)?;
-    let lock_file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join(format!("{request}.lock")))?;
-    let _lock = crate::pr_head::OwnerLock::acquire(lock_file)
-        .context("immediate filing request is already in progress")?;
 
     let path = receipt_path(home, talk_id, request);
     let prior = if path.try_exists()? {
@@ -563,19 +567,13 @@ pub(crate) fn set(
     let task_id = queue.resolve_id(task_ref)?;
     let immediate = !clear;
 
+    let _lock = request_lock(home, talk_id, request)?;
     ensure!(
         !receipt_path(home, talk_id, request).try_exists()?,
         "request ID `{request}` already binds an immediate task filing"
     );
     let dir = home.join("immediate-set-controls").join(talk_id);
     std::fs::create_dir_all(&dir)?;
-    let lock_file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join(format!("{request}.lock")))?;
-    let _lock = crate::pr_head::OwnerLock::acquire(lock_file)
-        .context("immediate setting request is already in progress")?;
 
     let path = set_receipt_path(home, talk_id, request);
     if path.try_exists()? {
