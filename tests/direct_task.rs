@@ -97,13 +97,15 @@ async fn release_with_pruned_history_starts_a_fresh_attempt() {
     daemon::run_claimed(&opts, &queue, &mut task).await;
 
     let stored = queue.get(&task.id).unwrap();
+    let hold = stored.hold_reason.as_deref().unwrap_or_default();
+    assert!(
+        !hold.contains("Cannot verify") && !hold.contains("recovery-backlog"),
+        "{hold}"
+    );
     assert_eq!(stored.attempts, 1, "{:?}", stored.hold_reason);
     assert_eq!(stored.runs.len(), history.len() + 1);
     assert_eq!(&stored.runs[..history.len()], history.as_slice());
     assert!(!magi::run::run_dir(&pruned).exists());
-    assert!(!stored.hold_reason.as_deref().is_some_and(|reason|
-        reason.contains("Cannot verify existing public owner") || reason.contains("[recovery-backlog]")
-    ));
 }
 }
 
