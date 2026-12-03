@@ -603,9 +603,9 @@ pub(crate) fn set(
             "request ID `{request}` already binds a different immediate setting change"
         );
         return match prior.phase {
-            Phase::Applied => prior.task.context(
-                "uncertain immediate setting receipt: applied task snapshot is missing",
-            ),
+            Phase::Applied => prior
+                .task
+                .context("uncertain immediate setting receipt: applied task snapshot is missing"),
             Phase::Prepared => bail!(
                 "uncertain immediate setting receipt: request `{request}` was interrupted before it was confirmed applied; inspect task {task_id} and retry with a new request ID"
             ),
@@ -1816,7 +1816,11 @@ mod tests {
         };
         for status in [TaskStatus::Running, TaskStatus::Done] {
             let task = existing(&fx, status);
-            assert!(go(&format!("req-{}", status.as_str()), &task.id).await.is_err());
+            assert!(
+                go(&format!("req-{}", status.as_str()), &task.id)
+                    .await
+                    .is_err()
+            );
             assert!(!fx.queue.get(&task.id).unwrap().immediate);
         }
         assert!(go("req-missing", "no-such-task").await.is_err());
