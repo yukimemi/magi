@@ -376,8 +376,12 @@ their shared choice until changed. The resolved mode belongs to
 edits. Non-config selections are recorded in the run's `build-cache` events.
 Use the same precedence for startup disk recovery and the task-show preview.
 
-In shared mode, keep the configured shared-path wave lease and existing
-source freshness behavior. In isolated mode, never lease the configured shared
+In shared mode, graph waves hold the configured shared-path lease and pass
+the actual guard to seat invocations. Direct writing invocations acquire
+their own lease before exporting the cache path; contention or unreadable
+ownership means no shared cache, not an unmanaged write. Both paths invalidate
+source identity before spawning, and retain the cache output lease through
+descendant cleanup. In isolated mode, never lease the configured shared
 path: `build_target` gives each linked-checkout generation its own target and
 leases that actual path, with source freshness and maintenance exclusion.
 Publish the Git admin anchor only after the target ownership proof is complete.
@@ -385,6 +389,9 @@ Editing seats and managed commands in the checkout use that target; read-only
 agent seats get no target write grant. Launcher-run setup still uses the
 checkout's target. Do not bypass the managed Cargo shim or relax repository
 coordination, admission, registry or incremental-cache locks.
+
+Deputies write only control-plane stores and never receive or lease the shared
+cache, since their answer waits can outlast verification resource deadlines.
 
 Isolated targets are full build outputs outside source trees under
 `MAGI_HOME/isolated-builds`. Probe source, worktree and output volumes; charge

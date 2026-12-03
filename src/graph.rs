@@ -11828,6 +11828,7 @@ async fn wave(
     } else {
         None
     };
+    let cache_guard = cache_guard.map(Arc::new);
     // Every job keeps its whole budget: the wait above was not the agent's.
     // Restart the seats' clocks so "started" means "being spawned now".
     state.seats_spawning(node, attempt);
@@ -11852,7 +11853,7 @@ async fn wave(
     let repository_wait = repository_wait(state, pauses);
     for (i, mut job) in jobs.into_iter().enumerate() {
         job.prompt = prompt::with_overlay(job.prompt, overlay.clone());
-        if cache.is_some() {
+        if cache.is_some() && (!job.allow_write || cache_guard.is_some()) {
             job.prompt.push('\n');
             job.prompt
                 .push_str(&prompt::build_cache_note(node, job.allow_write));
@@ -11880,6 +11881,7 @@ async fn wave(
         let cache = cache
             .filter(|_| job.allow_write && cache_guard.is_some())
             .map(Path::to_path_buf);
+        let cache_guard = cache_guard.clone();
         let spawned_tx = spawned_tx.clone();
         let repository_wait = repository_wait.clone();
         let coordination = state.config.coordination.clone();
@@ -11906,7 +11908,7 @@ async fn wave(
             spawned_tx.send(job.seat.key.clone()).ok();
             let mut seat = job.seat;
             let out = repository_wait
-                .scope(agent::invoke(
+                .scope(agent::invoke_in_wave(
                     &job.spec,
                     &mut seat,
                     &Invocation {
@@ -11925,6 +11927,7 @@ async fn wave(
                         attachments: &attachments,
                         writable: &[],
                     },
+                    cache_guard.as_deref(),
                 ))
                 .await;
             let cache_block = out
@@ -12064,20 +12067,7 @@ async fn wave(
             tracing::warn!("could not persist the end of a wave: {e:#}");
         }
     }
-    // Whether or not the lease above was actually held, several worktrees
-    // may just have built into the cache with nothing here able to name one
-    // coherent (worktree, head) for it - see `cache::invalidate_identity`'s
-    // own doc. Forgetting the old record costs the next `e2e`/`gate` one
-    // clean it might not have strictly needed; trusting a stale match would
-    // cost it a wrong answer.
-    if let Some(cache_dir) = cache
-        && jobs_had_a_writer
-    {
-        crate::cache::invalidate_identity(&crate::run::home(), cache_dir);
-    }
-    if let Some(guard) = cache_guard {
-        guard.release();
-    }
+    drop(cache_guard);
     collected.into_iter().flatten().collect()
 }
 

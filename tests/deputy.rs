@@ -145,6 +145,33 @@ async fn finite_runners_preserve_the_unchanged_input_restart_gap() {
 }
 
 common::e2e! {
+async fn deputy_turn_never_borrows_the_shared_build_cache() {
+    let mut s = scene(home_lock().await);
+    let cache = s.fx.tmp.path().join("shared-cache");
+    s.fx.config.verify.e2e = vec![format!(
+        "CARGO_TARGET_DIR='{}' cargo test",
+        cache.display().to_string().replace('\\', "/")
+    )];
+    assert!(s.fx.config.cache_dir().is_some());
+    for agent in &mut s.fx.config.agents {
+        for key in ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"] {
+            agent.env.insert(key.to_owned(), cache.to_string_lossy().into_owned());
+        }
+        agent.command = vec![
+            "sh".into(),
+            "-c".into(),
+            "printf '%s\\n' \"${CARGO_TARGET_DIR-unset}\" \"${CARGO_BUILD_TARGET_DIR-unset}\" \"${CARGO_BUILD_BUILD_DIR-unset}\" >> deputy-cache-env; echo ready".into(),
+        ];
+    }
+    turn(&mut deputies(&s, 1)).await;
+    let seen = std::fs::read_to_string(s.fx.repo.join("deputy-cache-env")).unwrap();
+    assert!(!seen.is_empty());
+    assert!(seen.lines().all(|line| line == "unset"), "{seen}");
+    assert!(magi::cache::inventory(&s.home).is_empty());
+}
+}
+
+common::e2e! {
 #[cfg(unix)]
 async fn failed_deputy_notices_describe_exit_status_without_debug_values() {
     for (command, status) in [
