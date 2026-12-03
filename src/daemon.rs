@@ -5691,6 +5691,16 @@ async fn resume_owner_lock(home: &Path, id: &str) -> Result<crate::pr_head::Owne
     crate::pr_head::owner_lock_wait(home, id, Duration::from_secs(wait)).await
 }
 
+fn run_directory_present(dir: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => {
+            Err(error).with_context(|| format!("inspect run directory {}", dir.display()))
+        }
+    }
+}
+
 /// Historical successors do not revoke a still-resumable public owner. Scan
 /// under the same lock as publication/driver claims, and fail closed on unknown
 /// history before spending another attempt.
@@ -5701,6 +5711,11 @@ pub(crate) async fn public_resume_owner(
 ) -> Result<Option<RunState>> {
     let mut owner = None;
     for id in runs.iter().collect::<std::collections::BTreeSet<_>>() {
+        let dir = home.join("runs").join(id);
+        if !run_directory_present(&dir)? {
+            tracing::info!(run = id, path = %dir.display(), "skipping missing run directory in public ownership scan");
+            continue;
+        }
         let _lock = resume_owner_lock(home, id).await?;
         let state = RunState::load_under(id, home)?;
         if state.released()
@@ -5765,7 +5780,8 @@ async fn attempt(
         repo.display()
     );
 
-    let public_owner = match public_resume_owner(&crate::run::home(), &task.runs, &repo).await {
+    let home = crate::run::home();
+    let public_owner = match public_resume_owner(&home, &task.runs, &repo).await {
         Ok(owner) => owner,
         Err(e) => {
             task.hold_machine(Some(format!(
@@ -6303,12 +6319,11 @@ async fn attempt(
         record(queue, task);
         return Vec::new();
     }
-    if let Some(reason) = retained_attempt_hold(
-        task,
-        &starter,
-        config.disk.retained_attempt_limit,
-        RunState::load,
-    ) {
+    if let Some(reason) =
+        retained_attempt_hold(task, &starter, config.disk.retained_attempt_limit, |id| {
+            load_retained_attempt(&home, id)
+        })
+    {
         // The review choice was consumed above. Preserve it across this hold
         // so a later release cannot silently become a fresh implementation.
         if let Starter::Review(branch) = &starter {
@@ -7682,6 +7697,21 @@ enum Starter {
     Start,
 }
 
+fn load_retained_attempt(home: &Path, id: &str) -> Result<Option<RunState>> {
+    match RunState::load_under(id, home) {
+        Ok(state) => Ok(Some(state)),
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                && !run_directory_present(&home.join("runs").join(id))? =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// A second bound independent of inputs and the resettable failure counter.
 /// Count execution and failed-startup recovery records once per run. Startup
 /// failures can retain unrecorded preparation assets without an execution pass.
@@ -7690,7 +7720,7 @@ fn retained_attempt_hold(
     task: &Task,
     starter: &Starter,
     limit: usize,
-    mut load: impl FnMut(&str) -> Result<RunState>,
+    mut load: impl FnMut(&str) -> Result<Option<RunState>>,
 ) -> Option<String> {
     if limit == 0 || matches!(starter, Starter::Resume(_)) {
         return None;
@@ -7703,7 +7733,15 @@ fn retained_attempt_hold(
         .collect::<std::collections::BTreeSet<_>>()
     {
         let state = match load(id) {
-            Ok(state) if state.id == *id => state,
+            Ok(Some(state)) if state.id == *id => state,
+            Ok(None)
+                if !task
+                    .startup_failures
+                    .iter()
+                    .any(|failure| failure.run == *id) =>
+            {
+                continue;
+            }
             _ => {
                 return Some(format!(
                     "[recovery-backlog] Cannot verify historical run {id}. Restore its record and inspect the recovery lineage before starting another attempt. Existing history was retained."
@@ -15429,12 +15467,36 @@ mod tests {
         let repo = tempfile::tempdir().unwrap();
         crate::git::git(repo.path(), &["init"]).await.unwrap();
         owner.repo = crate::git::toplevel(repo.path()).await.unwrap();
-        owner.id = "20260101-000000-aaaa".into();
+        owner.id = "20260101-000001-bbbb".into();
         owner.save_under(home.path()).unwrap();
         let mut successor = run_state(RunStatus::Blocked);
-        successor.id = "20260101-000001-bbbb".into();
+        successor.id = "20260101-000002-cccc".into();
         successor.save_under(home.path()).unwrap();
-        let runs = vec![owner.id.clone(), successor.id.clone()];
+        let pruned = "20260101-000000-aaaa".to_owned();
+        let pruned_dir = home.path().join("runs").join(&pruned);
+        let nonowners = vec![pruned.clone(), successor.id.clone()];
+        assert!(
+            public_resume_owner(home.path(), &nonowners, &owner.repo)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(!pruned_dir.exists());
+
+        let lock_path = home
+            .path()
+            .join("runs")
+            .join(&successor.id)
+            .join("pr-owner.lock");
+        std::fs::remove_file(&lock_path).unwrap();
+        std::fs::create_dir(&lock_path).unwrap();
+        let error = public_resume_owner(home.path(), &nonowners, &owner.repo)
+            .await
+            .expect_err("an invalid lock path must stop the scan");
+        assert!(error.downcast_ref::<std::io::Error>().is_some());
+        std::fs::remove_dir(lock_path).unwrap();
+
+        let runs = vec![pruned, owner.id.clone(), successor.id.clone()];
         assert_eq!(
             public_resume_owner(home.path(), &runs, &owner.repo)
                 .await
@@ -15472,6 +15534,18 @@ mod tests {
             public_resume_owner(home.path(), &runs, different.path())
                 .await
                 .is_err()
+        );
+        let mut other_owner = owner.clone();
+        other_owner.id = "20260101-000003-dddd".into();
+        other_owner.save_under(home.path()).unwrap();
+        let mut multiple = runs.clone();
+        multiple.push(other_owner.id);
+        assert!(
+            public_resume_owner(home.path(), &multiple, &owner.repo)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("multiple retained public owners")
         );
         // Explicit retirement leaves the historical approval on disk but
         // removes the predecessor from public-delivery admission.
@@ -15989,6 +16063,33 @@ mod tests {
     }
 
     #[test]
+    fn retained_attempt_load_ignores_only_missing_run_directories() {
+        let home = tempfile::tempdir().unwrap();
+        let mut run = run_state(RunStatus::Ready);
+        let dir = home.path().join("runs").join(&run.id);
+        assert!(
+            load_retained_attempt(home.path(), &run.id)
+                .unwrap()
+                .is_none()
+        );
+        run.save_under(home.path()).unwrap();
+        assert_eq!(
+            load_retained_attempt(home.path(), &run.id)
+                .unwrap()
+                .unwrap()
+                .id,
+            run.id
+        );
+        std::fs::remove_file(dir.join("run.json")).unwrap();
+        assert!(load_retained_attempt(home.path(), &run.id).is_err());
+        std::fs::write(dir.join("run.json"), "invalid").unwrap();
+        assert!(load_retained_attempt(home.path(), &run.id).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::write(&dir, "not a directory").unwrap();
+        assert!(load_retained_attempt(home.path(), &run.id).is_err());
+    }
+
+    #[test]
     fn retained_attempt_bound_survives_changed_bases_releases_and_duplicate_history() {
         let mut task = Task::new(
             "recover work".into(),
@@ -16010,8 +16111,9 @@ mod tests {
             task.requeue();
         }
         let check = |task: &Task, starter: &Starter, limit| {
-            retained_attempt_hold(task, starter, limit, |id| Ok(history[id].clone()))
+            retained_attempt_hold(task, starter, limit, |id| Ok(history.get(id).cloned()))
         };
+        task.runs.push("20260101-000001-aaaa".into());
         assert!(
             check(&task, &Starter::Start, 8)
                 .unwrap()
@@ -16063,13 +16165,18 @@ mod tests {
         assert_eq!(task.attempts, 0);
         let starter = Starter::Review("selected-public-head".into());
         assert!(
-            retained_attempt_hold(&task, &starter, 1, |_| Ok(failed.clone()))
+            retained_attempt_hold(&task, &starter, 1, |_| Ok(Some(failed.clone())))
                 .unwrap()
                 .contains("1 unretired")
         );
-        assert!(retained_attempt_hold(&task, &starter, 2, |_| Ok(failed.clone())).is_none());
+        assert!(retained_attempt_hold(&task, &starter, 2, |_| Ok(Some(failed.clone()))).is_none());
         assert!(
             retained_attempt_hold(&task, &starter, 2, |_| anyhow::bail!("unreadable"))
+                .unwrap()
+                .contains("Cannot verify")
+        );
+        assert!(
+            retained_attempt_hold(&task, &starter, 2, |_| Ok(None))
                 .unwrap()
                 .contains("Cannot verify")
         );
@@ -16079,9 +16186,14 @@ mod tests {
         mixed
             .startup_failures
             .push(task.startup_failures[0].clone());
-        assert!(retained_attempt_hold(&mixed, &starter, 2, |_| Ok(failed.clone())).is_none());
+        assert!(retained_attempt_hold(&mixed, &starter, 2, |_| Ok(Some(failed.clone()))).is_none());
+        assert!(
+            retained_attempt_hold(&mixed, &starter, 2, |_| Ok(None))
+                .unwrap()
+                .contains("Cannot verify")
+        );
         failed.retired_to = Some("verified-recovery-owner".into());
-        assert!(retained_attempt_hold(&task, &starter, 1, |_| Ok(failed.clone())).is_none());
+        assert!(retained_attempt_hold(&task, &starter, 1, |_| Ok(Some(failed.clone()))).is_none());
         assert!(
             retained_attempt_hold(&task, &Starter::Resume(failed.id.clone()), 1, |_| {
                 panic!("resuming the existing owner must not allocate a new attempt")
@@ -16107,12 +16219,18 @@ mod tests {
         let mut run = run_state(RunStatus::Superseded);
         run.candidates.clear();
         task.runs.push(run.id.clone());
-        assert!(retained_attempt_hold(&task, &Starter::Start, 1, |_| Ok(run.clone())).is_some());
+        assert!(
+            retained_attempt_hold(&task, &Starter::Start, 1, |_| Ok(Some(run.clone()))).is_some()
+        );
         run.retired_to = Some("authority".into());
-        assert!(retained_attempt_hold(&task, &Starter::Start, 1, |_| Ok(run.clone())).is_none());
+        assert!(
+            retained_attempt_hold(&task, &Starter::Start, 1, |_| Ok(Some(run.clone()))).is_none()
+        );
         run.retired_to = None;
         run.released_to = Some("authority".into());
-        assert!(retained_attempt_hold(&task, &Starter::Start, 1, |_| Ok(run.clone())).is_none());
+        assert!(
+            retained_attempt_hold(&task, &Starter::Start, 1, |_| Ok(Some(run.clone()))).is_none()
+        );
         assert!(
             retained_attempt_hold(&task, &Starter::Start, 8, |_| anyhow::bail!("unreadable"))
                 .unwrap()

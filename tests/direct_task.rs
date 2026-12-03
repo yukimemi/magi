@@ -9,7 +9,7 @@ use magi::config::{BuildCache, MergeMode};
 use magi::daemon::{self, Opts, Status};
 use magi::direct::{self, Filed, Filing};
 use magi::queue::{Queue, RunOverrides, Source, Task, TaskStatus};
-use magi::run::RunStatus;
+use magi::run::{RunState, RunStatus};
 
 fn run_git(repo: &std::path::Path, args: &[&str]) {
     let out = std::process::Command::new("git")
@@ -51,6 +51,62 @@ fn write_config(fx: &common::Fixture) -> std::path::PathBuf {
     let path = fx.tmp.path().join("magi.toml");
     std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
     path
+}
+
+common::e2e! {
+async fn release_with_pruned_history_starts_a_fresh_attempt() {
+    let home = home_lock().await;
+    let fx = fixture(home, Judges::Unanimous, false);
+    let mut config = fx.config.clone();
+    config.disk.retained_attempt_limit = 2;
+    let config_path = fx.tmp.path().join("magi.toml");
+    std::fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
+
+    let mut task = Task::new(
+        "Add note".into(),
+        "Add note".into(),
+        fx.repo.clone(),
+        Source::Human,
+    );
+    task.solo = true;
+    let mut finished = RunState::new(
+        fx.repo.clone(),
+        "main".into(),
+        String::new(),
+        task.instruction.clone(),
+        config,
+    );
+    finished.status = RunStatus::Ready;
+    finished.reserve().unwrap();
+    let pruned = "20260101-000000-aaaa".to_owned();
+    let history = vec![pruned.clone(), finished.id];
+    task.runs.clone_from(&history);
+    task.hold_machine(Some("Cannot verify existing public owner".into()));
+
+    let queue = Queue::open();
+    queue.put(&mut task).unwrap();
+    let _claim = queue.claim(&task.id).unwrap();
+    task.release_operator("test", None);
+    queue.put(&mut task).unwrap();
+    let opts = Opts {
+        repo: fx.repo.clone(),
+        config: Some(config_path),
+        worktrees_root: Some(fx.tmp.path().join("wt")),
+        ..Opts::default()
+    };
+    daemon::run_claimed(&opts, &queue, &mut task).await;
+
+    let stored = queue.get(&task.id).unwrap();
+    let hold = stored.hold_reason.as_deref().unwrap_or_default();
+    assert!(
+        !hold.contains("Cannot verify") && !hold.contains("recovery-backlog"),
+        "{hold}"
+    );
+    assert_eq!(stored.attempts, 1, "{:?}", stored.hold_reason);
+    assert_eq!(stored.runs.len(), history.len() + 1);
+    assert_eq!(&stored.runs[..history.len()], history.as_slice());
+    assert!(!magi::run::run_dir(&pruned).exists());
+}
 }
 
 #[test]
