@@ -502,7 +502,7 @@ fn progress_check_detects_stall_despite_daemon_heartbeats_and_reports_diagnostic
         &queue,
         &tasks,
         Duration::from_millis(5),
-        Duration::from_millis(60),
+        (Duration::from_millis(60), Duration::from_millis(240)),
         start,
         |_, _| PollOutcome::Pending,
     );
@@ -561,13 +561,21 @@ fn progress_check_detects_absolute_timeout_despite_interrupt_changes() {
         &queue,
         &tasks,
         Duration::from_millis(5),
-        Duration::from_millis(60),
+        (Duration::from_millis(135), Duration::from_millis(240)),
         start,
         |_, _| PollOutcome::Pending,
     );
 
-    // Every sample observes progress, including the sample at the deadline.
-    for ms in [0, 40, 80, 120, 160, 200, 239] {
+    // A long but legal node may show no durable progress for 120ms. The
+    // absolute deadline must remain independent of that larger stall budget.
+    assert_eq!(check(start), PollOutcome::Pending);
+    for ms in [70, 120] {
+        assert_eq!(
+            check(start + Duration::from_millis(ms)),
+            PollOutcome::Pending
+        );
+    }
+    for ms in [125, 160, 200, 239] {
         std::fs::write(home.join("scheduler-interrupt.json"), format!("{ms}")).unwrap();
         assert_eq!(
             check(start + Duration::from_millis(ms)),

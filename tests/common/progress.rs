@@ -20,7 +20,7 @@ pub fn progress_check<'a>(
         queue,
         tasks,
         Duration::from_millis(250),
-        stall,
+        (stall, stall * 4),
         Instant::now(),
         outcome,
     );
@@ -32,7 +32,7 @@ pub fn progress_check_at<'a>(
     queue: &'a Queue,
     tasks: &'a [&Task],
     sample_interval: Duration,
-    stall: Duration,
+    (stall, absolute_limit): (Duration, Duration),
     start: Instant,
     outcome: impl Fn(usize, &Task) -> PollOutcome + 'a,
 ) -> impl FnMut(Instant) -> PollOutcome + 'a {
@@ -45,7 +45,6 @@ pub fn progress_check_at<'a>(
     }
     let mut observed: Vec<_> = tasks.iter().map(|_| Progress::default()).collect();
     let mut interrupt_state: Option<String> = None;
-    let absolute_limit = stall * 4;
     let mut last_progress = start;
     let mut next_sample = start;
     move |now| {
