@@ -232,6 +232,12 @@ outcomes and the reviewed, retained and published heads in a digest. If any of
 them change after acceptance (a new owner decision, a moved PR head, new
 commits, unreadable evidence) the worker refuses to spend the receipt and
 starts no replacement run.
+After inspecting the new retained head and evidence, explicitly replace a stale
+**unimported** `merge-repair` grant using the same command with the current
+`--head` and `--expect-pass`, a new `--request` ID, and
+`--replace-request <old-request-id>`. The old receipt stays in history and
+cannot dispatch. Imported grants cannot be replaced; unresolved owner decisions
+and changed PR ownership still refuse admission.
 
 Execution reserves the single attempt before the fixer runs, so a crash never
 dispatches it twice (see "Attempts are reserved before the fixer runs" above).

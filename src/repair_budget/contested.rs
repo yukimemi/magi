@@ -33,7 +33,7 @@ pub(crate) fn merge_repair_open(state: &RunState) -> bool {
 pub(crate) fn gate_failure_at<'a>(state: &'a RunState, head: &str) -> Vec<&'a CommandOutcome> {
     if state.gate_ran
         && state.gate_head.as_deref() == Some(head)
-        && state.gate.iter().all(|o| !o.resource_blocked)
+        && crate::graph::gate_fixable(&state.gate)
     {
         state.gate.iter().filter(|o| !o.ok()).collect()
     } else {

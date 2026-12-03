@@ -10901,6 +10901,12 @@ impl Runner {
 
     fn merge_repair_artifacts(&self) -> PathBuf {
         let artifacts = agent::artifacts_dir(&self.state.dir());
+        if self.state.repair_grants.last().is_some_and(|g| {
+            g.receipt.request.kind == crate::repair_budget::Kind::MergeRepair
+                && g.phase != crate::repair_budget::Phase::Complete
+        }) {
+            return artifacts.join(format!("merge-recovery-{}", self.state.repair_grants.len()));
+        }
         match self
             .state
             .merge_repairs

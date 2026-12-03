@@ -20,6 +20,7 @@ printf '%s\n' "$*" >> "$REPAIR_FORGE/calls"
 pr_state=OPEN
 if test -f "$REPAIR_FORGE/closed"; then pr_state=CLOSED; fi
 sha=$(git ls-remote --refs origin "refs/heads/$REPAIR_BRANCH" 2>/dev/null | cut -f1)
+if test -f "$REPAIR_FORGE/head"; then sha=$(cat "$REPAIR_FORGE/head"); fi
 case "$1 $2" in
  'pr view') printf '{"url":"https://github.com/example/repo/pull/42","number":42,"state":"%s","title":"feat: existing work","reviews":[],"comments":[],"mergeStateStatus":"CLEAN","headRefOid":"%s","baseRefName":"main","autoMergeRequest":null,"headRefName":"%s","isCrossRepository":false}\n' "$pr_state" "$sha" "$REPAIR_BRANCH" ;;
  'api graphql') printf '{"data":{"repository":{"pullRequest":{"commits":{"nodes":[{"commit":{"oid":"%s","statusCheckRollup":{"contexts":{"pageInfo":{"hasNextPage":false},"nodes":[{"__typename":"CheckRun","name":"ci","status":"COMPLETED","conclusion":"SUCCESS"}]}}}}]}}}}}\n' "$sha" ;;
@@ -384,6 +385,156 @@ async fn merge_repair_dirty_worktree_holds_with_recovery_guidance_without_dispat
     assert!(!fx.tmp.path().join("forge/fixes").exists());
     assert!(disk.land_approval.is_none());
     assert_eq!(Questions::open().list().iter().filter(|q| q.run == disk.id && q.node == APPROVAL_NODE && q.status.open()).count(), 0);
+}
+}
+
+async fn failed_contested_owner() -> (common::Fixture, Runner, magi::repair_budget::Request) {
+    use magi::repair_budget::{Kind, Request};
+    let (fx, runner, _) = held_pr(false, false).await;
+    let winner = runner.state.winner().unwrap().clone();
+    std::fs::write(winner.worktree.join("retained.txt"), "owner work").unwrap();
+    let mut failed = Runner::resume(&runner.state.id).unwrap();
+    failed.execute().await.unwrap();
+    assert_eq!(
+        failed.state.merge_repairs[0].phase,
+        MergeRepairPhase::Failed
+    );
+    assert_eq!(failed.state.status, RunStatus::Blocked);
+    magi::git::commit_all(&winner.worktree, "retain owner work")
+        .await
+        .unwrap();
+    let head = magi::git::rev_parse(&winner.worktree, "HEAD")
+        .await
+        .unwrap();
+    assert_ne!(head, failed.state.reviews.last().unwrap().head);
+    assert_ne!(Some(&head), failed.state.pr_pushed_head.as_ref());
+    failed.state.pr_head = Some(winner.branch);
+    failed.state.config.verify.e2e = vec!["test -f fixed.txt".into()];
+    failed.state.config.verify.gate = vec!["test -f fixed.txt".into()];
+    let task = decision_owner(&mut failed, &fx).await;
+    let request = Request {
+        task: task.id,
+        run: failed.state.id.clone(),
+        kind: Kind::MergeRepair,
+        rounds: 1,
+        head,
+        expect_pass: failed.state.passes.last().unwrap().index,
+        request: "recover-1".into(),
+        reason: "inspect retained failure".into(),
+        tip: None,
+        instruction: None,
+        replace_request: None,
+        evidence_digest: None,
+        reopen_occurrence: None,
+        confirm_legacy_reopen_hold: None,
+    };
+    (fx, failed, request)
+}
+
+common::e2e! {
+async fn contested_grant_replaces_stale_unimported_receipt_and_requires_new_approval() {
+    use magi::{queue::Queue, repair_budget::{grant, Phase}};
+    let (fx, failed, mut request) = failed_contested_owner().await;
+    let queue = Queue::open();
+    let home = magi::run::home();
+    let receipt = grant(&queue, &home, request.clone()).await.unwrap();
+    assert_eq!(grant(&queue, &home, request.clone()).await.unwrap(), receipt);
+    // The accepted receipt cannot authorize a closed PR.
+    std::fs::write(fx.tmp.path().join("forge/closed"), "").unwrap();
+    let mut stale = Runner::resume(&request.run).unwrap();
+    assert!(stale.execute().await.is_err());
+    assert!(RunState::load(&request.run).unwrap().repair_grants.is_empty());
+    std::fs::remove_file(fx.tmp.path().join("forge/closed")).unwrap();
+    // Unreadable evidence and a moved PR head cannot consume the accepted request.
+    let original = Questions::open().path_of(&failed.state.merge_repairs[0].question);
+    let original_bytes = std::fs::read(&original).unwrap();
+    std::fs::write(&original, "{").unwrap();
+    let mut stale = Runner::resume(&request.run).unwrap();
+    assert!(stale.execute().await.is_err());
+    assert!(RunState::load(&request.run).unwrap().repair_grants.is_empty());
+    std::fs::write(&original, original_bytes).unwrap();
+    let forge_head = fx.tmp.path().join("forge/head");
+    std::fs::write(&forge_head, &request.head).unwrap();
+    let mut stale = Runner::resume(&request.run).unwrap();
+    assert!(stale.execute().await.is_err());
+    assert!(RunState::load(&request.run).unwrap().repair_grants.is_empty());
+    std::fs::remove_file(forge_head).unwrap();
+    let wt = &failed.state.winner().unwrap().worktree;
+    std::fs::write(wt.join("newer.txt"), "new retained work").unwrap();
+    magi::git::commit_all(wt, "retain newer work").await.unwrap();
+    let mut stale = Runner::resume(&request.run).unwrap();
+    assert!(stale.execute().await.is_err());
+    assert!(RunState::load(&request.run).unwrap().repair_grants.is_empty());
+    request.replace_request = Some(request.request.clone());
+    request.request = "recover-2".into();
+    request.head = magi::git::rev_parse(wt, "HEAD").await.unwrap();
+    let replacement = grant(&queue, &home, request.clone()).await.unwrap();
+    let historical = failed.state.dir().join("artifacts/fix-1.prompt.md");
+    std::fs::create_dir_all(historical.parent().unwrap()).unwrap();
+    std::fs::write(&historical, "historical prompt").unwrap();
+    let mut resumed = Runner::resume(&request.run).unwrap();
+    resumed.execute().await.unwrap();
+    let state = &resumed.state;
+    assert_eq!(state.repair_grants.len(), 1);
+    assert_eq!(state.repair_grants[0].receipt, replacement);
+    assert_eq!(state.repair_grants[0].spent, 1);
+    assert_eq!(state.repair_grants[0].phase, Phase::Complete);
+    assert!(state.repair_grants[0].succeeded, "{:?}", state.events);
+    assert_eq!(state.merge_repairs[0].phase, MergeRepairPhase::Failed);
+    let head = magi::git::rev_parse(wt, "HEAD").await.unwrap();
+    let review = state.reviews.last().unwrap();
+    assert!(review.clean);
+    assert_eq!(review.head, head);
+    assert_eq!(review.verified_head.as_ref(), Some(&head));
+    assert_eq!(review.e2e_status(), magi::run::E2eStatus::Passed);
+    assert_eq!(state.gate_head.as_ref(), Some(&head));
+    assert!(state.gate_status().ok());
+    assert_eq!(state.pr_pushed_head.as_ref(), Some(&head));
+    assert!(state.dir().join("artifacts/merge-recovery-1/fix-1.prompt.md").is_file());
+    assert_eq!(state.pr.as_ref().unwrap().number, 42);
+    assert_ne!(state.land_approval.as_ref().unwrap().question, failed.state.merge_repairs[0].question);
+    assert!(state.parked);
+    assert_eq!(std::fs::read_to_string(historical).unwrap(), "historical prompt");
+    assert_eq!(grant(&queue, &home, request).await.unwrap(), replacement);
+    let calls = std::fs::read_to_string(fx.tmp.path().join("forge/calls")).unwrap();
+    assert!(!calls.lines().any(|l| l.starts_with("pr merge") && !l.contains("--disable-auto")));
+}
+}
+
+common::e2e! {
+async fn contested_grant_reservation_survives_interruption() {
+    use magi::{queue::Queue, repair_budget::{grant, Applied, Phase}};
+    let (_fx, mut failed, request) = failed_contested_owner().await;
+    let receipt = grant(&Queue::open(), &magi::run::home(), request.clone()).await.unwrap();
+    let wt = failed.state.winner().unwrap().worktree.clone();
+    failed.state.repair_grants.push(Applied {
+        receipt, spent: 1, phase: Phase::Fixing, review_start: failed.state.reviews.len(),
+        head: request.head.clone(), succeeded: false, conflict: None,
+    });
+    std::fs::write(wt.join("fixed.txt"), "retained interrupted fix").unwrap();
+    failed.state.save().unwrap();
+    let mut resumed = Runner::resume(&request.run).unwrap();
+    resumed.execute().await.unwrap();
+    assert!(resumed.state.repair_grants[0].succeeded, "{:?}", resumed.state.events);
+    assert_eq!(resumed.state.repair_grants[0].spent, 1);
+    assert_eq!(std::fs::read_to_string(wt.join("fixed.txt")).unwrap(), "retained interrupted fix");
+    assert!(resumed.state.parked);
+    assert!(!resumed.state.dir().join("artifacts/merge-recovery-1/fix-1.prompt.md").exists());
+}
+}
+
+common::e2e! {
+async fn contested_grant_refuses_new_owner_hold_after_acceptance() {
+    use magi::{queue::Queue, repair_budget::grant};
+    let (_fx, _failed, request) = failed_contested_owner().await;
+    let queue = Queue::open();
+    grant(&queue, &magi::run::home(), request.clone()).await.unwrap();
+    let mut task = queue.get(&request.task).unwrap();
+    task.hold_manual(Some("new owner hold".into()));
+    queue.put(&mut task).unwrap();
+    let mut resumed = Runner::resume(&request.run).unwrap();
+    assert!(resumed.execute().await.is_err());
+    assert!(RunState::load(&request.run).unwrap().repair_grants.is_empty());
 }
 }
 

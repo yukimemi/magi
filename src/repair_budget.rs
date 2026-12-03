@@ -741,8 +741,9 @@ pub(crate) async fn grant_with_claim(
 ) -> Result<Receipt> {
     ensure!((1..=3).contains(&request.rounds), "rounds must be 1..=3");
     ensure!(
-        request.replace_request.is_none() || request.kind == Kind::BaseConflict,
-        "only base-conflict grants support --replace-request"
+        request.replace_request.is_none()
+            || matches!(request.kind, Kind::BaseConflict | Kind::MergeRepair),
+        "only base-conflict and merge-repair grants support --replace-request"
     );
     ensure!(
         request.confirm_legacy_reopen_hold.is_none() || request.reopen_occurrence.is_some(),
@@ -884,43 +885,45 @@ pub(crate) async fn grant_with_claim(
             queued.len() == 1
                 && queued[0] == old
                 && old.request.request == *replaced
-                && old.request.kind == Kind::BaseConflict,
-            "replacement refused: --replace-request must name the latest unimported base-conflict grant; imported or dispatched grants cannot be replaced"
+                && old.request.kind == request.kind,
+            "replacement refused: --replace-request must name the latest unimported grant of the same kind; imported or dispatched grants cannot be replaced"
         );
-        ensure!(
-            old.request.head == request.head
-                && old.stop.as_ref()
-                    == Some(
-                        &legacy::textual_stop(
-                            &state,
-                            &request.head,
-                            request
-                                .tip
-                                .as_deref()
-                                .context("replacement requires --tip")?
-                        )?
-                        .0
-                    )
-                && old.request.tip != request.tip,
-            "replacement refused: retained stop/head changed or the approved tip has not moved"
-        );
-        let old_tip = old
-            .request
-            .tip
-            .as_deref()
-            .context("replacement refused: old approval has no base tip")?;
-        let new_tip = request
-            .tip
-            .as_deref()
-            .context("replacement requires --tip")?;
-        ensure!(
-            git::is_ancestor(&state.repo, old_tip, new_tip).await,
-            "replacement refused: new base tip must descend from the old approved tip; reconcile rewritten upstream history explicitly"
-        );
+        if request.kind == Kind::BaseConflict {
+            ensure!(
+                old.request.head == request.head
+                    && old.stop.as_ref()
+                        == Some(
+                            &legacy::textual_stop(
+                                &state,
+                                &request.head,
+                                request
+                                    .tip
+                                    .as_deref()
+                                    .context("replacement requires --tip")?
+                            )?
+                            .0
+                        )
+                    && old.request.tip != request.tip,
+                "replacement refused: retained stop/head changed or the approved tip has not moved"
+            );
+            let old_tip = old
+                .request
+                .tip
+                .as_deref()
+                .context("replacement refused: old approval has no base tip")?;
+            let new_tip = request
+                .tip
+                .as_deref()
+                .context("replacement requires --tip")?;
+            ensure!(
+                git::is_ancestor(&state.repo, old_tip, new_tip).await,
+                "replacement refused: new base tip must descend from the old approved tip; reconcile rewritten upstream history explicitly"
+            );
+        }
     } else {
         ensure!(
             queued.is_empty(),
-            "repair grant refused: another grant is queued; a stale unimported base-conflict approval requires explicit --replace-request <old-request-id>"
+            "repair grant refused: another grant is queued; a stale unimported base-conflict or merge-repair approval requires explicit --replace-request <old-request-id>"
         );
     }
     let review_transition = evidence(&state, &request).await?;
@@ -1035,6 +1038,18 @@ pub(crate) async fn apply(home: &Path, state: &mut RunState, disk: &RunState) ->
         .filter(|g| g.phase != Phase::Complete)
     {
         controls(home, &task, disk, active.receipt.request.kind, false)?;
+        if active.receipt.request.kind == Kind::MergeRepair {
+            owner_effects_settled_except(
+                home,
+                &task,
+                disk,
+                active
+                    .receipt
+                    .contested
+                    .as_ref()
+                    .map(|c| c.question.as_str()),
+            )?;
+        }
         ensure!(
             reconcile::decision_matches(home, &task, &active.receipt)?
                 && contract(&task, active.receipt.request.kind)? == active.receipt.contract,
@@ -1074,6 +1089,14 @@ pub(crate) async fn apply(home: &Path, state: &mut RunState, disk: &RunState) ->
             continue;
         }
         controls(home, &task, disk, receipt.request.kind, false)?;
+        if receipt.request.kind == Kind::MergeRepair {
+            owner_effects_settled_except(
+                home,
+                &task,
+                disk,
+                receipt.contested.as_ref().map(|c| c.question.as_str()),
+            )?;
+        }
         ensure!(
             reconcile::decision_matches(home, &task, receipt)?
                 && contract(&task, receipt.request.kind)? == receipt.contract,
@@ -1944,6 +1967,7 @@ mod tests {
         // Clean review and passing verification: nothing unresolved to repair.
         let mut s = state.clone();
         s.reviews[0].blocking = 0;
+        s.reviews[0].clean = true;
         s.reviews[0].e2e[0].code = Some(0);
         refuse(&s, &home, "no unresolved blocking finding");
         // An unknown or infrastructure gate result is not a confirmed failure.
@@ -1959,7 +1983,10 @@ mod tests {
         // A confirmed gate failure at exactly the retained head qualifies,
         // even with no open findings; one at another head does not.
         s.gate[0].resource_blocked = false;
+        s.gate[0].output_tail = "partial output before timeout".into();
+        refuse(&s, &home, "no unresolved blocking finding");
         s.gate[0].code = Some(1);
+        s.gate[0].output_tail = "gate failed".into();
         assert!(contested_evidence(&home, &s, &request).is_ok());
         s.gate_head = Some(state.reviews[0].head.clone());
         refuse(&s, &home, "no unresolved blocking finding");
