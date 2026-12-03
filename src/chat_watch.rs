@@ -442,9 +442,9 @@ pub fn supervise(home: &Path, id: &str) -> Result<()> {
         let _ = child.wait();
         return Err(e);
     }
-    // The wrapper may execute only after its PID has been persisted. A
-    // supervisor crash in the spawn/save gap leaves an inert wrapper, not an
-    // untracked command. It exits when it detects the supervisor is gone.
+    // Publish armed only after the atomic child registration (and containment).
+    // A supervisor crash in the spawn/save gap leaves an inert wrapper, not
+    // an untracked command. It exits when it detects the supervisor is gone.
     std::fs::write(dir.join("armed"), b"ready")?;
     let tail = Arc::new(Mutex::new(Vec::new()));
     let stopped = Arc::new(AtomicBool::new(false));
@@ -598,6 +598,33 @@ fn reconcile(dir: &Path, talks: &Talks) -> Result<()> {
     save(dir, &job)
 }
 
+fn launch_snapshot(
+    dir: &Path,
+    load_job: impl FnOnce(&Path) -> Result<Job>,
+    pid_status: impl FnOnce(u32) -> Option<bool>,
+    started_at: impl FnOnce(u32) -> Option<String>,
+) -> Result<Option<Job>> {
+    // The supervisor saves the child identity before publishing armed.
+    // Observe the marker first so authorization uses a single post-arm
+    // snapshot. Publication during the load must wait for the next probe.
+    let armed = dir.join("armed").exists();
+    let job = load_job(dir)?;
+    let (pid, started) = job.supervisor.as_ref().context("missing supervisor")?;
+    if job.result.is_some()
+        || pid_status(*pid) == Some(false)
+        || started_at(*pid).is_some_and(|s| s != *started)
+    {
+        bail!("watch supervisor was lost before launch");
+    }
+    if !armed {
+        return Ok(None);
+    }
+    if job.child.as_ref() != Some(&identity(std::process::id())?) {
+        bail!("watch launch belongs to a different process");
+    }
+    Ok(Some(job))
+}
+
 /// The launch gate prevents commands from starting before their identity is
 /// durable. This internal entry point cannot execute a job from another PID.
 pub fn execute(home: &Path, id: &str) -> Result<()> {
@@ -609,18 +636,12 @@ pub fn execute(home: &Path, id: &str) -> Result<()> {
     let dir = root(home).join(id);
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let job = load(&dir)?;
-        let (pid, started) = job.supervisor.as_ref().context("missing supervisor")?;
-        if job.result.is_some()
-            || crate::proc::pid_status(*pid) == Some(false)
-            || crate::proc::process_started_at(*pid).is_some_and(|s| s != *started)
-        {
-            bail!("watch supervisor was lost before launch");
-        }
-        if dir.join("armed").exists() {
-            if job.child.as_ref() != Some(&identity(std::process::id())?) {
-                bail!("watch launch belongs to a different process");
-            }
+        if let Some(job) = launch_snapshot(
+            &dir,
+            load,
+            crate::proc::pid_status,
+            crate::proc::process_started_at,
+        )? {
             let mut command = Command::new(&job.command[0]);
             command
                 .args(&job.command[1..])
@@ -967,6 +988,139 @@ pub(crate) mod windows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn launch_job() -> Job {
+        let current = identity(std::process::id()).unwrap();
+        Job {
+            id: "watch-id".into(),
+            talk: "chat".into(),
+            cwd: PathBuf::from("."),
+            command: vec!["test".into()],
+            timeout: 1,
+            supervisor: Some((42, "supervisor-start".into())),
+            child: Some(current),
+            result: None,
+            tail: String::new(),
+            delivered: false,
+        }
+    }
+
+    #[test]
+    fn launch_defers_registration_published_during_load() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let registered = launch_job();
+        let mut pending = launch_job();
+        pending.child = None;
+        save(dir, &pending).unwrap();
+        assert!(
+            launch_snapshot(
+                dir,
+                load,
+                |_| Some(true),
+                |_| Some("supervisor-start".into())
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        assert!(
+            launch_snapshot(
+                dir,
+                |dir| {
+                    let snapshot = load(dir)?;
+                    assert!(snapshot.child.is_none());
+                    save(dir, &registered)?;
+                    std::fs::write(dir.join("armed"), b"ready")?;
+                    Ok(snapshot)
+                },
+                |_| Some(true),
+                |_| Some("supervisor-start".into()),
+            )
+            .unwrap()
+            .is_none()
+        );
+        let job = launch_snapshot(
+            dir,
+            load,
+            |_| Some(true),
+            |_| Some("supervisor-start".into()),
+        )
+        .unwrap()
+        .expect("registered wrapper authorized on the next probe");
+        assert_eq!(job.child, registered.child);
+    }
+
+    #[test]
+    fn armed_launch_rejects_wrong_child_and_lost_supervisor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::write(dir.join("armed"), b"ready").unwrap();
+        for (case, status, started, expected) in [
+            (
+                "wrong pid",
+                Some(true),
+                Some("supervisor-start"),
+                "watch launch belongs to a different process",
+            ),
+            (
+                "wrong creation",
+                Some(true),
+                Some("supervisor-start"),
+                "watch launch belongs to a different process",
+            ),
+            (
+                "missing child",
+                Some(true),
+                Some("supervisor-start"),
+                "watch launch belongs to a different process",
+            ),
+            (
+                "missing supervisor",
+                Some(true),
+                Some("supervisor-start"),
+                "missing supervisor",
+            ),
+            (
+                "dead supervisor",
+                Some(false),
+                None,
+                "watch supervisor was lost before launch",
+            ),
+            (
+                "reused supervisor",
+                Some(true),
+                Some("other"),
+                "watch supervisor was lost before launch",
+            ),
+            (
+                "finished",
+                Some(true),
+                Some("supervisor-start"),
+                "watch supervisor was lost before launch",
+            ),
+        ] {
+            let mut job = launch_job();
+            match case {
+                "wrong pid" => job.child.as_mut().unwrap().0 ^= 1,
+                "wrong creation" => job.child.as_mut().unwrap().1.push('x'),
+                "missing child" => job.child = None,
+                "missing supervisor" => job.supervisor = None,
+                "finished" => job.result = Some("finished".into()),
+                _ => {}
+            }
+            save(dir, &job).unwrap();
+            let error =
+                launch_snapshot(dir, load, |_| status, |_| started.map(str::to_owned)).unwrap_err();
+            assert_eq!(error.to_string(), expected, "{case}");
+        }
+        save(dir, &launch_job()).unwrap();
+        assert!(
+            launch_snapshot(dir, load, |_| None, |_| None)
+                .unwrap()
+                .is_some()
+        );
+    }
 
     #[test]
     fn later_report_watch_evidence_requires_successful_registration() {
