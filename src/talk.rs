@@ -3738,6 +3738,12 @@ pub fn briefing_for(
          filing requires the authenticated control channel; if it is refused, \
          report the refusal to the owner and do not silently downgrade to \
          `--urgent` or ordinary filing without asking.\n\n\
+         To promote an existing queued or held task (in any repository) only when \
+         the owner explicitly asks in the current owner chat turn, run \
+         `magi task immediate <id> --request <unique-id>`; to undo it, add \
+         `--clear`. It changes only that task's immediate setting (no new filing, \
+         hold release, or urgent change), refuses claimed, running or done tasks, \
+         and follows the same request-ID reuse rules.\n\n\
          If the operator asks for something in a different repository, \
          --repo does not have to be a full path: --repo owner/repo (or just \
          repo, when that is unambiguous) is resolved against local checkouts \

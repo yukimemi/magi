@@ -318,6 +318,13 @@ existing transition (`resume::pin_queued`, extracted from the daemon's
   digests, runs launcher-side duplicate screening after receipt lookup so exact
   replays never self-collide, and reconciles interrupted `prepared` receipts to
   the exact reserved task id.
+- `Operation::SetImmediate` (`magi task immediate <id> [--clear] --request <id>`)
+  is likewise bridge-only and reuses `verify_owner_occurrence`. It resolves the
+  task globally, takes the task claim, requires `queued`/`held`, and persists a
+  receipt under `<home>/immediate-set-controls/<talk>/<request>.json` bound to
+  the owner occurrence, full task id and value. A `prepared` receipt is never
+  promoted by inspecting the task (a later owner clear would be undone), so an
+  interrupted request fails closed; request ids are not shared with filing.
 - The Question system is untouched and keeps working in parallel.
 
 ## Telling the chat how a command it watched ended
