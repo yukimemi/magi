@@ -12,6 +12,8 @@ mod common;
 
 use std::time::Duration;
 
+use common::progress::progress_check;
+use common::seat_block::PollOutcome;
 use common::{Judges, SeatBlock, fixture, home_lock};
 use magi::daemon::{self, Opts};
 use magi::graph::{Pause, Runner};
@@ -157,10 +159,37 @@ async fn park_resume(upgrade: bool) {
         worktrees_root: Some(fx.tmp.path().join("wt")),
         ..Opts::default()
     };
-    tokio::time::timeout(Duration::from_secs(120), daemon::serve(opts))
-        .await
-        .expect("the daemon drained in time")
-        .expect("serve");
+    let tasks: Vec<_> = std::iter::once(&task).chain(fresh.iter()).collect();
+    let home = magi::run::home();
+    // Even after both tasks settle, keep watching until --once actually exits.
+    let mut check = progress_check(&home, &queue, &tasks, Duration::from_secs(60), |_, _| {
+        PollOutcome::Pending
+    });
+    let mut serve = Box::pin(daemon::serve(opts));
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut serve => {
+                result.expect("serve");
+                break;
+            }
+            _ = tick.tick() => {
+                if let PollOutcome::Failed(reason) = check() {
+                    let stage = if !queue.get(&task.id).is_ok_and(|t| t.has_awaiting_landing_cause()) {
+                        "parked run resume"
+                    } else if fresh.as_ref().is_some_and(|t| {
+                        !queue.get(&t.id).is_ok_and(|t| t.has_awaiting_landing_cause())
+                    }) {
+                        "fresh task execution"
+                    } else {
+                        "daemon exit"
+                    };
+                    panic!("{stage}: {reason}");
+                }
+            }
+        }
+    }
 
     let after = queue.get(&task.id).unwrap();
     // Resuming must neither add a run id nor re-execute completed nodes.
@@ -196,7 +225,7 @@ async fn park_resume(upgrade: bool) {
         candidates,
         "completed implementation candidates were retained"
     );
-    if let Some(fresh) = fresh {
+    if let Some(fresh) = &fresh {
         assert_eq!(after.attempts, 1, "only the completed attempt is spent");
         let fresh = queue.get(&fresh.id).unwrap();
         assert_eq!(
