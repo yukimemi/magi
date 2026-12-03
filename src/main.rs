@@ -8053,8 +8053,12 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn task_immediate_cli_updates_preserves_urgent_and_refuses_claimed_or_ineligible_tasks() {
+    #[test]
+    fn task_immediate_cli_updates_preserves_urgent_and_refuses_claimed_or_ineligible_tasks() {
+        on_cli_stack(task_immediate_cli_case);
+    }
+
+    async fn task_immediate_cli_case() {
         let dir = tempfile::tempdir().unwrap();
         let q = Queue::at(dir.path().join("queue"));
         let mut t = Task::new(
