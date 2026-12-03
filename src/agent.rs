@@ -459,7 +459,17 @@ pub async fn invoke(
     seat: &mut SeatState,
     inv: &Invocation<'_>,
 ) -> Result<AgentOutput> {
-    Box::pin(invoke_on_heap(spec, seat, inv, &mut false)).await
+    Box::pin(invoke_on_heap(spec, seat, inv, &mut false, None)).await
+}
+
+/// A wave holds the shared-cache lease across all its seats.
+pub(crate) async fn invoke_in_wave(
+    spec: &AgentSpec,
+    seat: &mut SeatState,
+    inv: &Invocation<'_>,
+    cache_guard: Option<&crate::cache::Guard>,
+) -> Result<AgentOutput> {
+    Box::pin(invoke_on_heap(spec, seat, inv, &mut false, cache_guard)).await
 }
 
 /// Record entry into spawning, not successful launch: a spawn error can
@@ -470,7 +480,7 @@ pub(crate) async fn invoke_tracking_spawn(
     inv: &Invocation<'_>,
     spawn_attempted: &mut bool,
 ) -> Result<AgentOutput> {
-    Box::pin(invoke_on_heap(spec, seat, inv, spawn_attempted)).await
+    Box::pin(invoke_on_heap(spec, seat, inv, spawn_attempted, None)).await
 }
 
 async fn invoke_on_heap(
@@ -478,6 +488,7 @@ async fn invoke_on_heap(
     seat: &mut SeatState,
     inv: &Invocation<'_>,
     spawn_attempted: &mut bool,
+    wave_cache_guard: Option<&crate::cache::Guard>,
 ) -> Result<AgentOutput> {
     let home = crate::run::home();
     // Graph writers use their saved configuration on every turn.
@@ -541,11 +552,43 @@ async fn invoke_on_heap(
         );
         target = Some((path, head));
     }
+    // Direct invocations (land, rebase, chat and waiter delivery) do not
+    // necessarily run in a graph wave. Never export an unleased cache.
+    let requested_cache = inv
+        .cache_dir
+        .filter(|_| inv.allow_write && target.is_none());
+    let mut shared_guard = None;
+    let shared_cache = if let Some(cache) = requested_cache {
+        if wave_cache_guard.is_some() {
+            Some(cache)
+        } else {
+            let owner = crate::cache::Owner::here(inv.run, inv.node, &seat.key, inv.cwd, "");
+            match crate::cache::try_acquire(&home, cache, &owner) {
+                Ok(crate::cache::AcquireOutcome::Acquired(guard)) => {
+                    shared_guard = Some(guard);
+                    Some(cache)
+                }
+                Ok(crate::cache::AcquireOutcome::Busy(busy)) => {
+                    tracing::info!(seat = %seat.key, reason = %busy.describe(), "shared build cache unavailable");
+                    None
+                }
+                Err(error) => {
+                    tracing::warn!(seat = %seat.key, %error, "could not lease shared build cache");
+                    None
+                }
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(cache) = shared_cache {
+        crate::cache::invalidate_identity(&home, cache);
+    }
     let inv = &Invocation {
         cache_dir: target
             .as_ref()
             .map(|(path, _)| path.as_path())
-            .or(inv.cache_dir.filter(|_| inv.allow_write)),
+            .or(shared_cache),
         ..inv.clone()
     };
     // Wait for repository scheduling before spawning or starting a seat's
@@ -584,13 +627,9 @@ async fn invoke_on_heap(
         })? {
             outputs.push(guard);
         }
-        if let Some(cache) = inv.cache_dir {
-            outputs.push(crate::retention::OutputLease::cache(
-                &crate::run::home(),
-                cache,
-                false,
-            )?);
-        }
+    }
+    if let Some(cache) = inv.cache_dir {
+        outputs.push(crate::retention::OutputLease::cache(&home, cache, false)?);
     }
     if let (Some(config), Some((path, head))) = (isolated, &target) {
         crate::build_target::ensure_fresh(&home, path, inv.cwd, head, config)
@@ -602,6 +641,9 @@ async fn invoke_on_heap(
     }
 
     let mut prompt = inv.prompt.to_owned();
+    if requested_cache.is_some() && shared_cache.is_none() {
+        prompt.push_str("\n\nThe shared Cargo cache is currently unavailable. Do not set its path manually; any necessary build must use the checkout's own target directory.");
+    }
     if inv.node == crate::queue::CHAT_NODE {
         prompt.push_str("\n\n");
         prompt.push_str(crate::prompt::CHAT_FOLLOW_THROUGH);
@@ -853,6 +895,7 @@ async fn invoke_on_heap(
         }
     };
     running.finish().await;
+    drop(shared_guard);
 
     // The child is gone either way, so the readers are bounded now. A grace
     // window rather than an unbounded await: a surviving grandchild can still
@@ -4177,6 +4220,63 @@ mod tests {
             out.text.contains(cache.to_string_lossy().as_ref()),
             "the seat must see CARGO_TARGET_DIR = the shared cache"
         );
+    }
+
+    #[tokio::test]
+    async fn direct_writer_does_not_borrow_another_runs_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("magi-cache");
+        let spec = command_helper("no-cache");
+        let home = crate::run::home();
+        let owner = crate::cache::Owner::here("other-run", "e2e", "e2e", dir.path(), "");
+        let crate::cache::AcquireOutcome::Acquired(guard) =
+            crate::cache::try_acquire(&home, &cache, &owner).unwrap()
+        else {
+            panic!("could not acquire fixture cache");
+        };
+        let mut seat = SeatState::new("fix", "a", 7);
+        let inv = Invocation {
+            coordination: None,
+            fetched_base: None,
+            cwd: dir.path(),
+            prompt: "unused",
+            timeout: Duration::from_secs(30),
+            allow_write: true,
+            sessions: false,
+            artifacts: &dir.path().join("artifacts"),
+            stem: "fix",
+            run: "test-run",
+            node: "test",
+            cache_dir: Some(&cache),
+            attachments: &[],
+            writable: &[],
+        };
+        let out = invoke(&spec, &mut seat, &inv).await.unwrap();
+        assert!(out.text.contains("ABSENT"), "{}", out.text);
+        drop(guard);
+        let wave_owner = crate::cache::Owner::here("test-run", "test", "*", dir.path(), "");
+        let crate::cache::AcquireOutcome::Acquired(guard) =
+            crate::cache::try_acquire(&home, &cache, &wave_owner).unwrap()
+        else {
+            panic!("could not acquire wave cache");
+        };
+        let out = invoke_in_wave(&spec, &mut seat, &inv, Some(&guard))
+            .await
+            .unwrap();
+        assert!(
+            out.text.contains(cache.to_string_lossy().as_ref()),
+            "{}",
+            out.text
+        );
+        assert!(crate::cache::in_use(&home, &cache));
+        drop(guard);
+        let out = invoke(&spec, &mut seat, &inv).await.unwrap();
+        assert!(
+            out.text.contains(cache.to_string_lossy().as_ref()),
+            "{}",
+            out.text
+        );
+        assert!(!crate::cache::in_use(&home, &cache));
     }
 
     #[tokio::test]
