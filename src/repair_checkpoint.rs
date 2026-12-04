@@ -27,6 +27,9 @@ pub struct Checkpoint {
     /// Save attempts reserved so far.
     #[serde(default)]
     pub recoveries: u8,
+    /// Last observed worktree evidence when recovery was held.
+    #[serde(default)]
+    pub held: Option<serde_json::Value>,
 }
 
 /// What [`recover`] decided.
@@ -62,6 +65,7 @@ pub async fn capture(state: &mut RunState) -> Result<()> {
             head,
             tree,
             recoveries: 0,
+            held: None,
         });
     state.save()
 }
@@ -73,23 +77,26 @@ pub async fn recover(state: &mut RunState, index: usize) -> Result<Outcome> {
     let checkpoint = state
         .repair_checkpoint
         .clone()
-        .filter(|c| c.question == request.question && c.head == request.head)
+        .filter(|c| c.question == request.question)
         .context("no launcher snapshot belongs to this repair")?;
     let wt = state
         .winner()
         .context("repair has no winner")?
         .worktree
         .clone();
+    if !git::is_ancestor(&wt, &request.head, &checkpoint.head).await {
+        return Ok(Outcome::Hold("recorded repair head is not descended from the authorized head; inspect the retained branch".into()));
+    }
     let head = git::rev_parse(&wt, "HEAD").await?;
     let tree = git::worktree_tree(&wt).await?;
     if head != checkpoint.head {
-        // A crash after the save: one commit on the recorded head, carrying
-        // either the recorded tree or a save the launcher had reserved.
+        // A crash after the save: require the exact recorded tree, not
+        // merely a reserved attempt.
         let committed = git::rev_parse(&wt, "HEAD^{tree}").await?;
         let parent = git::rev_parse(&wt, "HEAD^").await.ok();
         if parent.as_deref() == Some(checkpoint.head.as_str())
             && tree == committed
-            && (committed == checkpoint.tree || checkpoint.recoveries > 0)
+            && committed == checkpoint.tree
         {
             return Ok(settle(state, &head));
         }
@@ -150,6 +157,41 @@ fn settle(state: &mut RunState, head: &str) -> Outcome {
         ),
     );
     Outcome::Recovered
+}
+
+pub(crate) fn authorized(state: &RunState, request: &crate::run::MergeRepair) -> bool {
+    crate::ask::Questions::open()
+        .get(&request.question)
+        .is_ok_and(|q| {
+            q.run == state.id
+                && q.status == crate::ask::QuestionStatus::Answered
+                && crate::land::approval(q.resolution().as_deref()) == crate::land::Approval::Repair
+                && q.merge_target
+                    .is_some_and(|target| target.pr == request.pr && target.head == request.head)
+        })
+}
+
+pub(crate) async fn observation(wt: &std::path::Path) -> serde_json::Value {
+    let head = git::rev_parse(wt, "HEAD").await.ok();
+    let tree = git::worktree_tree(wt).await.ok();
+    let lock = git::git(wt, &["rev-parse", "--absolute-git-dir"])
+        .await
+        .ok()
+        .map(|dir| std::path::Path::new(&dir).join("index.lock").exists());
+    serde_json::json!({"head": head, "tree": tree, "index_lock": lock})
+}
+
+pub(crate) async fn evidence_changed(state: &RunState) -> bool {
+    let Some(checkpoint) = &state.repair_checkpoint else {
+        return false;
+    };
+    let Some(held) = &checkpoint.held else {
+        return true;
+    };
+    let Some(winner) = state.winner() else {
+        return false;
+    };
+    &observation(&winner.worktree).await != held
 }
 
 fn short(sha: &str) -> &str {

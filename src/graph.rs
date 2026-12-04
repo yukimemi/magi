@@ -2414,10 +2414,18 @@ impl Runner {
             )
         }) || self.state.repair_checkpoint_pending()
         {
+            if self.state.repair_checkpoint_pending()
+                && !crate::repair_checkpoint::evidence_changed(&self.state).await
+            {
+                return Ok(());
+            }
             if self.repair_merge_review().await? {
                 self.run_land().await?;
             }
             self.settle_questions();
+            return Ok(());
+        }
+        if self.state.repair_checkpoint.is_some() {
             return Ok(());
         }
         // Publication already passed review and gate. Resume only that node:
@@ -10721,13 +10729,29 @@ impl Runner {
                     .context("repair has no winning branch")?;
                 let outcome = {
                     let _coordination = self.coordinate(&winner.worktree).await?;
-                    crate::repair_checkpoint::recover(&mut self.state, i).await?
+                    if !crate::repair_checkpoint::authorized(&self.state, &request) {
+                        crate::repair_checkpoint::Outcome::Hold("repair authorization is missing or expired; request a fresh review of the retained PR".into())
+                    } else {
+                        match land::repair_public_preflight(&self.state, &request.pr, &request.head)
+                            .await
+                        {
+                            Ok(_) => crate::repair_checkpoint::recover(&mut self.state, i).await?,
+                            Err(e) => crate::repair_checkpoint::Outcome::Hold(format!(
+                                "repair authorization no longer matches the live PR: {e:#}; request a fresh review of the current PR"
+                            )),
+                        }
+                    }
                 };
                 match outcome {
                     crate::repair_checkpoint::Outcome::Recovered => {
                         self.begin_merge_repair_review(i)?;
                     }
                     crate::repair_checkpoint::Outcome::Hold(why) => {
+                        let evidence =
+                            crate::repair_checkpoint::observation(&winner.worktree).await;
+                        if let Some(checkpoint) = self.state.repair_checkpoint.as_mut() {
+                            checkpoint.held = Some(evidence);
+                        }
                         self.hold_merge_repair(i, why)?;
                         return Ok(false);
                     }

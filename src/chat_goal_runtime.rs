@@ -277,6 +277,14 @@ async fn observe_with(
                     }
                     prs.push(json!({"run":id,"observation":pr_observations[url]}));
                 }
+                let repair_observation = if !run["repair_checkpoint"].is_null() {
+                    match winner.and_then(|candidate| candidate["worktree"].as_str()) {
+                        Some(path) => crate::repair_checkpoint::observation(Path::new(path)).await,
+                        None => Value::Null,
+                    }
+                } else {
+                    Value::Null
+                };
                 run_facts.push(json!({"id":id,"status":run["status"],
                     "pr":run["pr"],"head":run["pr_pushed_head"],"merge":run["merge"],
                     "resource_block":run["resource_block"],"base_sync":run["base_sync"],
@@ -284,7 +292,8 @@ async fn observe_with(
                     "gate_ran":run["gate_ran"], "artifact_head":artifact_head,
                     "github_text":run["github_text"],"land_approval":run["land_approval"],
                     "merge_repairs":merge_repair_facts(&run),
-                    "repair_checkpoint":run["repair_checkpoint"]}));
+                    "repair_checkpoint":run["repair_checkpoint"],
+                    "repair_observation":repair_observation}));
             }
             Err(error) => run_facts.push(json!({"id":id,"evidence":unavailable(&error)})),
         }
