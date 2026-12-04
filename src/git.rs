@@ -324,7 +324,7 @@ fn toplevel_command(path: &Path) -> std::process::Command {
         .current_dir(path)
         .quiet()
         .stdin(Stdio::null());
-    // Checkout identity comes from cwd, never the invoking Git process.
+    // Ignore inherited checkout overrides, but honor the caller's discovery boundaries.
     for key in [
         "GIT_DIR",
         "GIT_WORK_TREE",
@@ -335,8 +335,6 @@ fn toplevel_command(path: &Path) -> std::process::Command {
         "GIT_CONFIG_COUNT",
         "GIT_CONFIG_GLOBAL",
         "GIT_CONFIG_SYSTEM",
-        "GIT_CEILING_DIRECTORIES",
-        "GIT_DISCOVERY_ACROSS_FILESYSTEM",
         "GIT_PREFIX",
     ] {
         command.env_remove(key);
@@ -2158,6 +2156,11 @@ mod tests {
             assert!(!super::same_checkout(&first, &second).unwrap());
             assert!(super::same_checkout(&first, &plain).is_err());
             assert!(super::same_checkout(&first, &first.join("src")).unwrap());
+            assert!(
+                super::toplevel(&root.join("bounded/src/nested"))
+                    .await
+                    .is_err()
+            );
             return;
         }
         let fixture = tempfile::tempdir().unwrap();
@@ -2167,6 +2170,9 @@ mod tests {
             std::fs::create_dir_all(checkout.join("src")).unwrap();
             super::git(&checkout, &["init", "-q"]).await.unwrap();
         }
+        let bounded = root.join("bounded");
+        std::fs::create_dir_all(bounded.join("src/nested")).unwrap();
+        super::git(&bounded, &["init", "-q"]).await.unwrap();
         std::fs::create_dir(root.join("plain")).unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
@@ -2179,6 +2185,10 @@ mod tests {
             .env("GIT_CONFIG_COUNT", "1")
             .env("GIT_CONFIG_KEY_0", "core.worktree")
             .env("GIT_CONFIG_VALUE_0", root.join("first"))
+            .env(
+                "GIT_CEILING_DIRECTORIES",
+                super::path_arg(&bounded.join("src").canonicalize().unwrap()),
+            )
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
