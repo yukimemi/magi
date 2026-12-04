@@ -10,8 +10,10 @@
 
 mod common;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use common::progress::progress_check_at;
+use common::seat_block::PollOutcome;
 use common::{Judges, SeatBlock, fixture, home_lock};
 use magi::daemon::{self, Opts};
 use magi::graph::{Pause, Runner};
@@ -145,6 +147,9 @@ async fn park_resume(upgrade: bool) {
         // Keep its real graph small; the parked run above already exercised
         // competition and judging, whose recorded evidence we check below.
         fx.config.graph.implementers = 1;
+        // The existing parked run retains its saved review configuration.
+        // A second review graph contributes nothing to the dispatch assertion.
+        fx.config.graph.review_rounds = 0;
     }
 
     let config_path = fx.tmp.path().join("magi.toml");
@@ -157,10 +162,55 @@ async fn park_resume(upgrade: bool) {
         worktrees_root: Some(fx.tmp.path().join("wt")),
         ..Opts::default()
     };
-    tokio::time::timeout(Duration::from_secs(120), daemon::serve(opts))
-        .await
-        .expect("the daemon drained in time")
-        .expect("serve");
+    let tasks: Vec<_> = std::iter::once(&task).chain(fresh.iter()).collect();
+    let home = magi::run::home();
+    // Even after both tasks settle, keep watching until --once actually exits.
+    // Allow a full fixture node budget without a durable event, plus time
+    // for settlement. Keep the absolute bound independent of that budget.
+    let graph = &fx.config.graph;
+    let stall = Duration::from_secs(
+        graph
+            .timeout_implement
+            .max(graph.timeout_judge)
+            .max(graph.timeout_review)
+            .max(graph.timeout_fix)
+            .max(graph.verify_timeout())
+            + 15,
+    );
+    let mut check = progress_check_at(
+        &home,
+        &queue,
+        &tasks,
+        Duration::from_millis(250),
+        (stall, Duration::from_secs(240)),
+        Instant::now(),
+        |_, _| PollOutcome::Pending,
+    );
+    let mut serve = Box::pin(daemon::serve(opts));
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut serve => {
+                result.expect("serve");
+                break;
+            }
+            _ = tick.tick() => {
+                if let PollOutcome::Failed(reason) = check(Instant::now()) {
+                    let stage = if !queue.get(&task.id).is_ok_and(|t| t.has_awaiting_landing_cause()) {
+                        "parked run resume"
+                    } else if fresh.as_ref().is_some_and(|t| {
+                        !queue.get(&t.id).is_ok_and(|t| t.has_awaiting_landing_cause())
+                    }) {
+                        "fresh task execution"
+                    } else {
+                        "daemon exit"
+                    };
+                    panic!("{stage}: {reason}");
+                }
+            }
+        }
+    }
 
     let after = queue.get(&task.id).unwrap();
     // Resuming must neither add a run id nor re-execute completed nodes.
@@ -196,7 +246,7 @@ async fn park_resume(upgrade: bool) {
         candidates,
         "completed implementation candidates were retained"
     );
-    if let Some(fresh) = fresh {
+    if let Some(fresh) = &fresh {
         assert_eq!(after.attempts, 1, "only the completed attempt is spent");
         let fresh = queue.get(&fresh.id).unwrap();
         assert_eq!(

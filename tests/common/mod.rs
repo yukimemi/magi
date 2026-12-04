@@ -19,6 +19,7 @@ mod cli;
 use cli::{SEAT_ENV, WORKER_ENV};
 #[allow(unused_imports)]
 pub use cli::{magi_cli, magi_cli_env, magi_cli_environment};
+pub mod progress;
 pub mod seat_block;
 #[allow(unused_imports)]
 pub use seat_block::SeatBlock;
