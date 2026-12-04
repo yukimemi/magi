@@ -245,6 +245,8 @@ own turn machinery runs it. No new seat, no new waiter, never a fresh agent.
   worker for notification-only pending input. The worker takes the talk's
   cross-process turn lease and retains its existing seat/session. An operator's
   unsent or recovered draft is never started by an automatic notice.
+  Automatic worker reservations carry the scheduler's explicit `--config` path
+  so destination creation and the detached turn resolve the same agent roster.
 - **Scheduler replacement cancels nothing.** Already-reserved Chat jobs continue;
   later service ticks use the replacement generation. Explicit parking still
   suppresses new automatic starts.

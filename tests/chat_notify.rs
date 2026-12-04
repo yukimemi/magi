@@ -1,6 +1,6 @@
 //! Completion notices to the chat a task came from, and `magi talk post`.
 //!
-//! Stores live in temp directories; no port is opened and no agent runs.
+//! Stores live in temp directories; no port is opened.
 
 #[allow(unused_macros, unused_imports)]
 mod common;
@@ -128,6 +128,56 @@ async fn human_completion_reopen_scenario() {
             w.talks.remove(&id).unwrap();
         }
     }
+}
+
+common::e2e! {
+async fn explicit_daemon_config_reaches_the_completion_worker() {
+    let _home = common::home_lock().await;
+    let w = world();
+    let explicit = w.tmp.path().join("explicit.toml");
+    std::fs::write(
+        &explicit,
+        "[[agents]]\nid = 'explicit'\nkind = 'command'\ncommand = ['git', '--version']\n[roles]\nchatter = ['explicit']\n",
+    )
+    .unwrap();
+    let mut task = Task::new(
+        "human task".into(),
+        "work".into(),
+        w.tmp.path().into(),
+        Source::Human,
+    );
+    let ctx = CompletionContext::new(CompletionActor::Cli, None, w.tmp.path(), &task);
+    task.succeed(ctx);
+    w.queue.put(&mut task).unwrap();
+    let id = format!("task-{}", task.id);
+    assert_eq!(
+        chat_notify::sweep(&w.queue, &w.talks, w.tmp.path(), Some(&explicit)),
+        vec![id.clone()]
+    );
+    let mut turns = tokio::task::JoinSet::new();
+    assert_eq!(
+        chat_notify::start_turns(&w.talks, false, Some(&explicit), &mut turns),
+        1
+    );
+    while let Some(result) = turns.join_next().await {
+        result.unwrap();
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while !magi::worker::active(w.tmp.path()).unwrap().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("completion worker finished");
+    let chat = w.talks.get(&id).unwrap();
+    assert_eq!(chat.agent, "explicit");
+    assert!(chat.pending.is_empty());
+    assert!(
+        chat.turns.iter().any(|turn| turn.who == talk::Who::Agent && turn.body.contains("git version")),
+        "{:?}",
+        chat.turns
+    );
+}
 }
 
 fn drafts(w: &World) -> String {
@@ -397,7 +447,7 @@ async fn a_parking_upgrade_leaves_the_draft_and_starts_nothing() {
         vec![w.talk_id.clone()]
     );
     assert_eq!(
-        chat_notify::start_turns(&w.talks, true, &mut tokio::task::JoinSet::new()),
+        chat_notify::start_turns(&w.talks, true, None, &mut tokio::task::JoinSet::new()),
         0
     );
     assert!(drafts(&w).contains(magi::prompt::CHAT_TASK_NOTICE_HEADING));

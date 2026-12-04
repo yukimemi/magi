@@ -984,7 +984,12 @@ pub(crate) fn pending_is_only_notices(t: &talk::Talk) -> bool {
 
 /// Submit automatic notices to detached workers. Never submit operator drafts,
 /// including a notice appended to an unsent draft.
-pub fn start_turns(talks: &Talks, parking: bool, turns: &mut tokio::task::JoinSet<()>) -> usize {
+pub fn start_turns(
+    talks: &Talks,
+    parking: bool,
+    explicit_config: Option<&Path>,
+    turns: &mut tokio::task::JoinSet<()>,
+) -> usize {
     if parking {
         return 0;
     }
@@ -995,8 +1000,11 @@ pub fn start_turns(talks: &Talks, parking: bool, turns: &mut tokio::task::JoinSe
         }
         started += 1;
         let talks = talks.clone();
+        let explicit_config = explicit_config.map(Path::to_path_buf);
         turns.spawn(async move {
-            if let Err(e) = crate::chat_worker::spawn_notice_turn(&talks, &id).await {
+            if let Err(e) =
+                crate::chat_worker::spawn_notice_turn(&talks, &id, explicit_config.as_deref()).await
+            {
                 tracing::warn!("chat {id}: notice worker failed to start: {e:#}");
             }
         });

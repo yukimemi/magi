@@ -5435,7 +5435,7 @@ async fn poll(
             tracing::warn!("decision receipt reconciliation remains pending: {error:#}");
         }
         let mut turns = tokio::task::JoinSet::new();
-        crate::chat_notify::start_turns(&talks, stop.parking(), &mut turns);
+        crate::chat_notify::start_turns(&talks, stop.parking(), opts.config.as_deref(), &mut turns);
         // start_turns dispatches detached turns; no paid work lives in this set.
         while turns.join_next().await.is_some() {}
 
