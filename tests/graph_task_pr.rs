@@ -730,7 +730,7 @@ async fn selected_delivery_reconciles_review_override_preserves_fix_and_waits_fo
     magi::daemon::finish_attempt(3, &queue, &mut task, &runner.state, &[], result);
     assert_ne!(task.status, magi::queue::TaskStatus::Done);
     let mut resumed = Runner::resume(&runner.state.id).unwrap();
-    resumed.execute().await.unwrap();
+    Box::pin(resumed.execute()).await.unwrap();
     assert_eq!(resumed.state.pr_recovery, Some(selected.clone()));
     assert_eq!(resumed.state.land_approval.as_ref().unwrap().question, approval.question);
     assert!(resumed.state.parked);
@@ -740,7 +740,7 @@ async fn selected_delivery_reconciles_review_override_preserves_fix_and_waits_fo
     magi::ask::Questions::open().update(&approval.question, |q|
         q.answer(magi::ask::Answer::Choice("merge".into()))).unwrap();
     std::fs::write(bin.join("allow-merge"), "").unwrap();
-    let result = resumed.execute().await;
+    let result = Box::pin(resumed.execute()).await;
     assert!(result.is_ok(), "{result:?}");
     assert!(resumed.state.public_delivery_complete(), "{:?}", resumed.state.events);
     let mut incomplete = resumed.state.clone();

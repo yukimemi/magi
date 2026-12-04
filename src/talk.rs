@@ -3825,11 +3825,13 @@ pub fn briefing_for(
          pre-publication `recover-base`, review repair grants, and unchanged-tree verification \
          recovery; on explicit owner input only (never standing or automatic goal turns), run \
          `magi task control recover-land-sync <full run id> --request <unique-id> \
-         --head <full-40-char-head-sha>` after confirming both the retained worktree HEAD and \
-         open PR head match that exact SHA. Reuse the exact same request ID and arguments after \
+         --head <full-40-char-head-sha>` after confirming the retained worktree HEAD and \
+         saved published PR head separately. If they differ, recovery requires a matching \
+         launcher rebase checkpoint and the open PR must still match the published SHA. \
+         Reuse the exact same request ID and arguments after \
          interruption; never reuse an ID with changed arguments, and inspect the receipt if \
          uncertain. Each approval grants 1 bounded landing sync attempt (capped over the run's \
-         lifetime) and requires fresh head-bound E2E, gate, and merge approval when required. \
+         lifetime) and requires fresh head-bound E2E, gate, and merge approval. \
          After `retry` revises the instruction of a task whose existing open PR belongs to a \
          retained run, the run still holds the old instruction; on explicit owner input only, \
          run `magi task control adopt-instruction <full run id> --request <unique-id> \

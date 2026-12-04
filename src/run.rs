@@ -2853,6 +2853,9 @@ pub struct RunState {
     /// Winner tip before a landing rebase, retained until worktree setup finishes.
     #[serde(default)]
     pub land_rebase_from: Option<String>,
+    /// Launcher-validated unpublished landing rebase result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub land_sync_checkpoint: Option<crate::land_sync_recovery::Checkpoint>,
     /// Fix rounds a failing gate has already spent, oldest first. Persisted
     /// right after each fixer call so a resumed run spends only what is left
     /// of `graph.gate_fix_rounds` instead of starting the budget over.
@@ -3416,6 +3419,7 @@ impl RunState {
             land_sync_attempts: 0,
             land_sync_target: None,
             land_rebase_from: None,
+            land_sync_checkpoint: None,
             gate_fixes: Vec::new(),
             gate_repair_e2e: None,
             sequencer_stop: None,

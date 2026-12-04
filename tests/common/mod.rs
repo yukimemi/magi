@@ -110,7 +110,7 @@ where
             .enable_all()
             .build()
             .expect("tokio runtime")
-            .block_on(body());
+            .block_on(Box::pin(body()));
         return;
     }
     let (lock, cv) = &*SLOTS;
