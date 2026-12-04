@@ -1533,6 +1533,14 @@ impl Task {
         }
     }
 
+    /// A prepared reservation gets its canonical id only after the queue
+    /// has selected the final task id.
+    fn assign_chat_destination(&mut self) {
+        if self.chat_reservation == ChatReservation::Pending && self.chat.is_none() {
+            self.chat = Some(format!("task-{}", self.id));
+        }
+    }
+
     /// Issue provenance, including legacy records that stored it as the actor.
     pub fn issue_ref(&self) -> Option<IssueRef> {
         self.issue.clone().or_else(|| match &self.source {
@@ -3500,6 +3508,7 @@ impl Queue {
                     return Ok(false);
                 }
                 if store {
+                    task.assign_chat_destination();
                     if let Err(e) = self.write_record(task) {
                         undo(task);
                         return Err(e);
@@ -3730,6 +3739,7 @@ impl Queue {
         {
             return Ok(false);
         }
+        task.assign_chat_destination();
         self.write_record(task)?;
         task.unfiled = false;
         Ok(true)

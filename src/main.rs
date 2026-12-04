@@ -3977,12 +3977,13 @@ fn task_cmd_on(
             } else {
                 resolve_repo(&repo, &cwd, Some(&text)).await?
             };
+            let mut chat_cfg = None;
             if !force && !recovery && !chat_immediate {
                 let home = q
                     .root()
                     .parent()
                     .map_or_else(PathBuf::new, Path::to_path_buf);
-                let cfg = Config::discover(&repo, None).ok().map(|(c, _)| c);
+                chat_cfg = Config::discover(&repo, None).ok().map(|(c, _)| c);
                 // A merge approval's deputy files follow-ups of the very run
                 // that approval is about: that run's own claims are not a rival.
                 let own = deputy_own_task(&q, &source);
@@ -3993,13 +3994,15 @@ fn task_cmd_on(
                     &text,
                     None,
                     own.as_deref(),
-                    cfg.as_ref(),
+                    chat_cfg.as_ref(),
                 )
                 .await?;
             }
             let selected = if sources.supplied() {
-                let (cfg, _) = Config::discover(&repo, None)?;
-                sources.resolve(&repo, &cfg).await?
+                if chat_cfg.is_none() {
+                    chat_cfg = Some(Config::discover(&repo, None)?.0);
+                }
+                sources.resolve(&repo, chat_cfg.as_ref().unwrap()).await?
             } else {
                 Default::default()
             };
@@ -4051,12 +4054,14 @@ fn task_cmd_on(
                         ..Default::default()
                     });
                 }
+                let chat_cfg = magi::task_chat::prepare_filing_with_config(&q, &mut task, chat_cfg);
                 if !attach.is_empty() {
                     let attach = absolute_paths(&attach, &cwd);
                     q.attach_and_put(&mut task, &attach)?;
                 } else {
                     q.put(&mut task)?;
                 }
+                magi::task_chat::finish_filing(&q, &mut task, chat_cfg.as_ref());
                 task
             };
             if json {

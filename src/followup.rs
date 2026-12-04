@@ -640,9 +640,11 @@ pub fn file(state: &mut RunState, pr_url: &str, queue: &Queue) -> Result<Outcome
         }
         let mut task = build_task(state, pr_url, origin_task.clone(), &group, parent_gen + 1);
         task.origin_chat = origin_chat.clone();
+        let chat_cfg = crate::task_chat::prepare_filing(queue, &mut task);
         match queue.create_new(&mut task) {
             Ok(created) => {
                 if created {
+                    crate::task_chat::finish_filing(queue, &mut task, chat_cfg.as_ref());
                     out.filed.push(task.id.clone());
                 }
                 state.followups.push(FollowupRecord {

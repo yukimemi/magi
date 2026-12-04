@@ -225,6 +225,19 @@ if has "What was argued before this vote"; then ctx="$ctx argued"; fi
 if has "# The panel's votes and findings"; then ctx="$ctx panel"; fi
 printf '%s %s%s\n' "$MAGI_NODE" "$seat" "$ctx" >> "$artifacts/prompts.log"
 
+# Notification turns and chat titles operate in the original repository, not
+# an implementation worktree. Never fall through to the committing mock.
+case "$MAGI_NODE" in
+  chat)
+    printf 'Recorded the task update.\n'
+    exit 0
+    ;;
+  talk-title)
+    printf '{"title":"Task update"}\n'
+    exit 0
+    ;;
+esac
+
 # Failure knobs below fire only when this is satisfied: `MOCK_ONLY_NODE` names
 # the node, `MOCK_ONLY_HAS` a phrase the prompt must carry. Unset means always.
 only() {
