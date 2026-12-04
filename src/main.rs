@@ -9570,7 +9570,9 @@ command = ['sh', '-c', 'cat >/dev/null; printf "%s" "{\"duplicate\":true,\"reaso
 
     #[test]
     fn task_edit_cli_replaces_text_but_keeps_identity_and_is_refused_once_running() {
-        on_cli_stack(task_edit_cli_replaces_text_but_keeps_identity_and_is_refused_once_running_case);
+        on_cli_stack(
+            task_edit_cli_replaces_text_but_keeps_identity_and_is_refused_once_running_case,
+        );
     }
 
     async fn task_edit_cli_replaces_text_but_keeps_identity_and_is_refused_once_running_case() {
