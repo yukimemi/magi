@@ -6889,11 +6889,7 @@ struct FlowView {
 /// Turn a task and its described runs into the flowchart's boxes and arrows.
 /// Pure: the page only draws what this returns.
 ///
-/// A follow-up opens with its parent (or the merged run) unless the task's
-/// *source* is itself a chat, in which case the chat stays first and the
-/// follow-up node comes second. An inherited `Task::origin_chat` alone never
-/// adds a chat node: `crate::followup` files with `node: "followup"`, so the
-/// two normally do not coincide and the nearer origin wins.
+/// Preserve filing provenance while also linking the task's companion chat.
 fn task_flow(
     task: &Task,
     history: &[TaskRunView],
@@ -6919,19 +6915,29 @@ fn task_flow(
     };
     let mut nodes = Vec::new();
     let mut edges: Vec<FlowEdge> = Vec::new();
-    // A task queued from a chat opens the flow with that conversation.
-    if let Some(link) = source_link(&task.source).filter(|l| l.kind == "chat") {
+    let filed = task.filed_by_chat();
+    if let Some(id) = filed.or(task.chat.as_deref()) {
+        let label = if filed.is_some() {
+            "Chat"
+        } else {
+            "Companion chat"
+        };
         let mut n = node(
             "chat",
             "chat",
-            format!("Chat {}", crate::queue::short(&link.id)),
+            format!("{label} {}", crate::queue::short(id)),
         );
-        n.href = Some(link.href);
+        n.href = Some(id_links::page_href("chat", id));
         nodes.push(n);
         edges.push(FlowEdge {
             from: "chat".to_owned(),
             to: if origin.is_some() { "origin" } else { "start" }.to_owned(),
-            label: "queued from chat".to_owned(),
+            label: if filed.is_some() {
+                "queued from chat"
+            } else {
+                "linked chat"
+            }
+            .to_owned(),
             attempt: AttemptCost::None,
         });
     }
@@ -17729,6 +17735,17 @@ mod tests {
             (f.edges[0].from.as_str(), f.edges[0].to.as_str()),
             ("chat", "origin")
         );
+    }
+
+    #[test]
+    fn flow_links_companion_chat_without_claiming_chat_filing() {
+        let mut t = flow_task(&[]);
+        t.chat = Some("task-a b".into());
+        let f = flow_for(&t, &[]);
+        assert_eq!(f.nodes[0].kind, "chat");
+        assert!(f.nodes[0].label.starts_with("Companion chat "));
+        assert_eq!(f.nodes[0].href.as_deref(), Some("#/chat/task-a%20b"));
+        assert_eq!(f.edges[0].label, "linked chat");
     }
 
     #[test]

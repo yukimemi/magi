@@ -11,6 +11,165 @@ use crate::{
     talk::{self, Talks},
 };
 
+/// Prepare a new filing before its first durable queue write. The final id is
+/// selected by Queue, so an unlinked Pending reservation is intentional here.
+pub fn prepare_filing(queue: &Queue, task: &mut Task) -> Option<Config> {
+    use crate::queue::{ChatReservation, Source};
+    if let Some(id) = task.filed_by_chat().map(str::to_owned) {
+        task.chat = Some(id);
+        task.chat_reservation = ChatReservation::Established;
+        return None;
+    }
+    if let Source::Agent { run, .. } = &task.source {
+        let tasks = queue.list();
+        let parent_id = task
+            .followup
+            .as_ref()
+            .and_then(|f| f.origin_task.as_deref());
+        let mut parent = tasks
+            .iter()
+            .find(|t| parent_id.map_or_else(|| t.runs.contains(run), |id| t.id == id));
+        for _ in 0..=crate::followup::MAX_FOLLOWUP_GENERATION {
+            let Some(p) = parent else { break };
+            if let Some(id) = p.chat.as_deref().or_else(|| p.chat_talk()) {
+                task.chat = Some(id.to_owned());
+                task.chat_reservation = p.chat_reservation;
+                return None;
+            }
+            parent = p.followup.as_ref().and_then(|f| {
+                tasks.iter().find(|t| {
+                    f.origin_task
+                        .as_ref()
+                        .map_or_else(|| t.runs.contains(&f.run), |id| &t.id == id)
+                })
+            });
+        }
+    }
+    if let Some(id) = task.origin_chat.clone() {
+        task.chat = Some(id);
+        return None;
+    }
+    let explicit = task.overrides.as_ref().and_then(|o| o.config.as_deref());
+    match Config::discover(&task.repo, explicit) {
+        Ok((cfg, _)) if cfg.talk.completion_chat => {
+            task.chat_reservation = ChatReservation::Pending;
+            Some(cfg)
+        }
+        Ok(_) => None,
+        Err(error) => {
+            tracing::warn!("task chat policy unavailable: {error:#}");
+            task.chat_reservation = ChatReservation::Pending;
+            None
+        }
+    }
+}
+
+/// Finish only after filing succeeded, without holding the queue write lock.
+pub fn finish_filing(queue: &Queue, task: &mut Task, cfg: Option<&Config>) {
+    if task.chat_reservation != crate::queue::ChatReservation::Pending {
+        return;
+    }
+    let talks = Talks::at(queue.root().with_file_name("talks"));
+    if let Err(error) = establish_pending(queue, &talks, task, None, cfg) {
+        tracing::warn!("task chat for {} not ready: {error:#}", task.short());
+    }
+    if let Ok(current) = queue.get(&task.id) {
+        task.chat = current.chat;
+        task.chat_reservation = current.chat_reservation;
+    }
+}
+
+pub(crate) fn establish_pending(
+    queue: &Queue,
+    talks: &Talks,
+    task: &Task,
+    explicit: Option<&Path>,
+    cfg: Option<&Config>,
+) -> Result<()> {
+    // An inherited pending link belongs to the parent, including its repo
+    // and explicit configuration. Establish it there before settling ours.
+    if let Some(owner_id) = task.chat.as_deref().and_then(|id| id.strip_prefix("task-")) {
+        if owner_id != task.id {
+            if let Ok(owner) = queue.get(owner_id) {
+                if owner.chat == task.chat {
+                    if owner.chat_reservation == crate::queue::ChatReservation::Pending {
+                        establish_pending(queue, talks, &owner, explicit, None)?;
+                    }
+                    if queue.get(owner_id)?.chat_reservation
+                        == crate::queue::ChatReservation::Established
+                    {
+                        queue.modify(&task.id, |current| {
+                            if current.chat == task.chat
+                                && current.chat_reservation
+                                    == crate::queue::ChatReservation::Pending
+                            {
+                                current.chat_reservation =
+                                    crate::queue::ChatReservation::Established;
+                                return true;
+                            }
+                            false
+                        })?;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+    }
+    let explicit = task
+        .overrides
+        .as_ref()
+        .and_then(|o| o.config.as_deref())
+        .or(explicit);
+    let discovered;
+    let cfg = match cfg {
+        Some(cfg) => cfg,
+        None => {
+            discovered = Config::discover(&task.repo, explicit)?.0;
+            &discovered
+        }
+    };
+    if !cfg.talk.completion_chat {
+        return Ok(());
+    }
+    let result = destination_with_policy(
+        queue,
+        talks,
+        &task.id,
+        |t| {
+            anyhow::ensure!(
+                t.chat_reservation == crate::queue::ChatReservation::Pending,
+                "reservation already settled"
+            );
+            Ok(())
+        },
+        true,
+        explicit,
+        Some(cfg),
+    );
+    if let Err(error) = result {
+        let current = queue.get(&task.id)?;
+        if current.chat_reservation != crate::queue::ChatReservation::Pending {
+            return Ok(());
+        }
+        if let Some(id) = current.chat.as_deref() {
+            if talks.missing(id) && talks.deleted(id)? {
+                queue.modify(&task.id, |t| {
+                    if t.chat == current.chat
+                        && t.chat_reservation == crate::queue::ChatReservation::Pending
+                    {
+                        t.chat_reservation = crate::queue::ChatReservation::Established;
+                        return true;
+                    }
+                    false
+                })?;
+                return Ok(());
+            }
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 /// Never guess when more than one task claims the same run.
 pub fn task_of(q: &Question, tasks: &[Task]) -> Option<String> {
     let mut matching = tasks
@@ -79,7 +238,7 @@ pub(crate) fn destination_checked(
     task_id: &str,
     check: impl FnOnce(&Task) -> Result<()>,
 ) -> Result<(Task, talk::Talk)> {
-    destination_with_policy(queue, talks, task_id, check, false, None)
+    destination_with_policy(queue, talks, task_id, check, false, None, None)
 }
 
 pub(crate) fn completion_destination(
@@ -103,6 +262,7 @@ pub(crate) fn completion_destination(
         },
         true,
         explicit_config,
+        None,
     )
 }
 
@@ -113,6 +273,7 @@ fn destination_with_policy(
     check: impl FnOnce(&Task) -> Result<()>,
     completion: bool,
     explicit_config: Option<&Path>,
+    cfg: Option<&Config>,
 ) -> Result<(Task, talk::Talk)> {
     let mut reserved = None;
     let mut invalid = None;
@@ -147,7 +308,8 @@ fn destination_with_policy(
         return Err(error);
     }
     let (task, id) = reserved.context("task chat destination was not reserved")?;
-    let chat = destination_in_with_policy(talks, &task.repo, &id, completion, explicit_config)?;
+    let chat =
+        destination_in_with_policy(talks, &task.repo, &id, completion, explicit_config, cfg)?;
     // All callers share the reservation receipt. A later completion must
     // distinguish interrupted creation from deletion of an established chat.
     queue.modify(task_id, |current| {
@@ -165,7 +327,7 @@ fn destination_with_policy(
 /// Stable IDs also reserve run-only and home-wide operations conversations.
 /// Creation is serialized by `begin_with_id`; the first repo context persists.
 pub(crate) fn destination_in(talks: &Talks, repo: &Path, id: &str) -> Result<talk::Talk> {
-    destination_in_with_policy(talks, repo, id, false, None)
+    destination_in_with_policy(talks, repo, id, false, None, None)
 }
 
 fn destination_in_with_policy(
@@ -174,15 +336,23 @@ fn destination_in_with_policy(
     id: &str,
     respect_deleted: bool,
     explicit_config: Option<&Path>,
+    cfg: Option<&Config>,
 ) -> Result<talk::Talk> {
     let load = |id: &str| -> Result<talk::Talk> {
         if crate::id_reserve::path_exists(&talks.path_of(id))? {
             talks.get(id)
         } else {
-            let (cfg, _) = Config::discover(repo, explicit_config)?;
+            let discovered;
+            let cfg = match cfg {
+                Some(cfg) => cfg,
+                None => {
+                    discovered = Config::discover(repo, explicit_config)?.0;
+                    &discovered
+                }
+            };
             talk::begin_with_id(
                 talks,
-                &cfg,
+                cfg,
                 repo.to_path_buf(),
                 None,
                 &talk::Preferred {
