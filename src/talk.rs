@@ -1126,9 +1126,7 @@ impl Talks {
         let _guard = self.guard()?;
         let resolved = self.resolve_id(id)?;
         let path = self.path_of(&resolved);
-        if resolved.starts_with("task-") {
-            std::fs::write(path.with_extension("deleted"), "")?;
-        }
+        std::fs::write(path.with_extension("deleted"), "")?;
         std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
         let artifacts = self.artifacts_of(&resolved);
         if artifacts.is_dir() {

@@ -812,14 +812,14 @@ fn reserve_chat(queue: &Queue, talks: &Talks, id: &str) -> Result<()> {
         {
             return Err(error);
         }
+        queue.modify(id, |t| {
+            if t.chat == task.chat && t.chat_reservation == ChatReservation::Pending {
+                t.chat_reservation = ChatReservation::Established;
+                return true;
+            }
+            false
+        })?;
     }
-    queue.modify(id, |t| {
-        if t.chat_reservation < ChatReservation::Established {
-            t.chat_reservation = ChatReservation::Established;
-            return true;
-        }
-        false
-    })?;
     Ok(())
 }
 
@@ -1616,6 +1616,19 @@ mod tests {
         }
     }
 
+    // Model a crash between shared destination creation and its receipt.
+    fn interrupted_after_creation(h: &Home, t: &Task) -> talk::Talk {
+        let id = format!("task-{}", t.id);
+        h.queue
+            .modify(&t.id, |t| {
+                t.chat = Some(id.clone());
+                t.chat_reservation = ChatReservation::Pending;
+                true
+            })
+            .unwrap();
+        crate::task_chat::destination_in(&h.talks, &t.repo, &id).unwrap()
+    }
+
     #[test]
     fn a_human_completion_creates_its_task_chat_through_the_canonical_path() {
         let h = Home::new("");
@@ -1656,11 +1669,38 @@ mod tests {
     }
 
     #[test]
+    fn completion_retries_a_failed_attention_destination() {
+        let h = Home::new("");
+        let mut t = Task::new("t".into(), "do it".into(), h.repo(), Source::Human);
+        h.queue.put(&mut t).unwrap();
+        let id = format!("task-{}", t.id);
+        let obstruction = h.talks.path_of(&id);
+        std::fs::create_dir_all(&obstruction).unwrap();
+        assert!(crate::task_chat::destination(&h.queue, &h.talks, &t.id).is_err());
+        std::fs::remove_dir(obstruction).unwrap();
+        t = h.queue.get(&t.id).unwrap();
+        assert_eq!(t.chat.as_deref(), Some(id.as_str()));
+        assert_eq!(t.chat_reservation, ChatReservation::Pending);
+        let ctx = crate::queue::CompletionContext::new(
+            crate::queue::CompletionActor::Cli,
+            None,
+            h.tmp.path(),
+            &t,
+        );
+        t.succeed(ctx);
+        h.queue.put(&mut t).unwrap();
+        assert_eq!(h.sweep(), vec![id.clone()]);
+        assert_eq!(h.drafts(&id), 1);
+        let saved = h.queue.get(&t.id).unwrap();
+        assert_eq!(saved.chat_reservation, ChatReservation::Established);
+        assert!(saved.chat_notice_due().is_none());
+    }
+
+    #[test]
     fn deletion_before_establishment_is_not_recreated() {
         let h = Home::new("");
         let t = h.task(Source::Human);
-        let (_, chat) =
-            crate::task_chat::completion_destination(&h.queue, &h.talks, &t.id).unwrap();
+        let chat = interrupted_after_creation(&h, &t);
         assert_eq!(
             h.queue.get(&t.id).unwrap().chat_reservation,
             ChatReservation::Pending
@@ -1675,6 +1715,25 @@ mod tests {
             ChatNoticeOutcome::Skipped
         );
         assert!(h.sweep().is_empty());
+    }
+
+    #[test]
+    fn deletion_of_a_pending_inherited_destination_is_not_recreated() {
+        let h = Home::new("");
+        let mut t = h.task(Source::Human);
+        h.chat("inherited");
+        t.chat = Some("inherited".into());
+        t.chat_reservation = ChatReservation::Pending;
+        h.queue.put(&mut t).unwrap();
+        h.talks.remove("inherited").unwrap();
+        assert!(h.sweep().is_empty());
+        assert!(h.talks.missing("inherited"));
+        let saved = h.queue.get(&t.id).unwrap();
+        assert_eq!(saved.chat_reservation, ChatReservation::Established);
+        assert_eq!(
+            saved.chat_notice.unwrap().outcome,
+            ChatNoticeOutcome::Skipped
+        );
     }
 
     #[test]
@@ -1706,8 +1765,7 @@ mod tests {
     fn a_pending_completion_does_not_prevent_inquiry_destination_after_reopen() {
         let h = Home::new("");
         let mut t = h.task(Source::Human);
-        let (_, chat) =
-            crate::task_chat::completion_destination(&h.queue, &h.talks, &t.id).unwrap();
+        let chat = interrupted_after_creation(&h, &t);
         h.talks.remove(&chat.id).unwrap();
         t = h.queue.get(&t.id).unwrap();
         let ctx = crate::queue::CompletionContext::new(

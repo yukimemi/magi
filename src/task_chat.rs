@@ -132,10 +132,9 @@ fn destination_with_policy(
         // Persist ownership before any talk operation. A failed delivery keeps
         // this reservation so the next sweep uses exactly the same destination.
         let id = associated.unwrap_or_else(|| format!("task-{}", task.id));
-        let mut changed = task.chat.as_ref() != Some(&id);
-        if completion && task.chat_reservation == crate::queue::ChatReservation::None {
+        let changed = task.chat.as_ref() != Some(&id);
+        if changed && task.chat_reservation == crate::queue::ChatReservation::None {
             task.chat_reservation = crate::queue::ChatReservation::Pending;
-            changed = true;
         }
         task.chat = Some(id.clone());
         reserved = Some((task.clone(), id));
@@ -146,6 +145,17 @@ fn destination_with_policy(
     }
     let (task, id) = reserved.context("task chat destination was not reserved")?;
     let chat = destination_in_with_policy(talks, &task.repo, &id, completion)?;
+    // All callers share the reservation receipt. A later completion must
+    // distinguish interrupted creation from deletion of an established chat.
+    queue.modify(task_id, |current| {
+        if current.chat.as_deref() == Some(id.as_str())
+            && current.chat_reservation < crate::queue::ChatReservation::Established
+        {
+            current.chat_reservation = crate::queue::ChatReservation::Established;
+            return true;
+        }
+        false
+    })?;
     Ok((task, chat))
 }
 

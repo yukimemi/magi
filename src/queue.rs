@@ -938,8 +938,8 @@ pub struct Task {
     /// [`Task::chat_notice_due`]. Never cleared by a release or requeue.
     #[serde(default)]
     pub chat_notice: Option<ChatNotice>,
-    /// Progress of the completion-report chat this build reserved for a task
-    /// that has none. Only ever advances (never rewound by a stale writer).
+    /// Progress of the shared task chat reservation. Only ever advances
+    /// (never rewound by a stale writer).
     #[serde(default, skip_serializing_if = "ChatReservation::is_none")]
     pub chat_reservation: ChatReservation,
     /// Delivery ledger, unioned under the task lock even on stale writes.
@@ -1123,12 +1123,12 @@ pub struct TaskPass {
     pub parked: Option<crate::run::ParkCause>,
 }
 
-/// How far the canonical chat for a completion report got. Ordered: a record
-/// only moves forward, so a stale snapshot cannot undo an established chat.
+/// How far the shared task chat reservation got. Ordered: a record only
+/// moves forward, so a stale snapshot cannot undo an established chat.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChatReservation {
-    /// Nothing reserved by the completion report.
+    /// No tracked reservation (including links predating this field).
     #[default]
     None,
     /// The destination was recorded but the chat is not known to exist yet; an
