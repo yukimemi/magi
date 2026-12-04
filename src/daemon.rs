@@ -3078,6 +3078,7 @@ pub async fn run_task_worker(home: &Path, payload: serde_json::Value) -> Result<
     let _claim = loop {
         match queue.claim(&request.task) {
             Ok(claim) => break claim,
+            Err(e) if e.is::<crate::queue::InstructionAdoptionPending>() => return Ok(()),
             // Only contention (the claim file exists) is worth waiting out; an
             // I/O failure must end this worker instead of pinning its lane.
             Err(e) if e.chain().any(|c| c.is::<std::io::Error>()) => {

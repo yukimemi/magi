@@ -353,7 +353,7 @@ pub async fn adopt_with<O: PrObserver>(
         ));
     }
     let _claim = queue
-        .claim(&listed.id)
+        .claim_for_instruction_revision(&listed.id)
         .context("task is claimed by a running daemon or another control")
         .map_err(&wrap)?;
     let task = queue.get(&listed.id).map_err(&wrap)?;
@@ -362,6 +362,16 @@ pub async fn adopt_with<O: PrObserver>(
     let mut state = RunState::load_under(&request.run, home).map_err(&wrap)?;
     crate::pr_head::ensure_owner(&state).map_err(&wrap)?;
     let adopted = state.instruction_revisions.iter().any(|r| r.request == key);
+    if state.instruction_revisions.last().is_some_and(|revision| {
+        revision.request != key
+            && !task
+                .instruction_revision_requests
+                .contains(&revision.request)
+    }) {
+        return Err(wrap(anyhow!(
+            "another instruction adoption is interrupted; replay its owner request first"
+        )));
+    }
     match (&prior, adopted) {
         (None, true) => {
             return Err(anyhow!(

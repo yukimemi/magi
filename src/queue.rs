@@ -4743,6 +4743,27 @@ impl Queue {
     /// a human running `magi run` - cannot drive one task into two competing
     /// runs. The returned guard releases on drop, including on panic.
     pub fn claim(&self, id: &str) -> Result<Claim> {
+        let claim = self.claim_for_instruction_revision(id)?;
+        // Check after acquiring the claim: adoption saves the run before
+        // committing its queue marker, while holding this same claim.
+        if let Some(home) = self.root.parent()
+            && let Ok(task) = self.get(id)
+            && let Some(run) = task.execution_runs().last()
+            && let Ok(state) = crate::run::RunState::load_under(run, home)
+            && let Some(revision) = state.instruction_revisions.last()
+        {
+            anyhow::ensure!(
+                task.instruction_revision_requests
+                    .contains(&revision.request),
+                InstructionAdoptionPending
+            );
+        }
+        Ok(claim)
+    }
+
+    /// Adoption alone can reconcile the run/queue publication gap under the
+    /// ordinary exclusive claim.
+    pub(crate) fn claim_for_instruction_revision(&self, id: &str) -> Result<Claim> {
         std::fs::create_dir_all(&self.root)
             .with_context(|| format!("create {}", self.root.display()))?;
         let path = self.lock_path(id);
@@ -4858,6 +4879,10 @@ pub struct Removal {
     /// another dependency.
     pub still_blocked: Vec<String>,
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("interrupted instruction adoption; replay the owner request before claiming the task")]
+pub(crate) struct InstructionAdoptionPending;
 
 /// Exclusive ownership of a task, released on drop.
 #[derive(Debug)]

@@ -364,7 +364,11 @@ async fn interrupted_acceptance_resumes_without_a_second_adoption() {
     for run_saved in [false, true] {
         let fx = Fixture::new();
         let home = fx.tmp.path();
-        let task = fx.revise(REVISED);
+        let mut task = fx.revise(REVISED);
+        task.release_operator("retry", None);
+        fx.queue.put(&mut task).unwrap();
+        let task = fx.queue.get(&task.id).unwrap();
+        assert!(task.status.runnable());
         let mut queued = task.clone();
         queued.release_operator("instruction-revision", None);
         queued
@@ -399,6 +403,13 @@ async fn interrupted_acceptance_resumes_without_a_second_adoption() {
                 PR_URL,
             );
             run.save_under(home).unwrap();
+            // The daemon must not claim (or stamp dispatch metadata on) a
+            // released task between the run save and queue commit.
+            assert!(fx.queue.claim(&task.id).is_err());
+            assert_eq!(
+                serde_json::to_value(fx.queue.get(&task.id).unwrap()).unwrap(),
+                receipt["binding"]["task"]
+            );
         }
 
         let outcome = instruction_revision_control::adopt_with(
@@ -414,6 +425,7 @@ async fn interrupted_acceptance_resumes_without_a_second_adoption() {
             "run_saved={run_saved}"
         );
         assert_eq!(outcome.task.instruction_revision_requests, ["cli/crash"]);
+        assert!(fx.queue.claim(&task.id).is_ok());
         let run = fx.state();
         assert_eq!(run.instruction_revisions.len(), 1, "run_saved={run_saved}");
         assert_eq!(run.merge_repairs.len(), 1, "run_saved={run_saved}");
