@@ -10852,7 +10852,7 @@ impl Runner {
             branch: public.clone(),
         };
         let already_published =
-            land::repair_publication_observed(&self.state, &publication).await?;
+            Box::pin(land::repair_publication_observed(&self.state, &publication)).await?;
         self.state.pr_publication = Some(publication);
         self.state.save()?;
         if !already_published {

@@ -4400,7 +4400,7 @@ async fn rebase_landing_worktree(
             state.land_sync_checkpoint = None;
             None
         };
-        restore_landing_worktree(state, checkpoint).await?;
+        Box::pin(restore_landing_worktree(state, checkpoint)).await?;
     } else {
         state.save()?;
     }
@@ -4859,7 +4859,7 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
             if owner_stop(state, &mut pr, forge).await? {
                 return Ok(pr);
             }
-            if lagging_self_publication(state, &seen.head).await? {
+            if Box::pin(lagging_self_publication(state, &seen.head)).await? {
                 if waited < WAIT_CEILING {
                     waited += POLL;
                     forge.poll().await;
@@ -9149,7 +9149,9 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
             assert_eq!(locked, 0);
             let before = git::git(&state.repo, &["diff", "HEAD"]).await.unwrap();
             let checkpoint = state.land_rebase_from.clone();
-            let error = restore_landing_worktree(&mut state, None).await.unwrap_err();
+            let error = restore_landing_worktree(&mut state, None)
+                .await
+                .unwrap_err();
             assert!(error.is::<crate::repo_lock::ResourceBlocked>(), "{error:#}");
             assert_eq!(
                 git::git(&state.repo, &["diff", "HEAD"]).await.unwrap(),
