@@ -9149,7 +9149,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
             assert_eq!(locked, 0);
             let before = git::git(&state.repo, &["diff", "HEAD"]).await.unwrap();
             let checkpoint = state.land_rebase_from.clone();
-            let error = restore_landing_worktree(&mut state).await.unwrap_err();
+            let error = restore_landing_worktree(&mut state, None).await.unwrap_err();
             assert!(error.is::<crate::repo_lock::ResourceBlocked>(), "{error:#}");
             assert_eq!(
                 git::git(&state.repo, &["diff", "HEAD"]).await.unwrap(),
@@ -9163,7 +9163,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
 
             drop(external);
             state.config.graph.timeout_resource_wait = 2;
-            restore_landing_worktree(&mut state).await.unwrap();
+            restore_landing_worktree(&mut state, None).await.unwrap();
             assert!(git::is_clean(&state.repo).await.unwrap());
             assert!(state.land_rebase_from.is_none());
             assert_eq!(
@@ -9206,7 +9206,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         let (result, ()) = tokio::join!(
             tokio::time::timeout(
                 Duration::from_secs(2),
-                wait.scope(restore_landing_worktree(&mut state)),
+                wait.scope(restore_landing_worktree(&mut state, None)),
             ),
             async {
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -9227,7 +9227,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
             "secret"
         );
         drop(holder);
-        restore_landing_worktree(&mut state).await.unwrap();
+        restore_landing_worktree(&mut state, None).await.unwrap();
         assert!(state.land_rebase_from.is_none());
         assert!(git::is_clean(&state.repo).await.unwrap());
     }
