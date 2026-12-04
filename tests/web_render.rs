@@ -6419,7 +6419,7 @@ async fn chat_task_progress_refreshes_and_survives_operation_races() {
         assert!(
             got.as_str()
                 .unwrap()
-                .contains("Tasks filed from this chat: all 7 complete"),
+                .contains("Linked tasks: all 7 complete"),
             "{got}"
         );
         assert!(
@@ -6515,7 +6515,7 @@ async fn chat_task_progress_refreshes_and_survives_operation_races() {
                 deck.renderTalkTasks({ id });
                 out.unknown = document.getElementById('talk-task-progress-text').textContent.includes('not loaded yet');
                 deck.renderTalkTasks({ id, tasks: [], task_progress: { state: 'none', total: 0, done: 0, counts: {}, unfinished_ids: [] } });
-                out.empty = document.getElementById('talk-task-progress-text').textContent === 'No tasks filed from this chat.'
+                out.empty = document.getElementById('talk-task-progress-text').textContent === 'No linked tasks.'
                     && document.getElementById('talk-tasks-panel').hidden;
             } finally { window.fetch = native; }
             return out;
