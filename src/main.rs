@@ -72,6 +72,20 @@ struct Cli {
     command: Option<Command>,
 }
 
+#[cfg(test)]
+impl Cli {
+    // Unlike the binary's main thread, libtest's threads may have only 2 MiB.
+    // Keep the derived clap parser's growing command-tree frame off them.
+    fn try_parse_from<I, T>(args: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        let args: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
+        on_command_tree_stack(|| <Self as Parser>::try_parse_from(args))
+    }
+}
+
 /// Merge mode, on the command line.
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum MergeArg {
@@ -1645,18 +1659,22 @@ fn build_subcommand_words() -> std::collections::BTreeSet<String> {
             walk(sub, into);
         }
     }
+    on_command_tree_stack(|| {
+        let mut words = std::collections::BTreeSet::new();
+        walk(&<Cli as clap::CommandFactory>::command(), &mut words);
+        words
+    })
+}
+
+fn on_command_tree_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
     std::thread::scope(|scope| {
         std::thread::Builder::new()
-            .name("subcommand-words".into())
+            .name("command-tree".into())
             .stack_size(COMMAND_TREE_STACK)
-            .spawn_scoped(scope, || {
-                let mut words = std::collections::BTreeSet::new();
-                walk(&<Cli as clap::CommandFactory>::command(), &mut words);
-                words
-            })
+            .spawn_scoped(scope, f)
             .expect("spawn the command-tree thread")
             .join()
-            .expect("the command tree builds")
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     })
 }
 
@@ -6631,7 +6649,7 @@ mod tests {
 
     #[test]
     fn cli_definition_is_valid() {
-        Cli::command().debug_assert();
+        on_command_tree_stack(|| Cli::command().debug_assert());
     }
 
     #[test]
@@ -9817,7 +9835,7 @@ command = ['sh', '-c', 'cat >/dev/null; printf "%s" "{\"duplicate\":true,\"reaso
                 other => panic!("expected task add, got {other:?}"),
             }
         }
-        let mut cmd = Cli::command();
+        let mut cmd = on_command_tree_stack(Cli::command);
         let run = cmd.find_subcommand_mut("run").unwrap();
         let help = run.render_long_help().to_string();
         assert!(help.contains("--implementers"), "{help}");
