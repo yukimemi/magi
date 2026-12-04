@@ -181,12 +181,81 @@ fn validate_override(arg: &OsStr) -> Result<()> {
     Ok(())
 }
 
-/// Remove only a literal leading CARGO_TARGET_DIR assignment. The rest is
-/// still the operator's shell text, including its original quoting.
-pub(crate) fn normalize(mut command: &str) -> Result<&str> {
+/// A verified isolated command: the shell text to run (a literal leading
+/// CARGO_TARGET_DIR assignment removed, the optional leading `cd` removed) and
+/// the worktree-relative directory it runs in.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Plan<'a> {
+    pub(crate) script: &'a str,
+    pub(crate) dir: Option<PathBuf>,
+}
+
+fn relative_dir(text: &str) -> Result<PathBuf> {
+    ensure!(
+        !text.is_empty()
+            && !text.starts_with('-')
+            && !text.contains(['\\', ':', '\0'])
+            && text.split('/').all(|part| !part.is_empty() && part != ".."),
+        "isolated build verification supports only a bounded relative `cd` directory"
+    );
+    let path = PathBuf::from(text);
+    ensure!(
+        path.components().all(|c| matches!(
+            c,
+            std::path::Component::Normal(_) | std::path::Component::CurDir
+        )),
+        "isolated build verification supports only a bounded relative `cd` directory"
+    );
+    Ok(path)
+}
+
+/// Resolve a planned directory inside `cwd`. Symlinks and junctions that leave
+/// the worktree, and missing directories, are refused.
+pub(crate) fn resolve_dir(cwd: &Path, dir: &Path) -> Result<PathBuf> {
+    let root = cwd.canonicalize()?;
+    let full = root.join(dir).canonicalize().with_context(|| {
+        format!(
+            "isolated build directory `{}` is unavailable",
+            dir.display()
+        )
+    })?;
+    ensure!(
+        full.is_dir() && full.starts_with(&root),
+        "isolated build directory `{}` is outside the worktree",
+        dir.display()
+    );
+    Ok(process_path(&full)?.into_owned())
+}
+
+/// Plan a command: only a literal leading CARGO_TARGET_DIR assignment is
+/// removed, plus one leading `cd <relative dir> &&` that becomes the working
+/// directory. The rest is still the operator's shell text, quoting included.
+pub(crate) fn plan(command: &str) -> Result<Plan<'_>> {
+    let mut rest = command;
+    let mut dir = None;
+    let mut command = command;
+    if let Some(token) = word(&mut rest)?
+        && token.source == "cd"
+    {
+        let target = word(&mut rest)?.context("isolated `cd` has no directory")?;
+        ensure!(
+            !target.source.contains('\\'),
+            "isolated `cd` directory must not contain backslashes"
+        );
+        ensure!(
+            !target.expands,
+            "isolated `cd` directory must be a literal path"
+        );
+        dir = Some(relative_dir(&target.text)?);
+        command = rest
+            .trim_start_matches([' ', '\t'])
+            .strip_prefix("&&")
+            .context("isolated `cd` must be followed by `&&` and a Cargo command")?
+            .trim_start_matches([' ', '\t']);
+    }
     let mut normalized = command;
-    let starts_with_cargo = normalize_clause(&mut command, Some(&mut normalized))?;
-    if !command.is_empty() {
+    let starts_with_cargo = normalize_clause(&mut command, Some(&mut normalized), dir.is_some())?;
+    if !command.is_empty() || dir.is_some() {
         ensure!(
             starts_with_cargo,
             "isolated `&&` chains must invoke Cargo by name in every clause"
@@ -197,14 +266,26 @@ pub(crate) fn normalize(mut command: &str) -> Result<&str> {
             .strip_prefix("&&")
             .context("unsupported isolated build command separator")?;
         ensure!(
-            normalize_clause(&mut command, None)?,
+            normalize_clause(&mut command, None, dir.is_some())?,
             "isolated `&&` chains must invoke Cargo by name in every clause"
         );
     }
-    Ok(normalized)
+    Ok(Plan {
+        script: normalized,
+        dir,
+    })
 }
 
-fn normalize_clause<'a>(rest: &mut &'a str, mut prefix: Option<&mut &'a str>) -> Result<bool> {
+/// The directory a command's `cd` selects, if it has a valid one.
+pub(crate) fn directory(command: &str) -> Option<PathBuf> {
+    plan(command).ok()?.dir
+}
+
+fn normalize_clause<'a>(
+    rest: &mut &'a str,
+    mut prefix: Option<&mut &'a str>,
+    in_dir: bool,
+) -> Result<bool> {
     let program = loop {
         let token = word(rest)?.context("isolated build command has no program")?;
         let leading = prefix.take();
@@ -301,6 +382,12 @@ fn normalize_clause<'a>(rest: &mut &'a str, mut prefix: Option<&mut &'a str>) ->
             if token.text == "--" {
                 cargo_options = false;
             } else {
+                ensure!(
+                    !in_dir
+                        || token.text != "--manifest-path"
+                            && !token.text.starts_with("--manifest-path="),
+                    "isolated `cd` cannot be combined with `--manifest-path`"
+                );
                 validate_override(OsStr::new(token.text.as_ref()))?;
             }
         }
@@ -730,6 +817,82 @@ pub fn shim() -> Option<ExitCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn normalize(command: &str) -> Result<&str> {
+        plan(command).map(|plan| plan.script)
+    }
+
+    #[test]
+    fn plans_a_bounded_subdirectory_cargo_chain() {
+        let planned = plan("cd src-tauri && CARGO_TARGET_DIR=/old cache/x cargo fmt --check");
+        assert!(planned.is_err(), "unquoted space must not merge words");
+        for (command, script, dir) in [
+            (
+                "cd src-tauri && cargo fmt --check",
+                "cargo fmt --check",
+                "src-tauri",
+            ),
+            (
+                "  cd 'crates/日本 語' && CARGO_TARGET_DIR='/old cache' RUSTUP_TOOLCHAIN=stable cargo clippy -- -D warnings",
+                "RUSTUP_TOOLCHAIN=stable cargo clippy -- -D warnings",
+                "crates/日本 語",
+            ),
+            (
+                r#"cd "./a/b" && cargo check && cargo test -- '--target-dir && hi'"#,
+                r#"cargo check && cargo test -- '--target-dir && hi'"#,
+                "./a/b",
+            ),
+        ] {
+            let planned = plan(command).unwrap();
+            assert_eq!(planned.script, script);
+            assert_eq!(planned.dir, Some(PathBuf::from(dir)));
+        }
+        assert_eq!(plan("cargo test").unwrap().dir, None);
+    }
+
+    #[test]
+    fn rejects_unsupported_cd_forms() {
+        for command in [
+            "cd && cargo test",
+            "cd .. && cargo test",
+            "cd a/../b && cargo test",
+            "cd /abs && cargo test",
+            "cd C:/abs && cargo test",
+            r"cd a\b && cargo test",
+            "cd -P a && cargo test",
+            "cd $HOME && cargo test",
+            "cd ~ && cargo test",
+            "cd a/* && cargo test",
+            "cd a; cargo test",
+            "cd a || cargo test",
+            "cd a && cd b && cargo test",
+            "cd a &&",
+            "cd a && echo hi",
+            "cd a && cargo build && echo hi",
+            "cd a && cargo test --manifest-path ../b/Cargo.toml",
+            "cd a && cargo test --manifest-path=Cargo.toml",
+            "cd a && cargo test --target-dir /tmp/o",
+            "cd a && cargo build && CARGO_TARGET_DIR=/tmp cargo test",
+            "cd a && PATH=/x cargo test",
+            "cd a && cargo test > out",
+            "cd a && $(echo cargo) test",
+            "cd a cargo test",
+        ] {
+            assert!(plan(command).is_err(), "accepted {command}");
+        }
+    }
+
+    #[test]
+    fn resolves_only_directories_inside_the_worktree() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("src-tauri")).unwrap();
+        fs::write(root.join("file"), "").unwrap();
+        let inside = resolve_dir(&root, Path::new("src-tauri")).unwrap();
+        assert!(inside.ends_with("src-tauri"));
+        assert!(resolve_dir(&root, Path::new("missing")).is_err());
+        assert!(resolve_dir(&root, Path::new("file")).is_err());
+    }
 
     #[test]
     fn removes_only_the_literal_target_prefix() {

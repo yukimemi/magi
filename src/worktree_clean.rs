@@ -152,7 +152,7 @@ pub(crate) async fn reset(state: &mut RunState, wt: &Path, rev: Option<&str>) ->
         let shell = state.config.shell();
         let mut build = if crate::build_target::isolated(&state.config) {
             crate::build_target::command::check_shell(&shell)?;
-            crate::build_target::command::normalize(&step.run)?;
+            crate::build_target::command::plan(&step.run)?;
             let build = crate::build_target::Operation::admit(
                 &state.config,
                 wt,

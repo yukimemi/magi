@@ -845,11 +845,22 @@ impl Verify {
             .find_map(|cmd| crate::disk::extract_cargo_target_dir(cmd))
     }
 
-    /// Every `--manifest-path` the e2e and gate commands pass to cargo, for the
-    /// shared cache's freshness check in repositories with no root manifest.
+    /// Every `--manifest-path` the e2e and gate commands pass to cargo, plus the
+    /// `Cargo.toml` of every directory they `cd` into first, for the cache's
+    /// freshness check in repositories with no root manifest.
     pub fn cargo_manifests(&self) -> Vec<PathBuf> {
         let all: Vec<String> = self.e2e.iter().chain(self.gate.iter()).cloned().collect();
-        crate::cache::extract_manifest_paths(&all)
+        let mut manifests = crate::cache::extract_manifest_paths(&all);
+        for dir in all
+            .iter()
+            .filter_map(|cmd| crate::build_target::command::directory(cmd))
+        {
+            let manifest = dir.join("Cargo.toml");
+            if !manifests.contains(&manifest) {
+                manifests.push(manifest);
+            }
+        }
+        manifests
     }
 }
 

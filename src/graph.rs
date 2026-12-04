@@ -13383,7 +13383,11 @@ async fn run_commands(
                 let target = VERIFY_TARGET
                     .try_with(Clone::clone)
                     .context("isolated verification has no target lease")?;
-                cmd.arg(crate::build_target::command::normalize(command)?);
+                let plan = crate::build_target::command::plan(command)?;
+                cmd.arg(plan.script);
+                if let Some(dir) = &plan.dir {
+                    cmd.current_dir(crate::build_target::command::resolve_dir(cwd, dir)?);
+                }
                 crate::build_target::command::configure(&mut cmd, &target)?;
                 Some(target)
             } else {
