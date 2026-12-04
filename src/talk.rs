@@ -571,6 +571,9 @@ pub struct Talk {
     pub id: String,
     /// Repository this conversation is about.
     pub repo: PathBuf,
+    /// Explicit configuration selected when this conversation was created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    explicit_config: Option<PathBuf>,
     /// Roster agent id holding the conversation.
     pub agent: String,
     /// Current state.
@@ -668,6 +671,11 @@ impl Talk {
     /// Short form used in lists and notifications, matching a run's short id.
     pub fn short(&self) -> &str {
         short(&self.id)
+    }
+
+    /// Resolve the conversation's own configuration, independently of the caller.
+    pub fn config(&self) -> Result<Config> {
+        Config::discover(&self.repo, self.explicit_config.as_deref()).map(|(cfg, _)| cfg)
     }
 }
 
@@ -1203,6 +1211,7 @@ pub(crate) fn seeded_for_test(id: &str, repo: PathBuf) -> Talk {
         schema: SCHEMA,
         id: id.to_owned(),
         repo,
+        explicit_config: None,
         agent: "test".to_owned(),
         status: TalkStatus::Open,
         turns: Vec::new(),
@@ -1653,30 +1662,36 @@ pub fn begin_with(
     agent: Option<&str>,
     preferred: &Preferred,
 ) -> Result<Talk> {
-    begin_with_id(store, cfg, repo, agent, preferred, None, false)
+    begin_with_id(store, cfg, repo, agent, preferred, None)
 }
 
 /// A stable id lets the task outbox recover creation before the task link was saved.
+pub(crate) struct StableDestination {
+    pub id: String,
+    pub respect_deleted: bool,
+    pub explicit_config: Option<PathBuf>,
+}
+
 pub(crate) fn begin_with_id(
     store: &Talks,
     cfg: &Config,
     repo: PathBuf,
     agent: Option<&str>,
     preferred: &Preferred,
-    id: Option<String>,
-    respect_deleted: bool,
+    destination: Option<StableDestination>,
 ) -> Result<Talk> {
     // Task delivery reserves its ID before taking any talk lock. Concurrent
     // deliveries may both see the reserved talk missing; serialize creation
     // with draft writes so the second creator cannot overwrite an owner draft
     // or a notice already accepted by the first.
-    let _creation = if let Some(id) = &id {
+    let _creation = if let Some(destination) = &destination {
+        let id = &destination.id;
         let guard = store.guard()?;
         if crate::id_reserve::path_exists(&store.path_of(id))? {
             return store.get(id);
         }
         anyhow::ensure!(
-            !respect_deleted || !store.deleted(id)?,
+            !destination.respect_deleted || !store.deleted(id)?,
             "task chat was deleted"
         );
         Some(guard)
@@ -1732,6 +1747,10 @@ pub(crate) fn begin_with_id(
         .unwrap_or(1);
 
     let now = Timestamp::now();
+    let (id, explicit_config) = match destination {
+        Some(destination) => (destination.id, destination.explicit_config),
+        None => (new_id(), None),
+    };
     let mut talk = Talk {
         title: None,
         goals: Vec::new(),
@@ -1742,8 +1761,9 @@ pub(crate) fn begin_with_id(
         pending_breaks: None,
         pending_messages: Vec::new(),
         schema: SCHEMA,
-        id: id.unwrap_or_else(new_id),
+        id,
         repo,
+        explicit_config,
         agent: spec.id.clone(),
         status: TalkStatus::Open,
         turns: Vec::new(),
@@ -4218,6 +4238,7 @@ mod tests {
             schema: SCHEMA,
             id: "20260904-014455-ab12".to_owned(),
             repo: PathBuf::from("."),
+            explicit_config: None,
             agent: agent.to_owned(),
             status: TalkStatus::Open,
             turns,
@@ -4586,6 +4607,7 @@ mod tests {
             schema: SCHEMA,
             id: "20260904-014455-ab12".to_owned(),
             repo: tmp.path().to_owned(),
+            explicit_config: None,
             agent: "sonnet".to_owned(),
             status: TalkStatus::Open,
             turns: Vec::new(),
@@ -7021,6 +7043,7 @@ mod tests {
                 schema: SCHEMA,
                 id: id.to_owned(),
                 repo: tmp.path().to_owned(),
+                explicit_config: None,
                 agent: "mock".to_owned(),
                 status,
                 turns: Vec::new(),

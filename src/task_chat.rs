@@ -190,8 +190,11 @@ fn destination_in_with_policy(
                     persona: None,
                     implementers: Some(1),
                 },
-                Some(id.to_owned()),
-                respect_deleted,
+                Some(talk::StableDestination {
+                    id: id.to_owned(),
+                    respect_deleted,
+                    explicit_config: explicit_config.map(std::path::absolute).transpose()?,
+                }),
             )
         }
     };

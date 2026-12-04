@@ -629,7 +629,7 @@ pub(crate) async fn run_worker(store: &Talks, id: &str, request: &str) -> Result
                 .body
                 .clone();
             drop(publication);
-            let (cfg, _) = Config::discover(&talk.repo, None)?;
+            let cfg = talk.config()?;
             return super::respond_at(&lease, &mut talk, store, &cfg, &text, Some(index)).await;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;

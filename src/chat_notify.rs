@@ -848,8 +848,8 @@ pub fn sweep(
                 .filed_by_chat()
                 .and_then(|id| talks.get(id).ok())
                 .is_some_and(|talk| {
-                    crate::config::Config::discover(&talk.repo, None)
-                        .is_ok_and(|(cfg, _)| cfg.talk.standing_authorization)
+                    talk.config()
+                        .is_ok_and(|cfg| cfg.talk.standing_authorization)
                 });
         if !recurrence && task.chat_notice_due().is_none() {
             continue;
@@ -984,12 +984,7 @@ pub(crate) fn pending_is_only_notices(t: &talk::Talk) -> bool {
 
 /// Submit automatic notices to detached workers. Never submit operator drafts,
 /// including a notice appended to an unsent draft.
-pub fn start_turns(
-    talks: &Talks,
-    parking: bool,
-    explicit_config: Option<&Path>,
-    turns: &mut tokio::task::JoinSet<()>,
-) -> usize {
+pub fn start_turns(talks: &Talks, parking: bool, turns: &mut tokio::task::JoinSet<()>) -> usize {
     if parking {
         return 0;
     }
@@ -1000,11 +995,8 @@ pub fn start_turns(
         }
         started += 1;
         let talks = talks.clone();
-        let explicit_config = explicit_config.map(Path::to_path_buf);
         turns.spawn(async move {
-            if let Err(e) =
-                crate::chat_worker::spawn_notice_turn(&talks, &id, explicit_config.as_deref()).await
-            {
+            if let Err(e) = crate::chat_worker::spawn_notice_turn(&talks, &id).await {
                 tracing::warn!("chat {id}: notice worker failed to start: {e:#}");
             }
         });

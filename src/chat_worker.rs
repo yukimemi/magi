@@ -82,7 +82,7 @@ pub async fn publication_guard(talks: &Talks, talk_id: &str) -> Result<crate::wo
 /// arrivals between the previous drainer's last read and its job settlement.
 /// The talk's existing turn lease, not the job key, serializes CLI sessions.
 pub async fn spawn_turn(talks: &Talks, talk_id: &str) -> Result<crate::worker::Job> {
-    spawn_turn_with_source(talks, talk_id, false, None, None).await
+    spawn_turn_with_source(talks, talk_id, false, None).await
 }
 
 /// Continue an operator turn already persisted by the HTTP admission path.
@@ -92,15 +92,11 @@ pub async fn spawn_recorded_turn(
     talk_id: &str,
     turn: usize,
 ) -> Result<crate::worker::Job> {
-    spawn_turn_with_source(talks, talk_id, false, Some(turn), None).await
+    spawn_turn_with_source(talks, talk_id, false, Some(turn)).await
 }
 
-pub(crate) async fn spawn_notice_turn(
-    talks: &Talks,
-    talk_id: &str,
-    explicit_config: Option<&std::path::Path>,
-) -> Result<crate::worker::Job> {
-    spawn_turn_with_source(talks, talk_id, true, None, explicit_config).await
+pub(crate) async fn spawn_notice_turn(talks: &Talks, talk_id: &str) -> Result<crate::worker::Job> {
+    spawn_turn_with_source(talks, talk_id, true, None).await
 }
 
 async fn spawn_turn_with_source(
@@ -108,10 +104,8 @@ async fn spawn_turn_with_source(
     talk_id: &str,
     automatic: bool,
     recorded_turn: Option<usize>,
-    explicit_config: Option<&std::path::Path>,
 ) -> Result<crate::worker::Job> {
     let talk = talks.get(talk_id)?;
-    let explicit_config = explicit_config.map(std::path::absolute).transpose()?;
     let recorded = recorded_turn
         .map(|index| {
             talk.turns
@@ -130,7 +124,6 @@ async fn spawn_turn_with_source(
         &key,
         serde_json::json!({
             "talk": &talk.id, "automatic": automatic, "recorded_turn": recorded_turn,
-            "config": explicit_config,
         }),
     )
     .await;
@@ -304,11 +297,7 @@ pub async fn run_turn_worker(home: &std::path::Path, payload: serde_json::Value)
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 continue;
             }
-            let explicit_config = payload
-                .get("config")
-                .and_then(serde_json::Value::as_str)
-                .map(std::path::Path::new);
-            let (cfg, _) = Config::discover(&fresh.repo, explicit_config)?;
+            let cfg = fresh.config()?;
             let (text, turn_index) = if let Some(index) = recorded_turn {
                 let turn = fresh
                     .turns
