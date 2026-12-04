@@ -52,11 +52,13 @@ a current-thread runtime on a thread sized with the same `STACK_SIZE` as the
 CLI, and propagates assertion failures to the test harness. Do not use
 `#[tokio::test]` for these, enlarge the test harness stack globally, or skip
 tests.
-The two deliberate exceptions are small-stack regressions that must run on
-the default thread: `subcommand_words_do_not_depend_on_the_callers_stack` and
-`task_command_future_fits_the_default_thread_stack`.
-The command-tree builder has its own stack contract; its small-stack
-regression test must invoke the uncached builder regardless of test order.
+The two deliberate exceptions retain their small-stack contracts:
+`subcommand_words_do_not_depend_on_the_callers_stack` invokes the uncached
+command-tree builder on a 256 KiB caller stack regardless of test order.
+`task_command_future_fits_the_default_thread_stack` constructs and measures
+command futures on the default test thread without polling them.
+For subprocess tests, keep the parent on the default thread if it only
+launches the child and checks its exit status; wrap the CLI work in the child.
 
 ## Integration tests that mint runs must take `home_lock`
 

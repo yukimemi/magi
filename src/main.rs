@@ -9374,44 +9374,9 @@ command = ['sh', '-c', 'cat >/dev/null; printf "%s" "{\"duplicate\":true,\"reaso
 
     #[test]
     fn ordinary_task_commands_do_not_require_a_global_home() {
-        on_cli_stack(ordinary_task_commands_do_not_require_a_global_home_case);
-    }
-
-    async fn ordinary_task_commands_do_not_require_a_global_home_case() {
         const CHILD: &str = "MAGI_TEST_QUEUE_WITHOUT_HOME";
         if std::env::var_os(CHILD).is_some() {
-            let tmp = tempfile::tempdir().unwrap();
-            let q = Queue::at(tmp.path().join("queue"));
-            let mut task = Task::new(
-                "work".into(),
-                "work".into(),
-                tmp.path().into(),
-                Source::Human,
-            );
-            q.put(&mut task).unwrap();
-            for command in [
-                TaskCmd::Hold {
-                    id: task.id.clone(),
-                    reason: vec!["Wait".into()],
-                },
-                TaskCmd::Priority {
-                    id: task.id.clone(),
-                    priority: 5,
-                },
-                TaskCmd::Implementers {
-                    id: task.id.clone(),
-                    count: 1,
-                },
-                TaskCmd::Release {
-                    id: task.id.clone(),
-                },
-                TaskCmd::List {
-                    all: true,
-                    json: false,
-                },
-            ] {
-                task_cmd_on(command, q.clone()).await.unwrap();
-            }
+            on_cli_stack(ordinary_task_commands_do_not_require_a_global_home_case);
             return;
         }
         // A fresh test process has no OnceLock home from unrelated tests, and
@@ -9438,6 +9403,41 @@ command = ['sh', '-c', 'cat >/dev/null; printf "%s" "{\"duplicate\":true,\"reaso
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    async fn ordinary_task_commands_do_not_require_a_global_home_case() {
+        let tmp = tempfile::tempdir().unwrap();
+        let q = Queue::at(tmp.path().join("queue"));
+        let mut task = Task::new(
+            "work".into(),
+            "work".into(),
+            tmp.path().into(),
+            Source::Human,
+        );
+        q.put(&mut task).unwrap();
+        for command in [
+            TaskCmd::Hold {
+                id: task.id.clone(),
+                reason: vec!["Wait".into()],
+            },
+            TaskCmd::Priority {
+                id: task.id.clone(),
+                priority: 5,
+            },
+            TaskCmd::Implementers {
+                id: task.id.clone(),
+                count: 1,
+            },
+            TaskCmd::Release {
+                id: task.id.clone(),
+            },
+            TaskCmd::List {
+                all: true,
+                json: false,
+            },
+        ] {
+            task_cmd_on(command, q.clone()).await.unwrap();
+        }
     }
 
     #[test]
@@ -9570,9 +9570,7 @@ command = ['sh', '-c', 'cat >/dev/null; printf "%s" "{\"duplicate\":true,\"reaso
 
     #[test]
     fn task_edit_cli_replaces_text_but_keeps_identity_and_is_refused_once_running() {
-        on_cli_stack(
-            task_edit_cli_replaces_text_but_keeps_identity_and_is_refused_once_running_case,
-        );
+        on_cli_stack(task_edit_cli_replaces_text_but_keeps_identity_and_is_refused_once_running_case);
     }
 
     async fn task_edit_cli_replaces_text_but_keeps_identity_and_is_refused_once_running_case() {
