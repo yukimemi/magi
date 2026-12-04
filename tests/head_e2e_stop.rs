@@ -149,7 +149,7 @@ async fn conclusive_head_e2e_stop_holds_once_suppresses_automatic_retries_and_al
 
     // --- Lap 1: executes verify_current_head once, fails conclusively, settles to one machine hold.
     run_serve_lap(serve_opts(&fx.repo, &config_path, &wt_root)).await;
-    magi::chat_notify::sweep(&queue, &talks, &home);
+    magi::chat_notify::sweep(&queue, &talks, &home, None);
     magi::notice_delivery::sweep(&queue, &talks, &home, &fx.repo);
 
     let t1 = queue.get(&task_id).unwrap();
@@ -219,7 +219,7 @@ async fn conclusive_head_e2e_stop_holds_once_suppresses_automatic_retries_and_al
         }
 
         run_serve_lap(serve_opts(&fx.repo, &config_path, &wt_root)).await;
-        magi::chat_notify::sweep(&reopened_queue, &reopened_talks, &home);
+        magi::chat_notify::sweep(&reopened_queue, &reopened_talks, &home, None);
         magi::notice_delivery::sweep(&reopened_queue, &reopened_talks, &home, &fx.repo);
     }
 
@@ -232,7 +232,7 @@ async fn conclusive_head_e2e_stop_holds_once_suppresses_automatic_retries_and_al
         })
         .unwrap();
     run_serve_lap(serve_opts(&fx.repo, &config_path, &wt_root)).await;
-    magi::chat_notify::sweep(&queue, &talks, &home);
+    magi::chat_notify::sweep(&queue, &talks, &home, None);
     magi::notice_delivery::sweep(&queue, &talks, &home, &fx.repo);
 
     // Simulate a crash leaving the task at Running after verify_current_head saved
@@ -245,7 +245,7 @@ async fn conclusive_head_e2e_stop_holds_once_suppresses_automatic_retries_and_al
         })
         .unwrap();
     run_serve_lap(serve_opts(&fx.repo, &config_path, &wt_root)).await;
-    magi::chat_notify::sweep(&queue, &talks, &home);
+    magi::chat_notify::sweep(&queue, &talks, &home, None);
     magi::notice_delivery::sweep(&queue, &talks, &home, &fx.repo);
 
     let t_after_laps = queue.get(&task_id).unwrap();
@@ -267,7 +267,7 @@ async fn conclusive_head_e2e_stop_holds_once_suppresses_automatic_retries_and_al
         })
         .unwrap();
     run_serve_lap(serve_opts(&fx.repo, &config_path, &wt_root)).await;
-    magi::chat_notify::sweep(&queue, &talks, &home);
+    magi::chat_notify::sweep(&queue, &talks, &home, None);
     magi::notice_delivery::sweep(&queue, &talks, &home, &fx.repo);
 
     let t_owner = queue.get(&task_id).unwrap();
@@ -312,7 +312,7 @@ async fn conclusive_head_e2e_stop_holds_once_suppresses_automatic_retries_and_al
     run_serve_lap(serve_opts(&fx.repo, &config_path, &wt_root)).await;
     assert_eq!(queue.get(&task_id).unwrap().passes.len(), incorporated_task.passes.len());
     assert_eq!(count(&counter), 1);
-    magi::chat_notify::sweep(&queue, &talks, &home);
+    magi::chat_notify::sweep(&queue, &talks, &home, None);
     magi::notice_delivery::sweep(&queue, &talks, &home, &fx.repo);
     assert_eq!(chat_notice_count(&talks, &chat.id), 1);
     git_sync(&fx.repo, &["merge", "--ff-only", &intermediate]);
@@ -329,7 +329,7 @@ async fn conclusive_head_e2e_stop_holds_once_suppresses_automatic_retries_and_al
     let report = triage::run_once(&queue, &questions, Some(&config_path), Timestamp::now());
     assert_eq!(report.resumed, vec![task_id.clone()], "changed base unlocks triage resume");
     run_serve_lap(serve_opts(&fx.repo, &config_path, &wt_root)).await;
-    magi::chat_notify::sweep(&queue, &talks, &home);
+    magi::chat_notify::sweep(&queue, &talks, &home, None);
     magi::notice_delivery::sweep(&queue, &talks, &home, &fx.repo);
 
     let t2 = queue.get(&task_id).unwrap();

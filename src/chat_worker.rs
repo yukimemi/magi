@@ -297,7 +297,7 @@ pub async fn run_turn_worker(home: &std::path::Path, payload: serde_json::Value)
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 continue;
             }
-            let (cfg, _) = Config::discover(&fresh.repo, None)?;
+            let cfg = fresh.config()?;
             let (text, turn_index) = if let Some(index) = recorded_turn {
                 let turn = fresh
                     .turns

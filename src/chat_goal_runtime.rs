@@ -544,7 +544,7 @@ pub(crate) async fn run_wake(
     // Conversation settings still control its seat, cwd and sandbox. Git and
     // forge observations use the goal target, and typed effects resolve against
     // their own verified task/run records, not this invocation configuration.
-    let (cfg, _) = crate::config::Config::discover(&talk.repo, None)?;
+    let cfg = talk.config()?;
     run_wake_with_config(talks, chat, id, generation, &cfg).await
 }
 

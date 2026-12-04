@@ -24,7 +24,7 @@ use anyhow::{Result, bail};
 use jiff::Timestamp;
 
 use crate::prompt::{ChatTaskNotice, NoticeDisplay, chat_task_report};
-use crate::queue::{ChatNotice, ChatNoticeOutcome, Queue, Task, TaskStatus};
+use crate::queue::{ChatNotice, ChatNoticeOutcome, ChatReservation, Queue, Task, TaskStatus};
 use crate::talk::{self, Talks};
 
 /// Durable association between an automatic send and the task/run it reports.
@@ -432,7 +432,7 @@ async fn collect_outcome(
     let task = Queue::at(home.join("queue"))
         .get(&reference.task)
         .context("task lookup")?;
-    if task.filed_by_chat() != Some(talk.id.as_str()) {
+    if task.filed_by_chat() != Some(talk.id.as_str()) && task.chat.as_deref() != Some(&talk.id) {
         bail!("task lookup: task does not belong to this conversation");
     }
     let reported_run = reference.run.as_deref();
@@ -703,7 +703,8 @@ fn deliver(
     talk_id: &str,
     key: &str,
 ) -> Result<(ChatNoticeOutcome, bool)> {
-    let gone = || !talks.list().iter().any(|t| t.id == talk_id);
+    // `Talks::list` omits unreadable records, so only a missing file is gone.
+    let gone = || talks.missing(talk_id);
     let mut talk = match talks.get(talk_id) {
         Ok(t) => t,
         Err(_) if gone() => return Ok((ChatNoticeOutcome::Skipped, false)),
@@ -772,9 +773,72 @@ fn recovery_recurrence(home: &Path, task: &Task) -> Option<String> {
     (!task.chat_notices.contains(&key)).then_some(key)
 }
 
-/// Report every chat-filed task whose final state has not been reported.
-/// Returns the talk ids that got a new draft.
-pub fn sweep(queue: &Queue, talks: &Talks, home: &Path) -> Vec<String> {
+/// Chats owed the report for `key`: a completion also goes to the task's linked
+/// chat, deduplicated against the filing chat.
+fn recipients(task: &Task, key: &str) -> Vec<String> {
+    let mut out: Vec<String> = task
+        .filed_by_chat()
+        .map(str::to_owned)
+        .into_iter()
+        .collect();
+    if key.starts_with("done")
+        && let Some(chat) = &task.chat
+        && !out.contains(chat)
+    {
+        out.push(chat.clone());
+    }
+    out
+}
+
+/// Whether a task not filed by a chat may get its completion chat reserved.
+fn completion_chat_enabled(task: &Task, explicit_config: Option<&Path>) -> Result<bool> {
+    let (cfg, _) = crate::config::Config::discover(&task.repo, explicit_config)?;
+    Ok(cfg.talk.completion_chat)
+}
+
+/// Reserve and establish the canonical task chat, outside the task lock
+/// (`task_chat::destination` takes it). `Pending` is persisted first so a
+/// creation interrupted after the destination was recorded is retried.
+fn reserve_chat(
+    queue: &Queue,
+    talks: &Talks,
+    id: &str,
+    explicit_config: Option<&Path>,
+) -> Result<()> {
+    if let Err(error) = crate::task_chat::completion_destination(queue, talks, id, explicit_config)
+    {
+        let task = queue.get(id)?;
+        // Deletion can win after creation but before establishment was saved.
+        // Only a durable deletion record and definite absence settle that race.
+        if task.chat_reservation != ChatReservation::Pending
+            || !task
+                .chat
+                .as_deref()
+                .is_some_and(|chat| talks.missing(chat) && talks.deleted(chat).unwrap_or(false))
+        {
+            return Err(error);
+        }
+        queue.modify(id, |t| {
+            if t.chat == task.chat && t.chat_reservation == ChatReservation::Pending {
+                t.chat_reservation = ChatReservation::Established;
+                return true;
+            }
+            false
+        })?;
+    }
+    Ok(())
+}
+
+/// Report every task whose final state has not been reported. Chat-filed tasks
+/// report to their chat; a human- or issue-filed completion reports to its
+/// linked task chat, created when it has none. Returns the talk ids that got a
+/// new draft.
+pub fn sweep(
+    queue: &Queue,
+    talks: &Talks,
+    home: &Path,
+    explicit_config: Option<&Path>,
+) -> Vec<String> {
     let mut posted = Vec::new();
     for task in queue.list() {
         let recurrence = task.chat_notice_due().is_none()
@@ -784,41 +848,85 @@ pub fn sweep(queue: &Queue, talks: &Talks, home: &Path) -> Vec<String> {
                 .filed_by_chat()
                 .and_then(|id| talks.get(id).ok())
                 .is_some_and(|talk| {
-                    crate::config::Config::discover(&talk.repo, None)
-                        .is_ok_and(|(cfg, _)| cfg.talk.standing_authorization)
+                    talk.config()
+                        .is_ok_and(|cfg| cfg.talk.standing_authorization)
                 });
         if !recurrence && task.chat_notice_due().is_none() {
             continue;
         }
-        let result = queue.modify(&task.id, |t| {
-            // Re-judged under the task's lock, on the stored record.
-            let (Some(key), Some(talk_id)) = (
-                t.chat_notice_due()
-                    .or_else(|| recurrence.then(|| recovery_recurrence(home, t)).flatten()),
-                t.filed_by_chat().map(str::to_owned),
-            ) else {
-                return false;
-            };
-            match deliver(talks, home, t, &talk_id, &key) {
-                Ok((outcome, added)) => {
-                    if added {
-                        posted.push(talk_id);
+        // Unfiled-by-chat completions need a chat before anything is recorded.
+        let mut disabled = false;
+        if task.filed_by_chat().is_none() {
+            match completion_chat_enabled(&task, explicit_config) {
+                Ok(true)
+                    if task.chat.is_none() || task.chat_reservation == ChatReservation::Pending =>
+                {
+                    if let Err(e) = reserve_chat(queue, talks, &task.id, explicit_config) {
+                        tracing::warn!(
+                            "completion chat for task {} not ready: {e:#}",
+                            task.short()
+                        );
+                        continue;
                     }
-                    if !t.chat_notices.contains(&key) {
-                        t.chat_notices.push(key.clone());
-                    }
-                    t.chat_notice = Some(ChatNotice {
-                        key,
-                        at: Timestamp::now(),
-                        outcome,
-                    });
-                    true
                 }
+                Ok(true) => {}
+                Ok(false) => disabled = true,
                 Err(e) => {
-                    tracing::warn!("chat notice for task {} not queued: {e:#}", t.short());
-                    false
+                    tracing::warn!("completion chat policy for task {}: {e:#}", task.short());
+                    continue;
                 }
             }
+        }
+        let result = queue.modify(&task.id, |t| {
+            // Re-judged under the task's lock, on the stored record.
+            let Some(key) = t
+                .chat_notice_due()
+                .or_else(|| recurrence.then(|| recovery_recurrence(home, t)).flatten())
+            else {
+                return false;
+            };
+            let unestablished = t.filed_by_chat().is_none()
+                && (t.chat.is_none() || t.chat_reservation == ChatReservation::Pending);
+            if unestablished && !disabled {
+                // Reserved after our check, or the reservation did not stick:
+                // never acknowledge a report with no destination.
+                return false;
+            }
+            let targets = if disabled {
+                Vec::new()
+            } else {
+                recipients(t, &key)
+            };
+            let mut any_posted = false;
+            for talk_id in targets {
+                match deliver(talks, home, t, &talk_id, &key) {
+                    Ok((outcome, added)) => {
+                        any_posted |= outcome == ChatNoticeOutcome::Posted;
+                        if added {
+                            posted.push(talk_id);
+                        }
+                    }
+                    Err(e) => {
+                        // Chats already served hold their own receipt, so the
+                        // retry only reaches the ones still owed.
+                        tracing::warn!("chat notice for task {} not queued: {e:#}", t.short());
+                        return false;
+                    }
+                }
+            }
+            if !t.chat_notices.contains(&key) {
+                t.chat_notices.push(key.clone());
+            }
+            t.chat_notice = Some(ChatNotice {
+                key,
+                at: Timestamp::now(),
+                outcome: if any_posted {
+                    ChatNoticeOutcome::Posted
+                } else {
+                    ChatNoticeOutcome::Skipped
+                },
+            });
+            true
         });
         if let Err(e) = result {
             tracing::warn!("chat notice for task {}: {e:#}", task.short());
@@ -1451,5 +1559,382 @@ mod tests {
         run["head_e2e"]["outcomes"][0]["code"] = serde_json::json!(0);
         let resolved = run_snapshot(&run);
         assert!(resolved["current_e2e_failure"].is_null(), "{resolved}");
+    }
+    struct Home {
+        tmp: tempfile::TempDir,
+        queue: Queue,
+        talks: Talks,
+    }
+
+    impl Home {
+        fn new(talk_config: &str) -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = tmp.path().join("repo");
+            std::fs::create_dir_all(&repo).unwrap();
+            let h = Self {
+                queue: Queue::at(tmp.path().join("queue")),
+                talks: Talks::at(tmp.path().join("talks")),
+                tmp,
+            };
+            h.config(talk_config);
+            h
+        }
+
+        fn repo(&self) -> std::path::PathBuf {
+            self.tmp.path().join("repo")
+        }
+
+        fn config(&self, talk_config: &str) {
+            std::fs::write(
+                self.repo().join("magi.toml"),
+                format!(
+                    "[[agents]]\nid = \"w\"\nkind = \"command\"\ncommand = [\"w\"]\n\n[roles]\nchatter = [\"w\"]\n\n{talk_config}"
+                ),
+            )
+            .unwrap();
+        }
+
+        fn sweep(&self) -> Vec<String> {
+            sweep(&self.queue, &self.talks, self.tmp.path(), None)
+        }
+
+        fn task(&self, source: Source) -> Task {
+            let mut t = Task::new("t".into(), "do it".into(), self.repo(), source);
+            t.start("run-1".into());
+            let ctx = crate::queue::CompletionContext::new(
+                crate::queue::CompletionActor::DaemonSettle,
+                None,
+                self.tmp.path(),
+                &t,
+            );
+            t.succeed(ctx);
+            self.queue.put(&mut t).unwrap();
+            t
+        }
+
+        fn drafts(&self, id: &str) -> usize {
+            self.talks.get(id).unwrap().pending_messages.len()
+        }
+
+        fn chat(&self, id: &str) {
+            let mut talk: talk::Talk = serde_json::from_value(serde_json::json!({
+                "schema":1,"id":id,"repo":self.repo(),"agent":"w","status":"open","turns":[],
+                "created_at":Timestamp::now(),"updated_at":Timestamp::now(),
+                "seat":crate::agent::SeatState::new("talk","w",1)
+            }))
+            .unwrap();
+            self.talks.put(&mut talk).unwrap();
+        }
+    }
+
+    // Model a crash between shared destination creation and its receipt.
+    fn interrupted_after_creation(h: &Home, t: &Task) -> talk::Talk {
+        let id = format!("task-{}", t.id);
+        h.queue
+            .modify(&t.id, |t| {
+                t.chat = Some(id.clone());
+                t.chat_reservation = ChatReservation::Pending;
+                true
+            })
+            .unwrap();
+        crate::task_chat::destination_in(&h.talks, &t.repo, &id).unwrap()
+    }
+
+    #[test]
+    fn a_human_completion_creates_its_task_chat_through_the_canonical_path() {
+        let h = Home::new("");
+        let t = h.task(Source::Human);
+        let id = format!("task-{}", t.id);
+        assert!(!h.talks.path_of(&id).exists(), "nothing pre-seeded");
+        assert_eq!(h.sweep(), vec![id.clone()]);
+        assert_eq!(h.drafts(&id), 1);
+        let saved = h.queue.get(&t.id).unwrap();
+        assert_eq!(saved.chat.as_deref(), Some(id.as_str()));
+        assert_eq!(saved.chat_reservation, ChatReservation::Established);
+        assert!(saved.chat_notice_due().is_none());
+        assert!(h.sweep().is_empty());
+        assert_eq!(h.drafts(&id), 1, "a second sweep is a no-op");
+    }
+
+    #[test]
+    fn an_interrupted_chat_creation_is_retried_and_never_acknowledged() {
+        let h = Home::new("");
+        let t = h.task(Source::Human);
+        let id = format!("task-{}", t.id);
+        // Fail inside destination, after it persists the canonical link.
+        let obstruction = h.talks.path_of(&id);
+        std::fs::create_dir_all(&obstruction).unwrap();
+        assert!(h.sweep().is_empty());
+        let stuck = h.queue.get(&t.id).unwrap();
+        assert_eq!(stuck.chat.as_deref(), Some(id.as_str()));
+        assert_eq!(stuck.chat_reservation, ChatReservation::Pending);
+        assert!(stuck.chat_notice.is_none() && stuck.chat_notices.is_empty());
+        assert!(stuck.chat_notice_due().is_some());
+        std::fs::remove_dir(obstruction).unwrap();
+        assert_eq!(h.sweep(), vec![id.clone()]);
+        assert_eq!(h.drafts(&id), 1);
+        assert_eq!(
+            h.queue.get(&t.id).unwrap().chat_reservation,
+            ChatReservation::Established
+        );
+    }
+
+    #[test]
+    fn completion_retries_a_failed_attention_destination() {
+        let h = Home::new("");
+        let mut t = Task::new("t".into(), "do it".into(), h.repo(), Source::Human);
+        h.queue.put(&mut t).unwrap();
+        let id = format!("task-{}", t.id);
+        let obstruction = h.talks.path_of(&id);
+        std::fs::create_dir_all(&obstruction).unwrap();
+        assert!(crate::task_chat::destination(&h.queue, &h.talks, &t.id).is_err());
+        std::fs::remove_dir(obstruction).unwrap();
+        t = h.queue.get(&t.id).unwrap();
+        assert_eq!(t.chat.as_deref(), Some(id.as_str()));
+        assert_eq!(t.chat_reservation, ChatReservation::Pending);
+        let ctx = crate::queue::CompletionContext::new(
+            crate::queue::CompletionActor::Cli,
+            None,
+            h.tmp.path(),
+            &t,
+        );
+        t.succeed(ctx);
+        h.queue.put(&mut t).unwrap();
+        assert_eq!(h.sweep(), vec![id.clone()]);
+        assert_eq!(h.drafts(&id), 1);
+        let saved = h.queue.get(&t.id).unwrap();
+        assert_eq!(saved.chat_reservation, ChatReservation::Established);
+        assert!(saved.chat_notice_due().is_none());
+    }
+
+    #[test]
+    fn deletion_before_establishment_is_not_recreated() {
+        let h = Home::new("");
+        let t = h.task(Source::Human);
+        let chat = interrupted_after_creation(&h, &t);
+        assert_eq!(
+            h.queue.get(&t.id).unwrap().chat_reservation,
+            ChatReservation::Pending
+        );
+        h.talks.remove(&chat.id).unwrap();
+        assert!(h.sweep().is_empty());
+        assert!(h.talks.missing(&chat.id));
+        let saved = h.queue.get(&t.id).unwrap();
+        assert_eq!(saved.chat_reservation, ChatReservation::Established);
+        assert_eq!(
+            saved.chat_notice.unwrap().outcome,
+            ChatNoticeOutcome::Skipped
+        );
+        assert!(h.sweep().is_empty());
+    }
+
+    #[test]
+    fn deletion_of_a_pending_inherited_destination_is_not_recreated() {
+        let h = Home::new("");
+        let mut t = h.task(Source::Human);
+        h.chat("inherited");
+        t.chat = Some("inherited".into());
+        t.chat_reservation = ChatReservation::Pending;
+        h.queue.put(&mut t).unwrap();
+        h.talks.remove("inherited").unwrap();
+        assert!(h.sweep().is_empty());
+        assert!(h.talks.missing("inherited"));
+        let saved = h.queue.get(&t.id).unwrap();
+        assert_eq!(saved.chat_reservation, ChatReservation::Established);
+        assert_eq!(
+            saved.chat_notice.unwrap().outcome,
+            ChatNoticeOutcome::Skipped
+        );
+    }
+
+    #[test]
+    fn a_disabled_policy_reserves_no_chat_and_still_settles_the_report() {
+        let h = Home::new("[talk]\ncompletion_chat = false\n");
+        let t = h.task(Source::Human);
+        assert!(h.sweep().is_empty());
+        let saved = h.queue.get(&t.id).unwrap();
+        assert!(saved.chat.is_none());
+        assert_eq!(saved.chat_reservation, ChatReservation::None);
+        assert!(saved.chat_notice_due().is_none());
+        assert!(h.talks.list().is_empty());
+    }
+
+    #[test]
+    fn a_disabled_policy_does_not_notify_an_existing_link() {
+        let h = Home::new("[talk]\ncompletion_chat = false\n");
+        let mut t = h.task(Source::Human);
+        h.chat("linked");
+        t.chat = Some("linked".into());
+        h.queue.put(&mut t).unwrap();
+        assert!(h.sweep().is_empty());
+        assert_eq!(h.drafts("linked"), 0);
+        assert!(h.queue.get(&t.id).unwrap().chat_notice_due().is_none());
+        assert!(talks_to_start(&h.talks).is_empty());
+    }
+
+    #[test]
+    fn explicit_daemon_config_overrides_completion_chat_policy() {
+        let h = Home::new("");
+        let explicit = h.tmp.path().join("explicit.toml");
+        std::fs::write(&explicit, "[talk]\ncompletion_chat = false\n").unwrap();
+        let without_chat = h.task(Source::Human);
+        let mut linked = h.task(Source::Human);
+        h.chat("linked");
+        linked.chat = Some("linked".into());
+        h.queue.put(&mut linked).unwrap();
+        assert!(sweep(&h.queue, &h.talks, h.tmp.path(), Some(&explicit)).is_empty());
+        let saved = h.queue.get(&without_chat.id).unwrap();
+        assert!(saved.chat.is_none());
+        assert!(saved.chat_notice_due().is_none());
+        assert_eq!(h.drafts("linked"), 0);
+        assert!(h.queue.get(&linked.id).unwrap().chat_notice_due().is_none());
+        assert!(talks_to_start(&h.talks).is_empty());
+    }
+
+    #[test]
+    fn explicit_daemon_config_also_supplies_the_completion_chat_agent() {
+        let h = Home::new("[talk]\ncompletion_chat = false\n");
+        let explicit = h.tmp.path().join("explicit.toml");
+        std::fs::write(
+            &explicit,
+            "[[agents]]\nid = \"explicit\"\nkind = \"command\"\ncommand = [\"w\"]\n[roles]\nchatter = [\"explicit\"]\n[talk]\ncompletion_chat = true\n",
+        )
+        .unwrap();
+        let task = h.task(Source::Human);
+        let id = format!("task-{}", task.id);
+        assert_eq!(
+            sweep(&h.queue, &h.talks, h.tmp.path(), Some(&explicit)),
+            vec![id.clone()]
+        );
+        assert_eq!(h.talks.get(&id).unwrap().agent, "explicit");
+        assert_eq!(h.drafts(&id), 1);
+    }
+
+    #[test]
+    fn a_pending_completion_does_not_prevent_inquiry_destination_after_reopen() {
+        let h = Home::new("");
+        let mut t = h.task(Source::Human);
+        let chat = interrupted_after_creation(&h, &t);
+        h.talks.remove(&chat.id).unwrap();
+        t = h.queue.get(&t.id).unwrap();
+        let ctx = crate::queue::CompletionContext::new(
+            crate::queue::CompletionActor::Cli,
+            Some("needs more".into()),
+            h.tmp.path(),
+            &t,
+        );
+        t.reopen(ctx).unwrap();
+        h.queue.put(&mut t).unwrap();
+        let (_, recovered) = crate::task_chat::destination(&h.queue, &h.talks, &t.id).unwrap();
+        assert_eq!(recovered.id, chat.id);
+        assert!(h.talks.get(&chat.id).is_ok());
+    }
+
+    #[test]
+    fn completion_does_not_recreate_deleted_inherited_chat() {
+        let h = Home::new("");
+        let mut t = h.task(Source::Human);
+        h.chat("inherited");
+        h.talks.remove("inherited").unwrap();
+        t.origin_chat = Some("inherited".into());
+        h.queue.put(&mut t).unwrap();
+        let canonical = format!("task-{}", t.id);
+        assert_eq!(h.sweep(), vec![canonical.clone()]);
+        assert!(h.talks.missing("inherited"));
+        assert_eq!(h.drafts(&canonical), 1);
+    }
+
+    #[test]
+    fn a_partly_delivered_completion_is_not_duplicated_on_retry() {
+        let h = Home::new("");
+        h.chat("talk-a");
+        h.chat("talk-b");
+        let mut t = Task::new(
+            "t".into(),
+            "do it".into(),
+            h.repo(),
+            Source::Agent {
+                run: "talk-a".into(),
+                node: crate::queue::CHAT_NODE.into(),
+            },
+        );
+        t.chat = Some("talk-b".into());
+        t.start("run-1".into());
+        let ctx = crate::queue::CompletionContext::new(
+            crate::queue::CompletionActor::DaemonSettle,
+            None,
+            h.tmp.path(),
+            &t,
+        );
+        t.succeed(ctx);
+        h.queue.put(&mut t).unwrap();
+        let good = std::fs::read(h.talks.path_of("talk-b")).unwrap();
+        std::fs::write(h.talks.path_of("talk-b"), "{ broken").unwrap();
+        h.sweep();
+        assert_eq!(h.drafts("talk-a"), 1);
+        let pending = h.queue.get(&t.id).unwrap();
+        assert!(
+            pending.chat_notice_due().is_some(),
+            "an unreadable chat is a failure, not a deletion"
+        );
+        std::fs::write(h.talks.path_of("talk-b"), good).unwrap();
+        h.sweep();
+        assert_eq!(h.drafts("talk-a"), 1, "already served chat is not repeated");
+        assert_eq!(h.drafts("talk-b"), 1);
+        assert!(h.queue.get(&t.id).unwrap().chat_notice_due().is_none());
+    }
+
+    #[test]
+    fn a_deleted_linked_chat_is_skipped_and_not_recreated() {
+        let h = Home::new("");
+        let mut t = h.task(Source::Human);
+        t.chat = Some("task-gone".into());
+        t.chat_reservation = ChatReservation::Established;
+        h.queue.put(&mut t).unwrap();
+        assert!(h.sweep().is_empty());
+        assert!(!h.talks.path_of("task-gone").exists());
+        assert!(h.queue.get(&t.id).unwrap().chat_notice_due().is_none());
+    }
+
+    #[test]
+    fn historical_completions_are_not_replayed_and_a_reopened_one_reports_again() {
+        let h = Home::new("");
+        let old = h.task(Source::Human);
+        // Rewrite the stored record the way the previous build left it.
+        let path = h.queue.path_of(&old.id);
+        let mut raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        raw["completion_history"][0]["schema"] = 29.into();
+        raw["schema"] = 29.into();
+        std::fs::write(&path, raw.to_string()).unwrap();
+        // A plain load/save never stamps the schema onto the old completion.
+        let mut loaded = h.queue.get(&old.id).unwrap();
+        h.queue.put(&mut loaded).unwrap();
+        assert!(h.queue.get(&old.id).unwrap().chat_notice_due().is_none());
+        assert!(h.sweep().is_empty());
+        assert!(h.talks.list().is_empty());
+
+        let mut t = h.task(Source::Human);
+        let id = format!("task-{}", t.id);
+        assert_eq!(h.sweep(), vec![id.clone()]);
+        t = h.queue.get(&t.id).unwrap();
+        let ctx = |t: &Task| {
+            crate::queue::CompletionContext::new(
+                crate::queue::CompletionActor::Cli,
+                Some("needs more".into()),
+                h.tmp.path(),
+                t,
+            )
+        };
+        let reopen = ctx(&t);
+        t.reopen(reopen).unwrap();
+        h.queue.put(&mut t).unwrap();
+        assert!(h.queue.get(&t.id).unwrap().chat_notice_due().is_none());
+        let again = ctx(&t);
+        t.succeed(again);
+        h.queue.put(&mut t).unwrap();
+        assert!(h.queue.get(&t.id).unwrap().chat_notice_due().is_some());
+        assert_eq!(h.sweep(), vec![id.clone()]);
+        assert_eq!(h.drafts(&id), 2);
     }
 }

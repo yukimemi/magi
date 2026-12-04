@@ -5428,7 +5428,7 @@ async fn poll(
         triage::apply_answers(queue, &questions);
         reconcile_task_questions(queue, &questions);
         let talks = crate::talk::Talks::at(home.join("talks"));
-        crate::chat_notify::sweep(queue, &talks, home);
+        crate::chat_notify::sweep(queue, &talks, home, opts.config.as_deref());
         crate::notice_delivery::sweep(queue, &talks, home, &opts.repo);
         crate::chat_watch::sweep(home, &talks);
         if let Err(error) = crate::chat_control::reconcile_decisions(queue, home) {
@@ -13606,6 +13606,11 @@ mod tests {
             state.reserve_under(&home).unwrap();
             state.save_under(&home).unwrap();
             let mut task = task();
+            // Completing a human task would reserve a task chat and start a
+            // chat worker; this fixture only exercises answer scheduling. A
+            // linked chat that does not exist is skipped, never created.
+            task.chat = Some("task-fixture".into());
+            task.chat_reservation = crate::queue::ChatReservation::Established;
             task.runs.push(state.id.clone());
             queue.put(&mut task).unwrap();
             let claim = queue.claim(&task.id).unwrap();

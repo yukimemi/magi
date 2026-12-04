@@ -79,6 +79,41 @@ pub(crate) fn destination_checked(
     task_id: &str,
     check: impl FnOnce(&Task) -> Result<()>,
 ) -> Result<(Task, talk::Talk)> {
+    destination_with_policy(queue, talks, task_id, check, false, None)
+}
+
+pub(crate) fn completion_destination(
+    queue: &Queue,
+    talks: &Talks,
+    task_id: &str,
+    explicit_config: Option<&Path>,
+) -> Result<(Task, talk::Talk)> {
+    destination_with_policy(
+        queue,
+        talks,
+        task_id,
+        |task| {
+            anyhow::ensure!(task.chat_notice_due().is_some(), "completion no longer due");
+            anyhow::ensure!(
+                task.chat.is_none()
+                    || task.chat_reservation == crate::queue::ChatReservation::Pending,
+                "task chat already linked"
+            );
+            Ok(())
+        },
+        true,
+        explicit_config,
+    )
+}
+
+fn destination_with_policy(
+    queue: &Queue,
+    talks: &Talks,
+    task_id: &str,
+    check: impl FnOnce(&Task) -> Result<()>,
+    completion: bool,
+    explicit_config: Option<&Path>,
+) -> Result<(Task, talk::Talk)> {
     let mut reserved = None;
     let mut invalid = None;
     queue.modify(task_id, |task| {
@@ -90,11 +125,20 @@ pub(crate) fn destination_checked(
             .chat
             .clone()
             .or_else(|| task.filed_by_chat().map(str::to_owned))
-            .or_else(|| crate::consult::chat_talk_of(&queue.list(), task));
+            .or_else(|| {
+                if completion {
+                    None
+                } else {
+                    crate::consult::chat_talk_of(&queue.list(), task)
+                }
+            });
         // Persist ownership before any talk operation. A failed delivery keeps
         // this reservation so the next sweep uses exactly the same destination.
         let id = associated.unwrap_or_else(|| format!("task-{}", task.id));
         let changed = task.chat.as_ref() != Some(&id);
+        if changed && task.chat_reservation == crate::queue::ChatReservation::None {
+            task.chat_reservation = crate::queue::ChatReservation::Pending;
+        }
         task.chat = Some(id.clone());
         reserved = Some((task.clone(), id));
         changed
@@ -103,18 +147,39 @@ pub(crate) fn destination_checked(
         return Err(error);
     }
     let (task, id) = reserved.context("task chat destination was not reserved")?;
-    let chat = destination_in(talks, &task.repo, &id)?;
+    let chat = destination_in_with_policy(talks, &task.repo, &id, completion, explicit_config)?;
+    // All callers share the reservation receipt. A later completion must
+    // distinguish interrupted creation from deletion of an established chat.
+    queue.modify(task_id, |current| {
+        if current.chat.as_deref() == Some(id.as_str())
+            && current.chat_reservation == crate::queue::ChatReservation::Pending
+        {
+            current.chat_reservation = crate::queue::ChatReservation::Established;
+            return true;
+        }
+        false
+    })?;
     Ok((task, chat))
 }
 
 /// Stable IDs also reserve run-only and home-wide operations conversations.
 /// Creation is serialized by `begin_with_id`; the first repo context persists.
 pub(crate) fn destination_in(talks: &Talks, repo: &Path, id: &str) -> Result<talk::Talk> {
+    destination_in_with_policy(talks, repo, id, false, None)
+}
+
+fn destination_in_with_policy(
+    talks: &Talks,
+    repo: &Path,
+    id: &str,
+    respect_deleted: bool,
+    explicit_config: Option<&Path>,
+) -> Result<talk::Talk> {
     let load = |id: &str| -> Result<talk::Talk> {
-        if talks.path_of(id).exists() {
+        if crate::id_reserve::path_exists(&talks.path_of(id))? {
             talks.get(id)
         } else {
-            let (cfg, _) = Config::discover(repo, None)?;
+            let (cfg, _) = Config::discover(repo, explicit_config)?;
             talk::begin_with_id(
                 talks,
                 &cfg,
@@ -125,7 +190,11 @@ pub(crate) fn destination_in(talks: &Talks, repo: &Path, id: &str) -> Result<tal
                     persona: None,
                     implementers: Some(1),
                 },
-                Some(id.to_owned()),
+                Some(talk::StableDestination {
+                    id: id.to_owned(),
+                    respect_deleted,
+                    explicit_config: explicit_config.map(std::path::absolute).transpose()?,
+                }),
             )
         }
     };

@@ -5766,7 +5766,7 @@ async fn chat_notification_display_hides_machine_context_on_phone_and_desktop() 
         &task,
     ));
     queue.put(&mut task).unwrap();
-    magi::chat_notify::sweep(&queue, &talks, &home);
+    magi::chat_notify::sweep(&queue, &talks, &home, None);
     talk::drain(&mut conversation, &talks).unwrap();
     let watch = magi::prompt::chat_watch_notice(
         "watch-123",
