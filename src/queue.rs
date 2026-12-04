@@ -157,10 +157,17 @@ use crate::id_reserve::{IdSource, path_exists};
 /// (`completion_result`), cached landing audit notes (`landing`), and typed
 /// `awaiting_landing` machine holds. Old records default to change tasks at
 /// generation 0 with no landing note.
-pub const SCHEMA: u32 = 29;
+///
+/// 30: completion reports also go to the task's linked chat for tasks not filed
+/// by a chat. [`CompletionEvent::schema`] records the build that closed the
+/// task, so only completions made by this build are reported and an upgrade
+/// does not replay history. [`Task::chat_reservation`] records whether the
+/// canonical task chat was reserved and then actually established.
+pub const SCHEMA: u32 = 30;
 
 const RECOVERY_HOLD_SCHEMA: u32 = 24;
 const REOPEN_HOLD_SCHEMA: u32 = 28;
+const COMPLETION_REPORT_SCHEMA: u32 = 30;
 
 /// Candidate order only: all claims, lanes and eligibility gates still apply.
 /// Upgrade-parked runs retain their pass-start order ahead of ordinary work,
@@ -563,6 +570,9 @@ pub struct CompletionEvent {
     pub prior_error: Option<String>,
     /// Decision time.
     pub at: Timestamp,
+    /// [`SCHEMA`] of the build that recorded the decision; 0 for older records.
+    #[serde(default)]
+    pub schema: u32,
     /// Run/PR evidence at that time.
     pub run: Option<CompletionRunSnapshot>,
     /// Unknown historical outcomes retained when the owner explicitly discarded.
@@ -928,6 +938,10 @@ pub struct Task {
     /// [`Task::chat_notice_due`]. Never cleared by a release or requeue.
     #[serde(default)]
     pub chat_notice: Option<ChatNotice>,
+    /// Progress of the completion-report chat this build reserved for a task
+    /// that has none. Only ever advances (never rewound by a stale writer).
+    #[serde(default, skip_serializing_if = "ChatReservation::is_none")]
+    pub chat_reservation: ChatReservation,
     /// Delivery ledger, unioned under the task lock even on stale writes.
     #[serde(default)]
     pub chat_notices: Vec<String>,
@@ -1107,6 +1121,27 @@ pub struct TaskPass {
     /// Why the pass parked, when it did.
     #[serde(default)]
     pub parked: Option<crate::run::ParkCause>,
+}
+
+/// How far the canonical chat for a completion report got. Ordered: a record
+/// only moves forward, so a stale snapshot cannot undo an established chat.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatReservation {
+    /// Nothing reserved by the completion report.
+    #[default]
+    None,
+    /// The destination was recorded but the chat is not known to exist yet; an
+    /// interrupted creation is retried and the report is never acknowledged.
+    Pending,
+    /// The chat was created or found through `task_chat::destination`.
+    Established,
+}
+
+impl ChatReservation {
+    fn is_none(&self) -> bool {
+        *self == Self::None
+    }
 }
 
 /// What became of a completion notice. See [`Task::chat_notice`].
@@ -1383,6 +1418,7 @@ impl Task {
             held_at: None,
             park_reason: None,
             chat_notice: None,
+            chat_reservation: ChatReservation::None,
             chat_notices: Vec::new(),
             hold_notice_cause: None,
             passes: Vec::new(),
@@ -1685,9 +1721,14 @@ impl Task {
     }
 
     /// A chat-filed task owes each material final outcome at most one notice.
+    ///
+    /// A task not filed by a chat (human, issue) owes only its completion, and
+    /// only when this build recorded it ([`CompletionEvent::schema`]).
     pub fn chat_notice_due(&self) -> Option<String> {
-        self.filed_by_chat()?;
         if self.schema < 13 {
+            return None;
+        }
+        if self.filed_by_chat().is_none() && !self.completed_by_current_build() {
             return None;
         }
         let key = self.chat_notice_key()?;
@@ -1704,6 +1745,19 @@ impl Task {
             }
             _ => Some(key),
         }
+    }
+
+    /// A done task of any source whose latest completion was recorded by a
+    /// build that reports human-filed completions.
+    fn completed_by_current_build(&self) -> bool {
+        self.status == TaskStatus::Done
+            && !matches!(self.source, Source::Agent { .. })
+            && self
+                .completion_history
+                .iter()
+                .rev()
+                .find(|event| event.action == CompletionAction::Complete)
+                .is_some_and(|event| event.schema >= COMPLETION_REPORT_SCHEMA)
     }
 
     /// Short form used in reports, matching a run's short id.
@@ -1861,6 +1915,7 @@ impl Task {
             discard: context.discard,
             prior_status: self.status,
             at: Timestamp::now(),
+            schema: SCHEMA,
             prior_hold_reason: self.hold_reason.clone(),
             prior_block_reason: self.block_reason.clone(),
             prior_error: self.last_error.clone(),
@@ -4070,6 +4125,7 @@ impl Queue {
                 task.issue = stored.issue.clone();
             }
             append_missing(&mut task.chat_notices, stored.chat_notices);
+            task.chat_reservation = task.chat_reservation.max(stored.chat_reservation);
             for failure in stored.startup_failures {
                 task.record_startup_failure(failure);
             }
@@ -8072,16 +8128,43 @@ mod tests {
         assert_eq!(t.chat_notice_due(), None, "no progress, same cause");
     }
 
+    fn human_key(t: &Task) -> Option<String> {
+        t.chat_notice_key().filter(|k| k.starts_with("done:"))
+    }
+
     #[test]
     fn a_chat_notice_needs_a_chat_source_and_a_current_schema() {
         let mut human = task("h");
         human.succeed(completion(&human));
-        assert_eq!(human.chat_notice_due(), None);
+        assert!(
+            human
+                .chat_notice_due()
+                .is_some_and(|k| k.starts_with("done:")),
+            "a completion this build recorded reaches the linked task chat"
+        );
+        human.completion_history[0].schema = COMPLETION_REPORT_SCHEMA - 1;
+        assert_eq!(
+            human.chat_notice_due(),
+            None,
+            "an older completion stays quiet"
+        );
+        let mut held_human = task("hh");
+        held_human.hold_manual(None);
+        assert_eq!(
+            held_human.chat_notice_due(),
+            None,
+            "only completion is reported"
+        );
         // A follow-up only inherits the chat; it did not file the task.
         let mut inherited = task("i");
         inherited.origin_chat = Some("20260902-000000-beef".to_owned());
         inherited.succeed(completion(&inherited));
-        assert_eq!(inherited.chat_notice_due(), None);
+        assert_eq!(
+            inherited.chat_notice_due(),
+            human_key(&inherited),
+            "reported as a human-filed completion, not as a chat's own task"
+        );
+        assert_eq!(inherited.filed_by_chat(), None);
         let mut old = chat_task();
         old.schema = 12;
         old.status = TaskStatus::Done;

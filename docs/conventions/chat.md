@@ -221,6 +221,20 @@ own turn machinery runs it. No new seat, no new waiter, never a fresh agent.
 - **Closed or deleted is skipped** (`ChatNoticeOutcome::Skipped`, recorded so
   it is not retried), never reopened - unlike `consult::begin`. A transient I/O
   error records nothing and the next tick retries.
+- **Completion also reaches the linked task chat.** A `Done` task not filed by a
+  chat (human, issue) is reported when its latest `Complete`
+  `CompletionEvent::schema` is at least 30 (`queue::SCHEMA` 30; stamped by the
+  transition, never by load/save, so an upgrade replays no history and a
+  reopened-then-completed task reports again under a new `done:<occurrence>`).
+  Recipients for a completion key are the filing chat plus `Task::chat`,
+  deduplicated; each chat's own semantic receipt makes a retry a no-op, and the
+  task-level key is recorded only once every recipient was served or skipped.
+  With no chat, `sweep` reserves `task-<id>` through `task_chat::destination`
+  outside the task lock, persisting `Task::chat_reservation` (`Pending`, then
+  `Established`) so an interrupted creation is retried and never acknowledged.
+  `[talk] completion_chat = false` reserves nothing. A missing chat file is a
+  deletion (skipped, never recreated); any other load error is retried. The
+  chat's own tasks panel is labelled "Linked tasks", not "Filed from here".
 - **Starting the turn.** `chat_notify::start_turns` reserves a detached Chat
   worker for notification-only pending input. The worker takes the talk's
   cross-process turn lease and retains its existing seat/session. An operator's

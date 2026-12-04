@@ -1310,7 +1310,7 @@ li[data-tone="wait"] > .card-tail { border-left-color: var(--gold-line); border-
    in its summary, not just a count, and that string's length depends on how
    many distinct statuses are in play - up to five - rather than on how many
    tasks were filed. On a phone, a busy conversation spread across every
-   status does not fit next to "Filed from here" on one line, so the count
+   status does not fit next to "Linked tasks" on one line, so the count
    is let wrap onto more than one line rather than clipped on the first -
    an ellipsis mid-breakdown would hide exactly the states an operator opened
    the row to check. What must not happen is the *panel* growing with it: the
