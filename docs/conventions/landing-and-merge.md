@@ -597,3 +597,19 @@ return `land::GhOutput { ok, stdout, stderr }` (keeping `GH_REPO` stripped):
   (including `404` responses and refused-merge output) are preserved.
 - Non-empty `stderr` on exit 0 is logged via `tracing::debug!` inside
   `GhOutput::from_output` without recording command arguments.
+
+## Final integration is one fair turn per repository and target branch
+
+`src/integration_lane.rs` serializes only the final base sync, integrated
+verification, CI watch and merge (`Runner::enter_lane`, entered before the last
+`sync_to_base`, in `merge` and in `run_land`). Implementation, initial review and
+ordinary tests stay parallel. The lane key is the canonical git-common-dir,
+remote and target branch. Tickets are monotonic (FIFO); the turn is an OS lock,
+so a dead executor never blocks successors, and a ticket whose claim is free and
+that is not `parked` is an orphan that is skipped and deleted. A run that stops
+waiting parks its ticket and keeps its number; parked tickets expire after seven
+days and are capped at 64 per lane. Waiting is a `ResourceBlocked` outcome, so it
+is refunded and never spends an attempt, round, sync or CI budget. The turn is
+released on every exit from `execute_graph` (owner wait, park, block, failure),
+so an owner question never holds the lane, and a resumed run re-enters, resyncs
+and re-verifies; exact-head owner approval is unchanged.

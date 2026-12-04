@@ -300,6 +300,10 @@ pub struct Runner {
     /// on. Unlike `pause`, a fresh, unshared handle per run - see
     /// [`Runner::watch_interrupt`].
     interrupt: Pause,
+    /// This run's seat in its repository/target-branch integration lane,
+    /// held from the end of the ordinary review until the executor leaves the
+    /// graph. See [`crate::integration_lane`].
+    lane: Option<crate::integration_lane::Entry>,
 }
 
 /// Where the branch's own commits start: its merge base with the base branch
@@ -806,6 +810,7 @@ impl Runner {
             sem: Arc::new(Semaphore::new(max_parallel)),
             pause: Pause::new(),
             interrupt: Pause::new(),
+            lane: None,
         })
     }
 
@@ -997,6 +1002,7 @@ impl Runner {
             sem: Arc::new(Semaphore::new(max_parallel)),
             pause: Pause::new(),
             interrupt: Pause::new(),
+            lane: None,
         })
     }
 
@@ -1121,6 +1127,7 @@ impl Runner {
             sem: Arc::new(Semaphore::new(max_parallel)),
             pause: Pause::new(),
             interrupt: Pause::new(),
+            lane: None,
         })
     }
 
@@ -1687,6 +1694,7 @@ impl Runner {
             sem: Arc::new(Semaphore::new(max_parallel)),
             pause: Pause::new(),
             interrupt: Pause::new(),
+            lane: None,
         })
     }
 
@@ -2292,6 +2300,48 @@ impl Runner {
     }
 
     async fn execute_graph(&mut self) -> Result<()> {
+        let result = self.execute_graph_inner().await;
+        // Every exit - done, parked, blocked on the owner, or failed - gives
+        // the lane's turn back to the next run in line.
+        self.lane = None;
+        result
+    }
+
+    /// Take this run's turn in the final-integration lane of its repository
+    /// and target branch (idempotent). `Ok(false)` means the wait ended in a
+    /// resource stop that was recorded and saved: the caller stops walking the
+    /// graph. A wait is scheduling, so it is refunded like any other resource
+    /// block and never spends a sync, round or CI budget.
+    async fn enter_lane(&mut self) -> Result<bool> {
+        if self.lane.is_some() || self.state.config.merge.mode == MergeMode::None {
+            return Ok(true);
+        }
+        let repo = self.state.repo.clone();
+        let common = crate::repo_lock::common_dir(&repo)
+            .await?
+            .unwrap_or_else(|| repo.clone());
+        let dir = crate::integration_lane::lane_dir(
+            &crate::run::home(),
+            &common,
+            &self.state.config.merge.remote,
+            &self.state.base_branch,
+        );
+        let wait = self.repository_wait();
+        match crate::integration_lane::Entry::enter(&dir, &self.state.id, &wait).await {
+            Ok(entry) => {
+                self.lane = Some(entry);
+                Ok(true)
+            }
+            Err(e) if e.is::<crate::repo_lock::ResourceBlocked>() => {
+                record_repository_block(&mut self.state, &e);
+                self.stop_for_resource()?;
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn execute_graph_inner(&mut self) -> Result<()> {
         // Even a terminal run may reenter through an explicit recovery action.
         // Restore before prep shortcuts, saved conversations or graph nodes use
         // a disposable path; GC may already have removed its original objects.
@@ -2693,6 +2743,11 @@ impl Runner {
         }
         self.review_loop().await?;
         if self.resource_halt()? {
+            return Ok(());
+        }
+        // Ordinary work is done. The last base sync, the integrated
+        // verification and the merge are this lane's one serialized turn.
+        if self.state.status != RunStatus::AlreadyInBase && !self.enter_lane().await? {
             return Ok(());
         }
         self.sync_to_base().await?;
@@ -10320,6 +10375,9 @@ impl Runner {
             self.state.save()?;
             return Ok(());
         }
+        if !self.enter_lane().await? {
+            return Ok(());
+        }
         let wait = self.repository_wait();
         if !verify_current_head(&mut self.state, &winner, &wait).await? {
             return Ok(());
@@ -10601,6 +10659,9 @@ impl Runner {
             .unwrap_or_default();
         let url = url.lines().next().unwrap_or("").trim().to_owned();
         if !url.starts_with("http") {
+            return Ok(());
+        }
+        if !self.enter_lane().await? {
             return Ok(());
         }
         // A land failure is not a lost run: the work is on a branch and the
@@ -13852,6 +13913,7 @@ pub(crate) async fn repair_landing_gate(
         state: state.clone(),
         pause: Pause::new(),
         interrupt: Pause::new(),
+        lane: None,
     };
     let result = runner.gate_fix_round(winner, outcomes).await;
     *state = runner.state;
@@ -20742,6 +20804,33 @@ esac
         assert!(runner.state.deliberation.is_empty());
     }
 
+    #[tokio::test]
+    async fn final_integration_waits_are_resource_blocks_per_repository_and_branch() {
+        let lane_runner = |branch: &str| {
+            let mut runner = runner_at(RunStatus::Gating);
+            runner.state.config.merge.mode = MergeMode::Pr;
+            runner.state.config.graph.timeout_resource_wait = 1;
+            runner.state.repo = PathBuf::from(format!("/nonexistent/lane-{}", std::process::id()));
+            runner.state.base_branch = branch.to_owned();
+            runner
+        };
+        let mut first = lane_runner("main");
+        let mut second = lane_runner("main");
+        let mut other_branch = lane_runner("release");
+        assert!(first.enter_lane().await.unwrap());
+        // Independent target branches never wait on each other.
+        assert!(other_branch.enter_lane().await.unwrap());
+        // The same lane: refunded resource stop, not a failure or a budget spend.
+        assert!(!second.enter_lane().await.unwrap());
+        assert_eq!(second.state.status, RunStatus::Blocked);
+        let block = second.state.resource_block.clone().expect("resource block");
+        assert!(block.detail.contains("integration lane"), "{}", block.detail);
+        // Giving the turn back (any executor exit) lets the parked run in.
+        first.lane = None;
+        second.state.resource_block = None;
+        assert!(second.enter_lane().await.unwrap());
+    }
+
     /// A minimal, git-free `Runner` at a given status — `settle_questions`
     /// reads nothing else off it.
     fn runner_at(status: RunStatus) -> Runner {
@@ -20777,6 +20866,7 @@ esac
             sem: Arc::new(Semaphore::new(1)),
             pause: Pause::new(),
             interrupt: Pause::new(),
+            lane: None,
         }
     }
 
@@ -22393,6 +22483,7 @@ esac
             sem: Arc::new(Semaphore::new(1)),
             pause: Pause::new(),
             interrupt: Pause::new(),
+            lane: None,
         };
 
         runner.merge().await.expect("merge");
@@ -22506,6 +22597,7 @@ esac
             sem: Arc::new(Semaphore::new(1)),
             pause: Pause::new(),
             interrupt: Pause::new(),
+            lane: None,
         };
 
         runner.merge().await.expect("merge");
@@ -22608,6 +22700,7 @@ esac
             sem: Arc::new(Semaphore::new(1)),
             pause: Pause::new(),
             interrupt: Pause::new(),
+            lane: None,
         };
 
         runner.gate().await.expect("gate");
@@ -22756,6 +22849,7 @@ esac
             sem: Arc::new(Semaphore::new(1)),
             pause: Pause::new(),
             interrupt: Pause::new(),
+            lane: None,
         };
 
         runner.gate().await.expect("gate");
@@ -23190,6 +23284,7 @@ esac
             sem: Arc::new(Semaphore::new(1)),
             pause: Pause::new(),
             interrupt: Pause::new(),
+            lane: None,
         };
 
         let started_marker = repo.join("started.marker");
@@ -23297,6 +23392,7 @@ esac
                 sem: Arc::new(Semaphore::new(1)),
                 pause: Pause::new(),
                 interrupt: Pause::new(),
+                lane: None,
             };
             let shell = runner.state.config.shell();
             runner
@@ -23439,6 +23535,7 @@ esac
             sem: Arc::new(Semaphore::new(1)),
             pause: Pause::new(),
             interrupt: Pause::new(),
+            lane: None,
         };
 
         let shell = runner.state.config.shell();
@@ -23834,6 +23931,7 @@ esac
             sem: Arc::new(Semaphore::new(1)),
             pause: Pause::new(),
             interrupt: Pause::new(),
+            lane: None,
         };
 
         // The lease is still held throughout, so this reentry's own retry is
@@ -24024,6 +24122,7 @@ esac
             sem: Arc::new(Semaphore::new(1)),
             pause: Pause::new(),
             interrupt: Pause::new(),
+            lane: None,
         };
 
         // `execute`, not `merge` directly: the Landing-resume shortcut lives

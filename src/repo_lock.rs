@@ -85,7 +85,10 @@ impl WaitPolicy {
         (self.cancelled)()
     }
 
-    async fn wait<T>(&self, future: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    pub(crate) async fn wait<T>(
+        &self,
+        future: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
         self.wait_inner(future, true).await
     }
 

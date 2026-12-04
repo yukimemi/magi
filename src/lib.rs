@@ -72,6 +72,7 @@ pub mod head_e2e_stop;
 mod id_reserve;
 mod immediate_filing_control;
 pub mod incremental;
+mod integration_lane;
 pub mod land;
 pub mod land_sync_recovery;
 pub mod land_sync_recovery_control;
