@@ -1585,6 +1585,19 @@ pub struct ReviewRound {
     pub verdict: Option<ReviewVote>,
 }
 
+/// A repair publication saved before its push: the lease taken, the exact
+/// verified commit sent and the public branch. Observation freshness may be
+/// judged against it; it never authorizes overwriting anything.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrPublication {
+    /// Public head the push leased (the head the forge showed before it).
+    pub previous: String,
+    /// Verified commit pushed.
+    pub head: String,
+    /// Public branch pushed to.
+    pub branch: String,
+}
+
 /// A merge-approval question and the head commit it was asked about.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LandApproval {
@@ -2897,6 +2910,12 @@ pub struct RunState {
     /// Repair history on this same PR and run; no second task owns the branch.
     #[serde(default)]
     pub merge_repairs: Vec<MergeRepair>,
+    /// Owner-adopted instruction revisions on this same PR and run, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub instruction_revisions: Vec<crate::instruction_revision_control::Revision>,
+    /// Durable pre-push checkpoint of this run's last repair publication.
+    #[serde(default)]
+    pub pr_publication: Option<PrPublication>,
     /// Owner stop/withdraw/replacement checkpoint, independent of PR head movement.
     #[serde(default)]
     pub merge_decision: Option<crate::merge_decision::Decision>,
@@ -3410,6 +3429,8 @@ impl RunState {
             land_unrelated: None,
             land_approval: None,
             merge_repairs: Vec::new(),
+            instruction_revisions: Vec::new(),
+            pr_publication: None,
             merge_decision: None,
             abandonment_receipts: BTreeMap::new(),
             replaces: None,

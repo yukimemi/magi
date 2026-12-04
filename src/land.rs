@@ -4348,6 +4348,58 @@ async fn rebase_landing_worktree(
     Ok(result)
 }
 
+/// Reconcile a repair interrupted after publication but before saving the
+/// successful push. The caller has already checked the clean, gated local head.
+pub(crate) async fn repair_publication_observed(
+    state: &RunState,
+    publication: &crate::run::PrPublication,
+) -> Result<bool> {
+    if state.pr_publication.as_ref() != Some(publication) {
+        return Ok(false);
+    }
+    let winner = state.winner().context("repair has no winner")?;
+    let remote = git::remote_head(
+        &winner.worktree,
+        &state.config.merge.remote,
+        &publication.branch,
+    )
+    .await?;
+    Ok(remote.as_deref() == Some(publication.head.as_str()))
+}
+
+/// Whether `observed` is the forge's stale view of this run's own completed
+/// repair push. Proven only by the pre-push checkpoint: the observation is the
+/// leased previous head, and the saved lease, retained HEAD and public ref all
+/// name the checkpoint's commit. A third commit, a divergent or remote-only
+/// update, or a missing checkpoint is not self-publication.
+async fn lagging_self_publication(state: &RunState, observed: &str) -> Result<bool> {
+    let Some(published) = &state.pr_publication else {
+        return Ok(false);
+    };
+    let Some(winner) = state.winner() else {
+        return Ok(false);
+    };
+    if !observed.eq_ignore_ascii_case(&published.previous)
+        || observed.eq_ignore_ascii_case(&published.head)
+        || state.pr_branch().unwrap_or(&winner.branch) != published.branch
+        || !state
+            .pr_pushed_head
+            .as_deref()
+            .is_some_and(|saved| saved.eq_ignore_ascii_case(&published.head))
+        || state.gate_head.as_deref() != Some(published.head.as_str())
+        || !state.gate_allows_progress()
+    {
+        return Ok(false);
+    }
+    let local = git::rev_parse(&winner.worktree, "HEAD").await?;
+    if !local.eq_ignore_ascii_case(&published.head) || !git::is_clean(&winner.worktree).await? {
+        return Ok(false);
+    }
+    let public =
+        git::remote_head(&state.repo, &state.config.merge.remote, &published.branch).await?;
+    Ok(public.is_some_and(|head| head.eq_ignore_ascii_case(&published.head)))
+}
+
 /// Reconcile a stopped landing before changing its branch. This also handles
 /// old records whose graph status or merge detail no longer identifies land.
 async fn resume_landing_head<F: Forge>(
@@ -4589,6 +4641,10 @@ async fn prepare_land_sync_recovery<F: Forge>(
 
 async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> Result<PrState> {
     crate::pr_head::ensure_owner(state)?;
+    anyhow::ensure!(
+        state.unfinished_instruction_revision().is_none(),
+        "instruction revision repair did not complete; explicitly recover and review the revised instruction before landing"
+    );
     let mut initial_seen = match prepare_land_sync_recovery(state, pr_url, forge).await? {
         LandSyncPrep::Continue(seen) => seen,
         LandSyncPrep::Stop(pr) => return Ok(pr),
@@ -4729,6 +4785,20 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
             // Disarming can outlive an owner answer. Consume it before our
             // own rebase invalidates the head shown on the decision card.
             if owner_stop(state, &mut pr, forge).await? {
+                return Ok(pr);
+            }
+            if lagging_self_publication(state, &seen.head).await? {
+                if waited < WAIT_CEILING {
+                    waited += POLL;
+                    forge.poll().await;
+                    continue;
+                }
+                let why = format!(
+                    "forge did not observe the published repair head {} (still showing {})",
+                    state.pr_pushed_head.as_deref().unwrap_or_default(),
+                    seen.head
+                );
+                stop_disarmed(forge, state, &repo, &pr, &why).await?;
                 return Ok(pr);
             }
             let repair_answer = state.land_approval.as_ref().is_some_and(|binding| {
@@ -6353,6 +6423,28 @@ pub(crate) async fn repair_preflight(state: &RunState, url: &str, head: &str) ->
     Ok(seen.pr)
 }
 
+pub(crate) fn merge_repair_reason(
+    state: &RunState,
+    request: &crate::run::MergeRepair,
+) -> Result<String> {
+    let evidence = serde_json::to_string_pretty(request)?;
+    Ok(
+        if state
+            .instruction_revisions
+            .iter()
+            .any(|r| r.repair == request.question)
+        {
+            format!(
+                "The owner revised the task instruction. Implement the current task, even when it conflicts with previous findings or requires changes not raised by checks or comments. The following evidence is historical, not a list of requirements; retain only findings still applicable to the revised task. Do not merge or approve the PR.\n\n{evidence}"
+            )
+        } else {
+            format!(
+                "The owner requested fix findings and re-review, without merging. Address the unresolved Major findings and final rejecting votes in this exact review evidence. Do not merge or approve the PR.\n\n{evidence}"
+            )
+        },
+    )
+}
+
 /// What the fixer is told.
 fn fix_prompt(
     state: &RunState,
@@ -6398,15 +6490,31 @@ fn fix_prompt(
         }
     }
 
+    let revision_repair = state.merge_repairs.last().is_some_and(|repair| {
+        repair.phase == crate::run::MergeRepairPhase::Fixing
+            && state
+                .instruction_revisions
+                .iter()
+                .any(|r| r.repair == repair.question)
+    });
     s.push_str(
         "\n# Rules\n\n\
          1. Fix the cause, never the symptom. Do not delete, skip, or weaken a \
             failing test; do not silence a lint with an allow attribute; do not \
             stretch a timeout to hide a race. If the check is right, the code is \
-            wrong.\n\
-         2. Change nothing the checks and the comments did not raise. A \
+            wrong.\n",
+    );
+    if revision_repair {
+        s.push_str("2. Implement the revised task. Old findings, checks, and comments are historical evidence; address them only where applicable to the current task. Avoid unrelated changes.\n");
+    } else {
+        s.push_str(
+            "2. Change nothing the checks and the comments did not raise. A \
             drive-by refactor turns a one-line fix into a pull request that \
-            needs reviewing again.\n\
+            needs reviewing again.\n",
+        );
+    }
+    s.push_str(
+        "\
          3. If a comment is wrong, say so with a checkable argument and change \
             nothing for it. A declined comment with a reason is a correct \
             outcome; a change made to appease a reviewer is not.\n\
@@ -8367,6 +8475,141 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
                 Some(external)
             );
         }
+    }
+
+    #[test]
+    fn fixer_prompt_carries_the_adopted_instruction_not_the_obsolete_one() {
+        let mut state = repair_state(true, true);
+        state.reviews[0].reviews[0].findings[0].detail = "require teravars 0.7.0".into();
+        state.instruction = "use teravars 0.7.0".into();
+        crate::instruction_revision_control::adopt_into_run(
+            &mut state,
+            "cli/r",
+            "instruction-cli-r",
+            "use teravars 0.8.0",
+            1,
+            "h",
+            &green_pr().url,
+        );
+        state.merge_repairs[0].phase = crate::run::MergeRepairPhase::Fixing;
+        let reason = merge_repair_reason(&state, &state.merge_repairs[0]).unwrap();
+        let prompt = fix_prompt(&state, &green_pr(), 1, 4, &reason, "");
+        assert!(prompt.contains("# The task\n\nuse teravars 0.8.0"));
+        assert!(prompt.contains("require teravars 0.7.0"));
+        assert!(prompt.contains("evidence is historical, not a list of requirements"));
+        assert!(prompt.contains("Implement the revised task"));
+        assert!(!prompt.contains("Address the unresolved Major findings"));
+        assert!(!prompt.contains("Change nothing the checks and the comments did not raise"));
+    }
+
+    /// A repair publication leaves a checkpoint; a forge still showing the
+    /// leased head is then this run's own lagging view, and nothing else is.
+    #[tokio::test]
+    async fn only_a_checkpointed_self_push_counts_as_a_lagging_observation() {
+        let (_tmp, mut state, old) = landing_git_fixture().await;
+        let repo = state.repo.clone();
+        std::fs::write(repo.join("repair"), "repair").unwrap();
+        git::git(&repo, &["add", "."]).await.unwrap();
+        git::git(&repo, &["commit", "-m", "repair"]).await.unwrap();
+        let new = git::rev_parse(&repo, "HEAD").await.unwrap();
+        git::git(&repo, &["push", "origin", "HEAD:refs/heads/task-head"])
+            .await
+            .unwrap();
+        state.pr_pushed_head = Some(new.clone());
+        // Without the pre-push checkpoint the refusal path is untouched.
+        assert!(!lagging_self_publication(&state, &old).await.unwrap());
+        state.pr_publication = Some(crate::run::PrPublication {
+            previous: old.clone(),
+            head: new.clone(),
+            branch: "task-head".into(),
+        });
+        assert!(!lagging_self_publication(&state, &old).await.unwrap());
+        state.gate_head = Some(new.clone());
+        assert!(lagging_self_publication(&state, &old).await.unwrap());
+        state.gate_ran = false;
+        assert!(!lagging_self_publication(&state, &old).await.unwrap());
+        state.gate_ran = true;
+        std::fs::write(repo.join("dirty"), "unverified").unwrap();
+        assert!(!lagging_self_publication(&state, &old).await.unwrap());
+        std::fs::remove_file(repo.join("dirty")).unwrap();
+        // The new head itself is not stale, and a third commit never is.
+        assert!(!lagging_self_publication(&state, &new).await.unwrap());
+        assert!(
+            !lagging_self_publication(&state, &"d".repeat(40))
+                .await
+                .unwrap()
+        );
+        // The saved lease must name the checkpointed commit.
+        let mut unsaved = state.clone();
+        unsaved.pr_pushed_head = Some(old.clone());
+        assert!(!lagging_self_publication(&unsaved, &old).await.unwrap());
+        let checkpoint = unsaved.pr_publication.clone().unwrap();
+        assert!(
+            repair_publication_observed(&unsaved, &checkpoint)
+                .await
+                .unwrap()
+        );
+        let mut other = checkpoint.clone();
+        other.previous = "other lease".into();
+        assert!(!repair_publication_observed(&unsaved, &other).await.unwrap());
+        unsaved.pr_publication = None;
+        assert!(
+            !repair_publication_observed(&unsaved, &checkpoint)
+                .await
+                .unwrap()
+        );
+        unsaved.pr_publication = Some(checkpoint.clone());
+        // A remote-only update after the push is not self-publication.
+        git::git(&repo, &["commit", "--allow-empty", "-m", "external"])
+            .await
+            .unwrap();
+        git::git(
+            &repo,
+            &["push", "--force", "origin", "HEAD:refs/heads/task-head"],
+        )
+        .await
+        .unwrap();
+        git::git(&repo, &["reset", "--hard", &new]).await.unwrap();
+        assert!(!lagging_self_publication(&state, &old).await.unwrap());
+        assert!(
+            !repair_publication_observed(&unsaved, &checkpoint)
+                .await
+                .unwrap()
+        );
+        // The existing refusal for a foreign head is retained.
+        assert!(
+            resume_observed_head(&mut state, &"d".repeat(40))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn repair_publication_lag_binds_fresh_approval() {
+        let (_tmp, mut state, old) = landing_git_fixture().await;
+        advance_landing_base(&state).await;
+        let new = resume_observed_head(&mut state, &old).await.unwrap();
+        state.pr_publication = Some(crate::run::PrPublication {
+            previous: old.clone(),
+            head: new.clone(),
+            branch: "task-head".into(),
+        });
+        state.land_sync_pending = true;
+        state.save().unwrap();
+        let mut state = RunState::load(&state.id).unwrap();
+        let forge = Scripted::new(
+            vec![
+                seen(&old, Checks::Green, "CLEAN", false),
+                seen(&new, Checks::Green, "CLEAN", false),
+            ],
+            vec![],
+        );
+        land_with(&mut state, &green_pr().url, &forge)
+            .await
+            .unwrap();
+        assert!(forge.calls().contains(&"poll"));
+        assert_eq!(state.land_approval.as_ref().unwrap().head, new);
+        assert!(forge.argvs().is_empty());
     }
 
     #[tokio::test]
@@ -11253,6 +11496,43 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         // One fresh read, then the head-bound merge.
         assert_eq!(forge.calls(), ["view", "view", "merge", "view"]);
         assert_eq!(state.status, RunStatus::Merged);
+    }
+
+    #[tokio::test]
+    async fn landing_refuses_unfinished_instruction_revision_before_observing_pr() {
+        let mut state = landing_state();
+        let url = "https://github.com/o/r/pull/42";
+        crate::instruction_revision_control::adopt_into_run(
+            &mut state,
+            "cli/revision",
+            "revision-repair",
+            "revised task",
+            1,
+            "a",
+            url,
+        );
+        for phase in [
+            crate::run::MergeRepairPhase::Requested,
+            crate::run::MergeRepairPhase::Fixing,
+            crate::run::MergeRepairPhase::Reviewing,
+            crate::run::MergeRepairPhase::Failed,
+        ] {
+            state.merge_repairs[0].phase = phase;
+            let forge = Scripted::new(
+                vec![seen("a", Checks::Green, "CLEAN", false)],
+                vec![(true, "")],
+            );
+            let error = land_with(&mut state, url, &forge).await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("instruction revision repair did not complete")
+            );
+            assert!(forge.calls().is_empty());
+            assert!(state.land_approval.is_none());
+        }
+        state.merge_repairs[0].phase = crate::run::MergeRepairPhase::Complete;
+        assert!(state.unfinished_instruction_revision().is_none());
     }
 
     #[tokio::test]

@@ -780,6 +780,9 @@ pub struct Task {
     /// Durable land-sync-recovery request keys saved atomically with the exact-run pin.
     #[serde(default)]
     pub land_sync_recovery_requests: Vec<String>,
+    /// Durable instruction-revision request keys saved atomically with the exact-run pin.
+    #[serde(default)]
+    pub instruction_revision_requests: Vec<String>,
     /// The operator's "resume" answer to a triage question, kept until the
     /// task actually runs (or is done) so `crate::conduct` cannot silently
     /// undo it and `crate::triage` can tell that a hold it sees now came
@@ -1394,6 +1397,7 @@ impl Task {
             dispatched_resumes: Default::default(),
             base_recovery_requests: Vec::new(),
             land_sync_recovery_requests: Vec::new(),
+            instruction_revision_requests: Vec::new(),
             resume_override: None,
             sync_only: None,
             repair_grants: Vec::new(),
@@ -3870,6 +3874,20 @@ impl Queue {
         self.put_unlocked(task)
     }
 
+    /// Save an exact-run instruction-revision pin only if its admitted owner snapshot is current.
+    pub(crate) fn commit_instruction_revision(
+        &self,
+        task: &mut Task,
+        expected: &serde_json::Value,
+    ) -> Result<()> {
+        let _lock = self.lock_task(&task.id)?;
+        anyhow::ensure!(
+            serde_json::to_value(self.get(&task.id)?)? == *expected,
+            "task changed during instruction revision; inspect the pending receipt"
+        );
+        self.put_unlocked(task)
+    }
+
     pub(crate) fn commit_repair_grant(
         &self,
         task: &mut Task,
@@ -3976,6 +3994,10 @@ impl Queue {
                     &mut task.land_sync_recovery_requests,
                     stale.land_sync_recovery_requests,
                 );
+                append_missing(
+                    &mut task.instruction_revision_requests,
+                    stale.instruction_revision_requests,
+                );
                 // The tail is the current grant. Older receipts must not replace
                 // it or bring back their queued status or exact-run pins.
                 prepend_missing_by(&mut task.repair_grants, stale.repair_grants, |a, b| {
@@ -4067,6 +4089,10 @@ impl Queue {
             append_missing(
                 &mut task.land_sync_recovery_requests,
                 stored.land_sync_recovery_requests,
+            );
+            append_missing(
+                &mut task.instruction_revision_requests,
+                stored.instruction_revision_requests,
             );
             append_missing(&mut task.actions_applied, stored.actions_applied);
             append_missing(&mut task.triage_applied, stored.triage_applied);
@@ -4773,6 +4799,27 @@ impl Queue {
     /// a human running `magi run` - cannot drive one task into two competing
     /// runs. The returned guard releases on drop, including on panic.
     pub fn claim(&self, id: &str) -> Result<Claim> {
+        let claim = self.claim_for_instruction_revision(id)?;
+        // Check after acquiring the claim: adoption saves the run before
+        // committing its queue marker, while holding this same claim.
+        if let Some(home) = self.root.parent()
+            && let Ok(task) = self.get(id)
+            && let Some(run) = task.execution_runs().last()
+            && let Ok(state) = crate::run::RunState::load_under(run, home)
+            && let Some(revision) = state.instruction_revisions.last()
+        {
+            anyhow::ensure!(
+                task.instruction_revision_requests
+                    .contains(&revision.request),
+                InstructionAdoptionPending
+            );
+        }
+        Ok(claim)
+    }
+
+    /// Adoption alone can reconcile the run/queue publication gap under the
+    /// ordinary exclusive claim.
+    pub(crate) fn claim_for_instruction_revision(&self, id: &str) -> Result<Claim> {
         std::fs::create_dir_all(&self.root)
             .with_context(|| format!("create {}", self.root.display()))?;
         let path = self.lock_path(id);
@@ -4888,6 +4935,10 @@ pub struct Removal {
     /// another dependency.
     pub still_blocked: Vec<String>,
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("interrupted instruction adoption; replay the owner request before claiming the task")]
+pub(crate) struct InstructionAdoptionPending;
 
 /// Exclusive ownership of a task, released on drop.
 #[derive(Debug)]

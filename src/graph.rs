@@ -2308,6 +2308,30 @@ impl Runner {
             .await?;
         }
         self.state.configure_recovery_resume()?;
+        // A revision is not reviewed until its own repair completes. No
+        // other resume checkpoint may reuse the preceding instruction's review.
+        if let Some(revision) = self.state.unfinished_instruction_revision() {
+            if self.state.merge_repairs.last().is_some_and(|repair| {
+                repair.question == revision.repair
+                    && matches!(
+                        repair.phase,
+                        crate::run::MergeRepairPhase::Requested
+                            | crate::run::MergeRepairPhase::Fixing
+                            | crate::run::MergeRepairPhase::Reviewing
+                    )
+            }) {
+                if self.repair_merge_review().await? {
+                    self.run_land().await?;
+                }
+                self.settle_questions();
+            } else {
+                self.state.status = RunStatus::Blocked;
+                self.state.parked = false;
+                self.state.event("repair", "instruction revision repair did not complete; normal resume cannot land it. Inspect the retained branch and explicitly recover the PR for a fresh review of the revised instruction");
+                self.state.save()?;
+            }
+            return Ok(());
+        }
         if self
             .state
             .repair_grants
@@ -10734,12 +10758,7 @@ impl Runner {
             self.state.land_approval = None;
             self.state.land_armed_head = None;
             self.state.save()?;
-            // Serialize the exact records, including finding ids/details,
-            // reconsideration reasons, final votes and verification output.
-            let evidence = serde_json::to_string_pretty(&request)?;
-            let reason = format!(
-                "The owner requested fix findings and re-review, without merging. Address the unresolved Major findings and final rejecting votes in this exact review evidence. Do not merge or approve the PR.\n\n{evidence}"
-            );
+            let reason = land::merge_repair_reason(&self.state, &request)?;
             let budget = self.state.config.graph.land_rounds;
             let result = land::fix_round(&mut self.state, &pr, i + 1, budget, &reason, "").await;
             match result {
@@ -10823,22 +10842,37 @@ impl Runner {
         }
         let lease = format!("--force-with-lease=refs/heads/{public}:{expected}");
         let refspec = format!("{after}:refs/heads/{public}");
-        let push = git::git_raw(
-            &winner.worktree,
-            &["push", &lease, &self.state.config.merge.remote, &refspec],
-        )
-        .await;
-        match push {
-            Ok(out) if out.ok() => self.state.pr_pushed_head = Some(after),
-            Ok(out) => {
-                self.hold_merge_repair(i, format!("publishing reviewed repair failed: {}; inspect the PR head and resume review explicitly", out.stderr))?;
-                return Ok(false);
-            }
-            Err(e) => {
-                self.hold_merge_repair(i, format!("publishing reviewed repair failed: {e:#}; inspect the PR head and resume review explicitly"))?;
-                return Ok(false);
+        // Saved before the push: lease, verified commit and branch. A forge
+        // that still shows the leased head afterwards is then recognisably
+        // this run's own lagging view, not someone else's push.
+        let publication = crate::run::PrPublication {
+            previous: expected.clone(),
+            head: after.clone(),
+            branch: public.clone(),
+        };
+        let already_published =
+            land::repair_publication_observed(&self.state, &publication).await?;
+        self.state.pr_publication = Some(publication);
+        self.state.save()?;
+        if !already_published {
+            let push = git::git_raw(
+                &winner.worktree,
+                &["push", &lease, &self.state.config.merge.remote, &refspec],
+            )
+            .await;
+            match push {
+                Ok(out) if out.ok() => {}
+                Ok(out) => {
+                    self.hold_merge_repair(i, format!("publishing reviewed repair failed: {}; inspect the PR head and resume review explicitly", out.stderr))?;
+                    return Ok(false);
+                }
+                Err(e) => {
+                    self.hold_merge_repair(i, format!("publishing reviewed repair failed: {e:#}; inspect the PR head and resume review explicitly"))?;
+                    return Ok(false);
+                }
             }
         }
+        self.state.pr_pushed_head = Some(after);
         self.state.merge_repairs[i].phase = Phase::Complete;
         self.state.status = RunStatus::Landing;
         self.state.event(
@@ -21225,6 +21259,56 @@ esac
             );
             assert!(runner.state.merge.is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn failed_instruction_revision_repair_cannot_resume_into_landing() {
+        crate::run::pin_test_home();
+        let mut runner = runner_at(RunStatus::Landing);
+        let old = merge_repair_request(crate::run::MergeRepairPhase::Complete);
+        runner.state.reviews = old.reviews.clone();
+        runner.state.gate = old.gate.clone();
+        runner.state.gate_ran = true;
+        runner.state.merge = Some(MergeOutcome {
+            mode: MergeMode::Pr,
+            ok: true,
+            detail: old.pr.clone(),
+            empty: false,
+        });
+        runner.state.merge_repairs.push(old.clone());
+        crate::instruction_revision_control::adopt_into_run(
+            &mut runner.state,
+            "cli/revision",
+            "revision-repair",
+            "revised task",
+            1,
+            &old.head,
+            &old.pr,
+        );
+        runner.hold_merge_repair(1, "fixer failed".into()).unwrap();
+        runner.execute().await.unwrap();
+        let saved = RunState::load(&runner.state.id).unwrap();
+        assert_eq!(saved.status, RunStatus::Blocked);
+        assert_eq!(
+            saved.merge_repairs[0].phase,
+            crate::run::MergeRepairPhase::Complete
+        );
+        assert_eq!(
+            saved.merge_repairs[1].phase,
+            crate::run::MergeRepairPhase::Failed
+        );
+        assert_eq!(
+            saved.merge_repairs[1].failure.as_deref(),
+            Some("fixer failed")
+        );
+        assert!(saved.land_approval.is_none());
+        assert!(!saved.gate_ran);
+        assert_eq!(saved.reviews.len(), 1);
+        assert!(
+            saved.events.iter().any(|event| event.node == "repair"
+                && event.message.contains("normal resume cannot land"))
+        );
+        assert!(!saved.events.iter().any(|event| event.node == "land"));
     }
 
     /// `park_here` folding in the reason `Pause::park_because` recorded -

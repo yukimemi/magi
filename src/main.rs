@@ -72,6 +72,20 @@ struct Cli {
     command: Option<Command>,
 }
 
+#[cfg(test)]
+impl Cli {
+    // Unlike the binary's main thread, libtest's threads may have only 2 MiB.
+    // Keep the derived clap parser's growing command-tree frame off them.
+    fn try_parse_from<I, T>(args: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        let args: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
+        on_command_tree_stack(|| <Self as Parser>::try_parse_from(args))
+    }
+}
+
 /// Merge mode, on the command line.
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum MergeArg {
@@ -878,6 +892,17 @@ enum ControlCmd {
         #[arg(long)]
         head: String,
     },
+    /// Adopt the task's revised instruction into its retained run and open PR, then queue one bounded repair and fresh review.
+    AdoptInstruction {
+        /// Full retained run ID; must still be its task's latest execution.
+        run: String,
+        /// Unique request ID; repeat the same ID and arguments after interruption.
+        #[arg(long)]
+        request: String,
+        /// Full 40-character HEAD SHA verified on the retained worktree, public branch and open PR.
+        #[arg(long)]
+        head: String,
+    },
     /// Queue a stopped, blocked or parked run (does not recover exhausted base movement).
     Resume {
         /// Full run id.
@@ -1634,18 +1659,22 @@ fn build_subcommand_words() -> std::collections::BTreeSet<String> {
             walk(sub, into);
         }
     }
+    on_command_tree_stack(|| {
+        let mut words = std::collections::BTreeSet::new();
+        walk(&<Cli as clap::CommandFactory>::command(), &mut words);
+        words
+    })
+}
+
+fn on_command_tree_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
     std::thread::scope(|scope| {
         std::thread::Builder::new()
-            .name("subcommand-words".into())
+            .name("command-tree".into())
             .stack_size(COMMAND_TREE_STACK)
-            .spawn_scoped(scope, || {
-                let mut words = std::collections::BTreeSet::new();
-                walk(&<Cli as clap::CommandFactory>::command(), &mut words);
-                words
-            })
+            .spawn_scoped(scope, f)
             .expect("spawn the command-tree thread")
             .join()
-            .expect("the command tree builds")
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     })
 }
 
@@ -4552,6 +4581,43 @@ async fn task_cmd_inner(command: TaskCmd, q: Queue) -> Result<()> {
                 }
                 return Ok(());
             }
+            if let ControlCmd::AdoptInstruction { run, request, head } = &op
+                && std::env::var("MAGI_NODE").as_deref() != Ok("chat")
+            {
+                ensure!(
+                    decision.is_none() && standing.standing_task.is_none(),
+                    "--decision and standing authorization require a chat"
+                );
+                ensure!(
+                    std::env::var_os("MAGI_RUN").is_none()
+                        && std::env::var_os("MAGI_NODE").is_none(),
+                    "adopt-instruction requires the operator terminal or authenticated chat control channel"
+                );
+                let result = magi::instruction_revision_control::adopt(
+                    &q,
+                    &magi::run::home(),
+                    magi::instruction_revision_control::Request {
+                        run: run.clone(),
+                        head: head.clone(),
+                        actor: "cli".into(),
+                        request: request.clone(),
+                    },
+                )
+                .await?;
+                if result.repeated {
+                    println!(
+                        "This instruction adoption request was already applied to task {}; inspect its current status before continuing",
+                        result.task.id
+                    );
+                } else {
+                    println!(
+                        "instruction adoption queued for {} {}; one bounded repair and fresh review will run on the existing PR",
+                        result.task.short(),
+                        result.task.title
+                    );
+                }
+                return Ok(());
+            }
             if let ControlCmd::Reopen { id, reason } = &op
                 && std::env::var("MAGI_NODE").as_deref() != Ok("chat")
             {
@@ -4633,6 +4699,9 @@ async fn task_cmd_inner(command: TaskCmd, q: Queue) -> Result<()> {
                 },
                 ControlCmd::RecoverLandSync { run, head, request } => {
                     cc::Operation::RecoverLandSync { run, head, request }
+                }
+                ControlCmd::AdoptInstruction { run, head, request } => {
+                    cc::Operation::AdoptInstruction { run, head, request }
                 }
                 ControlCmd::Hold { id, reason } => cc::Operation::Hold {
                     task: id,
@@ -6580,7 +6649,7 @@ mod tests {
 
     #[test]
     fn cli_definition_is_valid() {
-        Cli::command().debug_assert();
+        on_command_tree_stack(|| Cli::command().debug_assert());
     }
 
     #[test]
@@ -9766,7 +9835,7 @@ command = ['sh', '-c', 'cat >/dev/null; printf "%s" "{\"duplicate\":true,\"reaso
                 other => panic!("expected task add, got {other:?}"),
             }
         }
-        let mut cmd = Cli::command();
+        let mut cmd = on_command_tree_stack(Cli::command);
         let run = cmd.find_subcommand_mut("run").unwrap();
         let help = run.render_long_help().to_string();
         assert!(help.contains("--implementers"), "{help}");
