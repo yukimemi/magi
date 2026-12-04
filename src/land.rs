@@ -6453,18 +6453,27 @@ pub(crate) fn seat_of(state: &mut RunState, key: &str, agent: &str) -> SeatState
 /// Recheck the live PR and local worktree before spending the requested fix.
 /// A moved/closed PR is held, never repaired using obsolete evidence.
 pub(crate) async fn repair_preflight(state: &RunState, url: &str, head: &str) -> Result<PrState> {
+    let winner = state.winner().context("no winning branch to repair")?;
+    if git::rev_parse(&winner.worktree, "HEAD").await? != head
+        || !git::is_clean(&winner.worktree).await?
+    {
+        bail!(
+            "repair worktree is missing, dirty or at a different head; restore the reviewed branch and resume this run"
+        );
+    }
+    repair_public_preflight(state, url, head).await
+}
+
+pub(crate) async fn repair_public_preflight(
+    state: &RunState,
+    url: &str,
+    head: &str,
+) -> Result<PrState> {
     let seen = observe(&state.repo, url).await?;
     let winner = state.winner().context("no winning branch to repair")?;
     if seen.pr.state != PrLifecycle::Open || seen.head != head {
         anyhow::bail!(
             "PR is closed or its head changed; review the current head before requesting repair again"
-        );
-    }
-    if git::rev_parse(&winner.worktree, "HEAD").await? != head
-        || !git::is_clean(&winner.worktree).await?
-    {
-        anyhow::bail!(
-            "repair worktree is missing, dirty or at a different head; restore the reviewed branch and resume this run"
         );
     }
     // Always disable any forge-side reservation, including one not recorded
