@@ -704,7 +704,7 @@ fn deliver(
     key: &str,
 ) -> Result<(ChatNoticeOutcome, bool)> {
     // `Talks::list` omits unreadable records, so only a missing file is gone.
-    let gone = || !talks.path_of(talk_id).exists();
+    let gone = || talks.missing(talk_id);
     let mut talk = match talks.get(talk_id) {
         Ok(t) => t,
         Err(_) if gone() => return Ok((ChatNoticeOutcome::Skipped, false)),
@@ -807,7 +807,18 @@ fn reserve_chat(queue: &Queue, talks: &Talks, id: &str) -> Result<()> {
         }
         false
     })?;
-    crate::task_chat::destination(queue, talks, id)?;
+    if let Err(error) = crate::task_chat::destination(queue, talks, id) {
+        let task = queue.get(id)?;
+        // Deletion can win after creation but before establishment was saved.
+        // Only a durable deletion record and definite absence settle that race.
+        if task.chat_reservation != ChatReservation::Pending
+            || !task.chat.as_deref().is_some_and(|chat| {
+                talks.missing(chat) && talks.deleted(chat).unwrap_or(false)
+            })
+        {
+            return Err(error);
+        }
+    }
     queue.modify(id, |t| {
         if t.chat_reservation < ChatReservation::Established {
             t.chat_reservation = ChatReservation::Established;
@@ -1631,27 +1642,49 @@ mod tests {
         let h = Home::new("");
         let t = h.task(Source::Human);
         let id = format!("task-{}", t.id);
-        // The destination was recorded, but the chat was never created.
-        h.queue
-            .modify(&t.id, |t| {
-                t.chat = Some(id.clone());
-                t.chat_reservation = ChatReservation::Pending;
-                true
-            })
-            .unwrap();
-        // Creation fails (unreadable repo config): nothing is acknowledged.
-        std::fs::write(h.repo().join("magi.toml"), "this is = [not toml").unwrap();
+        // Fail inside destination, after it persists the canonical link.
+        let obstruction = h.talks.path_of(&id);
+        std::fs::create_dir_all(&obstruction).unwrap();
         assert!(h.sweep().is_empty());
         let stuck = h.queue.get(&t.id).unwrap();
+        assert_eq!(stuck.chat.as_deref(), Some(id.as_str()));
+        assert_eq!(stuck.chat_reservation, ChatReservation::Pending);
         assert!(stuck.chat_notice.is_none() && stuck.chat_notices.is_empty());
         assert!(stuck.chat_notice_due().is_some());
-        h.config("");
+        std::fs::remove_dir(obstruction).unwrap();
         assert_eq!(h.sweep(), vec![id.clone()]);
         assert_eq!(h.drafts(&id), 1);
         assert_eq!(
             h.queue.get(&t.id).unwrap().chat_reservation,
             ChatReservation::Established
         );
+    }
+
+    #[test]
+    fn deletion_before_establishment_is_not_recreated() {
+        let h = Home::new("");
+        let t = h.task(Source::Human);
+        h.queue
+            .modify(&t.id, |t| {
+                t.chat_reservation = ChatReservation::Pending;
+                true
+            })
+            .unwrap();
+        let (_, chat) = crate::task_chat::destination(&h.queue, &h.talks, &t.id).unwrap();
+        assert_eq!(
+            h.queue.get(&t.id).unwrap().chat_reservation,
+            ChatReservation::Pending
+        );
+        h.talks.remove(&chat.id).unwrap();
+        assert!(h.sweep().is_empty());
+        assert!(h.talks.missing(&chat.id));
+        let saved = h.queue.get(&t.id).unwrap();
+        assert_eq!(saved.chat_reservation, ChatReservation::Established);
+        assert_eq!(
+            saved.chat_notice.unwrap().outcome,
+            ChatNoticeOutcome::Skipped
+        );
+        assert!(h.sweep().is_empty());
     }
 
     #[test]

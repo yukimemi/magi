@@ -968,6 +968,14 @@ impl Talks {
         read_path(&self.path_of(&resolved))
     }
 
+    pub(crate) fn missing(&self, id: &str) -> bool {
+        crate::id_reserve::path_exists(&self.path_of(id)).is_ok_and(|exists| !exists)
+    }
+
+    pub(crate) fn deleted(&self, id: &str) -> Result<bool> {
+        crate::id_reserve::path_exists(&self.path_of(id).with_extension("deleted"))
+    }
+
     /// Every conversation on disk: open first, then newest first, so what the
     /// operator is still using belongs above what they are done with.
     pub fn list(&self) -> Vec<Talk> {
@@ -1118,6 +1126,9 @@ impl Talks {
         let _guard = self.guard()?;
         let resolved = self.resolve_id(id)?;
         let path = self.path_of(&resolved);
+        if resolved.starts_with("task-") {
+            std::fs::write(path.with_extension("deleted"), "")?;
+        }
         std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
         let artifacts = self.artifacts_of(&resolved);
         if artifacts.is_dir() {
@@ -1644,7 +1655,7 @@ pub fn begin_with(
     agent: Option<&str>,
     preferred: &Preferred,
 ) -> Result<Talk> {
-    begin_with_id(store, cfg, repo, agent, preferred, None)
+    begin_with_id(store, cfg, repo, agent, preferred, None, false)
 }
 
 /// A stable id lets the task outbox recover creation before the task link was saved.
@@ -1655,6 +1666,7 @@ pub(crate) fn begin_with_id(
     agent: Option<&str>,
     preferred: &Preferred,
     id: Option<String>,
+    respect_deleted: bool,
 ) -> Result<Talk> {
     // Task delivery reserves its ID before taking any talk lock. Concurrent
     // deliveries may both see the reserved talk missing; serialize creation
@@ -1662,9 +1674,10 @@ pub(crate) fn begin_with_id(
     // or a notice already accepted by the first.
     let _creation = if let Some(id) = &id {
         let guard = store.guard()?;
-        if store.path_of(id).exists() {
+        if crate::id_reserve::path_exists(&store.path_of(id))? {
             return store.get(id);
         }
+        anyhow::ensure!(!respect_deleted || !store.deleted(id)?, "task chat was deleted");
         Some(guard)
     } else {
         None

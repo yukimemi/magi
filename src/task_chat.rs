@@ -103,15 +103,29 @@ pub(crate) fn destination_checked(
         return Err(error);
     }
     let (task, id) = reserved.context("task chat destination was not reserved")?;
-    let chat = destination_in(talks, &task.repo, &id)?;
+    let chat = destination_in_with_policy(
+        talks,
+        &task.repo,
+        &id,
+        task.chat_reservation == crate::queue::ChatReservation::Pending,
+    )?;
     Ok((task, chat))
 }
 
 /// Stable IDs also reserve run-only and home-wide operations conversations.
 /// Creation is serialized by `begin_with_id`; the first repo context persists.
 pub(crate) fn destination_in(talks: &Talks, repo: &Path, id: &str) -> Result<talk::Talk> {
+    destination_in_with_policy(talks, repo, id, false)
+}
+
+fn destination_in_with_policy(
+    talks: &Talks,
+    repo: &Path,
+    id: &str,
+    respect_deleted: bool,
+) -> Result<talk::Talk> {
     let load = |id: &str| -> Result<talk::Talk> {
-        if talks.path_of(id).exists() {
+        if crate::id_reserve::path_exists(&talks.path_of(id))? {
             talks.get(id)
         } else {
             let (cfg, _) = Config::discover(repo, None)?;
@@ -126,6 +140,7 @@ pub(crate) fn destination_in(talks: &Talks, repo: &Path, id: &str) -> Result<tal
                     implementers: Some(1),
                 },
                 Some(id.to_owned()),
+                respect_deleted,
             )
         }
     };

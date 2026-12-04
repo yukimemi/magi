@@ -235,6 +235,8 @@ own turn machinery runs it. No new seat, no new waiter, never a fresh agent.
   `[talk] completion_chat = false` reserves nothing. A missing chat file is a
   deletion (skipped, never recreated); any other load error is retried. The
   chat's own tasks panel is labelled "Linked tasks", not "Filed from here".
+  Canonical task chat deletion leaves a durable marker under the talk lock;
+  pending completion reservations respect it even before establishment is saved.
 - **Starting the turn.** `chat_notify::start_turns` reserves a detached Chat
   worker for notification-only pending input. The worker takes the talk's
   cross-process turn lease and retains its existing seat/session. An operator's

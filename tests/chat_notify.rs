@@ -66,6 +66,70 @@ fn finished_task(w: &World, source_talk: &str, run: &str) -> Task {
     t
 }
 
+#[test]
+fn human_completion_reports_again_after_reopen_until_chat_deleted() {
+    common::isolated(
+        "human_completion_reports_again_after_reopen_until_chat_deleted",
+        human_completion_reopen_scenario,
+    );
+}
+
+async fn human_completion_reopen_scenario() {
+    let _home = common::home_lock().await;
+    let w = world();
+    std::fs::write(
+        w.tmp.path().join("magi.toml"),
+        "[[agents]]\nid = 'mock'\nkind = 'command'\ncommand = ['git']\n\n[roles]\nchatter = ['mock']\n",
+    )
+    .unwrap();
+    let mut task = Task::new(
+        "human task".into(),
+        "work".into(),
+        w.tmp.path().into(),
+        Source::Human,
+    );
+    w.queue.put(&mut task).unwrap();
+    let id = format!("task-{}", task.id);
+    for i in 0..3 {
+        if i > 0 {
+            magi::task_completion::reopen(
+                &w.queue,
+                w.tmp.path(),
+                &task.id,
+                CompletionActor::Web,
+                "reopened",
+            )
+            .await
+            .unwrap();
+        }
+        magi::task_completion::close(
+            &w.queue,
+            w.tmp.path(),
+            &task.id,
+            CompletionActor::Web,
+            Some("finished".into()),
+            true,
+        )
+        .await
+        .unwrap();
+        let posted = chat_notify::sweep(&w.queue, &w.talks, w.tmp.path());
+        if i < 2 {
+            assert_eq!(posted, vec![id.clone()]);
+            assert_eq!(w.talks.get(&id).unwrap().completion_notices.len(), i + 1);
+        } else {
+            assert!(posted.is_empty());
+            assert!(!w.talks.path_of(&id).exists());
+            assert_eq!(
+                w.queue.get(&task.id).unwrap().chat_notice.unwrap().outcome,
+                ChatNoticeOutcome::Skipped
+            );
+        }
+        if i == 1 {
+            w.talks.remove(&id).unwrap();
+        }
+    }
+}
+
 fn drafts(w: &World) -> String {
     w.talks.get(&w.talk_id).expect("talk").pending
 }
