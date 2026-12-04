@@ -4367,11 +4367,13 @@ async fn lagging_self_publication(state: &RunState, observed: &str) -> Result<bo
             .pr_pushed_head
             .as_deref()
             .is_some_and(|saved| saved.eq_ignore_ascii_case(&published.head))
+        || state.gate_head.as_deref() != Some(published.head.as_str())
+        || !state.gate_allows_progress()
     {
         return Ok(false);
     }
     let local = git::rev_parse(&winner.worktree, "HEAD").await?;
-    if !local.eq_ignore_ascii_case(&published.head) {
+    if !local.eq_ignore_ascii_case(&published.head) || !git::is_clean(&winner.worktree).await? {
         return Ok(false);
     }
     let public =
@@ -4762,6 +4764,20 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
             if owner_stop(state, &mut pr, forge).await? {
                 return Ok(pr);
             }
+            if lagging_self_publication(state, &seen.head).await? {
+                if waited < WAIT_CEILING {
+                    waited += POLL;
+                    forge.poll().await;
+                    continue;
+                }
+                let why = format!(
+                    "forge did not observe the published repair head {} (still showing {})",
+                    state.pr_pushed_head.as_deref().unwrap_or_default(),
+                    seen.head
+                );
+                stop_disarmed(forge, state, &repo, &pr, &why).await?;
+                return Ok(pr);
+            }
             let repair_answer = state.land_approval.as_ref().is_some_and(|binding| {
                 binding.head.eq_ignore_ascii_case(&seen.head)
                     && ask::Questions::open()
@@ -4789,16 +4805,6 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
                     }
                     return Ok(pr);
                 }
-            }
-            // The forge may still show the head this run just replaced. When the
-            // saved publication checkpoint, the saved lease, the retained HEAD
-            // and the public ref all agree on the new commit, that is a lagging
-            // observation of our own push: look again within the usual ceiling
-            // instead of refusing. Anything else keeps the refusal below.
-            if waited < WAIT_CEILING && lagging_self_publication(state, &seen.head).await? {
-                waited += POLL;
-                forge.poll().await;
-                continue;
             }
             let synced = resume_landing_head(state, &seen.head, pr_url, forge, None).await;
             // A stop detected before publication must apply its durable
@@ -8449,7 +8455,15 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
             head: new.clone(),
             branch: "task-head".into(),
         });
+        assert!(!lagging_self_publication(&state, &old).await.unwrap());
+        state.gate_head = Some(new.clone());
         assert!(lagging_self_publication(&state, &old).await.unwrap());
+        state.gate_ran = false;
+        assert!(!lagging_self_publication(&state, &old).await.unwrap());
+        state.gate_ran = true;
+        std::fs::write(repo.join("dirty"), "unverified").unwrap();
+        assert!(!lagging_self_publication(&state, &old).await.unwrap());
+        std::fs::remove_file(repo.join("dirty")).unwrap();
         // The new head itself is not stale, and a third commit never is.
         assert!(!lagging_self_publication(&state, &new).await.unwrap());
         assert!(
@@ -8479,6 +8493,32 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn repair_publication_lag_binds_fresh_approval() {
+        let (_tmp, mut state, old) = landing_git_fixture().await;
+        advance_landing_base(&state).await;
+        let new = resume_observed_head(&mut state, &old).await.unwrap();
+        state.pr_publication = Some(crate::run::PrPublication {
+            previous: old.clone(),
+            head: new.clone(),
+            branch: "task-head".into(),
+        });
+        state.land_sync_pending = true;
+        state.save().unwrap();
+        let mut state = RunState::load(&state.id).unwrap();
+        let forge = Scripted::new(
+            vec![
+                seen(&old, Checks::Green, "CLEAN", false),
+                seen(&new, Checks::Green, "CLEAN", false),
+            ],
+            vec![],
+        );
+        land_with(&mut state, &green_pr().url, &forge).await.unwrap();
+        assert!(forge.calls().contains(&"poll"));
+        assert_eq!(state.land_approval.as_ref().unwrap().head, new);
+        assert!(forge.argvs().is_empty());
     }
 
     #[tokio::test]
