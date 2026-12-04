@@ -20824,7 +20824,11 @@ esac
         assert!(!second.enter_lane().await.unwrap());
         assert_eq!(second.state.status, RunStatus::Blocked);
         let block = second.state.resource_block.clone().expect("resource block");
-        assert!(block.detail.contains("integration lane"), "{}", block.detail);
+        assert!(
+            block.detail.contains("integration lane"),
+            "{}",
+            block.detail
+        );
         // Giving the turn back (any executor exit) lets the parked run in.
         first.lane = None;
         second.state.resource_block = None;
