@@ -232,11 +232,14 @@ own turn machinery runs it. No new seat, no new waiter, never a fresh agent.
   With no chat, `sweep` reserves `task-<id>` through `task_chat::destination`
   outside the task lock, persisting `Task::chat_reservation` (`Pending`, then
   `Established`) so an interrupted creation is retried and never acknowledged.
-  `[talk] completion_chat = false` reserves nothing. A missing chat file is a
-  deletion (skipped, never recreated); any other load error is retried. The
+  `[talk] completion_chat = false` skips these reports even with an existing link.
+  A missing chat file is a deletion (skipped, never recreated); any other load
+  error is retried. The
   chat's own tasks panel is labelled "Linked tasks", not "Filed from here".
   Canonical task chat deletion leaves a durable marker under the talk lock;
   pending completion reservations respect it even before establishment is saved.
+  Only completion reservations use this deletion policy and bypass inherited
+  chat routing; decision and attention destinations retain their own policy.
 - **Starting the turn.** `chat_notify::start_turns` reserves a detached Chat
   worker for notification-only pending input. The worker takes the talk's
   cross-process turn lease and retains its existing seat/session. An operator's

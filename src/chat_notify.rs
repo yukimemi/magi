@@ -800,21 +800,15 @@ fn completion_chat_enabled(task: &Task) -> Result<bool> {
 /// (`task_chat::destination` takes it). `Pending` is persisted first so a
 /// creation interrupted after the destination was recorded is retried.
 fn reserve_chat(queue: &Queue, talks: &Talks, id: &str) -> Result<()> {
-    queue.modify(id, |t| {
-        if t.chat.is_none() && t.chat_reservation == ChatReservation::None {
-            t.chat_reservation = ChatReservation::Pending;
-            return true;
-        }
-        false
-    })?;
-    if let Err(error) = crate::task_chat::destination(queue, talks, id) {
+    if let Err(error) = crate::task_chat::completion_destination(queue, talks, id) {
         let task = queue.get(id)?;
         // Deletion can win after creation but before establishment was saved.
         // Only a durable deletion record and definite absence settle that race.
         if task.chat_reservation != ChatReservation::Pending
-            || !task.chat.as_deref().is_some_and(|chat| {
-                talks.missing(chat) && talks.deleted(chat).unwrap_or(false)
-            })
+            || !task
+                .chat
+                .as_deref()
+                .is_some_and(|chat| talks.missing(chat) && talks.deleted(chat).unwrap_or(false))
         {
             return Err(error);
         }
@@ -851,11 +845,11 @@ pub fn sweep(queue: &Queue, talks: &Talks, home: &Path) -> Vec<String> {
         }
         // Unfiled-by-chat completions need a chat before anything is recorded.
         let mut disabled = false;
-        if task.filed_by_chat().is_none()
-            && (task.chat.is_none() || task.chat_reservation == ChatReservation::Pending)
-        {
+        if task.filed_by_chat().is_none() {
             match completion_chat_enabled(&task) {
-                Ok(true) => {
+                Ok(true)
+                    if task.chat.is_none() || task.chat_reservation == ChatReservation::Pending =>
+                {
                     if let Err(e) = reserve_chat(queue, talks, &task.id) {
                         tracing::warn!(
                             "completion chat for task {} not ready: {e:#}",
@@ -864,6 +858,7 @@ pub fn sweep(queue: &Queue, talks: &Talks, home: &Path) -> Vec<String> {
                         continue;
                     }
                 }
+                Ok(true) => {}
                 Ok(false) => disabled = true,
                 Err(e) => {
                     tracing::warn!("completion chat policy for task {}: {e:#}", task.short());
@@ -886,7 +881,7 @@ pub fn sweep(queue: &Queue, talks: &Talks, home: &Path) -> Vec<String> {
                 // never acknowledge a report with no destination.
                 return false;
             }
-            let targets = if unestablished {
+            let targets = if disabled {
                 Vec::new()
             } else {
                 recipients(t, &key)
@@ -1664,13 +1659,8 @@ mod tests {
     fn deletion_before_establishment_is_not_recreated() {
         let h = Home::new("");
         let t = h.task(Source::Human);
-        h.queue
-            .modify(&t.id, |t| {
-                t.chat_reservation = ChatReservation::Pending;
-                true
-            })
-            .unwrap();
-        let (_, chat) = crate::task_chat::destination(&h.queue, &h.talks, &t.id).unwrap();
+        let (_, chat) =
+            crate::task_chat::completion_destination(&h.queue, &h.talks, &t.id).unwrap();
         assert_eq!(
             h.queue.get(&t.id).unwrap().chat_reservation,
             ChatReservation::Pending
@@ -1697,6 +1687,54 @@ mod tests {
         assert_eq!(saved.chat_reservation, ChatReservation::None);
         assert!(saved.chat_notice_due().is_none());
         assert!(h.talks.list().is_empty());
+    }
+
+    #[test]
+    fn a_disabled_policy_does_not_notify_an_existing_link() {
+        let h = Home::new("[talk]\ncompletion_chat = false\n");
+        let mut t = h.task(Source::Human);
+        h.chat("linked");
+        t.chat = Some("linked".into());
+        h.queue.put(&mut t).unwrap();
+        assert!(h.sweep().is_empty());
+        assert_eq!(h.drafts("linked"), 0);
+        assert!(h.queue.get(&t.id).unwrap().chat_notice_due().is_none());
+        assert!(talks_to_start(&h.talks).is_empty());
+    }
+
+    #[test]
+    fn a_pending_completion_does_not_prevent_inquiry_destination_after_reopen() {
+        let h = Home::new("");
+        let mut t = h.task(Source::Human);
+        let (_, chat) =
+            crate::task_chat::completion_destination(&h.queue, &h.talks, &t.id).unwrap();
+        h.talks.remove(&chat.id).unwrap();
+        t = h.queue.get(&t.id).unwrap();
+        let ctx = crate::queue::CompletionContext::new(
+            crate::queue::CompletionActor::Cli,
+            Some("needs more".into()),
+            h.tmp.path(),
+            &t,
+        );
+        t.reopen(ctx).unwrap();
+        h.queue.put(&mut t).unwrap();
+        let (_, recovered) = crate::task_chat::destination(&h.queue, &h.talks, &t.id).unwrap();
+        assert_eq!(recovered.id, chat.id);
+        assert!(h.talks.get(&chat.id).is_ok());
+    }
+
+    #[test]
+    fn completion_does_not_recreate_deleted_inherited_chat() {
+        let h = Home::new("");
+        let mut t = h.task(Source::Human);
+        h.chat("inherited");
+        h.talks.remove("inherited").unwrap();
+        t.origin_chat = Some("inherited".into());
+        h.queue.put(&mut t).unwrap();
+        let canonical = format!("task-{}", t.id);
+        assert_eq!(h.sweep(), vec![canonical.clone()]);
+        assert!(h.talks.missing("inherited"));
+        assert_eq!(h.drafts(&canonical), 1);
     }
 
     #[test]

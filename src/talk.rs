@@ -1677,7 +1677,10 @@ pub(crate) fn begin_with_id(
         if crate::id_reserve::path_exists(&store.path_of(id))? {
             return store.get(id);
         }
-        anyhow::ensure!(!respect_deleted || !store.deleted(id)?, "task chat was deleted");
+        anyhow::ensure!(
+            !respect_deleted || !store.deleted(id)?,
+            "task chat was deleted"
+        );
         Some(guard)
     } else {
         None

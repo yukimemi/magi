@@ -79,6 +79,38 @@ pub(crate) fn destination_checked(
     task_id: &str,
     check: impl FnOnce(&Task) -> Result<()>,
 ) -> Result<(Task, talk::Talk)> {
+    destination_with_policy(queue, talks, task_id, check, false)
+}
+
+pub(crate) fn completion_destination(
+    queue: &Queue,
+    talks: &Talks,
+    task_id: &str,
+) -> Result<(Task, talk::Talk)> {
+    destination_with_policy(
+        queue,
+        talks,
+        task_id,
+        |task| {
+            anyhow::ensure!(task.chat_notice_due().is_some(), "completion no longer due");
+            anyhow::ensure!(
+                task.chat.is_none()
+                    || task.chat_reservation == crate::queue::ChatReservation::Pending,
+                "task chat already linked"
+            );
+            Ok(())
+        },
+        true,
+    )
+}
+
+fn destination_with_policy(
+    queue: &Queue,
+    talks: &Talks,
+    task_id: &str,
+    check: impl FnOnce(&Task) -> Result<()>,
+    completion: bool,
+) -> Result<(Task, talk::Talk)> {
     let mut reserved = None;
     let mut invalid = None;
     queue.modify(task_id, |task| {
@@ -90,11 +122,21 @@ pub(crate) fn destination_checked(
             .chat
             .clone()
             .or_else(|| task.filed_by_chat().map(str::to_owned))
-            .or_else(|| crate::consult::chat_talk_of(&queue.list(), task));
+            .or_else(|| {
+                if completion {
+                    None
+                } else {
+                    crate::consult::chat_talk_of(&queue.list(), task)
+                }
+            });
         // Persist ownership before any talk operation. A failed delivery keeps
         // this reservation so the next sweep uses exactly the same destination.
         let id = associated.unwrap_or_else(|| format!("task-{}", task.id));
-        let changed = task.chat.as_ref() != Some(&id);
+        let mut changed = task.chat.as_ref() != Some(&id);
+        if completion && task.chat_reservation == crate::queue::ChatReservation::None {
+            task.chat_reservation = crate::queue::ChatReservation::Pending;
+            changed = true;
+        }
         task.chat = Some(id.clone());
         reserved = Some((task.clone(), id));
         changed
@@ -103,12 +145,7 @@ pub(crate) fn destination_checked(
         return Err(error);
     }
     let (task, id) = reserved.context("task chat destination was not reserved")?;
-    let chat = destination_in_with_policy(
-        talks,
-        &task.repo,
-        &id,
-        task.chat_reservation == crate::queue::ChatReservation::Pending,
-    )?;
+    let chat = destination_in_with_policy(talks, &task.repo, &id, completion)?;
     Ok((task, chat))
 }
 
