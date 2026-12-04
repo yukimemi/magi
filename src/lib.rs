@@ -123,6 +123,7 @@ pub mod task_chat;
 pub mod task_completion;
 pub mod task_decision;
 pub mod task_inquiry;
+pub mod test_root;
 pub mod triage;
 pub mod tui;
 pub mod updater;
