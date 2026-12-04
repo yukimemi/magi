@@ -97,7 +97,11 @@ pub fn file(
     force_local: bool,
 ) -> Result<Filed> {
     let mut task = filing.into_task();
-    let chat_cfg = crate::task_chat::prepare_filing(queue, &mut task);
+    let chat_cfg = if force_local {
+        None
+    } else {
+        crate::task_chat::prepare_filing(queue, &mut task)
+    };
     let owner = if force_local {
         None
     } else {
@@ -114,7 +118,9 @@ pub fn file(
             // Claimed as the task is filed, on the id that was reserved:
             // between `put` and the claim a loop could take it.
             let claim = queue.file_claimed(&mut task).context("file the task")?;
-            crate::task_chat::finish_filing(queue, &mut task, chat_cfg.as_ref());
+            if !force_local {
+                crate::task_chat::finish_filing(queue, &mut task, chat_cfg.as_ref());
+            }
             Ok(Filed::Standalone { task, claim })
         }
     }

@@ -6916,7 +6916,11 @@ fn task_flow(
     let mut nodes = Vec::new();
     let mut edges: Vec<FlowEdge> = Vec::new();
     let filed = task.filed_by_chat();
-    if let Some(id) = filed.or(task.chat.as_deref()) {
+    let companion = task
+        .chat
+        .as_deref()
+        .filter(|_| task.chat_reservation != crate::queue::ChatReservation::Pending);
+    if let Some(id) = filed.or(companion) {
         let label = if filed.is_some() {
             "Chat"
         } else {
@@ -17741,11 +17745,14 @@ mod tests {
     fn flow_links_companion_chat_without_claiming_chat_filing() {
         let mut t = flow_task(&[]);
         t.chat = Some("task-a b".into());
+        t.chat_reservation = crate::queue::ChatReservation::Established;
         let f = flow_for(&t, &[]);
         assert_eq!(f.nodes[0].kind, "chat");
         assert!(f.nodes[0].label.starts_with("Companion chat "));
         assert_eq!(f.nodes[0].href.as_deref(), Some("#/chat/task-a%20b"));
         assert_eq!(f.edges[0].label, "linked chat");
+        t.chat_reservation = crate::queue::ChatReservation::Pending;
+        assert!(flow_for(&t, &[]).nodes.iter().all(|n| n.kind != "chat"));
     }
 
     #[test]

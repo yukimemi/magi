@@ -1688,12 +1688,21 @@ mod tests {
         let mut legacy = Task::new("legacy".into(), "work".into(), h.repo(), Source::Human);
         h.queue.put(&mut legacy).unwrap();
         let mut task = Task::new("new".into(), "work".into(), h.repo(), Source::Human);
-        crate::task_chat::prepare_filing(&h.queue, &mut task);
+        let cfg = crate::task_chat::prepare_filing(&h.queue, &mut task);
         h.queue.put(&mut task).unwrap();
-        let id = task.chat.as_deref().unwrap();
-        assert!(h.talks.missing(id));
+        let id = task.chat.clone().unwrap();
+        let obstruction = h.talks.path_of(&id);
+        std::fs::create_dir_all(&obstruction).unwrap();
+        crate::task_chat::finish_filing(&h.queue, &mut task, cfg.as_ref());
+        assert_eq!(task.chat_reservation, ChatReservation::Pending);
         assert!(h.sweep().is_empty());
-        assert!(h.talks.get(id).unwrap().turns.is_empty());
+        assert_eq!(
+            h.queue.get(&task.id).unwrap().chat_reservation,
+            ChatReservation::Pending
+        );
+        std::fs::remove_dir(obstruction).unwrap();
+        assert!(h.sweep().is_empty());
+        assert!(h.talks.get(&id).unwrap().turns.is_empty());
         assert_eq!(
             h.queue.get(&task.id).unwrap().chat_reservation,
             ChatReservation::Established

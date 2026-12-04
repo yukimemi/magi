@@ -367,6 +367,9 @@ async fn cli_persists_build_cache_choices_and_reports_the_effective_dry_run_mode
         Some(BuildCache::Shared)
     );
     assert_eq!(planned_task.attempts, 0);
+    assert!(planned_task.chat.is_none());
+    assert_eq!(planned_task.chat_reservation, magi::queue::ChatReservation::default());
+    assert!(!magi::talk::Talks::at(home.join("talks")).path_of(&format!("task-{}", planned_task.id)).exists());
     let run = &planned_task.runs[0];
     let state = magi::run::RunState::load(run).unwrap();
     assert_eq!(state.config.verify.build_cache, BuildCache::Shared);

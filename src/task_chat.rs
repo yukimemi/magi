@@ -14,6 +14,15 @@ use crate::{
 /// Prepare a new filing before its first durable queue write. The final id is
 /// selected by Queue, so an unlinked Pending reservation is intentional here.
 pub fn prepare_filing(queue: &Queue, task: &mut Task) -> Option<Config> {
+    prepare_filing_with_config(queue, task, None)
+}
+
+/// Prepare a filing, reusing a configuration already discovered by the caller.
+pub fn prepare_filing_with_config(
+    queue: &Queue,
+    task: &mut Task,
+    cfg: Option<Config>,
+) -> Option<Config> {
     use crate::queue::{ChatReservation, Source};
     if let Some(id) = task.filed_by_chat().map(str::to_owned) {
         task.chat = Some(id);
@@ -50,8 +59,11 @@ pub fn prepare_filing(queue: &Queue, task: &mut Task) -> Option<Config> {
         return None;
     }
     let explicit = task.overrides.as_ref().and_then(|o| o.config.as_deref());
-    match Config::discover(&task.repo, explicit) {
-        Ok((cfg, _)) if cfg.talk.completion_chat => {
+    match cfg.map_or_else(
+        || Config::discover(&task.repo, explicit).map(|(cfg, _)| cfg),
+        Ok,
+    ) {
+        Ok(cfg) if cfg.talk.completion_chat => {
             task.chat_reservation = ChatReservation::Pending;
             Some(cfg)
         }
