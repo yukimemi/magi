@@ -4641,6 +4641,10 @@ async fn prepare_land_sync_recovery<F: Forge>(
 
 async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> Result<PrState> {
     crate::pr_head::ensure_owner(state)?;
+    anyhow::ensure!(
+        state.unfinished_instruction_revision().is_none(),
+        "instruction revision repair did not complete; explicitly recover and review the revised instruction before landing"
+    );
     let mut initial_seen = match prepare_land_sync_recovery(state, pr_url, forge).await? {
         LandSyncPrep::Continue(seen) => seen,
         LandSyncPrep::Stop(pr) => return Ok(pr),
@@ -11492,6 +11496,43 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         // One fresh read, then the head-bound merge.
         assert_eq!(forge.calls(), ["view", "view", "merge", "view"]);
         assert_eq!(state.status, RunStatus::Merged);
+    }
+
+    #[tokio::test]
+    async fn landing_refuses_unfinished_instruction_revision_before_observing_pr() {
+        let mut state = landing_state();
+        let url = "https://github.com/o/r/pull/42";
+        crate::instruction_revision_control::adopt_into_run(
+            &mut state,
+            "cli/revision",
+            "revision-repair",
+            "revised task",
+            1,
+            "a",
+            url,
+        );
+        for phase in [
+            crate::run::MergeRepairPhase::Requested,
+            crate::run::MergeRepairPhase::Fixing,
+            crate::run::MergeRepairPhase::Reviewing,
+            crate::run::MergeRepairPhase::Failed,
+        ] {
+            state.merge_repairs[0].phase = phase;
+            let forge = Scripted::new(
+                vec![seen("a", Checks::Green, "CLEAN", false)],
+                vec![(true, "")],
+            );
+            let error = land_with(&mut state, url, &forge).await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("instruction revision repair did not complete")
+            );
+            assert!(forge.calls().is_empty());
+            assert!(state.land_approval.is_none());
+        }
+        state.merge_repairs[0].phase = crate::run::MergeRepairPhase::Complete;
+        assert!(state.unfinished_instruction_revision().is_none());
     }
 
     #[tokio::test]

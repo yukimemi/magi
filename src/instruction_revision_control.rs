@@ -103,6 +103,16 @@ impl RunState {
                 .is_some_and(|a| a.question == question)
         })
     }
+
+    /// Only the repair bound to the current instruction generation can
+    /// authorize its return to normal landing.
+    pub(crate) fn unfinished_instruction_revision(&self) -> Option<&Revision> {
+        self.instruction_revisions.last().filter(|revision| {
+            !self.merge_repairs.iter().any(|repair| {
+                repair.question == revision.repair && repair.phase == MergeRepairPhase::Complete
+            })
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

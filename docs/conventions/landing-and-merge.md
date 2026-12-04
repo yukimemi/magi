@@ -618,6 +618,9 @@ standing or goal turn):
   to the revoked approval resolve `Stale` (`approval_revoked_by_revision`). The
   existing repair path then runs the fixer, a fresh review wave, E2E and gate,
   and asks a new head-bound approval.
+- A failed revision repair stays held on ordinary resume. Only completion of
+  the repair bound to the latest instruction revision permits normal landing;
+  explicit recovery must review the revised instruction, not reuse the old review.
 - `run.pr_publication` is saved before a repair push. `land` treats a forge
   still showing the leased head as lagging only when that checkpoint, the saved
   lease, retained HEAD and the public ref all name the new commit; any other
