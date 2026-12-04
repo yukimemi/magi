@@ -4051,12 +4051,14 @@ fn task_cmd_on(
                         ..Default::default()
                     });
                 }
+                let chat_cfg = magi::task_chat::prepare_filing(&q, &mut task);
                 if !attach.is_empty() {
                     let attach = absolute_paths(&attach, &cwd);
                     q.attach_and_put(&mut task, &attach)?;
                 } else {
                     q.put(&mut task)?;
                 }
+                magi::task_chat::finish_filing(&q, &mut task, chat_cfg.as_ref());
                 task
             };
             if json {

@@ -97,6 +97,7 @@ pub fn file(
     force_local: bool,
 ) -> Result<Filed> {
     let mut task = filing.into_task();
+    let chat_cfg = crate::task_chat::prepare_filing(queue, &mut task);
     let owner = if force_local {
         None
     } else {
@@ -106,12 +107,14 @@ pub fn file(
         Some(pid) => {
             task.urgent = true;
             queue.put(&mut task).context("file the task")?;
+            crate::task_chat::finish_filing(queue, &mut task, chat_cfg.as_ref());
             Ok(Filed::Daemon { task, pid })
         }
         None => {
             // Claimed as the task is filed, on the id that was reserved:
             // between `put` and the claim a loop could take it.
             let claim = queue.file_claimed(&mut task).context("file the task")?;
+            crate::task_chat::finish_filing(queue, &mut task, chat_cfg.as_ref());
             Ok(Filed::Standalone { task, claim })
         }
     }
@@ -266,7 +269,9 @@ pub fn claim_resume_owner(
     );
     task.sources = sources.clone();
     task.link_run(run);
+    let chat_cfg = crate::task_chat::prepare_filing(queue, &mut task);
     let claim = queue.file_claimed(&mut task)?;
+    crate::task_chat::finish_filing(queue, &mut task, chat_cfg.as_ref());
     Ok((task, claim))
 }
 
@@ -362,9 +367,11 @@ fn adopt_in(
         Source::Human,
     );
     task.start(state.id.clone());
+    let chat_cfg = crate::task_chat::prepare_filing(&queue, &mut task);
     let claim = queue
         .file_claimed(&mut task)
         .with_context(|| format!("could not file a new task for run {}", state.id))?;
+    crate::task_chat::finish_filing(&queue, &mut task, chat_cfg.as_ref());
     Ok(Some(Adopted {
         queue,
         task: Some(task),
