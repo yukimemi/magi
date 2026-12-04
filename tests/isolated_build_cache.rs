@@ -107,19 +107,21 @@ async fn isolated_reviews_build_their_own_sources_while_shared_cache_is_held() {
         git(&fx.repo, &["checkout", "-b", value, "main"]);
         fs::create_dir_all(root.join("src")).unwrap();
         fs::create_dir_all(root.join("src/bin")).unwrap();
-        fs::write(root.join("src/bin/nested.rs"), format!("fn main() {{ println!(\"nested {value}\"); }}\n")).unwrap();
+        fs::write(root.join("src/bin/nested.rs"), format!("fn main() {{\n    println!(\"nested {value}\");\n}}\n")).unwrap();
         fs::create_dir_all(root.join("tests")).unwrap();
-        fs::write(root.join("tests/build.rs"), r#"
-#[test]
+        fs::write(root.join("tests/build.rs"), r#"#[test]
 fn build_child() {
     assert!(std::process::Command::new("cargo")
-        .args(["build", "--offline", "--locked", "--quiet", "--bin", "nested"])
-        .status().unwrap().success());
+        .args(["build", "--offline", "--locked"])
+        .args(["--quiet", "--bin", "nested"])
+        .status()
+        .unwrap()
+        .success());
 }
 "#).unwrap();
         fs::write(root.join("Cargo.toml"), "[package]\nname = 'same_package'\nversion = '0.1.0'\nedition = '2021'\n").unwrap();
         fs::write(root.join("Cargo.lock"), "version = 3\n\n[[package]]\nname = \"same_package\"\nversion = \"0.1.0\"\n").unwrap();
-        fs::write(root.join("src/main.rs"), format!("fn main() {{ println!(\"{value}\"); }}\n")).unwrap();
+        fs::write(root.join("src/main.rs"), format!("fn main() {{\n    println!(\"{value}\");\n}}\n")).unwrap();
         fs::write(fx.repo.join("note.txt"), value).unwrap();
         git(&fx.repo, &["add", "-A"]);
         git(&fx.repo, &["commit", "-m", value]);
@@ -137,13 +139,18 @@ fn build_child() {
         agent.command.insert(1, reader.to_string_lossy().into_owned());
     }
     let shared_shell = shared.to_str().unwrap().replace('\\', "/");
-    config.verify.e2e = vec![format!(
-        "CARGO_TARGET_DIR='{shared_shell}' cargo run --offline --locked --quiet --bin same_package --manifest-path 'leaf crate/Cargo.toml'"
-    )];
-    config.verify.gate = vec![format!(
-        "CARGO_TARGET_DIR='{shared_shell}' cargo check --offline --locked --manifest-path 'leaf crate/Cargo.toml' && \
-         cargo test --offline --locked --manifest-path 'leaf crate/Cargo.toml' --test build"
-    )];
+    config.verify.e2e = vec![
+        "cd 'leaf crate' && cargo fmt --check".into(),
+        format!("cd 'leaf crate' && CARGO_TARGET_DIR='{shared_shell}' cargo run --offline --locked --quiet --bin same_package"),
+    ];
+    config.verify.pre_gate = vec![
+        "test -f note.txt".into(),
+        "cd 'leaf crate' && cargo fmt --check".into(),
+    ];
+    config.verify.gate = vec![
+        format!("cd 'leaf crate' && CARGO_TARGET_DIR='{shared_shell}' cargo clippy --offline --locked"),
+        format!("cd 'leaf crate' && CARGO_TARGET_DIR='{shared_shell}' cargo test --offline --locked --test build"),
+    ];
     let config_path = fx.tmp.path().join("magi-config.toml");
     fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
     let owner = Owner::here("test", "fixture", "holder", &fx.repo, "");
@@ -215,6 +222,8 @@ fn build_child() {
         assert!(link.starts_with("gitdir: ../"), "{link}");
         assert!(run.reviews.last().unwrap().e2e.iter().any(|result| result.ok() && result.output_tail.trim() == branch));
         assert!(run.reviews.last().unwrap().reviews.iter().all(|seat| seat.failed.is_none()));
+        assert_eq!(run.pre_gate.len(), 2);
+        assert!(run.pre_gate.iter().all(|result| result.ok()), "{:?}", run.pre_gate);
         assert!(run.gate.iter().all(|result| result.ok()));
         let target = inventory.iter().find_map(|entry| match &entry.status {
             EntryStatus::Idle(owner) if owner.run == run.id => Some(PathBuf::from(&entry.cache_dir)),
@@ -234,6 +243,10 @@ fn build_child() {
     assert_ne!(targets[0], targets[1]);
     assert!(!shared.exists());
     assert!(cache::in_use(&home, &shared));
+    config.verify.pre_gate.clear();
+    config.verify.e2e = vec![format!(
+        "CARGO_TARGET_DIR='{shared_shell}' cargo run --offline --locked --quiet --bin same_package --manifest-path 'leaf crate/Cargo.toml'"
+    )];
     config.verify.gate = vec![format!(
         "CARGO_TARGET_DIR='{shared_shell}' cargo check --offline --locked --manifest-path 'leaf crate/Cargo.toml'"
     )];

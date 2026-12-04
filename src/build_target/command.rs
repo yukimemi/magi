@@ -288,6 +288,10 @@ fn normalize_clause<'a>(
 ) -> Result<bool> {
     let program = loop {
         let token = word(rest)?.context("isolated build command has no program")?;
+        ensure!(
+            !in_dir || !token.expands,
+            "isolated subdirectory Cargo commands require literal arguments and assignments"
+        );
         let leading = prefix.take();
         if token.source.starts_with("CARGO_TARGET_DIR=")
             && let Some(out) = leading
@@ -336,7 +340,8 @@ fn normalize_clause<'a>(
     ensure!(
         !matches!(
             name,
-            "env"
+            "cd"
+                | "env"
                 | "command"
                 | "exec"
                 | "eval"
@@ -378,6 +383,10 @@ fn normalize_clause<'a>(
     }
     let mut cargo_options = cargo;
     while let Some(token) = word(rest)? {
+        ensure!(
+            !in_dir || !token.expands,
+            "isolated subdirectory Cargo commands require literal arguments"
+        );
         if cargo_options {
             if token.text == "--" {
                 cargo_options = false;
@@ -876,6 +885,15 @@ mod tests {
             "cd a && PATH=/x cargo test",
             "cd a && cargo test > out",
             "cd a && $(echo cargo) test",
+            "cd a && cargo test $FLAGS",
+            "cd a && cargo check \"$FLAGS\"",
+            "cd a && cargo test -- $FLAGS",
+            "cd a && cargo test -- *",
+            "cd a && cargo test crates/*",
+            "cd a && cargo test --features feature?",
+            "cd a && RUSTFLAGS=$FLAGS cargo test",
+            "cd a && cargo check && cd b",
+            "cd a && cargo check && cargo test $FLAGS",
             "cd a cargo test",
         ] {
             assert!(plan(command).is_err(), "accepted {command}");
@@ -892,6 +910,17 @@ mod tests {
         assert!(inside.ends_with("src-tauri"));
         assert!(resolve_dir(&root, Path::new("missing")).is_err());
         assert!(resolve_dir(&root, Path::new("file")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_directory_symlink_escape() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join("leaf")).unwrap();
+        let planned = plan("cd leaf && cargo check").unwrap();
+        let error = resolve_dir(root.path(), planned.dir.as_deref().unwrap()).unwrap_err();
+        assert!(error.to_string().contains("outside the worktree"));
     }
 
     #[test]
