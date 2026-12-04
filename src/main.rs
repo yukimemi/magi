@@ -6249,6 +6249,10 @@ mod tests {
 
     #[test]
     fn external_talk_cli_exposes_request_sender_stdin_cursor_and_wait() {
+        on_cli_stack(external_talk_cli_exposes_request_sender_stdin_cursor_and_wait_case);
+    }
+
+    async fn external_talk_cli_exposes_request_sender_stdin_cursor_and_wait_case() {
         let parsed = Cli::try_parse_from([
             "magi",
             "talk",
@@ -6316,6 +6320,10 @@ mod tests {
 
     #[test]
     fn external_chat_cli_allows_inspection_but_not_owner_actions() {
+        on_cli_stack(external_chat_cli_allows_inspection_but_not_owner_actions_case);
+    }
+
+    async fn external_chat_cli_allows_inspection_but_not_owner_actions_case() {
         for args in [
             vec!["task", "list", "--json"],
             vec!["task", "show", "task"],
@@ -6355,6 +6363,10 @@ mod tests {
 
     #[test]
     fn reconciliation_cli_requires_explicit_authority_and_separate_apply() {
+        on_cli_stack(reconciliation_cli_requires_explicit_authority_and_separate_apply_case);
+    }
+
+    async fn reconciliation_cli_requires_explicit_authority_and_separate_apply_case() {
         assert!(Cli::try_parse_from(["magi", "task", "reconcile-retention", "task"]).is_err());
         let parsed = Cli::try_parse_from([
             "magi",
@@ -6393,8 +6405,12 @@ mod tests {
         assert!(after.merge(before).is_err());
     }
 
-    #[tokio::test]
-    async fn source_replacement_uses_the_tasks_explicit_config() {
+    #[test]
+    fn source_replacement_uses_the_tasks_explicit_config() {
+        on_cli_stack(source_replacement_uses_the_tasks_explicit_config_case);
+    }
+
+    async fn source_replacement_uses_the_tasks_explicit_config_case() {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
         std::fs::create_dir(&repo).unwrap();
@@ -6476,8 +6492,12 @@ mod tests {
         assert_eq!(updated.status, TaskStatus::Held);
     }
 
-    #[tokio::test]
-    async fn source_clear_preserves_instruction_and_requires_the_task_claim() {
+    #[test]
+    fn source_clear_preserves_instruction_and_requires_the_task_claim() {
+        on_cli_stack(source_clear_preserves_instruction_and_requires_the_task_claim_case);
+    }
+
+    async fn source_clear_preserves_instruction_and_requires_the_task_claim_case() {
         let dir = tempfile::tempdir().unwrap();
         let queue = Queue::at(dir.path().join("queue"));
         let mut task = Task::new(
@@ -6510,6 +6530,10 @@ mod tests {
 
     #[test]
     fn source_options_are_structured_and_preserve_pick_order() {
+        on_cli_stack(source_options_are_structured_and_preserve_pick_order_case);
+    }
+
+    async fn source_options_are_structured_and_preserve_pick_order_case() {
         for args in [
             vec![
                 "magi",
@@ -6563,6 +6587,10 @@ mod tests {
 
     #[test]
     fn review_accepts_a_build_cache_override_but_resume_uses_the_saved_policy() {
+        on_cli_stack(review_accepts_a_build_cache_override_but_resume_uses_the_saved_policy_case);
+    }
+
+    async fn review_accepts_a_build_cache_override_but_resume_uses_the_saved_policy_case() {
         let cli =
             Cli::try_parse_from(["magi", "review", "branch", "--build-cache", "isolated"]).unwrap();
         assert!(matches!(
@@ -6649,6 +6677,10 @@ mod tests {
 
     #[test]
     fn cli_definition_is_valid() {
+        on_cli_stack(cli_definition_is_valid_case);
+    }
+
+    async fn cli_definition_is_valid_case() {
         on_command_tree_stack(|| Cli::command().debug_assert());
     }
 
@@ -6698,6 +6730,10 @@ mod tests {
 
     #[test]
     fn ask_thread_parses_and_answer_say_is_exclusive_with_reply_and_list() {
+        on_cli_stack(ask_thread_parses_and_answer_say_is_exclusive_with_reply_and_list_case);
+    }
+
+    async fn ask_thread_parses_and_answer_say_is_exclusive_with_reply_and_list_case() {
         let asked = Cli::try_parse_from([
             "magi",
             "ask",
@@ -6764,6 +6800,10 @@ mod tests {
 
     #[test]
     fn ask_wait_parses_alone_and_needs_no_summary() {
+        on_cli_stack(ask_wait_parses_alone_and_needs_no_summary_case);
+    }
+
+    async fn ask_wait_parses_alone_and_needs_no_summary_case() {
         // `--wait` has nothing new to say, so it is the one shape of
         // `magi ask` that must parse without `--summary` at all.
         let resumed = Cli::try_parse_from(["magi", "ask", "--wait", "ab12"]).unwrap();
@@ -6802,6 +6842,10 @@ mod tests {
     /// plain `fold` (just worktree cleanup) keeps the old default.
     #[test]
     fn fold_merged_requires_an_explicit_run_id() {
+        on_cli_stack(fold_merged_requires_an_explicit_run_id_case);
+    }
+
+    async fn fold_merged_requires_an_explicit_run_id_case() {
         let err =
             Cli::try_parse_from(["magi", "fold", "--merged", "https://github.com/o/r/pull/1"])
                 .unwrap_err();
@@ -6826,6 +6870,10 @@ mod tests {
 
     #[test]
     fn fold_recovery_override_requires_explicit_exclusive_selection() {
+        on_cli_stack(fold_recovery_override_requires_explicit_exclusive_selection_case);
+    }
+
+    async fn fold_recovery_override_requires_explicit_exclusive_selection_case() {
         let flag = "--override-recovery-retention";
         let id = "20260901-000000-aaaa";
         assert!(Cli::try_parse_from(["magi", "fold", flag]).is_err());
@@ -6844,6 +6892,10 @@ mod tests {
 
     #[test]
     fn archived_seat_commands_require_explicit_run_and_new_destination() {
+        on_cli_stack(archived_seat_commands_require_explicit_run_and_new_destination_case);
+    }
+
+    async fn archived_seat_commands_require_explicit_run_and_new_destination_case() {
         let id = "20260901-000000-aaaa";
         assert!(Cli::try_parse_from(["magi", "fold", "--show-seats"]).is_err());
         assert!(Cli::try_parse_from(["magi", "fold", id, "--show-seats"]).is_ok());
@@ -6879,6 +6931,10 @@ mod tests {
 
     #[test]
     fn plain_fold_still_allows_an_omitted_run_id() {
+        on_cli_stack(plain_fold_still_allows_an_omitted_run_id_case);
+    }
+
+    async fn plain_fold_still_allows_an_omitted_run_id_case() {
         let bare = Cli::try_parse_from(["magi", "fold"]).unwrap();
         match bare.command {
             Some(Command::Fold { id, merged, .. }) => {
@@ -7227,6 +7283,10 @@ mod tests {
 
     #[test]
     fn standing_cli_requires_the_task_and_its_evidence_together() {
+        on_cli_stack(standing_cli_requires_the_task_and_its_evidence_together_case);
+    }
+
+    async fn standing_cli_requires_the_task_and_its_evidence_together_case() {
         let args = ["magi", "task", "control", "--standing-task", "c9bf"];
         assert!(Cli::try_parse_from(args.into_iter().chain(["release", "c9bf"])).is_err());
         let cli = Cli::try_parse_from(args.into_iter().chain([
@@ -7253,6 +7313,10 @@ mod tests {
 
     #[test]
     fn pending_decision_controls_parse_without_owner_quote_evidence() {
+        on_cli_stack(pending_decision_controls_parse_without_owner_quote_evidence_case);
+    }
+
+    async fn pending_decision_controls_parse_without_owner_quote_evidence_case() {
         let cli = Cli::try_parse_from([
             "magi",
             "task",
@@ -7299,6 +7363,10 @@ mod tests {
 
     #[test]
     fn merge_pr_accepts_agent_arguments_without_a_quote() {
+        on_cli_stack(merge_pr_accepts_agent_arguments_without_a_quote_case);
+    }
+
+    async fn merge_pr_accepts_agent_arguments_without_a_quote_case() {
         let head = "a".repeat(40);
         let args = [
             "magi",
@@ -7339,6 +7407,10 @@ mod tests {
 
     #[test]
     fn worker_task_prose_is_not_an_internal_control_command() {
+        on_cli_stack(worker_task_prose_is_not_an_internal_control_command_case);
+    }
+
+    async fn worker_task_prose_is_not_an_internal_control_command_case() {
         let instruction =
             ["worker", "processes", "must", "survive", "web", "restart"].map(str::to_owned);
         assert!(
@@ -7348,6 +7420,10 @@ mod tests {
 
     #[test]
     fn a_mistyped_subcommand_never_becomes_a_task() {
+        on_cli_stack(a_mistyped_subcommand_never_becomes_a_task_case);
+    }
+
+    async fn a_mistyped_subcommand_never_becomes_a_task_case() {
         let words = subcommand_words();
         // The words that actually bit: `run show` does not exist, so every
         // word became the instruction and a competition started.
@@ -7382,6 +7458,10 @@ mod tests {
 
     #[test]
     fn a_bare_query_by_id_never_becomes_a_task() {
+        on_cli_stack(a_bare_query_by_id_never_becomes_a_task_case);
+    }
+
+    async fn a_bare_query_by_id_never_becomes_a_task_case() {
         // Both live incidents this guard was written for: `magi task add`
         // filed as an instruction the exact argv of a query command someone
         // meant to run, not a sentence anyone meant to implement.
@@ -7420,6 +7500,10 @@ mod tests {
 
     #[test]
     fn a_leading_literal_magi_does_not_hide_the_subcommand_behind_it() {
+        on_cli_stack(a_leading_literal_magi_does_not_hide_the_subcommand_behind_it_case);
+    }
+
+    async fn a_leading_literal_magi_does_not_hide_the_subcommand_behind_it_case() {
         // `subcommand_words()` reads clap's own tree, which never spells the
         // binary's own name as one of its subcommands - so "magi list" would
         // otherwise sail past the first-word check that catches "list" alone.
@@ -7450,6 +7534,10 @@ mod tests {
 
     #[test]
     fn a_long_stdin_body_is_never_second_guessed_by_the_unbounded_rule() {
+        on_cli_stack(a_long_stdin_body_is_never_second_guessed_by_the_unbounded_rule_case);
+    }
+
+    async fn a_long_stdin_body_is_never_second_guessed_by_the_unbounded_rule_case() {
         // `task_text` reads stdin specifically so a multi-paragraph task
         // does not have to survive shell quoting as argv - subjecting that
         // body to rule 1's unbounded first-word check would refuse the
@@ -7517,6 +7605,10 @@ mod tests {
 
     #[test]
     fn selected_pr_recovery_cli_requires_explicit_url_head_and_disposition() {
+        on_cli_stack(selected_pr_recovery_cli_requires_explicit_url_head_and_disposition_case);
+    }
+
+    async fn selected_pr_recovery_cli_requires_explicit_url_head_and_disposition_case() {
         let parsed = Cli::try_parse_from([
             "magi",
             "task",
@@ -7599,6 +7691,10 @@ mod tests {
 
     #[test]
     fn task_reopen_requires_reason_and_discard_is_explicit() {
+        on_cli_stack(task_reopen_requires_reason_and_discard_is_explicit_case);
+    }
+
+    async fn task_reopen_requires_reason_and_discard_is_explicit_case() {
         assert!(Cli::try_parse_from(["magi", "task", "control", "reopen", "abcd"]).is_err());
         let parsed = Cli::try_parse_from([
             "magi",
@@ -7645,6 +7741,10 @@ mod tests {
 
     #[test]
     fn task_done_is_its_own_verb_and_not_release() {
+        on_cli_stack(task_done_is_its_own_verb_and_not_release_case);
+    }
+
+    async fn task_done_is_its_own_verb_and_not_release_case() {
         // These two are one keystroke apart and do opposite things: `done`
         // finishes a task, `release` puts it back in line and pays for the
         // whole competition again. Wiring `done` to `release` by accident is
@@ -7690,6 +7790,10 @@ mod tests {
 
     #[test]
     fn task_add_solo_parses_and_defaults_to_false() {
+        on_cli_stack(task_add_solo_parses_and_defaults_to_false_case);
+    }
+
+    async fn task_add_solo_parses_and_defaults_to_false_case() {
         let solo = Cli::try_parse_from(["magi", "task", "add", "--solo", "do it"]).unwrap();
         match solo.command {
             Some(Command::Task {
@@ -7711,6 +7815,10 @@ mod tests {
 
     #[test]
     fn task_add_and_edit_accept_a_repeatable_attach_flag() {
+        on_cli_stack(task_add_and_edit_accept_a_repeatable_attach_flag_case);
+    }
+
+    async fn task_add_and_edit_accept_a_repeatable_attach_flag_case() {
         let cli = Cli::try_parse_from([
             "magi", "task", "add", "--attach", "a.png", "--attach", "b.png", "do it",
         ])
@@ -7733,8 +7841,12 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn task_implementers_cli_saves_only_the_existing_task() {
+    #[test]
+    fn task_implementers_cli_saves_only_the_existing_task() {
+        on_cli_stack(task_implementers_cli_saves_only_the_existing_task_case);
+    }
+
+    async fn task_implementers_cli_saves_only_the_existing_task_case() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("explicit.toml"),
@@ -7798,6 +7910,10 @@ mod tests {
 
     #[test]
     fn task_implementers_cli_parses_and_rejects_overflow() {
+        on_cli_stack(task_implementers_cli_parses_and_rejects_overflow_case);
+    }
+
+    async fn task_implementers_cli_parses_and_rejects_overflow_case() {
         match Cli::try_parse_from(["magi", "task", "implementers", "abcd", "1"])
             .unwrap()
             .command
@@ -7876,8 +7992,12 @@ mod tests {
         assert_eq!(after.title, filed.title);
     }
 
-    #[tokio::test]
-    async fn task_urgent_cli_updates_and_refuses_claimed_or_ineligible_tasks() {
+    #[test]
+    fn task_urgent_cli_updates_and_refuses_claimed_or_ineligible_tasks() {
+        on_cli_stack(task_urgent_cli_updates_and_refuses_claimed_or_ineligible_tasks_case);
+    }
+
+    async fn task_urgent_cli_updates_and_refuses_claimed_or_ineligible_tasks_case() {
         let dir = tempfile::tempdir().unwrap();
         let q = Queue::at(dir.path().join("queue"));
         let mut t = Task::new(
@@ -7953,6 +8073,10 @@ mod tests {
 
     #[test]
     fn task_add_urgent_parses_and_defaults_to_false() {
+        on_cli_stack(task_add_urgent_parses_and_defaults_to_false_case);
+    }
+
+    async fn task_add_urgent_parses_and_defaults_to_false_case() {
         let urgent = Cli::try_parse_from(["magi", "task", "add", "--urgent", "do it"]).unwrap();
         match urgent.command {
             Some(Command::Task {
@@ -8049,6 +8173,10 @@ mod tests {
 
     #[test]
     fn task_add_immediate_parses_coexists_with_urgent_and_defaults_to_false() {
+        on_cli_stack(task_add_immediate_parses_coexists_with_urgent_and_defaults_to_false_case);
+    }
+
+    async fn task_add_immediate_parses_coexists_with_urgent_and_defaults_to_false_case() {
         let both = Cli::try_parse_from([
             "magi",
             "task",
@@ -9129,6 +9257,10 @@ command = ['sh', '-c', 'cat >/dev/null; printf "%s" "{\"duplicate\":true,\"reaso
 
     #[test]
     fn task_hold_parses_a_trailing_reason_and_an_absent_one() {
+        on_cli_stack(task_hold_parses_a_trailing_reason_and_an_absent_one_case);
+    }
+
+    async fn task_hold_parses_a_trailing_reason_and_an_absent_one_case() {
         let with_reason =
             Cli::try_parse_from(["magi", "task", "hold", "199c", "waiting", "on", "3ed9"]).unwrap();
         match with_reason.command {
@@ -9157,6 +9289,10 @@ command = ['sh', '-c', 'cat >/dev/null; printf "%s" "{\"duplicate\":true,\"reaso
 
     #[test]
     fn task_triage_parses_bare_and_with_an_explicit_config() {
+        on_cli_stack(task_triage_parses_bare_and_with_an_explicit_config_case);
+    }
+
+    async fn task_triage_parses_bare_and_with_an_explicit_config_case() {
         let bare = Cli::try_parse_from(["magi", "task", "triage"]).unwrap();
         match bare.command {
             Some(Command::Task {
@@ -9179,6 +9315,10 @@ command = ['sh', '-c', 'cat >/dev/null; printf "%s" "{\"duplicate\":true,\"reaso
 
     #[test]
     fn task_priority_parses_negative_values() {
+        on_cli_stack(task_priority_parses_negative_values_case);
+    }
+
+    async fn task_priority_parses_negative_values_case() {
         let parsed = Cli::try_parse_from(["magi", "task", "priority", "199c", "-3"]).unwrap();
         match parsed.command {
             Some(Command::Task {
@@ -9192,8 +9332,12 @@ command = ['sh', '-c', 'cat >/dev/null; printf "%s" "{\"duplicate\":true,\"reaso
         }
     }
 
-    #[tokio::test]
-    async fn task_hold_cli_records_a_reason_that_show_can_read_and_release_clears_it() {
+    #[test]
+    fn task_hold_cli_records_a_reason_that_show_can_read_and_release_clears_it() {
+        on_cli_stack(task_hold_cli_records_a_reason_that_show_can_read_and_release_clears_it_case);
+    }
+
+    async fn task_hold_cli_records_a_reason_that_show_can_read_and_release_clears_it_case() {
         let dir = tempfile::tempdir().unwrap();
         let q = Queue::at(dir.path().join("queue"));
         let mut t = magi::queue::Task::new(
@@ -9230,6 +9374,10 @@ command = ['sh', '-c', 'cat >/dev/null; printf "%s" "{\"duplicate\":true,\"reaso
 
     #[test]
     fn ordinary_task_commands_do_not_require_a_global_home() {
+        on_cli_stack(ordinary_task_commands_do_not_require_a_global_home_case);
+    }
+
+    async fn ordinary_task_commands_do_not_require_a_global_home_case() {
         const CHILD: &str = "MAGI_TEST_QUEUE_WITHOUT_HOME";
         if std::env::var_os(CHILD).is_some() {
             let tmp = tempfile::tempdir().unwrap();
@@ -9241,31 +9389,29 @@ command = ['sh', '-c', 'cat >/dev/null; printf "%s" "{\"duplicate\":true,\"reaso
                 Source::Human,
             );
             q.put(&mut task).unwrap();
-            tokio::runtime::Runtime::new().unwrap().block_on(async {
-                for command in [
-                    TaskCmd::Hold {
-                        id: task.id.clone(),
-                        reason: vec!["Wait".into()],
-                    },
-                    TaskCmd::Priority {
-                        id: task.id.clone(),
-                        priority: 5,
-                    },
-                    TaskCmd::Implementers {
-                        id: task.id.clone(),
-                        count: 1,
-                    },
-                    TaskCmd::Release {
-                        id: task.id.clone(),
-                    },
-                    TaskCmd::List {
-                        all: true,
-                        json: false,
-                    },
-                ] {
-                    task_cmd_on(command, q.clone()).await.unwrap();
-                }
-            });
+            for command in [
+                TaskCmd::Hold {
+                    id: task.id.clone(),
+                    reason: vec!["Wait".into()],
+                },
+                TaskCmd::Priority {
+                    id: task.id.clone(),
+                    priority: 5,
+                },
+                TaskCmd::Implementers {
+                    id: task.id.clone(),
+                    count: 1,
+                },
+                TaskCmd::Release {
+                    id: task.id.clone(),
+                },
+                TaskCmd::List {
+                    all: true,
+                    json: false,
+                },
+            ] {
+                task_cmd_on(command, q.clone()).await.unwrap();
+            }
             return;
         }
         // A fresh test process has no OnceLock home from unrelated tests, and
@@ -9294,8 +9440,12 @@ command = ['sh', '-c', 'cat >/dev/null; printf "%s" "{\"duplicate\":true,\"reaso
         );
     }
 
-    #[tokio::test]
-    async fn task_priority_cli_changes_order_and_refuses_a_running_task() {
+    #[test]
+    fn task_priority_cli_changes_order_and_refuses_a_running_task() {
+        on_cli_stack(task_priority_cli_changes_order_and_refuses_a_running_task_case);
+    }
+
+    async fn task_priority_cli_changes_order_and_refuses_a_running_task_case() {
         let dir = tempfile::tempdir().unwrap();
         let q = Queue::at(dir.path().join("queue"));
         let mut older = magi::queue::Task::new(
@@ -9359,8 +9509,12 @@ command = ['sh', '-c', 'cat >/dev/null; printf "%s" "{\"duplicate\":true,\"reaso
         assert!(err.contains("running"), "{err}");
     }
 
-    #[tokio::test]
-    async fn task_interrupt_cli_marks_a_queued_task_and_refuses_a_running_one() {
+    #[test]
+    fn task_interrupt_cli_marks_a_queued_task_and_refuses_a_running_one() {
+        on_cli_stack(task_interrupt_cli_marks_a_queued_task_and_refuses_a_running_one_case);
+    }
+
+    async fn task_interrupt_cli_marks_a_queued_task_and_refuses_a_running_one_case() {
         let dir = tempfile::tempdir().unwrap();
         let q = Queue::at(dir.path().join("queue"));
         let mut t = magi::queue::Task::new(
@@ -9414,8 +9568,14 @@ command = ['sh', '-c', 'cat >/dev/null; printf "%s" "{\"duplicate\":true,\"reaso
         assert!(err.contains("running"), "{err}");
     }
 
-    #[tokio::test]
-    async fn task_edit_cli_replaces_text_but_keeps_identity_and_is_refused_once_running() {
+    #[test]
+    fn task_edit_cli_replaces_text_but_keeps_identity_and_is_refused_once_running() {
+        on_cli_stack(
+            task_edit_cli_replaces_text_but_keeps_identity_and_is_refused_once_running_case,
+        );
+    }
+
+    async fn task_edit_cli_replaces_text_but_keeps_identity_and_is_refused_once_running_case() {
         let dir = tempfile::tempdir().unwrap();
         let q = Queue::at(dir.path().join("queue"));
         let mut t = magi::queue::Task::new(
@@ -9478,8 +9638,12 @@ command = ['sh', '-c', 'cat >/dev/null; printf "%s" "{\"duplicate\":true,\"reaso
         assert!(err.contains("running"), "{err}");
     }
 
-    #[tokio::test]
-    async fn task_edit_refuses_a_query_that_looks_like_a_command() {
+    #[test]
+    fn task_edit_refuses_a_query_that_looks_like_a_command() {
+        on_cli_stack(task_edit_refuses_a_query_that_looks_like_a_command_case);
+    }
+
+    async fn task_edit_refuses_a_query_that_looks_like_a_command_case() {
         let dir = tempfile::tempdir().unwrap();
         let q = Queue::at(dir.path().join("queue"));
         let mut t = magi::queue::Task::new(
@@ -9582,8 +9746,12 @@ command = ['sh', '-c', 'cat >/dev/null; printf "%s" "{\"duplicate\":true,\"reaso
         );
     }
 
-    #[tokio::test]
-    async fn task_priority_edit_hold_and_release_refuse_a_claimed_task() {
+    #[test]
+    fn task_priority_edit_hold_and_release_refuse_a_claimed_task() {
+        on_cli_stack(task_priority_edit_hold_and_release_refuse_a_claimed_task_case);
+    }
+
+    async fn task_priority_edit_hold_and_release_refuse_a_claimed_task_case() {
         let dir = tempfile::tempdir().unwrap();
         let q = Queue::at(dir.path().join("queue"));
         let mut t = magi::queue::Task::new(
@@ -9686,6 +9854,10 @@ command = ['sh', '-c', 'cat >/dev/null; printf "%s" "{\"duplicate\":true,\"reaso
 
     #[test]
     fn run_rm_cli_argument_parsing() {
+        on_cli_stack(run_rm_cli_argument_parsing_case);
+    }
+
+    async fn run_rm_cli_argument_parsing_case() {
         // 1. magi run rm <id> succeeds and parses id
         let parsed = Cli::try_parse_from(["magi", "run", "rm", "20260902-140501-a1b2"]).unwrap();
         match parsed.command {
@@ -9795,6 +9967,10 @@ command = ['sh', '-c', 'cat >/dev/null; printf "%s" "{\"duplicate\":true,\"reaso
 
     #[test]
     fn implementers_flag_and_its_old_spellings_parse_to_one_value() {
+        on_cli_stack(implementers_flag_and_its_old_spellings_parse_to_one_value_case);
+    }
+
+    async fn implementers_flag_and_its_old_spellings_parse_to_one_value_case() {
         use clap::CommandFactory;
         for flag in ["-c", "--candidates", "--implementers"] {
             let cli = Cli::try_parse_from(["magi", "run", flag, "4", "do the thing"]).unwrap();
@@ -9844,6 +10020,10 @@ command = ['sh', '-c', 'cat >/dev/null; printf "%s" "{\"duplicate\":true,\"reaso
 
     #[test]
     fn command_fix_cli_argument_parsing() {
+        on_cli_stack(command_fix_cli_argument_parsing_case);
+    }
+
+    async fn command_fix_cli_argument_parsing_case() {
         // A top-level command, not nested under `RunCmd`: `magi run fix ...`
         // would collide with the extremely common task instruction "fix ..."
         // (see test 3 in `run_rm_cli_argument_parsing`, which pins that
@@ -9896,6 +10076,10 @@ command = ['sh', '-c', 'cat >/dev/null; printf "%s" "{\"duplicate\":true,\"reaso
 
     #[test]
     fn run_rm_cmd_guards_and_removes() {
+        on_cli_stack(run_rm_cmd_guards_and_removes_case);
+    }
+
+    async fn run_rm_cmd_guards_and_removes_case() {
         let dir = tempfile::tempdir().unwrap();
         // `set_home` rather than setting `MAGI_HOME`: this binary runs its
         // tests as threads in one process, and an environment variable written

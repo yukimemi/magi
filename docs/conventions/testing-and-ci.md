@@ -42,13 +42,19 @@ tests are a floor per shard.
 
 ## Test CLI futures with the production stack budget
 
-Windows debug builds of the filing dispatcher can exhaust the default test
-thread stack while constructing or polling a large future. Bin tests that
-exercise `task_cmd_on(TaskCmd::Add { .. }, ...)` use `on_cli_stack` in
-`src/main.rs` rather than `#[tokio::test]`. It constructs and polls the
-future in a current-thread runtime on a thread sized with the same `STACK_SIZE`
-as the CLI, and propagates assertion failures to the test harness.
-Do not enlarge the test harness stack globally or skip the filing tests.
+Windows debug builds can exhaust the default test thread stack while parsing
+the clap command tree or constructing and polling a large CLI future. Every bin
+test in `src/main.rs` that parses with `Cli::try_parse_from`, builds
+`Cli::command()`, or runs a CLI entry point (`task_cmd_on`, `*_cmd`) keeps its
+name as a plain `#[test]` that calls `on_cli_stack(<name>_case)`, with the body
+in `async fn <name>_case()`. `on_cli_stack` constructs and polls the future in
+a current-thread runtime on a thread sized with the same `STACK_SIZE` as the
+CLI, and propagates assertion failures to the test harness. Do not use
+`#[tokio::test]` for these, enlarge the test harness stack globally, or skip
+tests.
+The two deliberate exceptions are small-stack regressions that must run on
+the default thread: `subcommand_words_do_not_depend_on_the_callers_stack` and
+`task_command_future_fits_the_default_thread_stack`.
 The command-tree builder has its own stack contract; its small-stack
 regression test must invoke the uncached builder regardless of test order.
 
