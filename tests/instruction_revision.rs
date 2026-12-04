@@ -430,7 +430,7 @@ async fn interrupted_acceptance_resumes_without_a_second_adoption() {
         assert_eq!(run.instruction_revisions.len(), 1, "run_saved={run_saved}");
         assert_eq!(run.merge_repairs.len(), 1, "run_saved={run_saved}");
         assert_eq!(run.instruction, REVISED);
-        assert_eq!(
+        assert!(
             instruction_revision_control::adopt_with(
                 &fx.queue,
                 home,
@@ -439,8 +439,7 @@ async fn interrupted_acceptance_resumes_without_a_second_adoption() {
             )
             .await
             .unwrap()
-            .repeated,
-            true
+            .repeated
         );
     }
 }
