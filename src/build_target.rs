@@ -430,7 +430,7 @@ pub(crate) fn ensure_fresh(
         home,
         target,
         &cache::Identity::new(&cwd.canonicalize()?, head),
-        &config.verify.cargo_manifests(),
+        &config.verify.cargo_targets(),
         true,
     )
 }
@@ -563,8 +563,8 @@ mod tests {
         assert!(supports(&cfg).is_ok(), "{:?}", supports(&cfg));
         assert!(urgent_isolation(&cfg));
         assert_eq!(
-            cfg.verify.cargo_manifests(),
-            [PathBuf::from("src-tauri/Cargo.toml")]
+            cfg.verify.cargo_targets(),
+            [cache::Target::Directory(PathBuf::from("src-tauri"))]
         );
     }
 

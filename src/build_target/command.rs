@@ -340,8 +340,7 @@ fn normalize_clause<'a>(
     ensure!(
         !matches!(
             name,
-            "cd"
-                | "env"
+            "cd" | "env"
                 | "command"
                 | "exec"
                 | "eval"

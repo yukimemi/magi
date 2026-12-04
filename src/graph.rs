@@ -12990,7 +12990,7 @@ where
             &home,
             cache_dir,
             &identity,
-            &state.config.verify.cargo_manifests(),
+            &state.config.verify.cargo_targets(),
         );
         if let Err(e) = fresh {
             record_cache_error(state, node, &e);
@@ -13372,6 +13372,26 @@ async fn run_commands(
         let mut outputs = Vec::new();
         let mut cache = None;
         let home = crate::run::home();
+        if isolated {
+            let prepared = (|| -> Result<()> {
+                let plan = crate::build_target::command::plan(command)?;
+                if let Some(dir) = &plan.dir {
+                    cmd.current_dir(crate::build_target::command::resolve_dir(cwd, dir)?);
+                }
+                cmd.arg(plan.script);
+                Ok(())
+            })();
+            if let Err(e) = prepared {
+                out.push(CommandOutcome {
+                    command: command.clone(),
+                    code: Some(1),
+                    output_tail: format!("{e:#}"),
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    ..Default::default()
+                });
+                continue;
+            }
+        }
         let head = if isolated {
             Some(git::rev_parse(cwd, "HEAD").await)
         } else {
@@ -13383,11 +13403,6 @@ async fn run_commands(
                 let target = VERIFY_TARGET
                     .try_with(Clone::clone)
                     .context("isolated verification has no target lease")?;
-                let plan = crate::build_target::command::plan(command)?;
-                cmd.arg(plan.script);
-                if let Some(dir) = &plan.dir {
-                    cmd.current_dir(crate::build_target::command::resolve_dir(cwd, dir)?);
-                }
                 crate::build_target::command::configure(&mut cmd, &target)?;
                 Some(target)
             } else {
@@ -23064,6 +23079,39 @@ esac
             "pre\ngate\ne2e\npre\ngate\n"
         );
         assert_worker();
+    }
+
+    #[tokio::test]
+    async fn missing_verification_directory_is_a_command_failure() {
+        crate::run::pin_test_home();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.verify.build_cache = crate::config::BuildCache::Isolated;
+        config.verify.e2e = vec!["cd src-tauri && cargo test".into()];
+        let commands = config.verify.e2e.clone();
+        let mut state = RunState::new(
+            tmp.path().to_owned(),
+            "main".into(),
+            "base".into(),
+            "verification directory".into(),
+            config,
+        );
+        let (outcomes, _) = run_commands(
+            &mut state,
+            "e2e",
+            "e2e",
+            1,
+            &["sh".into(), "-c".into()],
+            &commands,
+            tmp.path(),
+            Duration::from_secs(10),
+        )
+        .await;
+        assert_eq!(outcomes.len(), 1);
+        assert!(!outcomes[0].ok());
+        assert!(!outcomes[0].resource_blocked);
+        assert!(outcomes[0].output_tail.contains("src-tauri"));
+        assert!(state.resource_block.is_none());
     }
 
     #[cfg(unix)]
