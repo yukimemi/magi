@@ -10734,12 +10734,7 @@ impl Runner {
             self.state.land_approval = None;
             self.state.land_armed_head = None;
             self.state.save()?;
-            // Serialize the exact records, including finding ids/details,
-            // reconsideration reasons, final votes and verification output.
-            let evidence = serde_json::to_string_pretty(&request)?;
-            let reason = format!(
-                "The owner requested fix findings and re-review, without merging. Address the unresolved Major findings and final rejecting votes in this exact review evidence. Do not merge or approve the PR.\n\n{evidence}"
-            );
+            let reason = land::merge_repair_reason(&self.state, &request)?;
             let budget = self.state.config.graph.land_rounds;
             let result = land::fix_round(&mut self.state, &pr, i + 1, budget, &reason, "").await;
             match result {
@@ -10826,28 +10821,34 @@ impl Runner {
         // Saved before the push: lease, verified commit and branch. A forge
         // that still shows the leased head afterwards is then recognisably
         // this run's own lagging view, not someone else's push.
-        self.state.pr_publication = Some(crate::run::PrPublication {
+        let publication = crate::run::PrPublication {
             previous: expected.clone(),
             head: after.clone(),
             branch: public.clone(),
-        });
+        };
+        let already_published =
+            land::repair_publication_observed(&self.state, &publication).await?;
+        self.state.pr_publication = Some(publication);
         self.state.save()?;
-        let push = git::git_raw(
-            &winner.worktree,
-            &["push", &lease, &self.state.config.merge.remote, &refspec],
-        )
-        .await;
-        match push {
-            Ok(out) if out.ok() => self.state.pr_pushed_head = Some(after),
-            Ok(out) => {
-                self.hold_merge_repair(i, format!("publishing reviewed repair failed: {}; inspect the PR head and resume review explicitly", out.stderr))?;
-                return Ok(false);
-            }
-            Err(e) => {
-                self.hold_merge_repair(i, format!("publishing reviewed repair failed: {e:#}; inspect the PR head and resume review explicitly"))?;
-                return Ok(false);
+        if !already_published {
+            let push = git::git_raw(
+                &winner.worktree,
+                &["push", &lease, &self.state.config.merge.remote, &refspec],
+            )
+            .await;
+            match push {
+                Ok(out) if out.ok() => {}
+                Ok(out) => {
+                    self.hold_merge_repair(i, format!("publishing reviewed repair failed: {}; inspect the PR head and resume review explicitly", out.stderr))?;
+                    return Ok(false);
+                }
+                Err(e) => {
+                    self.hold_merge_repair(i, format!("publishing reviewed repair failed: {e:#}; inspect the PR head and resume review explicitly"))?;
+                    return Ok(false);
+                }
             }
         }
+        self.state.pr_pushed_head = Some(after);
         self.state.merge_repairs[i].phase = Phase::Complete;
         self.state.status = RunStatus::Landing;
         self.state.event(

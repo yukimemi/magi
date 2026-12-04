@@ -1088,6 +1088,13 @@ where
     // overruled by it, while a hold or release after it supersedes it.
     let decision_at = q.answered_at.unwrap_or(q.asked_at);
     if task.operator_decided_at.is_some_and(|at| at > decision_at) {
+        if (repair || stopping)
+            && let ask::ChoiceAction::Resume { run } = action
+            && task.execution_runs().last() == Some(run)
+            && load(run).is_ok_and(|s| s.approval_revoked_by_revision(&q.id))
+        {
+            return ActionDecision::Stale;
+        }
         return if repair || stopping {
             ActionDecision::Refuse(format!(
                 "{} answer {} was superseded by a later operator decision; the task stays held. Inspect `magi show {}`; if this action is still wanted, explicitly release the existing owner with `magi task release {}`",
@@ -16442,15 +16449,41 @@ mod tests {
         for answered_at in [q.answered_at, None] {
             let mut older = q.clone();
             older.answered_at = answered_at;
-            let refused = decide_action(&home, &task, &older, &PHRASES_EN, |_| {
-                panic!("a later manual hold must prevent dispatch")
-            });
+            let refused = decide_action(&home, &task, &older, &PHRASES_EN, |_| Ok(state.clone()));
             let ActionDecision::Refuse(reason) = refused else {
                 panic!("expected an actionable refusal, got {refused:?}");
             };
             assert!(reason.contains("later operator decision"));
             assert!(reason.contains(&format!("magi task release {}", task.id)));
         }
+        let mut revised = state.clone();
+        crate::instruction_revision_control::adopt_into_run(
+            &mut revised,
+            "cli/revision",
+            "revision-repair",
+            "new task",
+            1,
+            "current-head",
+            "pr",
+        );
+        task.status = TaskStatus::Queued;
+        assert_eq!(
+            decide_action(&home, &task, &q, &PHRASES_EN, |_| Ok(revised.clone())),
+            ActionDecision::Stale
+        );
+        let mut stop = q.clone();
+        stop.status = ask::QuestionStatus::Open;
+        stop.answer = None;
+        let choice = crate::merge_decision::WITHDRAW;
+        stop.choices.push(choice.into());
+        stop.actions.insert(choice.into(), resume_action(&state.id));
+        stop.answer(ask::Answer::Choice(choice.into())).unwrap();
+        stop.answered_at = q.answered_at;
+        assert_eq!(
+            decide_action(&home, &task, &stop, &PHRASES_EN, |_| Ok(revised)),
+            ActionDecision::Stale
+        );
+        task.status = TaskStatus::Parked;
         task.operator_decided_at = None;
         let mut superseded = state.clone();
         superseded.land_approval.as_mut().unwrap().question = "fresh-decision".into();

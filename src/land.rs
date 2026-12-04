@@ -4348,6 +4348,25 @@ async fn rebase_landing_worktree(
     Ok(result)
 }
 
+/// Reconcile a repair interrupted after publication but before saving the
+/// successful push. The caller has already checked the clean, gated local head.
+pub(crate) async fn repair_publication_observed(
+    state: &RunState,
+    publication: &crate::run::PrPublication,
+) -> Result<bool> {
+    if state.pr_publication.as_ref() != Some(publication) {
+        return Ok(false);
+    }
+    let winner = state.winner().context("repair has no winner")?;
+    let remote = git::remote_head(
+        &winner.worktree,
+        &state.config.merge.remote,
+        &publication.branch,
+    )
+    .await?;
+    Ok(remote.as_deref() == Some(publication.head.as_str()))
+}
+
 /// Whether `observed` is the forge's stale view of this run's own completed
 /// repair push. Proven only by the pre-push checkpoint: the observation is the
 /// leased previous head, and the saved lease, retained HEAD and public ref all
@@ -6400,6 +6419,28 @@ pub(crate) async fn repair_preflight(state: &RunState, url: &str, head: &str) ->
     Ok(seen.pr)
 }
 
+pub(crate) fn merge_repair_reason(
+    state: &RunState,
+    request: &crate::run::MergeRepair,
+) -> Result<String> {
+    let evidence = serde_json::to_string_pretty(request)?;
+    Ok(
+        if state
+            .instruction_revisions
+            .iter()
+            .any(|r| r.repair == request.question)
+        {
+            format!(
+                "The owner revised the task instruction. Implement the current task, even when it conflicts with previous findings or requires changes not raised by checks or comments. The following evidence is historical, not a list of requirements; retain only findings still applicable to the revised task. Do not merge or approve the PR.\n\n{evidence}"
+            )
+        } else {
+            format!(
+                "The owner requested fix findings and re-review, without merging. Address the unresolved Major findings and final rejecting votes in this exact review evidence. Do not merge or approve the PR.\n\n{evidence}"
+            )
+        },
+    )
+}
+
 /// What the fixer is told.
 fn fix_prompt(
     state: &RunState,
@@ -6445,15 +6486,31 @@ fn fix_prompt(
         }
     }
 
+    let revision_repair = state.merge_repairs.last().is_some_and(|repair| {
+        repair.phase == crate::run::MergeRepairPhase::Fixing
+            && state
+                .instruction_revisions
+                .iter()
+                .any(|r| r.repair == repair.question)
+    });
     s.push_str(
         "\n# Rules\n\n\
          1. Fix the cause, never the symptom. Do not delete, skip, or weaken a \
             failing test; do not silence a lint with an allow attribute; do not \
             stretch a timeout to hide a race. If the check is right, the code is \
-            wrong.\n\
-         2. Change nothing the checks and the comments did not raise. A \
+            wrong.\n",
+    );
+    if revision_repair {
+        s.push_str("2. Implement the revised task. Old findings, checks, and comments are historical evidence; address them only where applicable to the current task. Avoid unrelated changes.\n");
+    } else {
+        s.push_str(
+            "2. Change nothing the checks and the comments did not raise. A \
             drive-by refactor turns a one-line fix into a pull request that \
-            needs reviewing again.\n\
+            needs reviewing again.\n",
+        );
+    }
+    s.push_str(
+        "\
          3. If a comment is wrong, say so with a checkable argument and change \
             nothing for it. A declined comment with a reason is a correct \
             outcome; a change made to appease a reviewer is not.\n\
@@ -8418,7 +8475,8 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
 
     #[test]
     fn fixer_prompt_carries_the_adopted_instruction_not_the_obsolete_one() {
-        let mut state = run_state();
+        let mut state = repair_state(true, true);
+        state.reviews[0].reviews[0].findings[0].detail = "require teravars 0.7.0".into();
         state.instruction = "use teravars 0.7.0".into();
         crate::instruction_revision_control::adopt_into_run(
             &mut state,
@@ -8429,9 +8487,15 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
             "h",
             &green_pr().url,
         );
-        let prompt = fix_prompt(&state, &green_pr(), 1, 4, "repair", "");
-        assert!(prompt.contains("use teravars 0.8.0"));
-        assert!(!prompt.contains("0.7.0"), "{prompt}");
+        state.merge_repairs[0].phase = crate::run::MergeRepairPhase::Fixing;
+        let reason = merge_repair_reason(&state, &state.merge_repairs[0]).unwrap();
+        let prompt = fix_prompt(&state, &green_pr(), 1, 4, &reason, "");
+        assert!(prompt.contains("# The task\n\nuse teravars 0.8.0"));
+        assert!(prompt.contains("require teravars 0.7.0"));
+        assert!(prompt.contains("evidence is historical, not a list of requirements"));
+        assert!(prompt.contains("Implement the revised task"));
+        assert!(!prompt.contains("Address the unresolved Major findings"));
+        assert!(!prompt.contains("Change nothing the checks and the comments did not raise"));
     }
 
     /// A repair publication leaves a checkpoint; a forge still showing the
@@ -8475,6 +8539,22 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         let mut unsaved = state.clone();
         unsaved.pr_pushed_head = Some(old.clone());
         assert!(!lagging_self_publication(&unsaved, &old).await.unwrap());
+        let checkpoint = unsaved.pr_publication.clone().unwrap();
+        assert!(
+            repair_publication_observed(&unsaved, &checkpoint)
+                .await
+                .unwrap()
+        );
+        let mut other = checkpoint.clone();
+        other.previous = "other lease".into();
+        assert!(!repair_publication_observed(&unsaved, &other).await.unwrap());
+        unsaved.pr_publication = None;
+        assert!(
+            !repair_publication_observed(&unsaved, &checkpoint)
+                .await
+                .unwrap()
+        );
+        unsaved.pr_publication = Some(checkpoint.clone());
         // A remote-only update after the push is not self-publication.
         git::git(&repo, &["commit", "--allow-empty", "-m", "external"])
             .await
@@ -8487,6 +8567,11 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         .unwrap();
         git::git(&repo, &["reset", "--hard", &new]).await.unwrap();
         assert!(!lagging_self_publication(&state, &old).await.unwrap());
+        assert!(
+            !repair_publication_observed(&unsaved, &checkpoint)
+                .await
+                .unwrap()
+        );
         // The existing refusal for a foreign head is retained.
         assert!(
             resume_observed_head(&mut state, &"d".repeat(40))
@@ -8515,7 +8600,9 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
             ],
             vec![],
         );
-        land_with(&mut state, &green_pr().url, &forge).await.unwrap();
+        land_with(&mut state, &green_pr().url, &forge)
+            .await
+            .unwrap();
         assert!(forge.calls().contains(&"poll"));
         assert_eq!(state.land_approval.as_ref().unwrap().head, new);
         assert!(forge.argvs().is_empty());
