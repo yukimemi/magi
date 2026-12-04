@@ -2412,7 +2412,8 @@ impl Runner {
                     | crate::run::MergeRepairPhase::Fixing
                     | crate::run::MergeRepairPhase::Reviewing
             )
-        }) {
+        }) || self.state.repair_checkpoint_pending()
+        {
             if self.repair_merge_review().await? {
                 self.run_land().await?;
             }
@@ -10706,18 +10707,35 @@ impl Runner {
         crate::pr_head::ensure_owner(&self.state)?;
         let i = self.state.merge_repairs.len() - 1;
         let request = self.state.merge_repairs[i].clone();
-        if request.phase == Phase::Fixing {
-            let restored = match self.state.winner().cloned() {
-                Some(winner) => self.graft_restore(&winner.worktree, &request.head).await,
-                None => Err(anyhow::anyhow!("repair has no winning branch")),
-            };
-            let why = match restored {
-                Ok(()) => "repair was interrupted during the fixer and rolled back; inspect its artifacts and the PR head, then run an explicit review".to_owned(),
-                Err(e) if e.is::<crate::repo_lock::ResourceBlocked>() => return Err(e),
-                Err(e) => format!("repair was interrupted; rollback failed: {e:#}; restore the reviewed branch before running an explicit review"),
-            };
-            self.hold_merge_repair(i, why)?;
-            return Ok(false);
+        if request.phase == Phase::Fixing || self.state.repair_checkpoint_pending() {
+            if self
+                .state
+                .repair_checkpoint
+                .as_ref()
+                .is_some_and(|c| c.question == request.question)
+            {
+                let winner = self
+                    .state
+                    .winner()
+                    .cloned()
+                    .context("repair has no winning branch")?;
+                let outcome = {
+                    let _coordination = self.coordinate(&winner.worktree).await?;
+                    crate::repair_checkpoint::recover(&mut self.state, i).await?
+                };
+                match outcome {
+                    crate::repair_checkpoint::Outcome::Recovered => {
+                        self.begin_merge_repair_review(i)?;
+                    }
+                    crate::repair_checkpoint::Outcome::Hold(why) => {
+                        self.hold_merge_repair(i, why)?;
+                        return Ok(false);
+                    }
+                }
+            } else if request.phase == Phase::Fixing {
+                self.roll_back_interrupted_repair(i, &request).await?;
+                return Ok(false);
+            }
         }
         // A completed repair gate is a publication checkpoint. On reentry,
         // reject external changes before the ordinary gate path can replace
@@ -10883,6 +10901,41 @@ impl Runner {
         );
         self.state.save()?;
         Ok(true)
+    }
+
+    /// An interrupted fixer with no launcher snapshot: restore the reviewed
+    /// head, but never discard a dirty tree whose origin is unproven.
+    async fn roll_back_interrupted_repair(
+        &mut self,
+        i: usize,
+        request: &crate::run::MergeRepair,
+    ) -> Result<()> {
+        let winner = self.state.winner().cloned();
+        let dirty = match &winner {
+            Some(w) => git::is_clean(&w.worktree)
+                .await
+                .map_or(true, |clean| !clean),
+            None => false,
+        };
+        let why = if dirty {
+            let wt = winner.map(|w| w.worktree).unwrap_or_default();
+            format!(
+                "repair was interrupted and left uncommitted changes magi never recorded, so they may be foreign and were left untouched. \
+                 Commit or discard them in {}, then run an explicit review",
+                wt.display()
+            )
+        } else {
+            let restored = match winner {
+                Some(winner) => self.graft_restore(&winner.worktree, &request.head).await,
+                None => Err(anyhow::anyhow!("repair has no winning branch")),
+            };
+            match restored {
+                Ok(()) => "repair was interrupted during the fixer and rolled back; inspect its artifacts and the PR head, then run an explicit review".to_owned(),
+                Err(e) if e.is::<crate::repo_lock::ResourceBlocked>() => return Err(e),
+                Err(e) => format!("repair was interrupted; rollback failed: {e:#}; restore the reviewed branch before running an explicit review"),
+            }
+        };
+        self.hold_merge_repair(i, why)
     }
 
     fn merge_repair_artifacts(&self) -> PathBuf {

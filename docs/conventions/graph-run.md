@@ -460,3 +460,12 @@ seconds, and were recorded as ordinary empty candidates.
   reason, so the existing handover may give the seat to the next roster agent
   and a pinned implementer holds as for any other failure. A quota on the retry
   stays a quota.
+- **A dirty merge-repair tree is saved only when the launcher recorded it.**
+  `repair_checkpoint` stores `HEAD` and the tree id (throwaway index) of the
+  worktree the moment the fixer returns, before the save commit. An interrupted
+  or failed save resumes only while `HEAD` and the tree still match (or one
+  commit on that head carries the recorded tree or a reserved attempt), at most
+  `MAX_RECOVERIES` times, then needs fresh review, gate, lease publication and
+  merge approval. A dirty tree with no record is never reset: the repair holds
+  and names the worktree. `chat_goal_runtime` wakes on repair phase, head,
+  failure and checkpoint, never on prose.

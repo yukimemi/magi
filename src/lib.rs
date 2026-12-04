@@ -101,6 +101,7 @@ pub mod release_local;
 pub mod release_manifest;
 pub mod release_watch;
 pub mod repair_budget;
+pub mod repair_checkpoint;
 pub mod repo_clone;
 mod repo_lock;
 pub mod report;

@@ -407,7 +407,7 @@ async fn merge_repair_obsolete_head_answer_is_not_consumed() {
 }
 
 common::e2e! {
-async fn merge_repair_interruption_rolls_back_commits_and_untracked_edits_without_retry() {
+async fn merge_repair_interruption_rolls_back_commits_without_retry() {
     let (fx, mut runner, question) = held_pr(false, false).await;
     let head = runner.state.land_approval.as_ref().unwrap().head.clone();
     runner.state.merge_repairs.push(magi::run::MergeRepair {
@@ -422,12 +422,11 @@ async fn merge_repair_interruption_rolls_back_commits_and_untracked_edits_withou
     std::fs::write(wt.join("partial.txt"), "unfinished repair").unwrap();
     magi::git::git(wt, &["add", "partial.txt"]).await.unwrap();
     magi::git::git(wt, &["commit", "-m", "fix: partial repair"]).await.unwrap();
-    std::fs::write(wt.join("untracked.txt"), "unfinished edit").unwrap();
     let mut resumed = Runner::resume(&runner.state.id).unwrap();
     resumed.execute().await.unwrap();
     assert_eq!(magi::git::rev_parse(wt, "HEAD").await.unwrap(), head);
     assert!(magi::git::is_clean(wt).await.unwrap());
-    assert!(!wt.join("partial.txt").exists() && !wt.join("untracked.txt").exists());
+    assert!(!wt.join("partial.txt").exists());
     assert_eq!(resumed.state.status, RunStatus::Blocked);
     assert_eq!(resumed.state.merge_repairs[0].phase, MergeRepairPhase::Failed);
     assert!(resumed.state.merge_repairs[0].failure.as_ref().unwrap().contains("rolled back"));
@@ -452,6 +451,57 @@ async fn merge_repair_commit_storage_failure_holds_without_review_or_push() {
     assert!(resumed.state.land_approval.is_none());
     let calls = std::fs::read_to_string(fx.tmp.path().join("forge/calls")).unwrap();
     assert!(calls.lines().filter(|l| l.starts_with("pr merge")).all(|l| l.contains("--disable-auto")));
+}
+}
+
+common::e2e! {
+async fn merge_repair_interruption_never_discards_unrecorded_dirty_work() {
+    let (fx, mut runner, question) = held_pr(false, false).await;
+    let head = runner.state.land_approval.as_ref().unwrap().head.clone();
+    runner.state.merge_repairs.push(magi::run::MergeRepair {
+        question, head: head.clone(), pr: "https://github.com/example/repo/pull/42".into(),
+        reviews: runner.state.reviews.clone(), gate: runner.state.gate.clone(),
+        gate_head: runner.state.gate_head.clone(), gate_fixes: Vec::new(), pre_gate: Vec::new(),
+        phase: MergeRepairPhase::Fixing, failure: None,
+    });
+    runner.state.land_approval = None;
+    runner.state.save().unwrap();
+    let wt = &runner.state.winner().unwrap().worktree;
+    std::fs::write(wt.join("untracked.txt"), "unrecorded edit").unwrap();
+    let mut resumed = Runner::resume(&runner.state.id).unwrap();
+    resumed.execute().await.unwrap();
+    assert_eq!(std::fs::read_to_string(wt.join("untracked.txt")).unwrap(), "unrecorded edit");
+    assert_eq!(resumed.state.status, RunStatus::Blocked);
+    assert_eq!(resumed.state.merge_repairs[0].phase, MergeRepairPhase::Failed);
+    assert!(resumed.state.merge_repairs[0].failure.as_ref().unwrap().contains("never recorded"));
+    assert!(!fx.tmp.path().join("forge/fixes").exists());
+}
+}
+
+common::e2e! {
+async fn merge_repair_dirty_save_failure_recovers_on_resume_with_fresh_review_and_approval() {
+    let (fx, runner, _) = held_pr(false, false).await;
+    let agent = fx.tmp.path().join("mock-agent.sh");
+    let script = std::fs::read_to_string(&agent).unwrap();
+    std::fs::write(agent, script.replace("echo repaired >> repaired.txt", "touch \"$(git rev-parse --git-path index.lock)\"\necho repaired >> repaired.txt")).unwrap();
+    let mut failed = Runner::resume(&runner.state.id).unwrap();
+    failed.execute().await.unwrap();
+    assert_eq!(failed.state.merge_repairs[0].phase, MergeRepairPhase::Failed);
+    let saved = failed.state.repair_checkpoint.clone().expect("dirty repair is recorded");
+    let wt = failed.state.winner().unwrap().worktree.clone();
+    assert!(wt.join("repaired.txt").exists());
+    let lock = magi::git::git(&wt, &["rev-parse", "--path-format=absolute", "--git-path", "index.lock"]).await.unwrap();
+    std::fs::remove_file(lock).unwrap();
+    let mut resumed = Runner::resume(&failed.state.id).unwrap();
+    resumed.execute().await.unwrap();
+    assert_eq!(resumed.state.merge_repairs[0].phase, MergeRepairPhase::Complete);
+    assert!(resumed.state.repair_checkpoint.is_none());
+    let updated = magi::git::rev_parse(&wt, "HEAD").await.unwrap();
+    assert_ne!(updated, saved.head);
+    assert!(resumed.state.parked);
+    assert_eq!(resumed.state.land_approval.as_ref().unwrap().head, updated);
+    assert_eq!(resumed.state.gate_head.as_ref(), Some(&updated));
+    assert_eq!(resumed.state.pr_pushed_head.as_ref(), Some(&updated));
 }
 }
 
