@@ -4348,6 +4348,37 @@ async fn rebase_landing_worktree(
     Ok(result)
 }
 
+/// Whether `observed` is the forge's stale view of this run's own completed
+/// repair push. Proven only by the pre-push checkpoint: the observation is the
+/// leased previous head, and the saved lease, retained HEAD and public ref all
+/// name the checkpoint's commit. A third commit, a divergent or remote-only
+/// update, or a missing checkpoint is not self-publication.
+async fn lagging_self_publication(state: &RunState, observed: &str) -> Result<bool> {
+    let Some(published) = &state.pr_publication else {
+        return Ok(false);
+    };
+    let Some(winner) = state.winner() else {
+        return Ok(false);
+    };
+    if !observed.eq_ignore_ascii_case(&published.previous)
+        || observed.eq_ignore_ascii_case(&published.head)
+        || state.pr_branch().unwrap_or(&winner.branch) != published.branch
+        || !state
+            .pr_pushed_head
+            .as_deref()
+            .is_some_and(|saved| saved.eq_ignore_ascii_case(&published.head))
+    {
+        return Ok(false);
+    }
+    let local = git::rev_parse(&winner.worktree, "HEAD").await?;
+    if !local.eq_ignore_ascii_case(&published.head) {
+        return Ok(false);
+    }
+    let public =
+        git::remote_head(&state.repo, &state.config.merge.remote, &published.branch).await?;
+    Ok(public.is_some_and(|head| head.eq_ignore_ascii_case(&published.head)))
+}
+
 /// Reconcile a stopped landing before changing its branch. This also handles
 /// old records whose graph status or merge detail no longer identifies land.
 async fn resume_landing_head<F: Forge>(
@@ -4758,6 +4789,16 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
                     }
                     return Ok(pr);
                 }
+            }
+            // The forge may still show the head this run just replaced. When the
+            // saved publication checkpoint, the saved lease, the retained HEAD
+            // and the public ref all agree on the new commit, that is a lagging
+            // observation of our own push: look again within the usual ceiling
+            // instead of refusing. Anything else keeps the refusal below.
+            if waited < WAIT_CEILING && lagging_self_publication(state, &seen.head).await? {
+                waited += POLL;
+                forge.poll().await;
+                continue;
             }
             let synced = resume_landing_head(state, &seen.head, pr_url, forge, None).await;
             // A stop detected before publication must apply its durable
@@ -8367,6 +8408,77 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
                 Some(external)
             );
         }
+    }
+
+    #[test]
+    fn fixer_prompt_carries_the_adopted_instruction_not_the_obsolete_one() {
+        let mut state = run_state();
+        state.instruction = "use teravars 0.7.0".into();
+        crate::instruction_revision_control::adopt_into_run(
+            &mut state,
+            "cli/r",
+            "instruction-cli-r",
+            "use teravars 0.8.0",
+            1,
+            "h",
+            &green_pr().url,
+        );
+        let prompt = fix_prompt(&state, &green_pr(), 1, 4, "repair", "");
+        assert!(prompt.contains("use teravars 0.8.0"));
+        assert!(!prompt.contains("0.7.0"), "{prompt}");
+    }
+
+    /// A repair publication leaves a checkpoint; a forge still showing the
+    /// leased head is then this run's own lagging view, and nothing else is.
+    #[tokio::test]
+    async fn only_a_checkpointed_self_push_counts_as_a_lagging_observation() {
+        let (_tmp, mut state, old) = landing_git_fixture().await;
+        let repo = state.repo.clone();
+        std::fs::write(repo.join("repair"), "repair").unwrap();
+        git::git(&repo, &["add", "."]).await.unwrap();
+        git::git(&repo, &["commit", "-m", "repair"]).await.unwrap();
+        let new = git::rev_parse(&repo, "HEAD").await.unwrap();
+        git::git(&repo, &["push", "origin", "HEAD:refs/heads/task-head"])
+            .await
+            .unwrap();
+        state.pr_pushed_head = Some(new.clone());
+        // Without the pre-push checkpoint the refusal path is untouched.
+        assert!(!lagging_self_publication(&state, &old).await.unwrap());
+        state.pr_publication = Some(crate::run::PrPublication {
+            previous: old.clone(),
+            head: new.clone(),
+            branch: "task-head".into(),
+        });
+        assert!(lagging_self_publication(&state, &old).await.unwrap());
+        // The new head itself is not stale, and a third commit never is.
+        assert!(!lagging_self_publication(&state, &new).await.unwrap());
+        assert!(
+            !lagging_self_publication(&state, &"d".repeat(40))
+                .await
+                .unwrap()
+        );
+        // The saved lease must name the checkpointed commit.
+        let mut unsaved = state.clone();
+        unsaved.pr_pushed_head = Some(old.clone());
+        assert!(!lagging_self_publication(&unsaved, &old).await.unwrap());
+        // A remote-only update after the push is not self-publication.
+        git::git(&repo, &["commit", "--allow-empty", "-m", "external"])
+            .await
+            .unwrap();
+        git::git(
+            &repo,
+            &["push", "--force", "origin", "HEAD:refs/heads/task-head"],
+        )
+        .await
+        .unwrap();
+        git::git(&repo, &["reset", "--hard", &new]).await.unwrap();
+        assert!(!lagging_self_publication(&state, &old).await.unwrap());
+        // The existing refusal for a foreign head is retained.
+        assert!(
+            resume_observed_head(&mut state, &"d".repeat(40))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

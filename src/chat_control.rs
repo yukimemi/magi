@@ -192,6 +192,16 @@ pub enum Operation {
         /// Durable idempotency key; reuse only for identical arguments.
         request: String,
     },
+    /// Adopt the task's revised instruction into its retained run and open PR,
+    /// then queue one bounded repair and fresh review of that same PR.
+    AdoptInstruction {
+        /// Exact retained run ID.
+        run: String,
+        /// Full 40-character HEAD SHA verified on the retained worktree, public branch and open PR.
+        head: String,
+        /// Durable idempotency key; reuse only for identical arguments.
+        request: String,
+    },
     /// 既存 run の再開を queue に登録する。
     Resume {
         /// 完全な run ID。
@@ -348,6 +358,7 @@ pub async fn dispatch(
         Operation::Reassign { .. }
             | Operation::RecoverBase { .. }
             | Operation::RecoverLandSync { .. }
+            | Operation::AdoptInstruction { .. }
             | Operation::SyncBaseOnly { .. }
             | Operation::Goal { .. }
             | Operation::Standing { .. }
@@ -731,6 +742,44 @@ async fn execute(
                 )
             }
         }
+        Operation::AdoptInstruction { run, head, request } => {
+            ensure!(
+                matches!(
+                    crate::chat_goal::current_source(),
+                    crate::chat_goal::Source::Input { .. }
+                ),
+                "adopt-instruction requires explicit owner input"
+            );
+            let result = Box::pin(crate::instruction_revision_control::adopt(
+                queue,
+                home,
+                crate::instruction_revision_control::Request {
+                    run,
+                    head,
+                    request,
+                    actor: talk.to_owned(),
+                },
+            ))
+            .await
+            .map_err(|error| {
+                if error.is::<crate::instruction_revision_control::BeforeWrite>() {
+                    anyhow::Error::new(BeforeEffect(error))
+                } else {
+                    error
+                }
+            })?;
+            if result.repeated {
+                format!(
+                    "This instruction adoption request was already applied to task {}; inspect its current status before continuing",
+                    result.task.id
+                )
+            } else {
+                format!(
+                    "{}; revised instruction adopted into the existing run and PR; the daemon resumes it for one bounded repair and fresh review",
+                    describe(&result.task, "instruction adoption queued for")
+                )
+            }
+        }
         Operation::Resume { run } => {
             let t = resume(queue, home, &run)?;
             format!(
@@ -963,6 +1012,11 @@ fn admit_goal_operation(
         Operation::ReconcileRepairGrant { request } => {
             task_allowed(&request.task)?;
             run_allowed(&request.run)?;
+        }
+        Operation::AdoptInstruction { .. } => {
+            bail!(
+                "automatic goal turns cannot adopt a revised instruction; explicit owner input is required"
+            )
         }
         Operation::RecoverLandSync { .. } => {
             bail!(

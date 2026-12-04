@@ -3796,6 +3796,12 @@ pub fn briefing_for(
          interruption; never reuse an ID with changed arguments, and inspect the receipt if \
          uncertain. Each approval grants 1 bounded landing sync attempt (capped over the run's \
          lifetime) and requires fresh head-bound E2E, gate, and merge approval when required. \
+         After `retry` revises the instruction of a task whose existing open PR belongs to a \
+         retained run, the run still holds the old instruction; on explicit owner input only, \
+         run `magi task control adopt-instruction <full run id> --request <unique-id> \
+         --head <full-40-char-head-sha>` to adopt the revision into that same run and PR (one \
+         bounded repair, fresh review, E2E, gate and head-bound approval; earlier approvals \
+         stop counting). Same request-ID rules as above. \
          Do not start a separate run driver. `magi task control hold <task id> \
          [reason]`, `magi task control release <task id>`, `magi task control \
          reassign <task id> --repo <path-or-owner/repo>` (moves future execution \

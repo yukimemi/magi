@@ -1118,6 +1118,9 @@ where
                 ));
             }
             match load(run) {
+                // An answer given for an approval that the owner's later
+                // instruction revision revoked must never resume or merge.
+                Ok(s) if s.approval_revoked_by_revision(&q.id) => ActionDecision::Stale,
                 Ok(s) if stopping => {
                     if s.merge_decision.as_ref().is_some_and(|d| d.closed)
                         || !s

@@ -10823,6 +10823,15 @@ impl Runner {
         }
         let lease = format!("--force-with-lease=refs/heads/{public}:{expected}");
         let refspec = format!("{after}:refs/heads/{public}");
+        // Saved before the push: lease, verified commit and branch. A forge
+        // that still shows the leased head afterwards is then recognisably
+        // this run's own lagging view, not someone else's push.
+        self.state.pr_publication = Some(crate::run::PrPublication {
+            previous: expected.clone(),
+            head: after.clone(),
+            branch: public.clone(),
+        });
+        self.state.save()?;
         let push = git::git_raw(
             &winner.worktree,
             &["push", &lease, &self.state.config.merge.remote, &refspec],
