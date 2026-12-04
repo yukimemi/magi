@@ -79,13 +79,14 @@ pub(crate) fn destination_checked(
     task_id: &str,
     check: impl FnOnce(&Task) -> Result<()>,
 ) -> Result<(Task, talk::Talk)> {
-    destination_with_policy(queue, talks, task_id, check, false)
+    destination_with_policy(queue, talks, task_id, check, false, None)
 }
 
 pub(crate) fn completion_destination(
     queue: &Queue,
     talks: &Talks,
     task_id: &str,
+    explicit_config: Option<&Path>,
 ) -> Result<(Task, talk::Talk)> {
     destination_with_policy(
         queue,
@@ -101,6 +102,7 @@ pub(crate) fn completion_destination(
             Ok(())
         },
         true,
+        explicit_config,
     )
 }
 
@@ -110,6 +112,7 @@ fn destination_with_policy(
     task_id: &str,
     check: impl FnOnce(&Task) -> Result<()>,
     completion: bool,
+    explicit_config: Option<&Path>,
 ) -> Result<(Task, talk::Talk)> {
     let mut reserved = None;
     let mut invalid = None;
@@ -144,12 +147,12 @@ fn destination_with_policy(
         return Err(error);
     }
     let (task, id) = reserved.context("task chat destination was not reserved")?;
-    let chat = destination_in_with_policy(talks, &task.repo, &id, completion)?;
+    let chat = destination_in_with_policy(talks, &task.repo, &id, completion, explicit_config)?;
     // All callers share the reservation receipt. A later completion must
     // distinguish interrupted creation from deletion of an established chat.
     queue.modify(task_id, |current| {
         if current.chat.as_deref() == Some(id.as_str())
-            && current.chat_reservation < crate::queue::ChatReservation::Established
+            && current.chat_reservation == crate::queue::ChatReservation::Pending
         {
             current.chat_reservation = crate::queue::ChatReservation::Established;
             return true;
@@ -162,7 +165,7 @@ fn destination_with_policy(
 /// Stable IDs also reserve run-only and home-wide operations conversations.
 /// Creation is serialized by `begin_with_id`; the first repo context persists.
 pub(crate) fn destination_in(talks: &Talks, repo: &Path, id: &str) -> Result<talk::Talk> {
-    destination_in_with_policy(talks, repo, id, false)
+    destination_in_with_policy(talks, repo, id, false, None)
 }
 
 fn destination_in_with_policy(
@@ -170,12 +173,13 @@ fn destination_in_with_policy(
     repo: &Path,
     id: &str,
     respect_deleted: bool,
+    explicit_config: Option<&Path>,
 ) -> Result<talk::Talk> {
     let load = |id: &str| -> Result<talk::Talk> {
         if crate::id_reserve::path_exists(&talks.path_of(id))? {
             talks.get(id)
         } else {
-            let (cfg, _) = Config::discover(repo, None)?;
+            let (cfg, _) = Config::discover(repo, explicit_config)?;
             talk::begin_with_id(
                 talks,
                 &cfg,

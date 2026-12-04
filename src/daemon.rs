@@ -5428,7 +5428,7 @@ async fn poll(
         triage::apply_answers(queue, &questions);
         reconcile_task_questions(queue, &questions);
         let talks = crate::talk::Talks::at(home.join("talks"));
-        crate::chat_notify::sweep(queue, &talks, home);
+        crate::chat_notify::sweep(queue, &talks, home, opts.config.as_deref());
         crate::notice_delivery::sweep(queue, &talks, home, &opts.repo);
         crate::chat_watch::sweep(home, &talks);
         if let Err(error) = crate::chat_control::reconcile_decisions(queue, home) {

@@ -112,7 +112,7 @@ async fn human_completion_reopen_scenario() {
         )
         .await
         .unwrap();
-        let posted = chat_notify::sweep(&w.queue, &w.talks, w.tmp.path());
+        let posted = chat_notify::sweep(&w.queue, &w.talks, w.tmp.path(), None);
         if i < 2 {
             assert_eq!(posted, vec![id.clone()]);
             assert_eq!(w.talks.get(&id).unwrap().completion_notices.len(), i + 1);
@@ -139,7 +139,7 @@ async fn a_finished_task_is_reported_once_however_often_it_is_swept() {
     let _home = common::home_lock().await;
     let w = world();
     let t = finished_task(&w, &w.talk_id, "20260902-000000-aaaa");
-    let first = chat_notify::sweep(&w.queue, &w.talks, w.tmp.path());
+    let first = chat_notify::sweep(&w.queue, &w.talks, w.tmp.path(), None);
     assert_eq!(first, vec![w.talk_id.clone()]);
     let draft = drafts(&w);
     let saved = w.talks.get(&w.talk_id).expect("saved talk");
@@ -159,7 +159,7 @@ async fn a_finished_task_is_reported_once_however_often_it_is_swept() {
     assert!(draft.contains(magi::prompt::CHAT_TASK_NOTICE_HEADING));
     assert!(draft.contains(&t.id));
     assert!(draft.contains("done"));
-    assert!(chat_notify::sweep(&w.queue, &w.talks, w.tmp.path()).is_empty());
+    assert!(chat_notify::sweep(&w.queue, &w.talks, w.tmp.path(), None).is_empty());
     assert_eq!(drafts(&w), draft, "a second sweep adds nothing");
     let rec = w
         .queue
@@ -180,7 +180,7 @@ async fn a_crash_between_the_talk_and_the_task_write_does_not_post_twice() {
     let key = format!("{}:{}", t.id, t.chat_notice_due().expect("due"));
     assert!(talk::queue_once(&mut talk, &w.talks, "notice", &key).expect("queue"));
     let before = drafts(&w);
-    assert!(chat_notify::sweep(&w.queue, &w.talks, w.tmp.path()).is_empty());
+    assert!(chat_notify::sweep(&w.queue, &w.talks, w.tmp.path(), None).is_empty());
     assert_eq!(drafts(&w), before, "the draft must not grow");
     assert!(w.queue.get(&t.id).expect("task").chat_notice.is_some());
 }
@@ -206,7 +206,7 @@ async fn each_completion_occurrence_survives_requeue_and_store_reload() {
                 .expect("legacy notice");
             } else {
                 assert_eq!(
-                    chat_notify::sweep(&w.queue, &w.talks, w.tmp.path()),
+                    chat_notify::sweep(&w.queue, &w.talks, w.tmp.path(), None),
                     vec![w.talk_id.clone()]
                 );
             }
@@ -224,7 +224,7 @@ async fn each_completion_occurrence_survives_requeue_and_store_reload() {
                     })
                     .expect("hold");
                 assert_eq!(
-                    chat_notify::sweep(&w.queue, &w.talks, w.tmp.path()),
+                    chat_notify::sweep(&w.queue, &w.talks, w.tmp.path(), None),
                     vec![w.talk_id.clone()],
                     "a new hold still notifies"
                 );
@@ -247,7 +247,7 @@ async fn each_completion_occurrence_survives_requeue_and_store_reload() {
             let queue = Queue::at(w.tmp.path().join("queue"));
             let talks = Talks::at(w.tmp.path().join("talks"));
             assert_eq!(
-                chat_notify::sweep(&queue, &talks, w.tmp.path()),
+                chat_notify::sweep(&queue, &talks, w.tmp.path(), None),
                 vec![w.talk_id.clone()]
             );
             assert_ne!(drafts(&w), before, "a new occurrence must grow the draft");
@@ -283,7 +283,7 @@ async fn audited_reopen_and_reclose_deliver_distinct_notices_with_the_same_reaso
     .await
     .unwrap();
     assert_eq!(
-        chat_notify::sweep(&w.queue, &w.talks, w.tmp.path()),
+        chat_notify::sweep(&w.queue, &w.talks, w.tmp.path(), None),
         vec![w.talk_id.clone()]
     );
     let first_notice = drafts(&w);
@@ -320,7 +320,7 @@ async fn audited_reopen_and_reclose_deliver_distinct_notices_with_the_same_reaso
     let queue = Queue::at(w.tmp.path().join("queue"));
     let talks = Talks::at(w.tmp.path().join("talks"));
     assert_eq!(
-        chat_notify::sweep(&queue, &talks, w.tmp.path()),
+        chat_notify::sweep(&queue, &talks, w.tmp.path(), None),
         vec![w.talk_id.clone()]
     );
     let talk = talks.get(&w.talk_id).unwrap();
@@ -341,7 +341,7 @@ async fn audited_reopen_and_reclose_deliver_distinct_notices_with_the_same_reaso
         talk.pending
             .contains(&second.completion_history[2].occurrence)
     );
-    assert!(chat_notify::sweep(&queue, &talks, w.tmp.path()).is_empty());
+    assert!(chat_notify::sweep(&queue, &talks, w.tmp.path(), None).is_empty());
 }
 
 #[tokio::test]
@@ -359,7 +359,7 @@ async fn completion_matching_requires_the_exact_task_and_a_valid_legacy_key() {
         talk::queue_once(&mut talk, &w.talks, "unrelated notice", &key).expect("queue");
     }
     assert_eq!(
-        chat_notify::sweep(&w.queue, &w.talks, w.tmp.path()),
+        chat_notify::sweep(&w.queue, &w.talks, w.tmp.path(), None),
         vec![w.talk_id.clone()]
     );
     assert!(drafts(&w).contains(magi::prompt::CHAT_TASK_NOTICE_HEADING));
@@ -373,7 +373,7 @@ async fn a_closed_or_deleted_talk_is_skipped_and_never_reopened() {
     talk::close(&mut talk, &w.talks).expect("close");
     let t = finished_task(&w, &w.talk_id, "20260902-000000-aaaa");
     let ghost = finished_task(&w, "20260101-000000-gone", "20260902-000000-bbbb");
-    assert!(chat_notify::sweep(&w.queue, &w.talks, w.tmp.path()).is_empty());
+    assert!(chat_notify::sweep(&w.queue, &w.talks, w.tmp.path(), None).is_empty());
     for id in [&t.id, &ghost.id] {
         let n = w
             .queue
@@ -391,7 +391,7 @@ async fn a_parking_upgrade_leaves_the_draft_and_starts_nothing() {
     let _home = common::home_lock().await;
     let w = world();
     finished_task(&w, &w.talk_id, "20260902-000000-aaaa");
-    chat_notify::sweep(&w.queue, &w.talks, w.tmp.path());
+    chat_notify::sweep(&w.queue, &w.talks, w.tmp.path(), None);
     assert_eq!(
         chat_notify::talks_to_start(&w.talks),
         vec![w.talk_id.clone()]
@@ -506,7 +506,7 @@ async fn a_notice_appended_to_an_operators_draft_is_not_started() {
     let mut talk = w.talks.get(&w.talk_id).expect("talk");
     talk::queue(&mut talk, &w.talks, "half a thought", Vec::new()).expect("queue");
     finished_task(&w, &w.talk_id, "20260902-000000-aaaa");
-    chat_notify::sweep(&w.queue, &w.talks, w.tmp.path());
+    chat_notify::sweep(&w.queue, &w.talks, w.tmp.path(), None);
     assert!(drafts(&w).contains(magi::prompt::CHAT_TASK_NOTICE_HEADING));
     assert!(chat_notify::talks_to_start(&w.talks).is_empty());
 }
@@ -593,7 +593,7 @@ fn legacy_notice_steps(
 ) {
     let first = finished_task(w, &w.talk_id, "20260902-000000-aaaa");
     assert_eq!(
-        chat_notify::sweep(&w.queue, &w.talks, w.tmp.path()),
+        chat_notify::sweep(&w.queue, &w.talks, w.tmp.path(), None),
         vec![w.talk_id.clone()]
     );
     observations.push(notice_state(w, "first notice"));
@@ -661,7 +661,7 @@ fn legacy_notice_steps(
                 .is_some_and(|key| key.starts_with("done:"))
         );
         assert_eq!(
-            chat_notify::sweep(&w.queue, &talks, w.tmp.path()),
+            chat_notify::sweep(&w.queue, &talks, w.tmp.path(), None),
             vec![w.talk_id.clone()]
         );
         assert_eq!(w.queue.list().len(), 2);
@@ -1151,7 +1151,7 @@ async fn unresolved_hold_survives_prose_recovery_restart_and_stale_writes() {
     w.queue.put(&mut t).unwrap();
     let mut stale = t.clone();
     assert_eq!(
-        chat_notify::sweep(&w.queue, &w.talks, w.tmp.path()).len(),
+        chat_notify::sweep(&w.queue, &w.talks, w.tmp.path(), None).len(),
         1
     );
     let mut delivered = w.talks.get(&w.talk_id).unwrap();
@@ -1163,7 +1163,7 @@ async fn unresolved_hold_survives_prose_recovery_restart_and_stale_writes() {
     std::thread::scope(|scope| {
         scope.spawn(|| w.queue.put(&mut stale).unwrap());
         scope.spawn(|| {
-            assert!(chat_notify::sweep(&w.queue, &w.talks, w.tmp.path()).is_empty());
+            assert!(chat_notify::sweep(&w.queue, &w.talks, w.tmp.path(), None).is_empty());
         });
     });
     for reason in [
@@ -1180,7 +1180,7 @@ async fn unresolved_hold_survives_prose_recovery_restart_and_stale_writes() {
             })
             .unwrap();
         let reloaded = Queue::at(w.tmp.path().join("queue"));
-        assert!(chat_notify::sweep(&reloaded, &w.talks, w.tmp.path()).is_empty());
+        assert!(chat_notify::sweep(&reloaded, &w.talks, w.tmp.path(), None).is_empty());
         assert_eq!(drafts(&w), original);
         assert!(
             chat_notify::talks_to_start(&w.talks).is_empty(),
@@ -1197,7 +1197,7 @@ async fn unresolved_hold_survives_prose_recovery_restart_and_stale_writes() {
         })
         .unwrap();
     assert_eq!(
-        chat_notify::sweep(&w.queue, &w.talks, w.tmp.path()).len(),
+        chat_notify::sweep(&w.queue, &w.talks, w.tmp.path(), None).len(),
         1
     );
     let question_draft = drafts(&w);
@@ -1210,7 +1210,7 @@ async fn unresolved_hold_survives_prose_recovery_restart_and_stale_writes() {
             true
         })
         .unwrap();
-    assert!(chat_notify::sweep(&w.queue, &w.talks, w.tmp.path()).is_empty());
+    assert!(chat_notify::sweep(&w.queue, &w.talks, w.tmp.path(), None).is_empty());
     assert_eq!(drafts(&w), question_draft);
     w.queue
         .modify(&t.id, |task| {
@@ -1218,7 +1218,7 @@ async fn unresolved_hold_survives_prose_recovery_restart_and_stale_writes() {
             true
         })
         .unwrap();
-    assert!(chat_notify::sweep(&w.queue, &w.talks, w.tmp.path()).is_empty());
+    assert!(chat_notify::sweep(&w.queue, &w.talks, w.tmp.path(), None).is_empty());
     w.queue
         .modify(&t.id, |task| {
             task.release_operator("test", None);
@@ -1228,7 +1228,7 @@ async fn unresolved_hold_survives_prose_recovery_restart_and_stale_writes() {
         })
         .unwrap();
     assert_eq!(
-        chat_notify::sweep(&w.queue, &w.talks, w.tmp.path()).len(),
+        chat_notify::sweep(&w.queue, &w.talks, w.tmp.path(), None).len(),
         1
     );
     w.queue
@@ -1240,10 +1240,10 @@ async fn unresolved_hold_survives_prose_recovery_restart_and_stale_writes() {
         })
         .unwrap();
     assert_eq!(
-        chat_notify::sweep(&w.queue, &w.talks, w.tmp.path()).len(),
+        chat_notify::sweep(&w.queue, &w.talks, w.tmp.path(), None).len(),
         1
     );
-    assert!(chat_notify::sweep(&w.queue, &w.talks, w.tmp.path()).is_empty());
+    assert!(chat_notify::sweep(&w.queue, &w.talks, w.tmp.path(), None).is_empty());
 }
 
 #[tokio::test]
@@ -1269,7 +1269,7 @@ async fn question_targets_control_automatic_turns_independently_of_labels() {
         t.hold_machine(Some("recovery is under consideration".into()));
         w.queue.put(&mut t).unwrap();
         assert_eq!(
-            chat_notify::sweep(&w.queue, &w.talks, w.tmp.path()).len(),
+            chat_notify::sweep(&w.queue, &w.talks, w.tmp.path(), None).len(),
             1
         );
         let mut talk = w.talks.get(&w.talk_id).unwrap();
@@ -1295,7 +1295,7 @@ async fn question_targets_control_automatic_turns_independently_of_labels() {
         )
         .unwrap();
         assert_eq!(
-            chat_notify::sweep(&w.queue, &w.talks, w.tmp.path()).len(),
+            chat_notify::sweep(&w.queue, &w.talks, w.tmp.path(), None).len(),
             1
         );
         talk = w.talks.get(&w.talk_id).unwrap();
@@ -1321,7 +1321,7 @@ async fn question_targets_control_automatic_turns_independently_of_labels() {
                 true
             })
             .unwrap();
-        assert!(chat_notify::sweep(&w.queue, &w.talks, w.tmp.path()).is_empty());
+        assert!(chat_notify::sweep(&w.queue, &w.talks, w.tmp.path(), None).is_empty());
         d.question = Some("Use source A for recovery, or continue waiting?".into());
         if !choices.is_empty() {
             d.choices = vec!["recover using source A".into(), "remain on hold".into()];
@@ -1337,7 +1337,7 @@ async fn question_targets_control_automatic_turns_independently_of_labels() {
         )
         .unwrap();
         assert_eq!(questions.list().len(), 1);
-        assert!(chat_notify::sweep(&queue, &w.talks, w.tmp.path()).is_empty());
+        assert!(chat_notify::sweep(&queue, &w.talks, w.tmp.path(), None).is_empty());
         assert!(drafts(&w).is_empty());
         assert!(chat_notify::talks_to_start(&w.talks).is_empty());
         let previous_decision = d.question_decision.take();
@@ -1362,7 +1362,10 @@ async fn question_targets_control_automatic_turns_independently_of_labels() {
         };
         conduct::apply(&queue, &questions, &Verdict { decisions: vec![d] }).unwrap();
         assert_eq!(questions.list().len(), 2);
-        assert_eq!(chat_notify::sweep(&queue, &w.talks, w.tmp.path()).len(), 1);
+        assert_eq!(
+            chat_notify::sweep(&queue, &w.talks, w.tmp.path(), None).len(),
+            1
+        );
         assert_eq!(
             chat_notify::talks_to_start(&w.talks),
             vec![w.talk_id.clone()]
@@ -1394,7 +1397,7 @@ async fn different_settings_on_one_task_require_distinct_decisions_and_chat_turn
     t.hold_machine(Some("configuration decisions needed".into()));
     w.queue.put(&mut t).unwrap();
     assert_eq!(
-        chat_notify::sweep(&w.queue, &w.talks, w.tmp.path()).len(),
+        chat_notify::sweep(&w.queue, &w.talks, w.tmp.path(), None).len(),
         1
     );
     let mut held_talk = w.talks.get(&w.talk_id).unwrap();
@@ -1422,7 +1425,7 @@ async fn different_settings_on_one_task_require_distinct_decisions_and_chat_turn
     apply(&d);
     assert_eq!(questions.list().len(), 1);
     assert_eq!(
-        chat_notify::sweep(&w.queue, &w.talks, w.tmp.path()).len(),
+        chat_notify::sweep(&w.queue, &w.talks, w.tmp.path(), None).len(),
         1
     );
     let mut talk = w.talks.get(&w.talk_id).unwrap();
@@ -1447,7 +1450,7 @@ async fn different_settings_on_one_task_require_distinct_decisions_and_chat_turn
     d.question = Some("Please select the storage engine".into());
     apply(&d);
     assert_eq!(questions.list().len(), 1, "rewording is the same decision");
-    assert!(chat_notify::sweep(&w.queue, &w.talks, w.tmp.path()).is_empty());
+    assert!(chat_notify::sweep(&w.queue, &w.talks, w.tmp.path(), None).is_empty());
     assert!(chat_notify::talks_to_start(&w.talks).is_empty());
 
     // The next decision changes neither the task instruction nor held cause.
@@ -1469,7 +1472,7 @@ async fn different_settings_on_one_task_require_distinct_decisions_and_chat_turn
     assert_eq!(after.status, magi::queue::TaskStatus::Blocked);
     assert_ne!(after.blocked_by, vec![q.id]);
     assert_eq!(
-        chat_notify::sweep(&w.queue, &w.talks, w.tmp.path()).len(),
+        chat_notify::sweep(&w.queue, &w.talks, w.tmp.path(), None).len(),
         1
     );
     assert_eq!(
@@ -2068,9 +2071,9 @@ async fn semantic_automatic_sources_share_receipts_without_settling_decisions() 
             || magi::notice_delivery::sweep(&w.queue, &w.talks, w.tmp.path(), w.tmp.path());
         if attention_first {
             attention();
-            chat_notify::sweep(&w.queue, &w.talks, w.tmp.path());
+            chat_notify::sweep(&w.queue, &w.talks, w.tmp.path(), None);
         } else {
-            chat_notify::sweep(&w.queue, &w.talks, w.tmp.path());
+            chat_notify::sweep(&w.queue, &w.talks, w.tmp.path(), None);
             attention();
         }
         let mut chat = w.talks.get(&w.talk_id).unwrap();

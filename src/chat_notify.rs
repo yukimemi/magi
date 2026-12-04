@@ -791,16 +791,22 @@ fn recipients(task: &Task, key: &str) -> Vec<String> {
 }
 
 /// Whether a task not filed by a chat may get its completion chat reserved.
-fn completion_chat_enabled(task: &Task) -> Result<bool> {
-    let (cfg, _) = crate::config::Config::discover(&task.repo, None)?;
+fn completion_chat_enabled(task: &Task, explicit_config: Option<&Path>) -> Result<bool> {
+    let (cfg, _) = crate::config::Config::discover(&task.repo, explicit_config)?;
     Ok(cfg.talk.completion_chat)
 }
 
 /// Reserve and establish the canonical task chat, outside the task lock
 /// (`task_chat::destination` takes it). `Pending` is persisted first so a
 /// creation interrupted after the destination was recorded is retried.
-fn reserve_chat(queue: &Queue, talks: &Talks, id: &str) -> Result<()> {
-    if let Err(error) = crate::task_chat::completion_destination(queue, talks, id) {
+fn reserve_chat(
+    queue: &Queue,
+    talks: &Talks,
+    id: &str,
+    explicit_config: Option<&Path>,
+) -> Result<()> {
+    if let Err(error) = crate::task_chat::completion_destination(queue, talks, id, explicit_config)
+    {
         let task = queue.get(id)?;
         // Deletion can win after creation but before establishment was saved.
         // Only a durable deletion record and definite absence settle that race.
@@ -827,7 +833,12 @@ fn reserve_chat(queue: &Queue, talks: &Talks, id: &str) -> Result<()> {
 /// report to their chat; a human- or issue-filed completion reports to its
 /// linked task chat, created when it has none. Returns the talk ids that got a
 /// new draft.
-pub fn sweep(queue: &Queue, talks: &Talks, home: &Path) -> Vec<String> {
+pub fn sweep(
+    queue: &Queue,
+    talks: &Talks,
+    home: &Path,
+    explicit_config: Option<&Path>,
+) -> Vec<String> {
     let mut posted = Vec::new();
     for task in queue.list() {
         let recurrence = task.chat_notice_due().is_none()
@@ -846,11 +857,11 @@ pub fn sweep(queue: &Queue, talks: &Talks, home: &Path) -> Vec<String> {
         // Unfiled-by-chat completions need a chat before anything is recorded.
         let mut disabled = false;
         if task.filed_by_chat().is_none() {
-            match completion_chat_enabled(&task) {
+            match completion_chat_enabled(&task, explicit_config) {
                 Ok(true)
                     if task.chat.is_none() || task.chat_reservation == ChatReservation::Pending =>
                 {
-                    if let Err(e) = reserve_chat(queue, talks, &task.id) {
+                    if let Err(e) = reserve_chat(queue, talks, &task.id, explicit_config) {
                         tracing::warn!(
                             "completion chat for task {} not ready: {e:#}",
                             task.short()
@@ -1584,7 +1595,7 @@ mod tests {
         }
 
         fn sweep(&self) -> Vec<String> {
-            sweep(&self.queue, &self.talks, self.tmp.path())
+            sweep(&self.queue, &self.talks, self.tmp.path(), None)
         }
 
         fn task(&self, source: Source) -> Task {
@@ -1759,6 +1770,44 @@ mod tests {
         assert_eq!(h.drafts("linked"), 0);
         assert!(h.queue.get(&t.id).unwrap().chat_notice_due().is_none());
         assert!(talks_to_start(&h.talks).is_empty());
+    }
+
+    #[test]
+    fn explicit_daemon_config_overrides_completion_chat_policy() {
+        let h = Home::new("");
+        let explicit = h.tmp.path().join("explicit.toml");
+        std::fs::write(&explicit, "[talk]\ncompletion_chat = false\n").unwrap();
+        let without_chat = h.task(Source::Human);
+        let mut linked = h.task(Source::Human);
+        h.chat("linked");
+        linked.chat = Some("linked".into());
+        h.queue.put(&mut linked).unwrap();
+        assert!(sweep(&h.queue, &h.talks, h.tmp.path(), Some(&explicit)).is_empty());
+        let saved = h.queue.get(&without_chat.id).unwrap();
+        assert!(saved.chat.is_none());
+        assert!(saved.chat_notice_due().is_none());
+        assert_eq!(h.drafts("linked"), 0);
+        assert!(h.queue.get(&linked.id).unwrap().chat_notice_due().is_none());
+        assert!(talks_to_start(&h.talks).is_empty());
+    }
+
+    #[test]
+    fn explicit_daemon_config_also_supplies_the_completion_chat_agent() {
+        let h = Home::new("[talk]\ncompletion_chat = false\n");
+        let explicit = h.tmp.path().join("explicit.toml");
+        std::fs::write(
+            &explicit,
+            "[[agents]]\nid = \"explicit\"\nkind = \"command\"\ncommand = [\"w\"]\n[roles]\nchatter = [\"explicit\"]\n[talk]\ncompletion_chat = true\n",
+        )
+        .unwrap();
+        let task = h.task(Source::Human);
+        let id = format!("task-{}", task.id);
+        assert_eq!(
+            sweep(&h.queue, &h.talks, h.tmp.path(), Some(&explicit)),
+            vec![id.clone()]
+        );
+        assert_eq!(h.talks.get(&id).unwrap().agent, "explicit");
+        assert_eq!(h.drafts(&id), 1);
     }
 
     #[test]
