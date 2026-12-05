@@ -2412,11 +2412,15 @@ impl Runner {
                     | crate::run::MergeRepairPhase::Fixing
                     | crate::run::MergeRepairPhase::Reviewing
             )
-        }) {
+        }) || self.state.repair_checkpoint_pending()
+        {
             if self.repair_merge_review().await? {
                 self.run_land().await?;
             }
             self.settle_questions();
+            return Ok(());
+        }
+        if self.state.repair_checkpoint.is_some() {
             return Ok(());
         }
         // Publication already passed review and gate. Resume only that node:
@@ -10706,18 +10710,57 @@ impl Runner {
         crate::pr_head::ensure_owner(&self.state)?;
         let i = self.state.merge_repairs.len() - 1;
         let request = self.state.merge_repairs[i].clone();
-        if request.phase == Phase::Fixing {
-            let restored = match self.state.winner().cloned() {
-                Some(winner) => self.graft_restore(&winner.worktree, &request.head).await,
-                None => Err(anyhow::anyhow!("repair has no winning branch")),
-            };
-            let why = match restored {
-                Ok(()) => "repair was interrupted during the fixer and rolled back; inspect its artifacts and the PR head, then run an explicit review".to_owned(),
-                Err(e) if e.is::<crate::repo_lock::ResourceBlocked>() => return Err(e),
-                Err(e) => format!("repair was interrupted; rollback failed: {e:#}; restore the reviewed branch before running an explicit review"),
-            };
-            self.hold_merge_repair(i, why)?;
-            return Ok(false);
+        if request.phase == Phase::Fixing || self.state.repair_checkpoint_pending() {
+            if self
+                .state
+                .repair_checkpoint
+                .as_ref()
+                .is_some_and(|c| c.question == request.question)
+            {
+                let winner = self
+                    .state
+                    .winner()
+                    .cloned()
+                    .context("repair has no winning branch")?;
+                let _coordination = self.coordinate(&winner.worktree).await?;
+                if !crate::repair_checkpoint::authorized(&self.state, &request) {
+                    self.state.repair_checkpoint.as_mut().unwrap().held = None;
+                    self.hold_merge_repair(i, "repair authorization is missing or expired; request a fresh review of the retained PR".into())?;
+                    return Ok(false);
+                }
+                if let Err(e) =
+                    land::repair_public_preflight(&self.state, &request.pr, &request.head).await
+                {
+                    self.state.repair_checkpoint.as_mut().unwrap().held = None;
+                    self.hold_merge_repair(i, format!("repair preflight failed: {e:#}; resume this run after restoring PR access or request fresh review if the head changed"))?;
+                    return Ok(false);
+                }
+                if !request.failure.as_deref().is_some_and(|why| {
+                    why.starts_with("repair authorization") || why.starts_with("repair preflight")
+                }) && !crate::repair_checkpoint::evidence_changed(&self.state).await
+                {
+                    return Ok(false);
+                }
+                let outcome = crate::repair_checkpoint::recover(&mut self.state, i).await?;
+                drop(_coordination);
+                match outcome {
+                    crate::repair_checkpoint::Outcome::Recovered => {
+                        self.begin_merge_repair_review(i)?;
+                    }
+                    crate::repair_checkpoint::Outcome::Hold(why) => {
+                        let evidence =
+                            crate::repair_checkpoint::observation(&winner.worktree).await;
+                        if let Some(checkpoint) = self.state.repair_checkpoint.as_mut() {
+                            checkpoint.held = Some(evidence);
+                        }
+                        self.hold_merge_repair(i, why)?;
+                        return Ok(false);
+                    }
+                }
+            } else if request.phase == Phase::Fixing {
+                self.roll_back_interrupted_repair(i, &request).await?;
+                return Ok(false);
+            }
         }
         // A completed repair gate is a publication checkpoint. On reentry,
         // reject external changes before the ordinary gate path can replace
@@ -10885,6 +10928,41 @@ impl Runner {
         Ok(true)
     }
 
+    /// An interrupted fixer with no launcher snapshot: restore the reviewed
+    /// head, but never discard a dirty tree whose origin is unproven.
+    async fn roll_back_interrupted_repair(
+        &mut self,
+        i: usize,
+        request: &crate::run::MergeRepair,
+    ) -> Result<()> {
+        let winner = self.state.winner().cloned();
+        let dirty = match &winner {
+            Some(w) => git::is_clean(&w.worktree)
+                .await
+                .map_or(true, |clean| !clean),
+            None => false,
+        };
+        let why = if dirty {
+            let wt = winner.map(|w| w.worktree).unwrap_or_default();
+            format!(
+                "repair was interrupted and left uncommitted changes magi never recorded, so they may be foreign and were left untouched. \
+                 Commit or discard them in {}, then run an explicit review",
+                wt.display()
+            )
+        } else {
+            let restored = match winner {
+                Some(winner) => self.graft_restore(&winner.worktree, &request.head).await,
+                None => Err(anyhow::anyhow!("repair has no winning branch")),
+            };
+            match restored {
+                Ok(()) => "repair was interrupted during the fixer and rolled back; inspect its artifacts and the PR head, then run an explicit review".to_owned(),
+                Err(e) if e.is::<crate::repo_lock::ResourceBlocked>() => return Err(e),
+                Err(e) => format!("repair was interrupted; rollback failed: {e:#}; restore the reviewed branch before running an explicit review"),
+            }
+        };
+        self.hold_merge_repair(i, why)
+    }
+
     fn merge_repair_artifacts(&self) -> PathBuf {
         let artifacts = agent::artifacts_dir(&self.state.dir());
         match self
@@ -10929,6 +11007,12 @@ impl Runner {
     }
 
     fn hold_merge_repair(&mut self, index: usize, why: String) -> Result<()> {
+        if self.state.merge_repairs[index].phase == crate::run::MergeRepairPhase::Failed
+            && self.state.merge_repairs[index].failure.as_deref() == Some(why.as_str())
+            && self.state.status == RunStatus::Blocked
+        {
+            return self.state.save();
+        }
         self.state.merge_repairs[index].phase = crate::run::MergeRepairPhase::Failed;
         self.state.merge_repairs[index].failure = Some(why.clone());
         self.state.status = RunStatus::Blocked;

@@ -277,12 +277,23 @@ async fn observe_with(
                     }
                     prs.push(json!({"run":id,"observation":pr_observations[url]}));
                 }
+                let repair_observation = if !run["repair_checkpoint"].is_null() {
+                    match winner.and_then(|candidate| candidate["worktree"].as_str()) {
+                        Some(path) => crate::repair_checkpoint::observation(Path::new(path)).await,
+                        None => Value::Null,
+                    }
+                } else {
+                    Value::Null
+                };
                 run_facts.push(json!({"id":id,"status":run["status"],
                     "pr":run["pr"],"head":run["pr_pushed_head"],"merge":run["merge"],
                     "resource_block":run["resource_block"],"base_sync":run["base_sync"],
                     "gate_head":run["gate_head"],"gate":run["gate"],
                     "gate_ran":run["gate_ran"], "artifact_head":artifact_head,
-                    "github_text":run["github_text"],"land_approval":run["land_approval"]}));
+                    "github_text":run["github_text"],"land_approval":run["land_approval"],
+                    "merge_repairs":merge_repair_facts(&run),
+                    "repair_checkpoint":run["repair_checkpoint"],
+                    "repair_observation":repair_observation}));
             }
             Err(error) => run_facts.push(json!({"id":id,"evidence":unavailable(&error)})),
         }
@@ -337,6 +348,20 @@ async fn observe_with(
         repo: repo.to_owned(),
         artifacts,
     }
+}
+
+/// Repair phase, head and failure text decide whether a held run has new
+/// evidence; request bodies and review transcripts do not.
+fn merge_repair_facts(run: &Value) -> Value {
+    Value::Array(
+        run["merge_repairs"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+            .iter()
+            .map(|r| json!({"question":r["question"],"head":r["head"],"phase":r["phase"],"failure":r["failure"]}))
+            .collect(),
+    )
 }
 
 fn satisfied(goal: &crate::chat_goal::Goal, facts: &Value) -> bool {
@@ -1588,5 +1613,16 @@ mod budget_tests {
         assert_eq!(saved.goals[0].wakes, 0);
         assert!(saved.turns.is_empty());
         assert!(crate::worker::active(temp.path()).unwrap().is_empty());
+    }
+    #[test]
+    fn repair_wake_facts_ignore_prose_noise_and_change_with_repair_evidence() {
+        let run = |phase: &str, reviews: &str| {
+            json!({"merge_repairs":[{"question":"q","head":"h","phase":phase,
+                "failure":"held","reviews":reviews}]})
+        };
+        let held = merge_repair_facts(&run("Failed", "first"));
+        assert_eq!(held, merge_repair_facts(&run("Failed", "second")));
+        assert_ne!(held, merge_repair_facts(&run("Reviewing", "first")));
+        assert_eq!(merge_repair_facts(&json!({})), json!([]));
     }
 }

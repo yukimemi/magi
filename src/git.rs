@@ -482,6 +482,41 @@ pub async fn is_clean(repo: &Path) -> Result<bool> {
     Ok(git(repo, &["status", "--porcelain"]).await?.is_empty())
 }
 
+/// Tree id of `HEAD` plus every non-ignored tracked and untracked change,
+/// built in a throwaway index so neither the real index nor the files move.
+pub async fn worktree_tree(worktree: &Path) -> Result<String> {
+    let dir = git(worktree, &["rev-parse", "--absolute-git-dir"]).await?;
+    let index = PathBuf::from(dir).join(format!(
+        "magi-snapshot-index-{}-{}",
+        std::process::id(),
+        jiff::Timestamp::now().as_nanosecond()
+    ));
+    let result = async {
+        let mut tree = String::new();
+        for args in [&["read-tree", "HEAD"][..], &["add", "-A"], &["write-tree"]] {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(worktree)
+                .env("GIT_INDEX_FILE", &index)
+                .quiet()
+                .stdin(Stdio::null())
+                .output()
+                .await?;
+            ensure!(
+                out.status.success(),
+                "snapshot {} failed: {}",
+                args[0],
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            tree = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        }
+        Ok(tree)
+    }
+    .await;
+    let _ = std::fs::remove_file(&index);
+    result
+}
+
 /// `git status --porcelain`, for reporting what is dirty.
 pub async fn status_porcelain(repo: &Path) -> Result<String> {
     git(repo, &["status", "--porcelain"]).await

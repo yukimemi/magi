@@ -6372,13 +6372,21 @@ pub async fn fix_round(
         &wait,
     )
     .await?;
+    // Recorded before the save below: a failed or interrupted save leaves a
+    // dirty tree the launcher can prove is its own repair.
+    if let Err(e) = crate::repair_checkpoint::capture(state).await {
+        state.event("repair", format!("could not snapshot the repair: {e:#}"));
+    }
     match git::rescue_commit(
         &winner.worktree,
         &format!("magi: land round {round} fixes (uncommitted work)"),
     )
     .await
     {
-        Ok(r) => state.note_withheld("land", &r.withheld),
+        Ok(r) => {
+            state.note_withheld("land", &r.withheld);
+            state.repair_checkpoint = None;
+        }
         Err(e)
             if state
                 .merge_repairs
@@ -6445,18 +6453,27 @@ pub(crate) fn seat_of(state: &mut RunState, key: &str, agent: &str) -> SeatState
 /// Recheck the live PR and local worktree before spending the requested fix.
 /// A moved/closed PR is held, never repaired using obsolete evidence.
 pub(crate) async fn repair_preflight(state: &RunState, url: &str, head: &str) -> Result<PrState> {
+    let winner = state.winner().context("no winning branch to repair")?;
+    if git::rev_parse(&winner.worktree, "HEAD").await? != head
+        || !git::is_clean(&winner.worktree).await?
+    {
+        bail!(
+            "repair worktree is missing, dirty or at a different head; restore the reviewed branch and resume this run"
+        );
+    }
+    repair_public_preflight(state, url, head).await
+}
+
+pub(crate) async fn repair_public_preflight(
+    state: &RunState,
+    url: &str,
+    head: &str,
+) -> Result<PrState> {
     let seen = observe(&state.repo, url).await?;
     let winner = state.winner().context("no winning branch to repair")?;
     if seen.pr.state != PrLifecycle::Open || seen.head != head {
         anyhow::bail!(
             "PR is closed or its head changed; review the current head before requesting repair again"
-        );
-    }
-    if git::rev_parse(&winner.worktree, "HEAD").await? != head
-        || !git::is_clean(&winner.worktree).await?
-    {
-        anyhow::bail!(
-            "repair worktree is missing, dirty or at a different head; restore the reviewed branch and resume this run"
         );
     }
     // Always disable any forge-side reservation, including one not recorded
@@ -14049,5 +14066,144 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
                 panic!("superseded authorization must be refused at dispatch");
             }
         }
+    }
+    async fn fixing_repair(state: &mut RunState) -> String {
+        let head = git::rev_parse(&state.repo, "HEAD").await.unwrap();
+        state.merge_repairs.push(crate::run::MergeRepair {
+            question: "q-repair".into(),
+            head: head.clone(),
+            pr: "https://github.com/o/r/pull/42".into(),
+            reviews: Vec::new(),
+            gate: Vec::new(),
+            gate_head: Some(head.clone()),
+            gate_fixes: Vec::new(),
+            pre_gate: Vec::new(),
+            phase: crate::run::MergeRepairPhase::Fixing,
+            failure: None,
+        });
+        head
+    }
+
+    async fn dirty_repair() -> (tempfile::TempDir, RunState, String) {
+        let (tmp, mut state, _) = landing_git_fixture().await;
+        let head = fixing_repair(&mut state).await;
+        std::fs::write(state.repo.join("change"), "repaired").unwrap();
+        std::fs::write(state.repo.join("new.txt"), "new").unwrap();
+        crate::repair_checkpoint::capture(&mut state).await.unwrap();
+        (tmp, state, head)
+    }
+
+    #[tokio::test]
+    async fn recorded_dirty_repair_is_saved_once_on_its_exact_head() {
+        use crate::repair_checkpoint::{Outcome, recover};
+        let (_tmp, mut state, head) = dirty_repair().await;
+        let repo = state.repo.clone();
+        let saved = state
+            .repair_checkpoint
+            .clone()
+            .expect("dirty tree is recorded");
+        assert_eq!(saved.head, head);
+        // Recording never stages anything or touches the files.
+        assert!(
+            git::git_raw(&repo, &["diff", "--cached", "--quiet"])
+                .await
+                .unwrap()
+                .ok()
+        );
+        assert_eq!(recover(&mut state, 0).await.unwrap(), Outcome::Recovered);
+        let after = git::rev_parse(&repo, "HEAD").await.unwrap();
+        assert_eq!(git::rev_parse(&repo, "HEAD^").await.unwrap(), head);
+        assert_eq!(
+            git::rev_parse(&repo, "HEAD^{tree}").await.unwrap(),
+            saved.tree
+        );
+        assert!(git::is_clean(&repo).await.unwrap());
+        assert!(state.repair_checkpoint.is_none());
+        // A restart before the cleared record was saved must not commit again.
+        state.repair_checkpoint = Some(saved);
+        assert_eq!(recover(&mut state, 0).await.unwrap(), Outcome::Recovered);
+        assert_eq!(git::rev_parse(&repo, "HEAD").await.unwrap(), after);
+    }
+
+    #[tokio::test]
+    async fn changed_snapshot_head_or_owner_leaves_the_worktree_untouched() {
+        use crate::repair_checkpoint::{Outcome, recover};
+        let (_tmp, mut state, head) = dirty_repair().await;
+        let repo = state.repo.clone();
+        std::fs::write(repo.join("foreign.txt"), "someone else").unwrap();
+        let Outcome::Hold(why) = recover(&mut state, 0).await.unwrap() else {
+            panic!("a changed snapshot must be held");
+        };
+        assert!(why.contains("snapshot") && why.contains("discard"));
+        assert_eq!(git::rev_parse(&repo, "HEAD").await.unwrap(), head);
+        assert_eq!(
+            std::fs::read_to_string(repo.join("change")).unwrap(),
+            "repaired"
+        );
+        assert!(repo.join("foreign.txt").exists());
+
+        std::fs::remove_file(repo.join("foreign.txt")).unwrap();
+        git::git(&repo, &["add", "."]).await.unwrap();
+        git::git(&repo, &["commit", "-m", "foreign"]).await.unwrap();
+        let moved = git::rev_parse(&repo, "HEAD").await.unwrap();
+        // A commit the launcher neither recorded nor reserved is not its own.
+        state.repair_checkpoint.as_mut().unwrap().tree = "0".repeat(40);
+        let Outcome::Hold(why) = recover(&mut state, 0).await.unwrap() else {
+            panic!("a moved head must be held");
+        };
+        assert!(why.contains("HEAD moved"));
+        assert_eq!(git::rev_parse(&repo, "HEAD").await.unwrap(), moved);
+
+        state.repair_checkpoint.as_mut().unwrap().question = "another".into();
+        assert!(recover(&mut state, 0).await.is_err());
+        state.repair_checkpoint = None;
+        assert!(recover(&mut state, 0).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_save_keeps_the_dirty_tree_and_is_bounded() {
+        use crate::repair_checkpoint::{MAX_RECOVERIES, Outcome, recover};
+        let (_tmp, mut state, head) = dirty_repair().await;
+        let repo = state.repo.clone();
+        let lock = repo.join(".git").join("index.lock");
+        std::fs::write(&lock, "").unwrap();
+        let Outcome::Hold(why) = recover(&mut state, 0).await.unwrap() else {
+            panic!("a failed save must hold");
+        };
+        assert!(why.contains("saving the recorded repair failed"));
+        assert_eq!(state.repair_checkpoint.as_ref().unwrap().recoveries, 1);
+        assert_eq!(git::rev_parse(&repo, "HEAD").await.unwrap(), head);
+        assert_eq!(
+            std::fs::read_to_string(repo.join("change")).unwrap(),
+            "repaired"
+        );
+        state.merge_repairs[0].phase = crate::run::MergeRepairPhase::Failed;
+        assert!(state.repair_checkpoint_pending());
+        let evidence = crate::repair_checkpoint::observation(&repo).await;
+        state.repair_checkpoint.as_mut().unwrap().held = Some(evidence);
+        assert!(!crate::repair_checkpoint::evidence_changed(&state).await);
+
+        std::fs::remove_file(&lock).unwrap();
+        assert!(crate::repair_checkpoint::evidence_changed(&state).await);
+        assert_eq!(recover(&mut state, 0).await.unwrap(), Outcome::Recovered);
+        assert_ne!(git::rev_parse(&repo, "HEAD").await.unwrap(), head);
+
+        let (_tmp, mut state, _) = dirty_repair().await;
+        state.repair_checkpoint.as_mut().unwrap().recoveries = MAX_RECOVERIES;
+        state.merge_repairs[0].phase = crate::run::MergeRepairPhase::Failed;
+        assert!(state.repair_checkpoint_pending());
+        let Outcome::Hold(why) = recover(&mut state, 0).await.unwrap() else {
+            panic!("an exhausted checkpoint must hold");
+        };
+        assert!(why.contains("commit it yourself"));
+        assert!(!git::is_clean(&state.repo).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_clean_tree_records_no_checkpoint() {
+        let (_tmp, mut state, _) = landing_git_fixture().await;
+        fixing_repair(&mut state).await;
+        crate::repair_checkpoint::capture(&mut state).await.unwrap();
+        assert!(state.repair_checkpoint.is_none());
     }
 }
