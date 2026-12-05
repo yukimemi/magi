@@ -41,6 +41,9 @@ const TICK: Duration = Duration::from_millis(500);
 /// Longest tool summary shown in the live snapshot.
 const ACTIVITY_CHARS: usize = 160;
 
+/// Commit the durable draft after RPC prompt admission.
+pub type AdmissionCallback = Box<dyn FnOnce() -> Result<()> + Send>;
+
 /// Input that arrived while a turn was running.
 pub struct Input {
     /// The prompt text for the agent.
@@ -49,7 +52,7 @@ pub struct Input {
     /// current run (automatic notices).
     pub steer: bool,
     /// Commit the durable draft only after omp admits the prompt.
-    pub accepted: Option<Box<dyn FnOnce() -> Result<()> + Send>>,
+    pub accepted: Option<AdmissionCallback>,
 }
 
 /// Turn-scoped connection between a chat turn and its RPC driver.
@@ -361,7 +364,7 @@ where
         driver.live.turn.clone_from(&guard.turn);
         driver.publish(hooks);
     }
-    let mut admission: Option<(String, Option<Box<dyn FnOnce() -> Result<()> + Send>>)> = None;
+    let mut admission: Option<(String, Option<AdmissionCallback>)> = None;
     let mut outstanding = vec!["p0".to_owned()];
     let mut settled = false;
     let mut sent = 0u32;
