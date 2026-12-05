@@ -14179,15 +14179,19 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         );
         state.merge_repairs[0].phase = crate::run::MergeRepairPhase::Failed;
         assert!(state.repair_checkpoint_pending());
+        let evidence = crate::repair_checkpoint::observation(&repo).await;
+        state.repair_checkpoint.as_mut().unwrap().held = Some(evidence);
+        assert!(!crate::repair_checkpoint::evidence_changed(&state).await);
 
         std::fs::remove_file(&lock).unwrap();
+        assert!(crate::repair_checkpoint::evidence_changed(&state).await);
         assert_eq!(recover(&mut state, 0).await.unwrap(), Outcome::Recovered);
         assert_ne!(git::rev_parse(&repo, "HEAD").await.unwrap(), head);
 
         let (_tmp, mut state, _) = dirty_repair().await;
         state.repair_checkpoint.as_mut().unwrap().recoveries = MAX_RECOVERIES;
         state.merge_repairs[0].phase = crate::run::MergeRepairPhase::Failed;
-        assert!(!state.repair_checkpoint_pending());
+        assert!(state.repair_checkpoint_pending());
         let Outcome::Hold(why) = recover(&mut state, 0).await.unwrap() else {
             panic!("an exhausted checkpoint must hold");
         };
