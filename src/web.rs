@@ -10926,14 +10926,15 @@ async fn talk_live(State(ui): State<Arc<Ui>>, Path(id): Path<String>) -> ApiResu
     .await
 }
 
-/// `POST /api/talks/{id}/stop` - ask the running turn to stop. An omp turn
-/// aborts its agent and records what it had said; other CLIs ignore it.
+/// `POST /api/talks/{id}/stop` - ask the running turn to stop. Only an omp
+/// RPC turn still taking commands honours it (its live snapshot exists for
+/// exactly that long), so anything else is a 409, never a silent no-op.
 async fn talk_stop(State(ui): State<Arc<Ui>>, Path(id): Path<String>) -> ApiResult<StatusCode> {
     blocking(move || {
         let id = resolve_talk(&ui.talks, &id)?;
-        if !ui.is_thinking(&id) {
+        if !ui.is_thinking(&id) || !crate::talk::live_path(&ui.talks, &id).exists() {
             return Err(ApiError::conflict(
-                "no turn is running in this conversation",
+                "no stoppable turn is running in this conversation",
             ));
         }
         crate::omp_rpc::request_stop(&crate::talk::live_stop_path(&ui.talks, &id))?;

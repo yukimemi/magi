@@ -8626,6 +8626,8 @@ function renderTalkLive(live) {
   setText(box.querySelector(".talk-live-text"), text);
   show(box.querySelector(".talk-live-text"), Boolean(text));
   show(box, Boolean(text || activity));
+  // Only a running omp turn publishes a snapshot, and only it can stop.
+  show($("talk-stop"), Boolean(live) && !live.stopping);
 }
 
 async function stopTalkTurn() {

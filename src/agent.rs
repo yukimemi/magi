@@ -855,8 +855,10 @@ async fn invoke_on_heap(
     // the wait ends at exit even if a stray handle stays open.
     let (err_buf, err_reader) = drain(running.child().stderr.take());
     // An RPC chat turn reads stdout through the protocol driver, which logs the
-    // frames the extraction below reads into the same kind of buffer.
-    let (out_buf, out_reader, mut rpc_task) = if plan.rpc {
+    // frames the extraction below reads into the same kind of buffer. The
+    // driver is a future of this invocation, not a spawned task: a timeout,
+    // disk pressure or a cancelled caller drops it together with omp's pipes.
+    let (out_buf, out_reader, mut rpc_driver) = if plan.rpc {
         let log: Captured = Arc::new(Mutex::new(Vec::new()));
         let writer = running
             .child()
@@ -868,14 +870,14 @@ async fn invoke_on_heap(
             .stdout
             .take()
             .context("omp rpc has no stdout")?;
-        let task = tokio::spawn(crate::omp_rpc::drive(
+        let driver = Box::pin(crate::omp_rpc::drive(
             writer,
             reader,
             inv.prompt.to_owned(),
             crate::omp_rpc::current(),
             Arc::clone(&log),
         ));
-        (log, None, Some(task))
+        (log, None, Some(driver))
     } else {
         let (buf, reader) = drain(running.child().stdout.take());
         (buf, reader, None)
@@ -891,13 +893,10 @@ async fn invoke_on_heap(
     let mut pressure = None;
     let waited = tokio::select! {
         waited = tokio::time::timeout(inv.timeout, async {
-            let Some(task) = rpc_task.take() else {
+            let Some(driver) = rpc_driver.take() else {
                 return running.child().wait().await;
             };
-            rpc_outcome = Some(match task.await {
-                Ok(outcome) => outcome,
-                Err(join) => Err(anyhow::anyhow!("omp rpc driver failed: {join}")),
-            });
+            rpc_outcome = Some(driver.await);
             // The driver closed omp's stdin; give the session time to dispose.
             match tokio::time::timeout(RPC_EXIT_GRACE, running.child().wait()).await {
                 Ok(status) => status,

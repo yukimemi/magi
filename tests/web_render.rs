@@ -3270,7 +3270,8 @@ async fn unreachable_banner_waits_out_transient_failures() {
           await tick();
           out.talkFirstQuiet = !shown();
           out.talkPolls = polls.length;
-          out.talkCoreOnly = polls.every(url => url.endsWith('/core'));
+          out.talkCoreOnly = polls.every(url => url.endsWith('/core') || url.endsWith('/live'));
+          out.talkLivePolls = polls.filter(url => url.endsWith('/live')).length;
           out.talkFailures = deck.unreachable.failures;
           await deck.loadHealth();
           clock += 10000;
@@ -3386,8 +3387,10 @@ async fn unreachable_banner_waits_out_transient_failures() {
     assert_eq!(r["storeQuiet"], true);
     assert_eq!(r["loopQuiet"], true);
     assert_eq!(r["talkFirstQuiet"], true);
-    // Both waits poll core; failed core reads must not start sections.
-    assert_eq!(r["talkPolls"], 2);
+    // Both waits poll core, and the shown one its live reply; failed reads
+    // must not start sections, and a failed live poll counts as nothing.
+    assert_eq!(r["talkPolls"], 3);
+    assert_eq!(r["talkLivePolls"], 1);
     assert_eq!(r["talkCoreOnly"], true);
     assert_eq!(r["talkFailures"], 0);
     assert_eq!(r["talkEarlyQuiet"], true);

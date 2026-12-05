@@ -291,7 +291,9 @@ where
         live: Live::default(),
         current: String::new(),
         last: String::new(),
-        dirty: false,
+        // Publish at once: the snapshot's presence tells the web a stop can
+        // still be honoured.
+        dirty: true,
     };
     driver
         .send(json!({"id": "filter", "type": "set_event_filter", "events": null, "messageUpdates": "delta"}))
@@ -448,7 +450,11 @@ where
             }
         }
     }
-    driver.publish(hooks);
+    // The live snapshot exists exactly while this driver still takes input
+    // and stop requests; `POST /stop` refuses once it is gone.
+    if let Some(hooks) = hooks {
+        let _ = std::fs::remove_file(&hooks.live);
+    }
     push_answer(&mut ended.answers, &driver.last);
     // omp keeps writing after the turn (UI updates, shutdown notices) and
     // exits 1 when its stdout breaks, so close stdin and read to EOF.
@@ -639,6 +645,10 @@ mod tests {
         server.emit(json!({"type": "prompt_result", "id": "p1", "status": "completed", "sessionSettled": true})).await;
         server.finish(None).await;
         driven.await.unwrap().unwrap();
+        assert!(
+            !dir.path().join("live.json").exists(),
+            "no stop can be honoured once the commands ended"
+        );
     }
 
     #[tokio::test]

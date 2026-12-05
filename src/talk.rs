@@ -2695,10 +2695,15 @@ pub fn live_stop_path(store: &Talks, talk_id: &str) -> PathBuf {
 /// again. The promoted turn's index is kept so the reply's write-back keeps
 /// it. The worker reserved for that queued input later finds nothing pending
 /// and exits.
+///
+/// Owner input joins only a turn the owner started (`owner_turn`): a turn
+/// running for an automatic notice carries automatic authority, so owner
+/// input waits for its own turn there. Notices join any turn as follow-ups.
 fn steer_input(
     store: Talks,
     talk_id: String,
     steered: Arc<Mutex<Vec<usize>>>,
+    owner_turn: bool,
 ) -> Box<dyn Fn() -> Result<Option<crate::omp_rpc::Input>> + Send + Sync> {
     let seen = Mutex::new(None);
     Box::new(move || {
@@ -2720,6 +2725,10 @@ fn steer_input(
         if fresh.pending.is_empty() && fresh.pending_attachments.is_empty() {
             return Ok(None);
         }
+        let steer = !crate::chat_notify::pending_is_only_notices(&fresh);
+        if steer && !owner_turn {
+            return Ok(None);
+        }
         let Some(_publication) = crate::chat_worker::try_publication_guard(&store, &talk_id)?
         else {
             // Look again next tick even though the record did not change.
@@ -2729,7 +2738,6 @@ fn steer_input(
             return Ok(None);
         };
         let mut fresh = fresh;
-        let steer = !crate::chat_notify::pending_is_only_notices(&fresh);
         let Some((_, index)) = drain_indexed(&mut fresh, &store)? else {
             return Ok(None);
         };
@@ -2971,7 +2979,12 @@ async fn turn(
     let hooks = Arc::new(crate::omp_rpc::Hooks::new(
         live_path(store, &talk.id),
         stop_path,
-        steer_input(store.clone(), talk.id.clone(), Arc::clone(&steered)),
+        steer_input(
+            store.clone(),
+            talk.id.clone(),
+            Arc::clone(&steered),
+            matches!(source, crate::chat_goal::Source::Input { .. }),
+        ),
     ));
     let mut outcome = None;
     let mut fell_back_from: Option<String> = None;
@@ -3118,7 +3131,10 @@ async fn turn(
             ),
         )
         .await;
-        let advance = agent::chain_advances(&result);
+        // Input steered into this session, and a stop, belong to this agent:
+        // a fallback agent's fresh seat would never see the steered messages.
+        let steered_any = steered.lock().map_or(true, |s| !s.is_empty());
+        let advance = !hooks.stopped() && !steered_any && agent::chain_advances(&result);
         if n == 0 || !advance {
             outcome = Some(result);
         } else {

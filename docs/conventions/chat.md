@@ -370,23 +370,32 @@ title generation keep print mode.
   without an answer it makes the turn unusable, and a 429 / usage-limit /
   credential error becomes a `Quota` so the chatter chain falls back.
 - **Live reply.** The driver writes `<talk>.artifacts/live.json`
-  (`omp_rpc::Live`: text so far, the running tool, steered count) at most
-  every 500 ms; `GET /api/talks/{id}/live` serves it (204 when absent) and the
-  web Chat polls it once a second while a turn runs. `talk::turn` deletes it
-  when the turn ends.
+  (`omp_rpc::Live`: text so far, the running tool, steered count) at once and
+  then at most every 500 ms, and deletes it the moment it stops taking
+  commands; `GET /api/talks/{id}/live` serves it (204 when absent) and the web
+  Chat polls it once a second while a turn runs. A failed live poll never
+  counts toward the unreachable banner. The driver is a future of
+  `agent::invoke`, never a spawned task, so a timeout or a cancelled caller
+  drops it with omp's pipes.
 - **Steering.** Every tick, `talk::steer_input` checks the talk record (only
   when its mtime moved), and under the publication fence promotes pending
   input with `drain_indexed`, then sends it as a `prompt` with
-  `streamingBehavior` `steer` (owner input) or `followUp` (notice-only). The
-  promoted turn's index is kept so the reply's write-back retains it; the
-  worker reserved for that input finds nothing pending and exits. The reply
-  joins the final text of every answer the agent gave in the turn
-  (`omp_rpc::Ended::answers`), so an earlier steered question is not lost.
-- **Stop.** `POST /api/talks/{id}/stop` (409 when no turn runs) writes
-  `<talk>.artifacts/stop`; the driver consumes it and sends `abort`, then ends
-  as soon as its prompts answered without waiting for background work. The
-  reply keeps what the agent said, marked as stopped; a stop is not a failure.
-  `talk::turn` removes a stale stop file before it starts.
+  `streamingBehavior` `steer` (owner input) or `followUp` (notice-only). Owner
+  input joins only a turn whose control source is an owner input; a turn run
+  for an automatic notice leaves it queued for its own turn, so steering never
+  changes whose authority a request runs under. The promoted turn's index is
+  kept so the reply's write-back retains it; the worker reserved for that input
+  finds nothing pending and exits. The reply joins the final text of every
+  answer the agent gave in the turn (`omp_rpc::Ended::answers`). Once anything
+  was steered, or the turn was stopped, a failure does not fall back to the
+  next chatter: the steered messages exist only in that session.
+- **Stop.** `POST /api/talks/{id}/stop` writes `<talk>.artifacts/stop` only
+  while `live.json` exists (409 otherwise, so an acknowledged stop is always
+  honoured); the driver consumes it and sends `abort`, then ends as soon as its
+  prompts answered without waiting for background work. The reply keeps what
+  the agent said, marked as stopped; a stop is not a failure. `talk::turn`
+  removes a stale stop file before it starts. The Stop button shows only while
+  a snapshot exists.
 - **The briefing is short on purpose.** `talk::briefing_for` tells the agent
   to work as it would in the operator's terminal and names the magi CLI. It
   carries no follow-through rules, watch protocol or promise checks; durable
