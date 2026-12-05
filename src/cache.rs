@@ -898,6 +898,8 @@ pub enum Target {
     Root,
     /// A manifest named by a verify command, resolved against the worktree.
     Manifest(PathBuf),
+    /// Cargo invoked from a bounded worktree-relative directory.
+    Directory(PathBuf),
 }
 
 /// Decide which manifests `cargo metadata` / `cargo clean -p` run against: the
@@ -906,26 +908,40 @@ pub enum Target {
 /// not name). Pure apart from `exists`.
 fn plan_targets(
     worktree: &Path,
-    manifests: &[PathBuf],
+    requested: &[Target],
     exists: impl Fn(&Path) -> Result<bool>,
 ) -> Result<Vec<Target>> {
     let mut targets = Vec::new();
     if exists(&worktree.join("Cargo.toml"))? {
         targets.push(Target::Root);
     }
-    for m in manifests {
-        let full = if m.is_absolute() {
-            m.clone()
-        } else {
-            worktree.join(m)
-        };
-        if exists(&full)? {
-            targets.push(Target::Manifest(full));
-        } else {
-            tracing::warn!(
-                manifest = %m.display(),
-                "build cache: --manifest-path from a verify command does not exist; skipped"
-            );
+    for target in requested {
+        match target {
+            Target::Root => {}
+            Target::Manifest(m) => {
+                let full = worktree.join(m);
+                if exists(&full)? {
+                    targets.push(Target::Manifest(full));
+                } else {
+                    tracing::warn!(
+                        manifest = %m.display(),
+                        "build cache: --manifest-path from a verify command does not exist; skipped"
+                    );
+                }
+            }
+            Target::Directory(dir) => {
+                // Missing or escaping directories must not be entered during
+                // refresh; the verification command itself reports the failure.
+                match crate::build_target::command::resolve_dir(worktree, dir) {
+                    Ok(full) if exists(&full.join("Cargo.toml"))? => {
+                        targets.push(Target::Directory(full));
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::warn!(error = %e, "build cache: verification directory skipped")
+                    }
+                }
+            }
         }
     }
     Ok(targets)
@@ -951,7 +967,7 @@ fn file_exists(path: &Path) -> Result<bool> {
 fn refresh_stale_packages(
     worktree: &Path,
     cache_dir: &Path,
-    manifests: &[PathBuf],
+    manifests: &[Target],
     isolated: bool,
 ) -> Result<Option<Vec<String>>> {
     let targets = plan_targets(worktree, manifests, file_exists)?;
@@ -961,9 +977,10 @@ fn refresh_stale_packages(
     let mut all = Vec::new();
     let mut failed = Vec::new();
     for target in &targets {
-        let manifest_arg = match target {
-            Target::Root => None,
-            Target::Manifest(m) => Some(m),
+        let (cwd, manifest_arg) = match target {
+            Target::Root => (worktree, None),
+            Target::Manifest(m) => (worktree, Some(m)),
+            Target::Directory(dir) => (dir.as_path(), None),
         };
         let mut cmd = if isolated {
             crate::build_target::command::cargo(cache_dir)?
@@ -978,7 +995,7 @@ fn refresh_stale_packages(
             cmd.arg("--manifest-path").arg(m);
         }
         let meta = cmd
-            .current_dir(worktree)
+            .current_dir(cwd)
             .quiet()
             .output()
             .context("run `cargo metadata`")?;
@@ -1004,7 +1021,7 @@ fn refresh_stale_packages(
                 clean.arg("--target-dir").arg(cache_dir);
             }
             let out = clean
-                .current_dir(worktree)
+                .current_dir(cwd)
                 .quiet()
                 .output()
                 .with_context(|| format!("cargo clean -p {name}"))?;
@@ -1087,7 +1104,7 @@ pub fn ensure_fresh(
     home: &Path,
     cache_dir: &Path,
     identity: &Identity,
-    manifests: &[PathBuf],
+    manifests: &[Target],
 ) -> Result<()> {
     ensure_fresh_with(home, cache_dir, identity, manifests, false)
 }
@@ -1096,7 +1113,7 @@ pub(crate) fn ensure_fresh_with(
     home: &Path,
     cache_dir: &Path,
     identity: &Identity,
-    manifests: &[PathBuf],
+    manifests: &[Target],
     isolated: bool,
 ) -> Result<()> {
     match restore_cachedir_tag(cache_dir) {
@@ -1589,7 +1606,9 @@ mod tests {
         let only = |set: &'static [&'static str]| {
             move |p: &Path| Ok(set.iter().any(|s| p == Path::new(s)))
         };
-        let m = vec![PathBuf::from("tools/postprocess/Cargo.toml")];
+        let m = vec![Target::Manifest(PathBuf::from(
+            "tools/postprocess/Cargo.toml",
+        ))];
         let blog = plan_targets(w, &m, only(&["/w/tools/postprocess/Cargo.toml"])).unwrap();
         assert_eq!(
             blog,
@@ -1609,6 +1628,26 @@ mod tests {
         assert_eq!(both[0], Target::Root);
         assert!(plan_targets(w, &m, only(&[])).unwrap().is_empty());
         assert!(plan_targets(w, &[], only(&[])).unwrap().is_empty());
+    }
+
+    #[test]
+    fn subdirectory_refresh_targets_keep_cargo_working_directory() {
+        let wt = tempfile::tempdir().unwrap();
+        let sub = wt.path().join("src-tauri");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("Cargo.toml"), "").unwrap();
+        let requested = [
+            Target::Directory("src-tauri".into()),
+            Target::Directory("deleted".into()),
+        ];
+        let targets = plan_targets(wt.path(), &requested, file_exists).unwrap();
+        assert_eq!(
+            targets,
+            [Target::Directory(
+                crate::build_target::command::resolve_dir(wt.path(), Path::new("src-tauri"))
+                    .unwrap()
+            )]
+        );
     }
 
     #[test]

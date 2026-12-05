@@ -48,7 +48,7 @@ pub(crate) fn isolated(cfg: &Config) -> bool {
 }
 
 /// Whether this repository's verification can run with isolated outputs: a
-/// POSIX shell and commands inside the grammar `command::normalize` accepts.
+/// POSIX shell and commands inside the grammar `command::plan` accepts.
 pub(crate) fn supports(cfg: &Config) -> Result<()> {
     command::check_shell(&cfg.shell())?;
     for cmd in cfg
@@ -58,7 +58,7 @@ pub(crate) fn supports(cfg: &Config) -> Result<()> {
         .chain(&cfg.verify.e2e)
         .chain(&cfg.verify.gate)
     {
-        command::normalize(cmd)
+        command::plan(cmd)
             .with_context(|| format!("unsupported isolated verification command: {cmd}"))?;
     }
     Ok(())
@@ -77,7 +77,7 @@ pub(crate) fn urgent_isolation(cfg: &Config) -> bool {
             .setup
             .iter()
             .filter_map(|step| step.run.as_deref())
-            .all(|cmd| command::normalize(cmd).is_ok())
+            .all(|cmd| command::plan(cmd).is_ok())
 }
 
 pub(crate) fn root(home: &Path) -> PathBuf {
@@ -430,7 +430,7 @@ pub(crate) fn ensure_fresh(
         home,
         target,
         &cache::Identity::new(&cwd.canonicalize()?, head),
-        &config.verify.cargo_manifests(),
+        &config.verify.cargo_targets(),
         true,
     )
 }
@@ -542,6 +542,44 @@ mod tests {
             "HEAD",
         ] {
             assert!(!admin_artifact(name), "{name}");
+        }
+    }
+
+    fn shun_style() -> Config {
+        let mut cfg = Config::default();
+        cfg.verify.shell = Some(vec!["sh".into(), "-c".into()]);
+        cfg.verify.pre_gate = vec!["cd src-tauri && cargo fmt --check".into()];
+        cfg.verify.e2e = vec![
+            "cd src-tauri && CARGO_TARGET_DIR='/cache/magi target' cargo clippy --all-targets -- -D warnings".into(),
+            "cd src-tauri && CARGO_TARGET_DIR='/cache/magi target' cargo test".into(),
+        ];
+        cfg.verify.gate = vec!["pnpm --version".into()];
+        cfg
+    }
+
+    #[test]
+    fn shun_style_subdirectory_cargo_verification_is_supported() {
+        let cfg = shun_style();
+        assert!(supports(&cfg).is_ok(), "{:?}", supports(&cfg));
+        assert!(urgent_isolation(&cfg));
+        assert_eq!(
+            cfg.verify.cargo_targets(),
+            [cache::Target::Directory(PathBuf::from("src-tauri"))]
+        );
+    }
+
+    #[test]
+    fn unsupported_subdirectory_commands_are_refused_before_execution() {
+        for bad in [
+            "cd .. && cargo fmt --check",
+            "cd src-tauri && cargo fmt --check; echo x",
+            "cd src-tauri && CARGO_TARGET_DIR=/a cargo test && CARGO_TARGET_DIR=/b cargo test",
+            "cd src-tauri && pnpm test",
+        ] {
+            let mut cfg = shun_style();
+            cfg.verify.e2e.push(bad.into());
+            assert!(supports(&cfg).is_err(), "accepted {bad}");
+            assert!(!urgent_isolation(&cfg));
         }
     }
 }

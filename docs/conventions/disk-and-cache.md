@@ -390,6 +390,16 @@ agent seats get no target write grant. Launcher-run setup still uses the
 checkout's target. Do not bypass the managed Cargo shim or relax repository
 coordination, admission, registry or incremental-cache locks.
 
+Isolated verification accepts one leading `cd <relative-directory> &&`
+followed by Cargo clauses separated by `&&`. The planner removes `cd`,
+resolves the directory inside the checkout (rejecting symlink escapes),
+and executes there; output leases and source identity remain checkout-root
+scoped. The freshness check includes the subdirectory manifest. Only literal
+paths, arguments and assignments are accepted in this form; no expansions,
+nested `cd`, `--manifest-path`, or output override in a later clause.
+A literal leading `CARGO_TARGET_DIR` on the first Cargo clause is replaced
+by the managed target.
+
 Deputies write only control-plane stores and never receive or lease the shared
 cache, since their answer waits can outlast verification resource deadlines.
 
