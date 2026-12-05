@@ -106,6 +106,21 @@ inquiry), closed, completed, idle. A goal contributes only through its saved
 state (`Owner` = owner, `Paused` = attention, `Runnable` = waiting); a bare or
 `Waiting` goal and a `Done` task alone are never activity or approval.
 
+`magi ask --defer-until-task <full-id>` explicitly declares that this
+particular new inquiry can wait behind a linked prerequisite. The saved
+decision captures the original blocking episode, not consent. Chat excludes
+it from Needs owner only while that episode still matches and the prerequisite
+is queued or its execution is verified live. The unresolved decision keeps
+its own link and even a closed chat remains listed. Existing inquiries with
+no declaration remain actionable, with unverified timing shown beside their
+blocker; neither prose nor a follow-up relationship alone proves deferral.
+Replaying an inquiry occurrence retains its original declaration.
+For a previously filed question, on explicit owner request the owning chat
+uses `magi task control decision-prerequisite <inquiry-id> --until-task
+<full-task-id>`. Omitting `--until-task` restores actionable display.
+This changes only the timing annotation of the same unanswered inquiry,
+never its lifecycle, receipt or owner request. Automatic turns cannot do it.
+
 - **Cheap.** The inventory is cached in `SharedMonitor::chat_inventory` keyed by
   the monitor's queue, question, decision and loop revisions; per-row work is a
   map lookup. No forge call, agent call or transcript read. The parsed row cache
