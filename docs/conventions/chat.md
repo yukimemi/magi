@@ -378,17 +378,18 @@ title generation keep print mode.
   `agent::invoke`, never a spawned task, so a timeout or a cancelled caller
   drops it with omp's pipes.
 - **Steering.** Every tick, `talk::steer_input` checks the talk record (only
-  when its mtime moved), and under the publication fence promotes pending
-  input with `drain_indexed`, then sends it as a `prompt` with
-  `streamingBehavior` `steer` (owner input) or `followUp` (notice-only). Owner
-  input joins only a turn whose control source is an owner input; a turn run
-  for an automatic notice leaves it queued for its own turn, so steering never
-  changes whose authority a request runs under. The promoted turn's index is
-  kept so the reply's write-back retains it; the worker reserved for that input
-  finds nothing pending and exits. The reply joins the final text of every
-  answer the agent gave in the turn (`omp_rpc::Ended::answers`). Once anything
-  was steered, or the turn was stopped, a failure does not fall back to the
-  next chatter: the steered messages exist only in that session.
+  when its mtime moved), and under the publication fence snapshots pending
+  input for a `prompt` with `streamingBehavior` `steer` (owner input) or
+  `followUp` (notice-only). A separate delivery fence refuses draft edits
+  and clears until RPC admission or transport failure; appends remain allowed.
+  Only acknowledged input is promoted, consuming exactly the delivered prefix.
+  Owner input joins only an owner-sourced turn; on admission the launcher
+  advances the control source to its persisted transcript index. Authenticated
+  requests snapshot that source individually; automatic and external input
+  never advance it. The promoted index is kept in the reply's write-back.
+  The reply joins the final text of every answer the agent gave in the turn
+  (`omp_rpc::Ended::answers`). Once anything was steered, or the turn was
+  stopped, a failure does not fall back to the next chatter.
 - **Stop.** `POST /api/talks/{id}/stop` writes `<talk>.artifacts/stop` only
   while `live.json` exists (409 otherwise, so an acknowledged stop is always
   honoured); the driver consumes it and sends `abort`, then ends as soon as its
@@ -551,8 +552,8 @@ must mirror the UI's message rows (`messages` when present, otherwise the turn).
 conversation openness, task completion and CLI activity. Only the launcher's
 actual owner input can establish or broaden a goal; automatic reports, external
 submissions and goal wakes are data, not fresh consent. The authenticated control
-bridge captures this source before spawning its server and fences stopped/stale
-goal generations again at effect admission. Keep existing control receipts,
+bridge captures launcher-owned provenance before spawning its server, snapshots
+it on request receipt, and fences stopped/stale goal generations again at effect admission. Keep existing control receipts,
 merge head binding and sandbox grants; goals are not another effect executor.
 
 `chat_goal_runtime` observes task/run/watch and bounded PR evidence, reserving

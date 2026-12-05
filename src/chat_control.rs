@@ -409,7 +409,7 @@ pub async fn dispatch(
     Box::pin(execute(queue, home, talks, talk, operation)).await
 }
 
-/// The transport supplies immutable launcher authority, never the CLI frame.
+/// The transport supplies a launcher authority snapshot, never the CLI frame.
 pub(crate) async fn execute_authenticated(
     queue: &Queue,
     home: &Path,

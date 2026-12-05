@@ -2554,8 +2554,16 @@ pub fn switch_persona(talk: &mut Talk, store: &Talks, id: &str) -> Result<bool> 
     Ok(true)
 }
 
+/// Protect the draft being sent to RPC until admission is acknowledged or
+/// the transport is dropped. Appends do not need this fence.
+fn try_steering_guard(store: &Talks, id: &str) -> Result<Option<crate::worker::Lease>> {
+    crate::worker::try_lease(store.home(), &format!("chat-steering:{id}"))
+}
+
 /// Discard the durable draft without adding a transcript turn.
 pub fn clear_pending(talk: &mut Talk, store: &Talks) -> Result<()> {
+    let _delivery = try_steering_guard(store, &talk.id)?
+        .context("queued input is being delivered to the running chat")?;
     let _guard = store.guard()?;
     let mut fresh = store
         .get(&talk.id)
@@ -2576,6 +2584,9 @@ pub fn clear_pending_if_matches(
     expected_text: &str,
     expected_attachments: &[String],
 ) -> Result<bool> {
+    let Some(_delivery) = try_steering_guard(store, &talk.id)? else {
+        return Ok(false);
+    };
     let _guard = store.guard()?;
     let mut fresh = store
         .get(&talk.id)
@@ -2615,6 +2626,9 @@ pub fn edit_pending_message(
     expected_attachments: &[String],
     message: Option<usize>,
 ) -> Result<bool> {
+    let Some(_delivery) = try_steering_guard(store, &talk.id)? else {
+        return Ok(false);
+    };
     let _guard = store.guard()?;
     let mut fresh = store
         .get(&talk.id)
@@ -2698,9 +2712,10 @@ fn steer_input(
     store: Talks,
     talk_id: String,
     steered: Arc<Mutex<Vec<usize>>>,
-    owner_turn: bool,
+    source: crate::chat_goal::SourceHandle,
 ) -> Box<dyn Fn() -> Result<Option<crate::omp_rpc::Input>> + Send + Sync> {
     let seen = Mutex::new(None);
+    let owner_turn = matches!(source.snapshot(), crate::chat_goal::Source::Input { .. });
     Box::new(move || {
         // Polled every tick for the whole turn: read the record only when it
         // changed, and take the fence only when something is pending.
@@ -2724,8 +2739,10 @@ fn steer_input(
         if steer && !owner_turn {
             return Ok(None);
         }
-        let Some(_publication) = crate::chat_worker::try_publication_guard(&store, &talk_id)?
-        else {
+        let (Some(_publication), Some(delivery)) = (
+            crate::chat_worker::try_publication_guard(&store, &talk_id)?,
+            try_steering_guard(&store, &talk_id)?,
+        ) else {
             // Look again next tick even though the record did not change.
             *seen
                 .lock()
@@ -2761,10 +2778,20 @@ fn steer_input(
         let store = store.clone();
         let talk_id = talk_id.clone();
         let steered = Arc::clone(&steered);
+        let source = source.clone();
+        // Legacy owner drafts may have no message list. Typed automatic or
+        // external messages must never advance the owner occurrence.
+        let owner_input = steer
+            && (turn.messages.is_empty()
+                || turn
+                    .messages
+                    .iter()
+                    .any(|m| m.sender == Some(Sender::Operator)));
         Ok(Some(crate::omp_rpc::Input {
             text,
             steer,
             accepted: Some(Box::new(move || {
+                let _delivery = delivery;
                 let _guard = store.guard()?;
                 let mut fresh = store.get(&talk_id)?;
                 // Notices and owner input can append while the RPC is in flight.
@@ -2798,6 +2825,9 @@ fn steer_input(
                 let index = fresh.turns.len();
                 fresh.turns.push(turn);
                 store.put(&mut fresh)?;
+                if owner_input {
+                    source.advance_owner_input(index);
+                }
                 steered
                     .lock()
                     .map_err(|_| anyhow::anyhow!("steered turn list poisoned"))?
@@ -3027,6 +3057,7 @@ async fn turn(
     // reply as it streams, takes input queued meanwhile into the running
     // session, and stops on request. Other CLIs ignore the hooks.
     let steered: Arc<Mutex<Vec<usize>>> = Arc::default();
+    let live_source = crate::chat_goal::SourceHandle::from(source.clone());
     let stop_path = live_stop_path(store, &talk.id);
     let _ = std::fs::remove_file(&stop_path);
     let _ = std::fs::remove_file(live_path(store, &talk.id));
@@ -3037,7 +3068,7 @@ async fn turn(
             store.clone(),
             talk.id.clone(),
             Arc::clone(&steered),
-            matches!(source, crate::chat_goal::Source::Input { .. }),
+            live_source.clone(),
         ),
     ));
     let mut outcome = None;
@@ -3176,9 +3207,8 @@ async fn turn(
             Duration::from_secs(cfg.graph.timeout_resource_wait),
             || false,
         );
-        let source = source.clone();
-        let result = crate::chat_goal::with_source(
-            source,
+        let result = crate::chat_goal::with_source_handle(
+            live_source.clone(),
             crate::omp_rpc::with_hooks(
                 Arc::clone(&hooks),
                 wait.scope(agent::invoke(spec, &mut talk.seat, &inv)),
@@ -5138,20 +5168,60 @@ mod tests {
         let mut talk = begin(&talks, &cfg, tmp.path().to_owned(), None).unwrap();
         let steered = Arc::new(Mutex::new(Vec::new()));
         queue(&mut talk, &talks, "first", Vec::new()).unwrap();
-        let poll = steer_input(talks.clone(), talk.id.clone(), Arc::clone(&steered), true);
+        let source =
+            crate::chat_goal::SourceHandle::from(crate::chat_goal::Source::Input { turn: 0 });
+        // A prior owner request already occupies transcript index zero.
+        let original = drain_indexed(&mut talk, &talks).unwrap().unwrap();
+        assert_eq!(original.1, 0);
+        queue(&mut talk, &talks, "steer", Vec::new()).unwrap();
+        let poll = steer_input(
+            talks.clone(),
+            talk.id.clone(),
+            Arc::clone(&steered),
+            source.clone(),
+        );
         let input = poll().unwrap().unwrap();
-        assert_eq!(talks.get(&talk.id).unwrap().pending, "first");
+        assert_eq!(talks.get(&talk.id).unwrap().pending, "steer");
+        assert!(!edit_pending_text(&mut talk, &talks, "changed", "steer", &[]).unwrap());
+        assert!(!clear_pending_if_matches(&mut talk, &talks, "steer", &[]).unwrap());
+        assert!(matches!(
+            source.snapshot(),
+            crate::chat_goal::Source::Input { turn: 0 }
+        ));
         // Lost transport: dropping the admission callback leaves the draft.
         drop(input);
-        assert_eq!(talks.get(&talk.id).unwrap().pending, "first");
-        let poll = steer_input(talks.clone(), talk.id.clone(), Arc::clone(&steered), true);
+        assert_eq!(talks.get(&talk.id).unwrap().pending, "steer");
+        assert!(edit_pending_text(&mut talk, &talks, "changed", "steer", &[]).unwrap());
+        let poll = steer_input(
+            talks.clone(),
+            talk.id.clone(),
+            Arc::clone(&steered),
+            source.clone(),
+        );
         let input = poll().unwrap().unwrap();
         queue(&mut talk, &talks, "second", Vec::new()).unwrap();
         input.accepted.unwrap()().unwrap();
         let saved = talks.get(&talk.id).unwrap();
         assert_eq!(saved.pending, "second");
-        assert_eq!(saved.turns[0].body, "first");
-        assert_eq!(*steered.lock().unwrap(), vec![0]);
+        assert_eq!(saved.turns[1].body, "changed");
+        assert_eq!(*steered.lock().unwrap(), vec![1]);
+        assert!(matches!(
+            source.snapshot(),
+            crate::chat_goal::Source::Input { turn: 1 }
+        ));
+        assert!(clear_pending_if_matches(&mut talk, &talks, "second", &[]).unwrap());
+        queue_magi(&mut talk, &talks, "automatic report").unwrap();
+        let poll = steer_input(
+            talks.clone(),
+            talk.id.clone(),
+            Arc::clone(&steered),
+            source.clone(),
+        );
+        poll().unwrap().unwrap().accepted.unwrap()().unwrap();
+        assert!(matches!(
+            source.snapshot(),
+            crate::chat_goal::Source::Input { turn: 1 }
+        ));
     }
 
     #[test]

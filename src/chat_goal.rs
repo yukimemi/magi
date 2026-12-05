@@ -232,20 +232,61 @@ pub enum Source {
     Standing(std::sync::Arc<crate::chat_control::standing::Scope>),
 }
 
-tokio::task_local! { static TURN_SOURCE: Source; }
+/// Launcher-owned provenance. Only acknowledged owner input may advance it
+/// during an RPC invocation; each control request takes its own snapshot.
+#[derive(Clone)]
+pub(crate) struct SourceHandle(std::sync::Arc<std::sync::Mutex<Source>>);
 
-/// Scope immutable launcher provenance over one invocation and its bridge startup.
+impl From<Source> for SourceHandle {
+    fn from(source: Source) -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(source)))
+    }
+}
+
+impl SourceHandle {
+    pub(crate) fn snapshot(&self) -> Source {
+        self.0.lock().expect("source lock").clone()
+    }
+
+    pub(crate) fn advance_owner_input(&self, turn: usize) {
+        let mut source = self.0.lock().expect("source lock");
+        if let Source::Input { turn: previous } = &mut *source
+            && turn > *previous
+        {
+            *previous = turn;
+        }
+    }
+}
+
+tokio::task_local! { static TURN_SOURCE: SourceHandle; }
+
+/// Scope launcher provenance over one invocation and its bridge startup.
 pub async fn with_source<T>(source: Source, future: impl Future<Output = T>) -> T {
+    with_source_handle(source.into(), future).await
+}
+
+pub(crate) async fn with_source_handle<T>(
+    source: SourceHandle,
+    future: impl Future<Output = T>,
+) -> T {
     TURN_SOURCE.scope(source, future).await
 }
 
+pub(crate) fn current_source_handle() -> SourceHandle {
+    TURN_SOURCE
+        .try_with(Clone::clone)
+        .unwrap_or_else(|_| Source::Automatic.into())
+}
+
 pub(crate) fn current_source() -> Source {
-    TURN_SOURCE.try_with(Clone::clone).unwrap_or_default()
+    TURN_SOURCE
+        .try_with(SourceHandle::snapshot)
+        .unwrap_or_default()
 }
 
 pub(crate) fn automatic_input() -> bool {
     TURN_SOURCE
-        .try_with(|source| matches!(source, Source::Automatic))
+        .try_with(|source| matches!(source.snapshot(), Source::Automatic))
         .unwrap_or(false)
 }
 
