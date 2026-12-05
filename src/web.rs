@@ -10932,12 +10932,16 @@ async fn talk_live(State(ui): State<Arc<Ui>>, Path(id): Path<String>) -> ApiResu
 async fn talk_stop(State(ui): State<Arc<Ui>>, Path(id): Path<String>) -> ApiResult<StatusCode> {
     blocking(move || {
         let id = resolve_talk(&ui.talks, &id)?;
-        if !ui.is_thinking(&id) || !crate::talk::live_path(&ui.talks, &id).exists() {
+        if !ui.is_thinking(&id)
+            || !crate::omp_rpc::request_stop(
+                &crate::talk::live_path(&ui.talks, &id),
+                &crate::talk::live_stop_path(&ui.talks, &id),
+            )?
+        {
             return Err(ApiError::conflict(
                 "no stoppable turn is running in this conversation",
             ));
         }
-        crate::omp_rpc::request_stop(&crate::talk::live_stop_path(&ui.talks, &id))?;
         Ok(StatusCode::ACCEPTED)
     })
     .await

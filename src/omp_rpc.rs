@@ -48,6 +48,8 @@ pub struct Input {
     /// Steer the running agent (operator input) rather than queue it after the
     /// current run (automatic notices).
     pub steer: bool,
+    /// Commit the durable draft only after omp admits the prompt.
+    pub accepted: Option<Box<dyn FnOnce() -> Result<()> + Send>>,
 }
 
 /// Turn-scoped connection between a chat turn and its RPC driver.
@@ -99,6 +101,9 @@ pub(crate) fn current() -> Option<Arc<Hooks>> {
 /// The in-progress reply, as the web Chat shows it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Live {
+    /// Identifies this RPC invocation, including across fallback attempts.
+    #[serde(default)]
+    pub turn: String,
     /// The assistant text streamed so far (the latest message with text).
     pub text: String,
     /// The tool currently running, summarized.
@@ -116,12 +121,54 @@ pub fn read_live(path: &Path) -> Option<Live> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
-/// Ask the turn behind `stop` to abort.
-pub fn request_stop(stop: &Path) -> Result<()> {
-    if let Some(dir) = stop.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+fn stop_lock(stop: &Path) -> Result<std::fs::File> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(stop.with_extension("lock"))?;
+    crate::pr_head::lock_file(&file)?;
+    Ok(file)
+}
+
+/// Accept a stop only while the identified driver is taking commands.
+pub fn request_stop(live: &Path, stop: &Path) -> Result<bool> {
+    let Some(snapshot) = read_live(live) else {
+        return Ok(false);
+    };
+    let _lock = stop_lock(stop)?;
+    if !read_live(live).is_some_and(|current| current.turn == snapshot.turn) {
+        return Ok(false);
     }
-    std::fs::write(stop, b"stop").with_context(|| format!("write {}", stop.display()))
+    std::fs::write(stop, snapshot.turn.as_bytes())?;
+    Ok(true)
+}
+
+struct LiveGuard<'a> {
+    hooks: &'a Hooks,
+    turn: String,
+}
+
+impl LiveGuard<'_> {
+    fn check_stop(&self, settled: bool) -> Result<bool> {
+        let _lock = stop_lock(&self.hooks.stop)?;
+        let requested = std::fs::read_to_string(&self.hooks.stop).is_ok_and(|id| id == self.turn);
+        if requested {
+            self.hooks.stopped.store(true, Ordering::SeqCst);
+            let _ = std::fs::remove_file(&self.hooks.stop);
+        }
+        if settled || requested {
+            let _ = std::fs::remove_file(&self.hooks.live);
+        }
+        Ok(requested)
+    }
+}
+
+impl Drop for LiveGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.check_stop(true);
+    }
 }
 
 fn write_live(path: &Path, live: &Live) {
@@ -305,6 +352,16 @@ where
         .send(json!({"id": "p0", "type": "prompt", "message": prompt}))
         .await?;
 
+    let guard = hooks.map(|hooks| LiveGuard {
+        hooks,
+        turn: format!("{}-{}", std::process::id(), Timestamp::now()),
+    });
+    if let Some(guard) = &guard {
+        let _lock = stop_lock(&guard.hooks.stop)?;
+        driver.live.turn.clone_from(&guard.turn);
+        driver.publish(hooks);
+    }
+    let mut admission: Option<(String, Option<Box<dyn FnOnce() -> Result<()> + Send>>)> = None;
     let mut outstanding = vec!["p0".to_owned()];
     let mut settled = false;
     let mut sent = 0u32;
@@ -314,7 +371,17 @@ where
     loop {
         // A stopped turn ends as soon as its prompts answered: closing stdin
         // disposes the session, which cancels whatever was still running.
-        if outstanding.is_empty() && (settled || ended.stopped) {
+        let finishing = outstanding.is_empty() && (settled || ended.stopped);
+        if let Some(guard) = &guard
+            && !ended.stopped
+            && (finishing || guard.hooks.stop.exists())
+            && guard.check_stop(finishing)?
+        {
+            ended.stopped = true;
+            driver.live.stopping = true;
+            driver.send(json!({"id": "abort", "type": "abort"})).await?;
+        }
+        if finishing {
             break;
         }
         tokio::select! {
@@ -329,6 +396,12 @@ where
                     "response" => {
                         let id = frame.get("id").and_then(Value::as_str).unwrap_or_default();
                         let ok = frame.get("success").and_then(Value::as_bool).unwrap_or(false);
+                        if admission.as_ref().is_some_and(|(pending, _)| pending == id) {
+                            let (_, accepted) = admission.take().expect("matching admission");
+                            if ok && let Some(accepted) = accepted {
+                                accepted()?;
+                            }
+                        }
                         if id == "state" {
                             if let Some(session) = frame
                                 .pointer("/data/sessionId")
@@ -346,6 +419,12 @@ where
                     }
                     "prompt_result" => {
                         let id = frame.get("id").and_then(Value::as_str).unwrap_or_default();
+                        if admission.as_ref().is_some_and(|(pending, _)| pending == id) {
+                            let (_, accepted) = admission.take().expect("matching admission");
+                            if let Some(accepted) = accepted {
+                                accepted()?;
+                            }
+                        }
                         outstanding.retain(|p| p != id);
                         if frame.get("status").and_then(Value::as_str) == Some("error") {
                             ended.error = Some(prompt_error(
@@ -416,15 +495,7 @@ where
             }
             _ = tick.tick() => {
                 if let Some(hooks) = hooks {
-                    if !ended.stopped && hooks.stop.exists() {
-                        let _ = std::fs::remove_file(&hooks.stop);
-                        driver.send(json!({"id": "abort", "type": "abort"})).await?;
-                        hooks.stopped.store(true, Ordering::SeqCst);
-                        ended.stopped = true;
-                        driver.live.stopping = true;
-                        driver.dirty = true;
-                    }
-                    if !ended.stopped {
+                    if !ended.stopped && admission.is_none() {
                         match (hooks.input)() {
                             Ok(Some(input)) => {
                                 sent += 1;
@@ -436,6 +507,7 @@ where
                                         "streamingBehavior": behavior,
                                     }))
                                     .await?;
+                                admission = Some((id.clone(), input.accepted));
                                 outstanding.push(id);
                                 settled = false;
                                 driver.live.steered = sent;
@@ -446,15 +518,13 @@ where
                         }
                     }
                 }
-                driver.publish(hooks);
+                if !ended.stopped {
+                    driver.publish(hooks);
+                }
             }
         }
     }
-    // The live snapshot exists exactly while this driver still takes input
-    // and stop requests; `POST /stop` refuses once it is gone.
-    if let Some(hooks) = hooks {
-        let _ = std::fs::remove_file(&hooks.live);
-    }
+    drop(guard);
     push_answer(&mut ended.answers, &driver.last);
     // omp keeps writing after the turn (UI updates, shutdown notices) and
     // exits 1 when its stdout breaks, so close stdin and read to EOF.
@@ -624,9 +694,15 @@ mod tests {
             .await;
         server.emit(json!({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "partial"}})).await;
         server.emit(json!({"type": "tool_execution_start", "toolName": "bash", "args": {"command": "cargo   test"}})).await;
+        let admitted = Arc::new(AtomicBool::new(false));
+        let acknowledged = Arc::clone(&admitted);
         queued.lock().unwrap().push(Input {
             text: "also check docs".into(),
             steer: true,
+            accepted: Some(Box::new(move || {
+                acknowledged.store(true, Ordering::SeqCst);
+                Ok(())
+            })),
         });
         let steer = server.command().await;
         assert_eq!(steer["message"], "also check docs");
@@ -636,6 +712,7 @@ mod tests {
         assert_eq!(live.text, "partial");
         assert_eq!(live.activity.as_deref(), Some("bash: cargo test"));
         assert_eq!(live.steered, 1);
+        assert!(!admitted.load(Ordering::SeqCst));
         server.emit(json!({"type": "prompt_result", "id": "p0", "status": "completed", "sessionSettled": false})).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(
@@ -645,10 +722,32 @@ mod tests {
         server.emit(json!({"type": "prompt_result", "id": "p1", "status": "completed", "sessionSettled": true})).await;
         server.finish(None).await;
         driven.await.unwrap().unwrap();
+        assert!(admitted.load(Ordering::SeqCst));
         assert!(
             !dir.path().join("live.json").exists(),
             "no stop can be honoured once the commands ended"
         );
+    }
+
+    #[test]
+    fn stop_admission_and_settlement_share_a_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let hooks = hooks(dir.path(), Arc::default());
+        let guard = LiveGuard {
+            hooks: &hooks,
+            turn: "first".into(),
+        };
+        write_live(
+            &hooks.live,
+            &Live {
+                turn: guard.turn.clone(),
+                ..Live::default()
+            },
+        );
+        assert!(request_stop(&hooks.live, &hooks.stop).unwrap());
+        assert!(guard.check_stop(true).unwrap());
+        assert!(hooks.stopped());
+        assert!(!request_stop(&hooks.live, &hooks.stop).unwrap());
     }
 
     #[tokio::test]
@@ -665,7 +764,10 @@ mod tests {
         ));
         server.handshake().await;
         server.command().await;
-        request_stop(&hooks.stop).unwrap();
+        while !hooks.live.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(request_stop(&hooks.live, &hooks.stop).unwrap());
         assert_eq!(server.command().await["type"], "abort");
         server.emit(json!({"type": "prompt_result", "id": "p0", "status": "aborted", "sessionSettled": false})).await;
         server.finish(None).await;

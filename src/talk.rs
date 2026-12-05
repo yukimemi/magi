@@ -2687,14 +2687,9 @@ pub fn live_stop_path(store: &Talks, talk_id: &str) -> PathBuf {
     store.artifacts_of(talk_id).join("stop")
 }
 
-/// Input queued while an omp turn runs, promoted to an operator turn and
-/// handed to the running session instead of waiting for the next turn.
-///
-/// Same promotion as a worker's [`drain_indexed`], under the same
-/// publication fence; a fence held elsewhere just means the next tick tries
-/// again. The promoted turn's index is kept so the reply's write-back keeps
-/// it. The worker reserved for that queued input later finds nothing pending
-/// and exits.
+/// Peek at queued input without consuming it. Only an RPC admission promotes
+/// it to an operator turn, preserving any messages appended in the meantime.
+/// The promoted index is kept for the reply's write-back.
 ///
 /// Owner input joins only a turn the owner started (`owner_turn`): a turn
 /// running for an automatic notice carries automatic authority, so owner
@@ -2737,21 +2732,79 @@ fn steer_input(
                 .map_err(|_| anyhow::anyhow!("steer poll state poisoned"))? = None;
             return Ok(None);
         };
-        let mut fresh = fresh;
-        let Some((_, index)) = drain_indexed(&mut fresh, &store)? else {
+        let fresh = store.get(&talk_id)?;
+        if !fresh.status.open()
+            || (fresh.pending.is_empty() && fresh.pending_attachments.is_empty())
+        {
             return Ok(None);
+        }
+        let steer = !crate::chat_notify::pending_is_only_notices(&fresh);
+        if steer && !owner_turn {
+            return Ok(None);
+        }
+        let turn = Turn {
+            sender: Some(Sender::Operator),
+            who: Who::Operator,
+            body: fresh.pending.clone(),
+            at: Timestamp::now(),
+            attachments: fresh.pending_attachments.clone(),
+            usage: None,
+            breaks: fresh.pending_breaks.clone(),
+            messages: fresh.pending_messages.clone(),
+            posted_by: None,
         };
-        let turn = &fresh.turns[index];
         let text = format!(
             "{}{}",
-            message_prompt(turn, &fresh, &store),
+            message_prompt(&turn, &fresh, &store),
             attachment_note(&store, &fresh.id, &turn.attachments)
         );
-        steered
-            .lock()
-            .map_err(|_| anyhow::anyhow!("steered turn list poisoned"))?
-            .push(index);
-        Ok(Some(crate::omp_rpc::Input { text, steer }))
+        let store = store.clone();
+        let talk_id = talk_id.clone();
+        let steered = Arc::clone(&steered);
+        Ok(Some(crate::omp_rpc::Input {
+            text,
+            steer,
+            accepted: Some(Box::new(move || {
+                let _guard = store.guard()?;
+                let mut fresh = store.get(&talk_id)?;
+                // Notices and owner input can append while the RPC is in flight.
+                // Only consume the prefix that omp actually acknowledged.
+                if turn.messages.is_empty() {
+                    if fresh.pending_messages.is_empty()
+                        && fresh.pending == turn.body
+                        && fresh.pending_attachments == turn.attachments
+                    {
+                        fresh.pending.clear();
+                        fresh.pending_attachments.clear();
+                        fresh.pending_breaks = None;
+                    } else {
+                        anyhow::ensure!(
+                            fresh.pending_messages.first().is_some_and(
+                                |m| m.body == turn.body && m.attachments == turn.attachments
+                            ),
+                            "steered draft changed before acknowledgement"
+                        );
+                        fresh.pending_messages.remove(0);
+                        rebuild_pending(&mut fresh);
+                    }
+                } else {
+                    anyhow::ensure!(
+                        fresh.pending_messages.starts_with(&turn.messages),
+                        "steered draft changed before acknowledgement"
+                    );
+                    fresh.pending_messages.drain(..turn.messages.len());
+                    rebuild_pending(&mut fresh);
+                }
+                let index = fresh.turns.len();
+                fresh.turns.push(turn);
+                store.put(&mut fresh)?;
+                steered
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("steered turn list poisoned"))?
+                    .push(index);
+                Ok(())
+            })),
+        }))
     })
 }
 
@@ -2976,6 +3029,7 @@ async fn turn(
     let steered: Arc<Mutex<Vec<usize>>> = Arc::default();
     let stop_path = live_stop_path(store, &talk.id);
     let _ = std::fs::remove_file(&stop_path);
+    let _ = std::fs::remove_file(live_path(store, &talk.id));
     let hooks = Arc::new(crate::omp_rpc::Hooks::new(
         live_path(store, &talk.id),
         stop_path,
@@ -3145,7 +3199,10 @@ async fn turn(
             break;
         }
     }
-    if outcome.as_ref().is_some_and(agent::chain_advances) {
+    if !hooks.stopped()
+        && steered.lock().is_ok_and(|s| s.is_empty())
+        && outcome.as_ref().is_some_and(agent::chain_advances)
+    {
         // Exhausted: back to the agent the conversation had, so the note
         // below names it and the next turn starts from it again.
         if let Some((id, seat)) = first_try {
@@ -5072,6 +5129,57 @@ mod tests {
         assert_eq!(saved.turns[0].body, "first\n\nsecond");
         assert_eq!(saved.turns[0].breaks, Some(vec!["first\n\n".len()]));
         assert_eq!(saved.pending_breaks, None);
+    }
+
+    #[test]
+    fn steered_draft_is_durable_until_admission_and_consumes_only_its_prefix() {
+        let (tmp, talks) = store();
+        let cfg = config(mock_agent(tmp.path(), REPLY, env("reply")));
+        let mut talk = begin(&talks, &cfg, tmp.path().to_owned(), None).unwrap();
+        let steered = Arc::new(Mutex::new(Vec::new()));
+        queue(&mut talk, &talks, "first", Vec::new()).unwrap();
+        let poll = steer_input(talks.clone(), talk.id.clone(), Arc::clone(&steered), true);
+        let input = poll().unwrap().unwrap();
+        assert_eq!(talks.get(&talk.id).unwrap().pending, "first");
+        // Lost transport: dropping the admission callback leaves the draft.
+        drop(input);
+        assert_eq!(talks.get(&talk.id).unwrap().pending, "first");
+        let poll = steer_input(talks.clone(), talk.id.clone(), Arc::clone(&steered), true);
+        let input = poll().unwrap().unwrap();
+        queue(&mut talk, &talks, "second", Vec::new()).unwrap();
+        input.accepted.unwrap()().unwrap();
+        let saved = talks.get(&talk.id).unwrap();
+        assert_eq!(saved.pending, "second");
+        assert_eq!(saved.turns[0].body, "first");
+        assert_eq!(*steered.lock().unwrap(), vec![0]);
+    }
+
+    #[test]
+    fn legacy_watch_completion_recovers_once_after_upgrade() {
+        let (tmp, talks) = store();
+        let cfg = config(mock_agent(tmp.path(), REPLY, env("reply")));
+        let talk = begin(&talks, &cfg, tmp.path().to_owned(), None).unwrap();
+        for (id, result) in [("completed", Some("success")), ("lost", None)] {
+            let dir = tmp.path().join("chat-watches").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("job.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "id": id, "talk": talk.id, "cwd": ".", "command": ["old"], "timeout": 1,
+                    "supervisor": null, "child": null, "result": result, "tail": "legacy output",
+                    "delivered": false
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        crate::chat_watch::sweep(tmp.path(), &talks);
+        let pending = talks.get(&talk.id).unwrap().pending;
+        assert!(pending.contains("success"));
+        assert!(pending.contains("supervisor was lost"));
+        assert!(pending.contains("legacy output"));
+        crate::chat_watch::sweep(tmp.path(), &Talks::at(talks.root().to_owned()));
+        assert_eq!(talks.get(&talk.id).unwrap().pending, pending);
     }
 
     #[test]
