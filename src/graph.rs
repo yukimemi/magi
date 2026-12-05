@@ -2414,11 +2414,6 @@ impl Runner {
             )
         }) || self.state.repair_checkpoint_pending()
         {
-            if self.state.repair_checkpoint_pending()
-                && !crate::repair_checkpoint::evidence_changed(&self.state).await
-            {
-                return Ok(());
-            }
             if self.repair_merge_review().await? {
                 self.run_land().await?;
             }
@@ -10727,21 +10722,27 @@ impl Runner {
                     .winner()
                     .cloned()
                     .context("repair has no winning branch")?;
-                let outcome = {
-                    let _coordination = self.coordinate(&winner.worktree).await?;
-                    if !crate::repair_checkpoint::authorized(&self.state, &request) {
-                        crate::repair_checkpoint::Outcome::Hold("repair authorization is missing or expired; request a fresh review of the retained PR".into())
-                    } else {
-                        match land::repair_public_preflight(&self.state, &request.pr, &request.head)
-                            .await
-                        {
-                            Ok(_) => crate::repair_checkpoint::recover(&mut self.state, i).await?,
-                            Err(e) => crate::repair_checkpoint::Outcome::Hold(format!(
-                                "repair authorization no longer matches the live PR: {e:#}; request a fresh review of the current PR"
-                            )),
-                        }
-                    }
-                };
+                let _coordination = self.coordinate(&winner.worktree).await?;
+                if !crate::repair_checkpoint::authorized(&self.state, &request) {
+                    self.state.repair_checkpoint.as_mut().unwrap().held = None;
+                    self.hold_merge_repair(i, "repair authorization is missing or expired; request a fresh review of the retained PR".into())?;
+                    return Ok(false);
+                }
+                if let Err(e) =
+                    land::repair_public_preflight(&self.state, &request.pr, &request.head).await
+                {
+                    self.state.repair_checkpoint.as_mut().unwrap().held = None;
+                    self.hold_merge_repair(i, format!("repair preflight failed: {e:#}; resume this run after restoring PR access or request fresh review if the head changed"))?;
+                    return Ok(false);
+                }
+                if !request.failure.as_deref().is_some_and(|why| {
+                    why.starts_with("repair authorization") || why.starts_with("repair preflight")
+                }) && !crate::repair_checkpoint::evidence_changed(&self.state).await
+                {
+                    return Ok(false);
+                }
+                let outcome = crate::repair_checkpoint::recover(&mut self.state, i).await?;
+                drop(_coordination);
                 match outcome {
                     crate::repair_checkpoint::Outcome::Recovered => {
                         self.begin_merge_repair_review(i)?;
@@ -11006,6 +11007,12 @@ impl Runner {
     }
 
     fn hold_merge_repair(&mut self, index: usize, why: String) -> Result<()> {
+        if self.state.merge_repairs[index].phase == crate::run::MergeRepairPhase::Failed
+            && self.state.merge_repairs[index].failure.as_deref() == Some(why.as_str())
+            && self.state.status == RunStatus::Blocked
+        {
+            return self.state.save();
+        }
         self.state.merge_repairs[index].phase = crate::run::MergeRepairPhase::Failed;
         self.state.merge_repairs[index].failure = Some(why.clone());
         self.state.status = RunStatus::Blocked;

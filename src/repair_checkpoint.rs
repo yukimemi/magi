@@ -133,7 +133,12 @@ pub async fn recover(state: &mut RunState, index: usize) -> Result<Outcome> {
         Ok(rescue) => rescue,
         Err(e) => {
             return Ok(Outcome::Hold(format!(
-                "saving the recorded repair failed: {e:#}; the dirty tree is kept. Resolve the cause, then resume this run to retry"
+                "saving the recorded repair failed: {e:#}; the dirty tree is kept. {}",
+                if checkpoint.recoveries + 1 >= MAX_RECOVERIES {
+                    "Automatic save budget exhausted; inspect and commit the retained changes yourself, then resume this run for fresh verification"
+                } else {
+                    "Resolve the cause, then resume this run to retry"
+                }
             )));
         }
     };
@@ -161,7 +166,7 @@ fn settle(state: &mut RunState, head: &str) -> Outcome {
 
 pub(crate) fn authorized(state: &RunState, request: &crate::run::MergeRepair) -> bool {
     crate::ask::Questions::open()
-        .get(&request.question)
+        .get_for_effects(&request.question)
         .is_ok_and(|q| {
             q.run == state.id
                 && q.status == crate::ask::QuestionStatus::Answered
@@ -206,7 +211,7 @@ impl RunState {
                 && self
                     .repair_checkpoint
                     .as_ref()
-                    .is_some_and(|c| c.question == r.question && c.recoveries < MAX_RECOVERIES)
+                    .is_some_and(|c| c.question == r.question)
         })
     }
 }
