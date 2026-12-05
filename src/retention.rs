@@ -410,7 +410,7 @@ impl OutputLease {
         #[cfg(windows)]
         {
             use std::os::windows::io::AsRawHandle as _;
-            if !crate::chat_watch::windows::lock_file_mode(file.as_raw_handle(), true, exclusive)? {
+            if !crate::win_job::lock_file_mode(file.as_raw_handle(), true, exclusive)? {
                 return Err(OutputsInUse(path.to_owned()).into());
             }
         }

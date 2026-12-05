@@ -70,6 +70,8 @@ const API = {
   talks: "/api/talks",
   talk: (id) => `/api/talks/${encodeURIComponent(id)}`,
   talkSay: (id) => `/api/talks/${encodeURIComponent(id)}/say`,
+  talkLive: (id) => `/api/talks/${encodeURIComponent(id)}/live`,
+  talkStop: (id) => `/api/talks/${encodeURIComponent(id)}/stop`,
   talkPending: (id) => `/api/talks/${encodeURIComponent(id)}/pending`,
   talkPendingResume: (id) => `/api/talks/${encodeURIComponent(id)}/pending/resume`,
   talkPendingClear: (id) => `/api/talks/${encodeURIComponent(id)}/pending/clear`,
@@ -8246,12 +8248,14 @@ function renderTalk() {
   const uploading = talkAttachmentsBusy();
   $("f-talk-say").disabled = state.talkStatusRequests.has(talk.id);
   $("talk-send").disabled = uploading || state.talkStatusRequests.has(talk.id);
-  setText($("talk-send"), uploading ? "Uploading…" : busy ? "Queue next" : "Send");
+  // A message sent while an omp turn runs is steered into it.
+  setText($("talk-send"), uploading ? "Uploading…" : busy ? "Steer" : "Send");
   renderTalkPending(talk);
   renderTalkAgent(talk, busy);
   renderTalkPersona(talk, busy);
   renderTalkImplementers(talk, busy);
   show($("talk-wait"), busy);
+  if (!busy) show($("talk-live"), false);
   renderTalkDelete(talk);
 }
 
@@ -8582,6 +8586,7 @@ function tickTalkWaits() {
   const wait = state.talkDetail.id ? state.talkWaits.get(state.talkDetail.id) : undefined;
   if (!wait) {
     show(box, false);
+    show($("talk-live"), false);
     return;
   }
   const secs = Math.max(Math.round((now - wait.waitFrom) / 1000), 0);
@@ -8590,6 +8595,48 @@ function tickTalkWaits() {
     : "The agent is looking into it.");
   setText(box.querySelector(".waiting-secs"), `${secs}s`);
   show(box, true);
+  pollTalkLive(state.talkDetail.id);
+}
+
+/* An omp turn streams: `GET /api/talks/{id}/live` holds the reply so far and
+   the tool it is running. Polled once a second by the wait timer, one request
+   at a time, with plain fetch so the global busy indicator stays quiet. */
+let talkLiveInFlight = false;
+async function pollTalkLive(id) {
+  if (talkLiveInFlight) return;
+  talkLiveInFlight = true;
+  try {
+    const res = await fetch(API.talkLive(id), { priority: "low" });
+    if (state.talkDetail.id !== id || !state.talkWaits.has(id)) return;
+    const live = res.status === 200 ? await res.json() : null;
+    renderTalkLive(live);
+  } catch {
+    /* The next tick asks again; a missed snapshot only delays the stream. */
+  } finally {
+    talkLiveInFlight = false;
+  }
+}
+
+function renderTalkLive(live) {
+  const box = $("talk-live");
+  const text = live?.text?.trim() || "";
+  const activity = live?.stopping ? "Stopping…" : (live?.activity || "");
+  setText(box.querySelector(".talk-live-activity"), activity);
+  show(box.querySelector(".talk-live-activity"), Boolean(activity));
+  setText(box.querySelector(".talk-live-text"), text);
+  show(box.querySelector(".talk-live-text"), Boolean(text));
+  show(box, Boolean(text || activity));
+}
+
+async function stopTalkTurn() {
+  const id = state.talkDetail.id;
+  if (!id) return;
+  try {
+    await request(API.talkStop(id), { method: "POST" });
+    announce("Asked the agent to stop.");
+  } catch (error) {
+    talkError(`Could not stop the agent: ${error.message}`);
+  }
 }
 
 function beginTalkTurn(id, since, target, pending = null) {
@@ -8604,7 +8651,10 @@ function beginTalkTurn(id, since, target, pending = null) {
 function endTalkTurn(id) {
   if (!state.talkWaits.has(id)) return;
   state.talkWaits.delete(id);
-  if (state.talkDetail.id === id) show($("talk-wait"), false);
+  if (state.talkDetail.id === id) {
+    show($("talk-wait"), false);
+    show($("talk-live"), false);
+  }
   if (state.talkWaits.size === 0 && state.talkWaitTimer) {
     clearInterval(state.talkWaitTimer);
     state.talkWaitTimer = null;
@@ -14120,6 +14170,7 @@ function wire() {
   $("talks-mark-all-read").addEventListener("click", markAllTalksRead);
   $("talk-say").addEventListener("submit", sendTalkTurn);
   $("talk-close-go").addEventListener("click", closeTalk);
+  $("talk-stop").addEventListener("click", stopTalkTurn);
   $("f-talk-say").addEventListener("input", () => renderTalkClose());
   $("talk-agent").addEventListener("change", switchTalkAgent);
   $("talk-persona").addEventListener("change", switchTalkPersona);

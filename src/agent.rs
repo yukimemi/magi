@@ -644,10 +644,6 @@ async fn invoke_on_heap(
     if requested_cache.is_some() && shared_cache.is_none() {
         prompt.push_str("\n\nThe shared Cargo cache is currently unavailable. Do not set its path manually; any necessary build must use the checkout's own target directory.");
     }
-    if inv.node == crate::queue::CHAT_NODE {
-        prompt.push_str("\n\n");
-        prompt.push_str(crate::prompt::CHAT_FOLLOW_THROUGH);
-    }
     if let Some(lease) = lease.as_ref().filter(|lease| lease.delegated) {
         prompt.push_str(&format!("\n\nRepository coordination: the launcher holds the exclusive repository lock at {} for this invocation. Do not acquire a second lock or release/delete it. Repository access remains read-only.", lease.path.display()));
     }
@@ -736,7 +732,7 @@ async fn invoke_on_heap(
         .env("MAGI_PROMPT_FILE", &prompt_path)
         .env("MAGI_ALLOW_WRITE", if inv.allow_write { "1" } else { "0" })
         .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(if plan.stdin.is_some() {
+        .stdin(if plan.stdin.is_some() || plan.rpc {
             Stdio::piped()
         } else {
             Stdio::null()
@@ -832,7 +828,9 @@ async fn invoke_on_heap(
     // Feed stdin from a task rather than inline: a `command` agent that never
     // reads its stdin, or a prompt larger than the pipe buffer, would
     // otherwise deadlock here before the process is ever waited on.
-    if let (Some(body), Some(mut sink)) = (plan.stdin.clone(), running.child().stdin.take()) {
+    if let Some(body) = plan.stdin.clone()
+        && let Some(mut sink) = running.child().stdin.take()
+    {
         tokio::spawn(async move {
             sink.write_all(body.as_bytes()).await.ok();
             sink.shutdown().await.ok();
@@ -855,8 +853,34 @@ async fn invoke_on_heap(
     //
     // Now the readers own the bytes, so a timeout keeps whatever arrived, and
     // the wait ends at exit even if a stray handle stays open.
-    let (out_buf, out_reader) = drain(running.child().stdout.take());
     let (err_buf, err_reader) = drain(running.child().stderr.take());
+    // An RPC chat turn reads stdout through the protocol driver, which logs the
+    // frames the extraction below reads into the same kind of buffer.
+    let (out_buf, out_reader, mut rpc_task) = if plan.rpc {
+        let log: Captured = Arc::new(Mutex::new(Vec::new()));
+        let writer = running
+            .child()
+            .stdin
+            .take()
+            .context("omp rpc has no stdin")?;
+        let reader = running
+            .child()
+            .stdout
+            .take()
+            .context("omp rpc has no stdout")?;
+        let task = tokio::spawn(crate::omp_rpc::drive(
+            writer,
+            reader,
+            inv.prompt.to_owned(),
+            crate::omp_rpc::current(),
+            Arc::clone(&log),
+        ));
+        (log, None, Some(task))
+    } else {
+        let (buf, reader) = drain(running.child().stdout.take());
+        (buf, reader, None)
+    };
+    let mut rpc_outcome = None;
 
     #[cfg(all(test, unix))]
     let min_free = test_watchdog::floor(inv.run, min_free);
@@ -866,7 +890,23 @@ async fn invoke_on_heap(
     }
     let mut pressure = None;
     let waited = tokio::select! {
-        waited = tokio::time::timeout(inv.timeout, running.child().wait()) => Some(waited),
+        waited = tokio::time::timeout(inv.timeout, async {
+            let Some(task) = rpc_task.take() else {
+                return running.child().wait().await;
+            };
+            rpc_outcome = Some(match task.await {
+                Ok(outcome) => outcome,
+                Err(join) => Err(anyhow::anyhow!("omp rpc driver failed: {join}")),
+            });
+            // The driver closed omp's stdin; give the session time to dispose.
+            match tokio::time::timeout(RPC_EXIT_GRACE, running.child().wait()).await {
+                Ok(status) => status,
+                Err(_) => {
+                    running.child().kill().await?;
+                    running.child().wait().await
+                }
+            }
+        }) => Some(waited),
         reason = crate::retention::emergency(paths, min_free, isolated.is_some()) => {
             pressure = Some(reason);
             None
@@ -902,7 +942,35 @@ async fn invoke_on_heap(
     // hold the write end open, and losing a few trailing bytes beats hanging
     // the graph on a process we no longer control.
     let stdout = collect(&out_buf, out_reader, PIPE_GRACE).await;
-    let stderr = collect(&err_buf, err_reader, PIPE_GRACE).await;
+    let mut stderr = collect(&err_buf, err_reader, PIPE_GRACE).await;
+    // A failed RPC turn says why on stderr, where a print-mode CLI would.
+    let mut rpc_quota = None;
+    let mut rpc_failed = false;
+    let mut rpc_answers = Vec::new();
+    let rpc_error = match rpc_outcome {
+        Some(Ok(ended)) => {
+            rpc_answers = ended.answers;
+            for notice in &ended.notices {
+                if !stderr.is_empty() {
+                    stderr.push('\n');
+                }
+                stderr.push_str(&format!("omp notice: {notice}"));
+            }
+            ended.error.map(|error| {
+                rpc_quota = omp_quota(&error);
+                format!("omp: {}", error.message)
+            })
+        }
+        Some(Err(error)) => Some(format!("{error:#}")),
+        None => None,
+    };
+    if let Some(error) = rpc_error {
+        if !stderr.is_empty() {
+            stderr.push('\n');
+        }
+        stderr.push_str(&error);
+        rpc_failed = true;
+    }
 
     let out_path = inv.artifacts.join(format!("{}.out", inv.stem));
     let err_path = inv.artifacts.join(format!("{}.err", inv.stem));
@@ -928,9 +996,24 @@ async fn invoke_on_heap(
     }
 
     let mut extracted = extract(spec.kind, &stdout);
+    // A steered RPC turn answered several messages; the stream's last text
+    // alone would drop the earlier answers.
+    if rpc_answers.len() > 1 {
+        extracted.text = rpc_answers.join("\n\n");
+    }
     if spec.kind == AgentKind::Antigravity && extracted.quota.is_none() {
         extracted.quota = agy_quota(&stdout, &stderr);
     }
+    if extracted.quota.is_none() {
+        extracted.quota = rpc_quota;
+    }
+    // An error after a real answer still delivers that answer; without one,
+    // the stderr explanation must not read as the agent's reply.
+    let code = if rpc_failed && extracted.text.trim().is_empty() {
+        Some(1)
+    } else {
+        code
+    };
     if let Some(quota) = &mut extracted.quota {
         quota.agent.clone_from(&spec.id);
         if quota.cause == QuotaCause::Authentication {
@@ -967,8 +1050,9 @@ async fn invoke_on_heap(
         tracing::warn!(seat = %seat.key, status = %status, "agent reported a non-success status");
     }
     let text = if extracted.text.trim().is_empty() {
-        // A CLI that printed only to stderr still told us something.
-        if stdout.trim().is_empty() {
+        // A CLI that printed only to stderr still told us something. An RPC
+        // turn's stdout is the protocol log, never something to show.
+        if plan.rpc || stdout.trim().is_empty() {
             stderr.trim().to_owned()
         } else {
             stdout.trim().to_owned()
@@ -1184,6 +1268,41 @@ fn omp_continues(dir: &Path, previous: &str, reported: &str) -> Result<bool> {
 struct Plan {
     argv: Vec<String>,
     stdin: Option<String>,
+    /// Speak omp's RPC protocol over stdin/stdout ([`crate::omp_rpc`]).
+    rpc: bool,
+}
+
+/// A chat turn on omp runs as an RPC session: streamed, steerable, stoppable.
+fn omp_rpc_turn(spec: &AgentSpec, inv: &Invocation<'_>) -> bool {
+    spec.kind == AgentKind::Omp && inv.node == crate::queue::CHAT_NODE
+}
+
+/// Grace for omp to dispose its session after the driver closed stdin.
+const RPC_EXIT_GRACE: Duration = Duration::from_secs(15);
+
+/// A usage limit or credential failure omp reported for a prompt.
+fn omp_quota(error: &crate::omp_rpc::PromptError) -> Option<Quota> {
+    let message = error.message.to_ascii_lowercase();
+    let cause = if matches!(error.http_status, Some(401 | 403))
+        || message.contains("authenticat")
+        || message.contains("credential")
+    {
+        QuotaCause::Authentication
+    } else if error.http_status == Some(429)
+        || error.code.as_deref() == Some("cost_cap")
+        || ["usage limit", "rate limit", "quota"]
+            .iter()
+            .any(|needle| message.contains(needle))
+    {
+        QuotaCause::UsageLimit
+    } else {
+        return None;
+    };
+    Some(Quota {
+        cause,
+        agent: String::new(),
+        reset: None,
+    })
 }
 
 impl Plan {
@@ -1248,6 +1367,7 @@ fn build_command(
 ) -> Result<Plan> {
     let mut argv: Vec<String> = Vec::new();
     let mut stdin: Option<String> = None;
+    let rpc = omp_rpc_turn(spec, inv);
     let delivery = spec.delivery();
     let resuming = has_session(spec.kind, seat, inv.sessions);
 
@@ -1453,12 +1573,17 @@ fn build_command(
             }
         }
         AgentKind::Omp => {
-            // `omp` reads the prompt from stdin in print mode (see
-            // `AgentSpec::delivery`), so the whole instruction arrives without
-            // an argv length limit - the same reason codex gets stdin.
+            // Print mode reads the prompt from stdin (see
+            // `AgentSpec::delivery`); a chat turn speaks the RPC protocol
+            // instead and sends the prompt as its first command.
             argv.push("omp".to_owned());
-            argv.push("-p".to_owned());
-            argv.push("--mode=json".to_owned());
+            if rpc {
+                argv.push("--mode".to_owned());
+                argv.push("rpc".to_owned());
+            } else {
+                argv.push("-p".to_owned());
+                argv.push("--mode=json".to_owned());
+            }
             // `--auto-approve` is required, and is the same trade opencode's
             // `--auto` makes: it gates *every* permission, reads included, so
             // without it a non-interactive seat cannot even open the prompt
@@ -1530,12 +1655,13 @@ fn build_command(
             // agy has no text stdin path; fall back to the pointer file.
             argv.push(pointer(spec.kind, prompt_path));
         }
+        Delivery::Stdin if rpc => {}
         Delivery::Stdin => stdin = Some(inv.prompt.to_owned()),
         Delivery::Argv => argv.push(inv.prompt.to_owned()),
         Delivery::File => argv.push(pointer(spec.kind, prompt_path)),
     }
 
-    Ok(Plan { argv, stdin })
+    Ok(Plan { argv, stdin, rpc })
 }
 
 /// What a CLI's stdout yielded.

@@ -684,7 +684,13 @@
       <span class="waiting-dots" aria-hidden="true"><i></i><i></i><i></i></span>
       <span class="waiting-text"></span>
       <span class="waiting-secs" aria-hidden="true"></span>
+      <button class="btn btn-quiet waiting-stop" type="button" id="talk-stop">Stop</button>
     </p>
+    <!-- What a running omp turn has said so far, and the tool it is running. -->
+    <div class="talk-live" id="talk-live" aria-live="off" hidden>
+      <p class="talk-live-activity" hidden></p>
+      <div class="talk-live-text" hidden></div>
+    </div>
     <div id="talk-pending" class="talk-pending" aria-live="polite" hidden></div>
 
     <details class="panel advanced" id="talk-tasks-panel" hidden>
