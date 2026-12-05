@@ -52,7 +52,7 @@ impl Socket {
         home: &Path,
         talk: &str,
         serial: Serial,
-        source: crate::chat_goal::Source,
+        source: crate::chat_goal::SourceHandle,
     ) -> Result<Self> {
         let token = secret()?;
         let directory = socket_directory([std::env::temp_dir(), "/tmp".into()])?;
@@ -104,11 +104,12 @@ impl Socket {
                                         stream.read_exact(&mut body).await?;
                                         Ok::<Request, anyhow::Error>(serde_json::from_slice(&body)?)
                                     }).await??;
+                                    let provenance = source.snapshot();
                                     let _guard = serial.lock().await;
                                     ensure!(active.load(Ordering::Acquire), "control capability revoked");
                                     let talks = crate::talk::Talks::at(home.join("talks"));
                                     let result = super::super::super::execute_authenticated(
-                                        &crate::queue::Queue::at(home.join("queue")), &home, &talks, &talk, source, request.operation,
+                                        &crate::queue::Queue::at(home.join("queue")), &home, &talks, &talk, provenance, request.operation,
                                     ).await.map_err(|e| format!("{e:#}"));
                                     // A client that stops reading must not hold the execution lock.
                                     drop(_guard);
@@ -267,14 +268,14 @@ mod tests {
             tmp.path(),
             &conversations[0].id,
             Serial::default(),
-            crate::chat_goal::Source::Automatic,
+            crate::chat_goal::Source::Automatic.into(),
         )
         .unwrap();
         let second = Socket::start(
             tmp.path(),
             &conversations[1].id,
             Serial::default(),
-            crate::chat_goal::Source::Automatic,
+            crate::chat_goal::Source::Automatic.into(),
         )
         .unwrap();
         let hold = || Operation::Hold {

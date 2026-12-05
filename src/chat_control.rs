@@ -18,7 +18,7 @@
 //! them with exactly the terminal's functions.
 //!
 //! - **Authorization.** `MAGI_NODE=chat` and `MAGI_RUN` equal to the exact id
-//!   of an open conversation ([`crate::chat_watch::authorize`]).
+//!   of an open conversation ([`authorize`]).
 //! - **Targets.** Any task (full or unambiguous-prefix id) and any recorded
 //!   run (full run id). Ids are checked against the queue, and a task is
 //!   re-read under its claim, never trusted from a lookup made before it.
@@ -409,7 +409,7 @@ pub async fn dispatch(
     Box::pin(execute(queue, home, talks, talk, operation)).await
 }
 
-/// The transport supplies immutable launcher authority, never the CLI frame.
+/// The transport supplies a launcher authority snapshot, never the CLI frame.
 pub(crate) async fn execute_authenticated(
     queue: &Queue,
     home: &Path,
@@ -2703,8 +2703,11 @@ pub fn authorize(talks: &Talks, run: &str, node: &str) -> Result<Talk> {
     if node != crate::queue::CHAT_NODE || run.trim().is_empty() {
         bail!("task control requires MAGI_NODE=chat and MAGI_RUN from a standing chat");
     }
-    let id = crate::chat_watch::authorize(talks, run, node)?;
-    talks.get(&id)
+    let talk = talks.get(run)?;
+    if talk.id != run || !talk.status.open() {
+        bail!("task control requires the exact id of an open conversation");
+    }
+    Ok(talk)
 }
 
 /// The task that recorded `run` (a full run id).
