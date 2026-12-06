@@ -469,8 +469,13 @@ pub async fn recover_with<O: PrObserver>(
         .as_deref()
         .context("run has no recorded published PR head")
         .map_err(&wrap_err)?;
-    ensure_review_head(&task, &local_head, pushed_head, "recorded published PR head")
-        .map_err(&wrap_err)?;
+    ensure_review_head(
+        &task,
+        &local_head,
+        pushed_head,
+        "recorded published PR head",
+    )
+    .map_err(&wrap_err)?;
     crate::land_sync_recovery::validate_heads(
         &state,
         state.land_sync_recovery.stop.as_ref(),
