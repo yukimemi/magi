@@ -585,9 +585,11 @@ merge head binding and sandbox grants; goals are not another effect executor.
 
 `chat_goal_runtime` observes task/run/watch and bounded PR evidence, reserving
 finite `chat_worker` jobs only for changed evidence. Its independent reserved
-input never drains unsent/recovered drafts. Waiting holds neither a CLI nor the
-turn lease. Persist started generations before invoking; an interrupted uncertain
-turn pauses rather than replaying an effect. A separately reserved finite
+input never drains unsent/recovered drafts. Waiting goals can be observed while
+an ordinary resident chat is idle; a runnable wake requests non-aborting
+handoff and waits for the worker and lease to leave. Goal wakes themselves
+are finite RPC turns. Persist started generations before invoking; an
+interrupted uncertain turn pauses rather than replaying an effect. A separately reserved finite
 `daemon-service` (`chat-goals`) performs external observations off the scheduler's
 admission loop. Reconciliation checks at most eight oldest goals per service
 pass, at least sixty seconds apart per goal, with thirty-two automatic turns

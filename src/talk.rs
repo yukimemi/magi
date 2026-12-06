@@ -3260,13 +3260,13 @@ async fn turn(
             cfg.talk.standing_authorization,
         ),
     );
-    // A CLI submission has a durable request/reply receipt. Complete that
-    // turn before releasing the lease rather than delaying its receipt.
+    // Correlated submissions and goal wakes have a durable completion receipt.
+    // Finish the invocation promptly so that receipt can be recorded.
     let correlated = talk
         .external_requests
         .iter()
         .any(|request| Some(request.input_turn) == submitted_input && request.status == "started");
-    let hooks = Arc::new(if correlated {
+    let hooks = Arc::new(if correlated || goal_input {
         hooks
     } else {
         hooks.resident(crate::omp_rpc::Resident {
