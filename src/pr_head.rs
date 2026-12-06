@@ -110,6 +110,22 @@ pub(crate) fn try_lock_file(file: &std::fs::File) -> std::io::Result<()> {
     }
 }
 
+pub(crate) fn lock_contended(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::WouldBlock || error.raw_os_error() == Some(33)
+}
+
+pub(crate) fn lock_file(file: &std::fs::File) -> std::io::Result<()> {
+    loop {
+        match try_lock_file(file) {
+            Err(error) if lock_contended(&error) => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
+    }
+}
+
 pub(crate) fn ensure_owner(state: &RunState) -> Result<()> {
     let disk = run::try_home().and_then(|home| RunState::load_under(&state.id, &home).ok());
     ensure_owner_record(state, disk.as_ref())

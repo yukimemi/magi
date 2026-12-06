@@ -2336,6 +2336,21 @@ details.panel > summary + * { margin-top: var(--s2); }
   flex: none; font-family: var(--mono); font-size: var(--t2);
   font-variant-numeric: tabular-nums; color: var(--ink-3);
 }
+.waiting-stop { flex: none; }
+/* The reply as it streams: the agent's own words, plain text, beside the tool
+   it is running. Not a turn yet, so it is styled as a draft. */
+.talk-live {
+  align-self: stretch;
+  display: flex; flex-direction: column; gap: var(--s2);
+  padding: var(--s3) var(--s4);
+  border-left: 2px solid var(--line-2);
+  font-size: var(--t3); color: var(--ink-2);
+}
+.talk-live-activity {
+  margin: 0; font-family: var(--mono); font-size: var(--t2); color: var(--ink-3);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.talk-live-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 @keyframes breathe {
   0%, 100% { opacity: .25; transform: translateY(0); }
   50%      { opacity: 1;   transform: translateY(-2px); }

@@ -1768,6 +1768,8 @@ impl Ui {
             .route("/api/talks/{id}/core", get(talk_core))
             .route("/api/talks/{id}/sections", get(talk_sections))
             .route("/api/talks/{id}/say", post(talk_say))
+            .route("/api/talks/{id}/live", get(talk_live))
+            .route("/api/talks/{id}/stop", post(talk_stop))
             .route("/api/talks/{id}/pending/resume", post(talk_pending_resume))
             .route("/api/talks/{id}/pending/clear", post(talk_pending_clear))
             .route("/api/talks/{id}/pending/edit", post(talk_pending_edit))
@@ -10909,6 +10911,42 @@ async fn talk_reopen(
     .await
 }
 
+/// `GET /api/talks/{id}/live` - the in-progress reply of a running omp turn
+/// ([`crate::omp_rpc::Live`]), or 204 when no turn is streaming.
+async fn talk_live(State(ui): State<Arc<Ui>>, Path(id): Path<String>) -> ApiResult<Response> {
+    blocking(move || {
+        let id = resolve_talk(&ui.talks, &id)?;
+        Ok(
+            match crate::omp_rpc::read_live(&crate::talk::live_path(&ui.talks, &id)) {
+                Some(live) => Json(live).into_response(),
+                None => StatusCode::NO_CONTENT.into_response(),
+            },
+        )
+    })
+    .await
+}
+
+/// `POST /api/talks/{id}/stop` - ask the running turn to stop. Only an omp
+/// RPC turn still taking commands honours it (its live snapshot exists for
+/// exactly that long), so anything else is a 409, never a silent no-op.
+async fn talk_stop(State(ui): State<Arc<Ui>>, Path(id): Path<String>) -> ApiResult<StatusCode> {
+    blocking(move || {
+        let id = resolve_talk(&ui.talks, &id)?;
+        if !ui.is_thinking(&id)
+            || !crate::omp_rpc::request_stop(
+                &crate::talk::live_path(&ui.talks, &id),
+                &crate::talk::live_stop_path(&ui.talks, &id),
+            )?
+        {
+            return Err(ApiError::conflict(
+                "no stoppable turn is running in this conversation",
+            ));
+        }
+        Ok(StatusCode::ACCEPTED)
+    })
+    .await
+}
+
 /// `DELETE /api/talks/{id}`.
 ///
 /// Removes the conversation's record and artifacts outright, unlike
@@ -15480,32 +15518,26 @@ mod tests {
         let mut conversation = ui.talks.get(&id).unwrap();
         let (body, display) = crate::prompt::chat_watch_report("watch-123", "failed", "output");
         talk::record(&mut conversation, &ui.talks, &body, vec![]).unwrap();
-        talk::queue_notice(
-            &mut conversation,
-            &ui.talks,
-            &body,
-            "watch:123",
-            &|_| false,
-            crate::chat_control::standing::Event::Watch {
-                id: "watch-123".into(),
-            },
-            display.clone(),
-        )
-        .unwrap();
-        assert!(
-            !talk::queue_notice(
-                &mut conversation,
+        let queue = |conversation: &mut talk::Talk| {
+            talk::queue_semantic_notice(
+                conversation,
                 &ui.talks,
                 &body,
                 "watch:123",
                 &|_| false,
-                crate::chat_control::standing::Event::Watch {
-                    id: "watch-123".into()
-                },
-                display.clone()
+                (
+                    None,
+                    None,
+                    Some(crate::chat_control::standing::Event::Watch {
+                        id: "watch-123".into(),
+                    }),
+                ),
+                display.clone(),
             )
             .unwrap()
-        );
+        };
+        queue(&mut conversation);
+        assert!(!queue(&mut conversation));
         let saved = ui.talks.get(&id).unwrap();
         assert_eq!(saved.pending_messages[0].display, Some(display.clone()));
         let view = TalkView::with_config(saved, false, None, &ui.home, &ui.references);

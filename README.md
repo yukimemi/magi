@@ -1008,9 +1008,8 @@ cannot approve merges, answer owner decisions, file or mutate tasks, or use
 the standing-chat control bridge. External turns run as
 `MAGI_NODE=external-chat`; the CLI rejects mutating commands early, allowing
 task `list`/`show` and other read-only inspection instead. They cannot send,
-post, or register watches recursively. Existing `talk post` (task-seat
-transcript reports) and `talk watch` (authorized standing-chat background jobs)
-retain their separate behavior. This restriction does **not** change the OS
+or post recursively. Existing `talk post` (task-seat transcript reports)
+retains its separate behavior. This restriction does **not** change the OS
 file sandbox, repository write policy, network access, or the permissions of
 the account running either CLI; a sender label is not an OS security boundary.
 
@@ -2247,13 +2246,11 @@ a dedicated built-in avatar. Operator sends and conversation persona replies
 keep their own names and icons. Older operator records retain their original
 attribution; message text alone is not evidence that MAGI wrote them.
 
-Chat agents must route work that outlives their turn to `magi talk watch` or
-`magi task add`, never a plain background shell job. A later-report promise
-requires a successful command to print a watch or task ID. After a successful
-reply, MAGI adds a warning note for explicit English or Japanese promises
-without a new registration during that turn (including fallback attempts).
-The reply is unchanged; no decision or task is created. Quoted/code examples
-are ignored, and unreadable registration evidence suppresses the warning.
+A chat turn on an `omp` agent runs as one `omp --mode rpc` session: the reply
+streams into the Chat while the agent works, a message sent meanwhile is
+steered into the running session, **Stop** aborts it, and the turn ends only
+once the session is settled, so background work the agent started finishes
+inside the turn.
 
 In the web **Settings** page, use **MAGI sender icon** to choose an image from
 your phone's image picker. Review the preview and tap **Save MAGI icon**, or
@@ -2481,27 +2478,6 @@ files remain available to the passive history decoder.
 ではなく inquiry として残す。更新後の収束、証拠だけによる再照合、所有者による
 明示的な精算は [履歴の判断の復旧手順](docs/historical-decisions.md) を参照。
 
-
-判断待ち基盤の追加検証（2026-11-02）:
-`watch_supervisor_loss_is_reported_without_reexecuting_the_command` の既報の失敗は、
-watch 登録後、コマンドが `starts` を作成するまでの5秒待ちで発生しており、
-SIGKILL 後の効果再実行や判断待ちへの投影まで到達していない。
-第1修正ラウンドでは実際の CLI・supervisor・コマンドを使う同テストが2回とも通過した。
-その時点の `src/chat_watch.rs` と `tests/chat_notify.rs` は、固定された基点
-`4eda9559dff7c6a9fac29100d549d8e22bddcea2` との差分がないことを確認した。
-したがって今回導入した判断状態の変更による回帰を示す証拠は得られていないが、
-既報のタイムアウトの根本原因は未特定であり、修正済みとは扱わない。
-再発時の診断用に、同じ5秒制限の失敗メッセージへ永続ジョブと
-`armed` / `executing` / `spawn-error` の状態を追加した。
-本番の wrapper 起動猶予は10秒で、登録成功はコマンドの最初の書込み完了を保証しない。
-この差から起動遅延は調査候補になるが、既報の実測原因だとは断定できない。
-テストの時間制限、強制終了、通知内容と一度だけの実行の検証は維持している。
-第2修正ラウンドでも、`RUSTUP_TOOLCHAIN=stable cargo test --locked --test chat_notify
-watch_supervisor_loss_is_reported_without_reexecuting_the_command -- --nocapture`
-を3回実行してすべて通過し、既報の失敗は再現しなかった。
-第1修正時点と基点の同一性は `git diff 4eda9559dff7c6a9fac29100d549d8e22bddcea2
-f93acf27 -- src/chat_watch.rs tests/chat_notify.rs` が空であることから再確認できる。
-全対象テストと最終ゲートは親実行で確認する。
 
 run を持つ従来型問い合わせも維持対象となる。新規 CLI 問い合わせは
 所有タスクがないため foreground 経路を選んだことを `legacy_foreground` に保存する。

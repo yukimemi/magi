@@ -39,7 +39,7 @@ impl Bridge {
     pub fn start(home: &Path, talk: &str, artifacts: &Path) -> Result<Self> {
         let talks = crate::talk::Talks::at(home.join("talks"));
         super::super::authorize(&talks, talk, crate::queue::CHAT_NODE)?;
-        let source = crate::chat_goal::current_source();
+        let source = crate::chat_goal::current_source_handle();
         // Anonymous pipes need neither a path grant nor network access.
         let (requests, mut incoming) = tokio::net::unix::pipe::pipe()?;
         let (mut outgoing, responses) = tokio::net::unix::pipe::pipe()?;
@@ -70,13 +70,14 @@ impl Bridge {
                     let mut body = vec![0; len];
                     incoming.read_exact(&mut body).await?;
                     let Request { id, operation } = serde_json::from_slice(&body)?;
+                    let provenance = source.snapshot();
                     let _guard = serial.lock().await;
                     let result = super::super::execute_authenticated(
                         &crate::queue::Queue::at(home.join("queue")),
                         &home,
                         &talks,
                         &talk,
-                        source.clone(),
+                        provenance,
                         operation,
                     )
                     .await

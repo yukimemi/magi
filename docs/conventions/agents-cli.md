@@ -190,6 +190,11 @@ text block, because earlier ones narrate the tool loop (sometimes as a bare
 `.`). `--continue` opens a *new* session rather than the stored one, so resume is
 always `--resume <captured id>`.
 
+A chat turn (`queue::CHAT_NODE`) does not use print mode: it runs
+`omp --mode rpc` with the same session flags and logs the same frames, so the
+extraction above reads it unchanged (`src/omp_rpc.rs`; see "An omp chat turn
+is an RPC session" in `chat.md`).
+
 ## Agents are users of this CLI
 
 `agent::invoke` exports `MAGI_RUN` and `MAGI_NODE`, and `magi task add` reads

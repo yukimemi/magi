@@ -129,7 +129,7 @@ impl Bridge {
     pub fn start(home: &Path, talk: &str, _artifacts: &Path) -> Result<Self> {
         let talks = crate::talk::Talks::at(home.join("talks"));
         super::super::authorize(&talks, talk, crate::queue::CHAT_NODE)?;
-        let source = crate::chat_goal::current_source();
+        let source = crate::chat_goal::current_source_handle();
         let name = format!(r"\\.\pipe\magi-chat-{}", secret()?);
         let token = secret()?;
         let mut incoming = listen(&name, true)?;
@@ -170,13 +170,14 @@ impl Bridge {
                                         pipe.read_exact(&mut body).await?;
                                         Ok::<Request, anyhow::Error>(serde_json::from_slice(&body)?)
                                     }).await??;
+                                    let provenance = source.snapshot();
                                     ensure!(active.load(Ordering::Acquire), "control capability revoked");
                                     let timeout = operation_timeout(&operation);
                                     tokio::time::timeout(timeout, async {
                                         let talks = crate::talk::Talks::at(home.join("talks"));
                                         let result = super::super::execute_authenticated(
                                             &crate::queue::Queue::at(home.join("queue")),
-                                            &home, &talks, &talk, source, operation,
+                                            &home, &talks, &talk, provenance, operation,
                                         ).await.map_err(|e| format!("{e:#}"));
                                         let response = serde_json::to_vec(&Response { id, result })?;
                                         ensure!(response.len() <= MAX_FRAME, "control response too large");
@@ -268,6 +269,50 @@ async fn request_at(name: &str, token: &str, operation: &Operation) -> Result<St
 mod tests {
     use super::*;
     use crate::queue::{Queue, Source, Task, TaskStatus};
+
+    #[tokio::test]
+    async fn connected_bridge_uses_new_owner_occurrence_after_rpc_admission() {
+        use crate::chat_goal::{Command, Completion, SourceHandle};
+        let tmp = tempfile::tempdir().unwrap();
+        let talks = crate::talk::Talks::at(tmp.path().join("talks"));
+        let mut talk = crate::talk::seeded_for_test("rpc-owner", tmp.path().into());
+        talks.put(&mut talk).unwrap();
+        crate::talk::queue(&mut talk, &talks, "first request", vec![]).unwrap();
+        crate::talk::drain(&mut talk, &talks).unwrap();
+        let source = SourceHandle::from(crate::chat_goal::Source::Input { turn: 0 });
+        let bridge = crate::chat_goal::with_source_handle(source.clone(), async {
+            Bridge::start(tmp.path(), &talk.id, tmp.path()).unwrap()
+        })
+        .await;
+        let goal = |id: &str| Operation::Goal {
+            command: Command::Establish {
+                id: id.into(),
+                repo: None,
+                purpose: "Verify".into(),
+                scope: "Current repository".into(),
+                condition: "Owner reviews".into(),
+                completion: Completion::OwnerReview,
+                tasks: vec![],
+                runs: vec![],
+                watches: vec![],
+            },
+        };
+        request_at(&bridge.name, &bridge.token, &goal("first"))
+            .await
+            .unwrap();
+        crate::talk::queue(&mut talk, &talks, "second request", vec![]).unwrap();
+        let (_, index) = crate::talk::drain_indexed(&mut talk, &talks)
+            .unwrap()
+            .unwrap();
+        source.advance_owner_input(index);
+        request_at(&bridge.name, &bridge.token, &goal("second"))
+            .await
+            .unwrap();
+        let saved = talks.get(&talk.id).unwrap();
+        assert_eq!(saved.goals[0].source_turn, 0);
+        assert_eq!(saved.goals[1].source_turn, index);
+        assert_eq!(saved.goals[1].owner_input, "second request");
+    }
 
     #[tokio::test]
     async fn authenticated_connections_are_isolated_and_revoked() {
