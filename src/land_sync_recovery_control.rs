@@ -79,7 +79,7 @@ pub(crate) fn check_task_ownership(
     check_latest_execution_run(task, state)?;
     ensure!(
         task.assignment_accepts(state),
-        "run {} (assignment {}) does not match task {}'s current repository assignment (assignment {}); target a run created under the task's current repository assignment",
+        "run {} (assignment {}) is not accepted by task {}'s current repository assignment (assignment {}); target a run belonging to the current assignment, in the same repository and created after the last reassignment",
         state.id,
         state.task_assignment,
         task.id,
@@ -111,14 +111,17 @@ pub(crate) fn check_task_ownership(
     Ok(())
 }
 
-fn stale_review_branch_head_error(task: &Task, branch: &str, mismatch: &str) -> anyhow::Error {
-    anyhow!(
-        "task {} has a saved review_branch ({branch}) from a hold and {mismatch}; \
-         recover-land-sync only accepts a stale review_branch when the run is Dead and \
-         the retained worktree HEAD, --head, and open PR head all match (pass the matching \
-         --head or clear the review_branch hold first)",
-        task.id,
-    )
+fn ensure_review_head(task: &Task, local: &str, other: &str, source: &str) -> Result<()> {
+    if let Some(branch) = &task.review_branch {
+        ensure!(
+            local.eq_ignore_ascii_case(other),
+            "task {} has a saved review_branch ({branch}) from a hold; \
+             retained worktree HEAD ({local}) must match {source} ({other}); \
+             recover-land-sync requires the retained worktree HEAD, --head, and open PR head to match",
+            task.id,
+        );
+    }
+    Ok(())
 }
 
 /// Validated landing base-sync recovery request.
@@ -453,17 +456,8 @@ pub async fn recover_with<O: PrObserver>(
             "retained worktree does not match the winner branch"
         )));
     }
+    ensure_review_head(&task, &local_head, &request.head, "--head").map_err(&wrap_err)?;
     if !local_head.eq_ignore_ascii_case(&request.head) {
-        if let Some(branch) = task.review_branch.as_deref() {
-            return Err(wrap_err(stale_review_branch_head_error(
-                &task,
-                branch,
-                &format!(
-                    "retained worktree HEAD ({local_head}) does not match --head ({})",
-                    request.head
-                ),
-            )));
-        }
         return Err(wrap_err(anyhow!(
             "retained HEAD changed since the owner request (expected {}, actual {})",
             request.head,
@@ -475,17 +469,8 @@ pub async fn recover_with<O: PrObserver>(
         .as_deref()
         .context("run has no recorded published PR head")
         .map_err(&wrap_err)?;
-    if let Some(branch) = task.review_branch.as_deref()
-        && !local_head.eq_ignore_ascii_case(pushed_head)
-    {
-        return Err(wrap_err(stale_review_branch_head_error(
-            &task,
-            branch,
-            &format!(
-                "retained worktree HEAD ({local_head}) does not match recorded published PR head ({pushed_head})"
-            ),
-        )));
-    }
+    ensure_review_head(&task, &local_head, pushed_head, "recorded published PR head")
+        .map_err(&wrap_err)?;
     crate::land_sync_recovery::validate_heads(
         &state,
         state.land_sync_recovery.stop.as_ref(),
@@ -517,22 +502,12 @@ pub async fn recover_with<O: PrObserver>(
             observed_pr.head.len() == 40 && observed_pr.head.bytes().all(|b| b.is_ascii_hexdigit()),
             "observed pull request head is unreadable"
         );
-        if !observed_pr.head.eq_ignore_ascii_case(pushed_head) {
-            if let Some(branch) = task.review_branch.as_deref() {
-                return Err(stale_review_branch_head_error(
-                    &task,
-                    branch,
-                    &format!(
-                        "open PR head ({}) does not match retained worktree HEAD ({local_head})",
-                        observed_pr.head
-                    ),
-                ));
-            }
-            bail!(
-                "published PR head ({}) does not match recorded published HEAD ({pushed_head})",
-                observed_pr.head
-            );
-        }
+        ensure_review_head(&task, &local_head, &observed_pr.head, "open PR head")?;
+        ensure!(
+            observed_pr.head.eq_ignore_ascii_case(pushed_head),
+            "published PR head ({}) does not match recorded published HEAD ({pushed_head})",
+            observed_pr.head
+        );
         if let Some(base) = &observed_pr.base_branch
             && !base.is_empty()
         {
@@ -786,6 +761,8 @@ mod tests {
         assert!(msg.contains("repository assignment"), "{msg}");
         assert!(msg.contains("assignment 0"), "{msg}");
         assert!(msg.contains("assignment 1"), "{msg}");
+        assert!(msg.contains("same repository"), "{msg}");
+        assert!(msg.contains("created after the last reassignment"), "{msg}");
 
         // 3a. Running status.
         let mut running = base_task.clone();
