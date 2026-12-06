@@ -374,15 +374,21 @@ async fn merge_repair_exhausted_again_presents_new_findings_without_merging() {
 common::e2e! {
 async fn merge_repair_dirty_worktree_holds_with_recovery_guidance_without_dispatching_fixer() {
     let (fx, runner, _) = held_pr(false, false).await;
-    std::fs::write(runner.state.winner().unwrap().worktree.join("dirty.txt"), "owner work").unwrap();
+    let wt = runner.state.winner().unwrap().worktree.clone();
+    std::fs::write(wt.join("dirty.txt"), "owner work").unwrap();
     let mut resumed = Runner::resume(&runner.state.id).unwrap();
     resumed.execute().await.unwrap();
     assert_eq!(resumed.state.status, RunStatus::Blocked);
     let disk = RunState::load(&resumed.state.id).unwrap();
-    assert_eq!(disk.merge_repairs[0].phase, MergeRepairPhase::Failed);
-    assert!(disk.merge_repairs[0].failure.as_ref().unwrap().contains("dirty"));
+    // Changes nobody recorded are held untouched with the exact owner step,
+    // before the repair answer can start anything on top of them.
+    let hold = disk.dirty_repair.hold.as_ref().expect("dirty tree is held");
+    assert_eq!(hold.reason, magi::repair_checkpoint::HoldReason::Unrecorded);
+    assert!(hold.message.contains("recover-repair"), "{}", hold.message);
+    assert!(disk.events.iter().any(|e| e.message == hold.message));
+    assert!(disk.merge_repairs.is_empty());
+    assert_eq!(std::fs::read_to_string(wt.join("dirty.txt")).unwrap(), "owner work");
     assert!(!fx.tmp.path().join("forge/fixes").exists());
-    assert!(disk.land_approval.is_none());
     assert_eq!(Questions::open().list().iter().filter(|q| q.run == disk.id && q.node == APPROVAL_NODE && q.status.open()).count(), 0);
 }
 }
@@ -407,7 +413,7 @@ async fn merge_repair_obsolete_head_answer_is_not_consumed() {
 }
 
 common::e2e! {
-async fn merge_repair_interruption_rolls_back_commits_and_untracked_edits_without_retry() {
+async fn merge_repair_interruption_without_a_checkpoint_keeps_changes_and_holds() {
     let (fx, mut runner, question) = held_pr(false, false).await;
     let head = runner.state.land_approval.as_ref().unwrap().head.clone();
     runner.state.merge_repairs.push(magi::run::MergeRepair {
@@ -422,17 +428,65 @@ async fn merge_repair_interruption_rolls_back_commits_and_untracked_edits_withou
     std::fs::write(wt.join("partial.txt"), "unfinished repair").unwrap();
     magi::git::git(wt, &["add", "partial.txt"]).await.unwrap();
     magi::git::git(wt, &["commit", "-m", "fix: partial repair"]).await.unwrap();
+    let partial = magi::git::rev_parse(wt, "HEAD").await.unwrap();
     std::fs::write(wt.join("untracked.txt"), "unfinished edit").unwrap();
     let mut resumed = Runner::resume(&runner.state.id).unwrap();
     resumed.execute().await.unwrap();
-    assert_eq!(magi::git::rev_parse(wt, "HEAD").await.unwrap(), head);
-    assert!(magi::git::is_clean(wt).await.unwrap());
-    assert!(!wt.join("partial.txt").exists() && !wt.join("untracked.txt").exists());
+    // No launcher record proves these edits are the repair's: nothing is
+    // rolled back, discarded or committed.
+    assert_eq!(magi::git::rev_parse(wt, "HEAD").await.unwrap(), partial);
+    assert!(wt.join("partial.txt").exists() && wt.join("untracked.txt").exists());
     assert_eq!(resumed.state.status, RunStatus::Blocked);
     assert_eq!(resumed.state.merge_repairs[0].phase, MergeRepairPhase::Failed);
-    assert!(resumed.state.merge_repairs[0].failure.as_ref().unwrap().contains("rolled back"));
+    let failure = resumed.state.merge_repairs[0].failure.clone().unwrap();
+    assert!(failure.contains("recover-repair") && failure.contains(&partial), "{failure}");
     assert!(resumed.state.land_approval.is_none());
     assert!(!fx.tmp.path().join("forge/fixes").exists());
+}
+}
+
+common::e2e! {
+async fn merge_repair_sealed_interruption_is_saved_and_freshly_reviewed() {
+    let (fx, mut runner, question) = held_pr(false, false).await;
+    let head = runner.state.land_approval.as_ref().unwrap().head.clone();
+    runner.state.merge_repairs.push(magi::run::MergeRepair {
+        question: question.clone(), head: head.clone(), pr: "https://github.com/example/repo/pull/42".into(),
+        reviews: runner.state.reviews.clone(), gate: runner.state.gate.clone(),
+        gate_head: runner.state.gate_head.clone(), gate_fixes: Vec::new(), pre_gate: Vec::new(),
+        phase: MergeRepairPhase::Fixing, failure: None,
+    });
+    runner.state.land_approval = None;
+    let wt = runner.state.winner().unwrap().worktree.clone();
+    // The launcher recorded the writer before it started and sealed what
+    // it left once its process ended; the driver died before saving it.
+    magi::repair_checkpoint::begin(
+        &mut runner.state,
+        &wt,
+        magi::repair_checkpoint::Provenance::MergeRepair { question },
+        "fix",
+    )
+    .await
+    .unwrap();
+    std::fs::write(wt.join("repaired.txt"), "sealed repair").unwrap();
+    magi::repair_checkpoint::seal(&mut runner.state, &wt).await.unwrap();
+    let tree = runner.state.dirty_repair.checkpoint.as_ref().unwrap().sealed.as_ref().unwrap().tree.clone();
+    runner.state.save().unwrap();
+    let mut resumed = Runner::resume(&runner.state.id).unwrap();
+    resumed.execute().await.unwrap();
+    let state = &resumed.state;
+    assert_eq!(state.merge_repairs[0].phase, MergeRepairPhase::Complete, "{:?}", state.events);
+    assert!(state.dirty_repair.is_empty());
+    assert!(magi::git::is_clean(&wt).await.unwrap());
+    // Exactly the sealed tree was committed on the authorized head, then
+    // reviewed, gated, published with the lease and put to a fresh decision.
+    let log = magi::git::git(&wt, &["log", "--format=%H %T", &format!("{head}..HEAD")]).await.unwrap();
+    assert!(log.lines().any(|l| l.ends_with(&tree)), "{log}");
+    assert!(state.events.iter().any(|e| e.node == "repair-checkpoint" && e.message.contains("saved the retained repair changes")));
+    assert!(!fx.tmp.path().join("forge/fixes").exists(), "the fixer is not run again");
+    let published = magi::git::remote_head(&wt, "origin", &state.winner().unwrap().branch).await.unwrap();
+    assert_eq!(published.as_deref(), state.gate_head.as_deref());
+    assert!(state.parked);
+    assert!(state.land_approval.as_ref().is_some_and(|a| Some(&a.head) == state.gate_head.as_ref()));
 }
 }
 

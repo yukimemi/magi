@@ -879,6 +879,20 @@ enum ControlCmd {
         #[arg(long)]
         head: String,
     },
+    /// Authorize saving the exact dirty repair snapshot a recovery hold reported, then queue this run for fresh review, E2E, gate and merge approval.
+    RecoverRepair {
+        /// Full retained run ID; must still be its task's latest execution.
+        run: String,
+        /// Unique request ID; repeat the same ID and arguments after interruption.
+        #[arg(long)]
+        request: String,
+        /// Full 40-character retained worktree HEAD SHA from the hold.
+        #[arg(long)]
+        head: String,
+        /// Full 40-character snapshot tree id from the hold.
+        #[arg(long)]
+        tree: String,
+    },
     /// Adopt the task's revised instruction into its retained run and open PR, then queue one bounded repair and fresh review.
     AdoptInstruction {
         /// Full retained run ID; must still be its task's latest execution.
@@ -4559,6 +4573,49 @@ async fn task_cmd_inner(command: TaskCmd, q: Queue) -> Result<()> {
                 }
                 return Ok(());
             }
+            if let ControlCmd::RecoverRepair {
+                run,
+                request,
+                head,
+                tree,
+            } = &op
+                && std::env::var("MAGI_NODE").as_deref() != Ok("chat")
+            {
+                ensure!(
+                    decision.is_none() && standing.standing_task.is_none(),
+                    "--decision and standing authorization require a chat"
+                );
+                ensure!(
+                    std::env::var_os("MAGI_RUN").is_none()
+                        && std::env::var_os("MAGI_NODE").is_none(),
+                    "recover-repair requires the operator terminal or authenticated chat control channel"
+                );
+                let result = magi::repair_checkpoint_control::recover(
+                    &q,
+                    &magi::run::home(),
+                    magi::repair_checkpoint_control::Request {
+                        run: run.clone(),
+                        head: head.clone(),
+                        tree: tree.clone(),
+                        actor: "cli".into(),
+                        request: request.clone(),
+                    },
+                )
+                .await?;
+                if result.repeated {
+                    println!(
+                        "This repair recovery request was already applied to task {}; inspect its current status before continuing",
+                        result.task.id
+                    );
+                } else {
+                    println!(
+                        "repair recovery queued for {} {}; the resumed run saves exactly that snapshot, then fresh review, E2E, gate and merge approval follow",
+                        result.task.short(),
+                        result.task.title
+                    );
+                }
+                return Ok(());
+            }
             if let ControlCmd::AdoptInstruction { run, request, head } = &op
                 && std::env::var("MAGI_NODE").as_deref() != Ok("chat")
             {
@@ -4678,6 +4735,17 @@ async fn task_cmd_inner(command: TaskCmd, q: Queue) -> Result<()> {
                 ControlCmd::RecoverLandSync { run, head, request } => {
                     cc::Operation::RecoverLandSync { run, head, request }
                 }
+                ControlCmd::RecoverRepair {
+                    run,
+                    request,
+                    head,
+                    tree,
+                } => cc::Operation::RecoverRepair {
+                    run,
+                    head,
+                    tree,
+                    request,
+                },
                 ControlCmd::AdoptInstruction { run, head, request } => {
                     cc::Operation::AdoptInstruction { run, head, request }
                 }

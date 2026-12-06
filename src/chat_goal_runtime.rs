@@ -277,12 +277,22 @@ async fn observe_with(
                     }
                     prs.push(json!({"run":id,"observation":pr_observations[url]}));
                 }
+                // A held repair recovery wakes only on new evidence: the
+                // record (authorization, hold, snapshot) or the live worktree.
+                let dirty_repair = crate::repair_checkpoint::wake_facts(
+                    &run["dirty_repair"],
+                    winner
+                        .and_then(|candidate| candidate["worktree"].as_str())
+                        .map(Path::new),
+                )
+                .await;
                 run_facts.push(json!({"id":id,"status":run["status"],
                     "pr":run["pr"],"head":run["pr_pushed_head"],"merge":run["merge"],
                     "resource_block":run["resource_block"],"base_sync":run["base_sync"],
                     "gate_head":run["gate_head"],"gate":run["gate"],
                     "gate_ran":run["gate_ran"], "artifact_head":artifact_head,
-                    "github_text":run["github_text"],"land_approval":run["land_approval"]}));
+                    "github_text":run["github_text"],"land_approval":run["land_approval"],
+                    "dirty_repair":dirty_repair}));
             }
             Err(error) => run_facts.push(json!({"id":id,"evidence":unavailable(&error)})),
         }

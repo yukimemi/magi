@@ -2310,15 +2310,17 @@ impl Runner {
         self.state.configure_recovery_resume()?;
         // A revision is not reviewed until its own repair completes. No
         // other resume checkpoint may reuse the preceding instruction's review.
+        let retained_dirty = self.retained_dirty().await;
         if let Some(revision) = self.state.unfinished_instruction_revision() {
             if self.state.merge_repairs.last().is_some_and(|repair| {
                 repair.question == revision.repair
-                    && matches!(
+                    && (matches!(
                         repair.phase,
                         crate::run::MergeRepairPhase::Requested
                             | crate::run::MergeRepairPhase::Fixing
                             | crate::run::MergeRepairPhase::Reviewing
-                    )
+                    ) || (repair.phase == crate::run::MergeRepairPhase::Failed
+                        && retained_dirty))
             }) {
                 if self.repair_merge_review().await? {
                     self.run_land().await?;
@@ -2411,7 +2413,7 @@ impl Runner {
                 crate::run::MergeRepairPhase::Requested
                     | crate::run::MergeRepairPhase::Fixing
                     | crate::run::MergeRepairPhase::Reviewing
-            )
+            ) || (r.phase == crate::run::MergeRepairPhase::Failed && retained_dirty)
         }) {
             if self.repair_merge_review().await? {
                 self.run_land().await?;
@@ -10628,6 +10630,14 @@ impl Runner {
         if !url.starts_with("http") {
             return Ok(());
         }
+        // Uncommitted work in the winner is reconciled before anything else
+        // can sync, gate or publish over it: saved when provably the repair's
+        // own, otherwise held untouched with one next step.
+        if self.retained_dirty().await
+            && self.recover_dirty_repair().await? == crate::repair_checkpoint::Reconciled::Held
+        {
+            return Ok(());
+        }
         // A land failure is not a lost run: the work is on a branch and the
         // pull request is open, which is exactly where a human takes over.
         loop {
@@ -10700,24 +10710,50 @@ impl Runner {
     }
 
     /// One repair cycle stays under the existing driver/task claim. An
-    /// interrupted fixer is rolled back and held rather than run twice.
+    /// interrupted fixer's own sealed changes are saved and re-reviewed; any
+    /// other uncommitted change is held untouched; a clean interrupted repair
+    /// is rolled back and held rather than run twice.
     async fn repair_merge_review(&mut self) -> Result<bool> {
         use crate::run::MergeRepairPhase as Phase;
         crate::pr_head::ensure_owner(&self.state)?;
         let i = self.state.merge_repairs.len() - 1;
         let request = self.state.merge_repairs[i].clone();
-        if request.phase == Phase::Fixing {
-            let restored = match self.state.winner().cloned() {
-                Some(winner) => self.graft_restore(&winner.worktree, &request.head).await,
-                None => Err(anyhow::anyhow!("repair has no winning branch")),
-            };
-            let why = match restored {
-                Ok(()) => "repair was interrupted during the fixer and rolled back; inspect its artifacts and the PR head, then run an explicit review".to_owned(),
-                Err(e) if e.is::<crate::repo_lock::ResourceBlocked>() => return Err(e),
-                Err(e) => format!("repair was interrupted; rollback failed: {e:#}; restore the reviewed branch before running an explicit review"),
-            };
-            self.hold_merge_repair(i, why)?;
-            return Ok(false);
+        if request.phase == Phase::Fixing || request.phase == Phase::Failed {
+            match self.recover_dirty_repair().await? {
+                crate::repair_checkpoint::Reconciled::Saved { .. } => {
+                    self.begin_merge_repair_review(i)?;
+                }
+                crate::repair_checkpoint::Reconciled::Held => {
+                    let why = self
+                        .state
+                        .dirty_repair
+                        .hold
+                        .as_ref()
+                        .map(|h| h.message.clone());
+                    self.state.merge_repairs[i].phase = Phase::Failed;
+                    self.state.merge_repairs[i].failure = why;
+                    self.state.save()?;
+                    return Ok(false);
+                }
+                crate::repair_checkpoint::Reconciled::Clean if request.phase == Phase::Failed => {
+                    self.state.status = RunStatus::Blocked;
+                    self.state.save()?;
+                    return Ok(false);
+                }
+                crate::repair_checkpoint::Reconciled::Clean => {
+                    let restored = match self.state.winner().cloned() {
+                        Some(winner) => self.graft_restore(&winner.worktree, &request.head).await,
+                        None => Err(anyhow::anyhow!("repair has no winning branch")),
+                    };
+                    let why = match restored {
+                        Ok(()) => "repair was interrupted during the fixer and rolled back; inspect its artifacts and the PR head, then run an explicit review".to_owned(),
+                        Err(e) if e.is::<crate::repo_lock::ResourceBlocked>() => return Err(e),
+                        Err(e) => format!("repair was interrupted; rollback failed: {e:#}; restore the reviewed branch before running an explicit review"),
+                    };
+                    self.hold_merge_repair(i, why)?;
+                    return Ok(false);
+                }
+            }
         }
         // A completed repair gate is a publication checkpoint. On reentry,
         // reject external changes before the ordinary gate path can replace
@@ -10926,6 +10962,36 @@ impl Runner {
         self.state.merge_repairs[index].phase = crate::run::MergeRepairPhase::Reviewing;
         self.state.status = RunStatus::Reviewing;
         self.state.save()
+    }
+
+    /// A recorded repair recovery is pending, or the winner holds
+    /// uncommitted changes (including ones no record explains).
+    async fn retained_dirty(&self) -> bool {
+        if self.state.dirty_repair_pending() {
+            return true;
+        }
+        match self.state.winner() {
+            Some(winner) if winner.worktree.exists() => git::is_clean(&winner.worktree)
+                .await
+                .is_ok_and(|clean| !clean),
+            _ => false,
+        }
+    }
+
+    /// Reconcile the winner's uncommitted repair work under the repository
+    /// lease (see [`crate::repair_checkpoint::reconcile`]).
+    async fn recover_dirty_repair(&mut self) -> Result<crate::repair_checkpoint::Reconciled> {
+        let Some(worktree) = self
+            .state
+            .winner()
+            .map(|w| w.worktree.clone())
+            .filter(|w| w.exists())
+        else {
+            // No retained worktree, so nothing uncommitted to reconcile.
+            return Ok(crate::repair_checkpoint::Reconciled::Clean);
+        };
+        let _coordination = self.coordinate(&worktree).await?;
+        crate::repair_checkpoint::reconcile(&mut self.state).await
     }
 
     fn hold_merge_repair(&mut self, index: usize, why: String) -> Result<()> {

@@ -487,6 +487,27 @@ pub async fn status_porcelain(repo: &Path) -> Result<String> {
     git(repo, &["status", "--porcelain"]).await
 }
 
+/// `git` with extra environment, for plumbing that needs a private index or
+/// fixed commit dates. Output is captured as for [`git_raw`].
+pub(crate) async fn git_env(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<GitOut> {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .quiet()
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_EDITOR", "true")
+        .envs(env.iter().copied())
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .with_context(|| format!("spawn git {}", args.join(" ")))?;
+    Ok(GitOut {
+        code: out.status.code(),
+        stdout: String::from_utf8_lossy(&out.stdout).trim_end().to_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).trim_end().to_owned(),
+    })
+}
+
 /// Create a worktree at `path` with a fresh branch `branch` starting at `base`.
 pub async fn worktree_add_branch(repo: &Path, path: &Path, branch: &str, base: &str) -> Result<()> {
     if let Some(parent) = path.parent() {

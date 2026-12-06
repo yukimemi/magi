@@ -2856,6 +2856,12 @@ pub struct RunState {
     /// Launcher-validated unpublished landing rebase result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub land_sync_checkpoint: Option<crate::land_sync_recovery::Checkpoint>,
+    /// Launcher record of a repair writer's uncommitted work and its recovery.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::repair_checkpoint::DirtyRepair::is_empty"
+    )]
+    pub dirty_repair: crate::repair_checkpoint::DirtyRepair,
     /// Fix rounds a failing gate has already spent, oldest first. Persisted
     /// right after each fixer call so a resumed run spends only what is left
     /// of `graph.gate_fix_rounds` instead of starting the budget over.
@@ -3420,6 +3426,7 @@ impl RunState {
             land_sync_target: None,
             land_rebase_from: None,
             land_sync_checkpoint: None,
+            dirty_repair: Default::default(),
             gate_fixes: Vec::new(),
             gate_repair_e2e: None,
             sequencer_stop: None,
