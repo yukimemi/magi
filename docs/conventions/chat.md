@@ -693,10 +693,13 @@ repository affiliation.
 - **Legacy recovery is strictly evidence-based.** When `repo_identity` is
   absent, recovery collects `git_common_dir` proofs from associated tasks and
   runs (`RunState` with exact `run.repo` match and surviving candidate/review
-  worktree, exact `ForeignCheckout.path` match, and exact unpruned
+  worktree whose registered Git administration, checked-out branch and pinned
+  run base commit match, exact `ForeignCheckout.path` match, and exact unpruned
   `<common>/worktrees/*/gitdir` path match). Legacy task destinations must
   match the exact task's chat and repository, have no reassignment history,
   and every recorded run must identify the same repository and task.
+  Only the pre-reservation completion policy lookup may use an unlinked task's
+  own repository evidence; actual chat creation still requires its reservation.
   Name or remote URL matches are never used. Zero matches, multiple conflicting repositories,
   inaccessible directories, bare repositories, incomplete clones and replaced
   checkouts fail closed with an explicit actionable error.

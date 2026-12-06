@@ -700,7 +700,7 @@ pub(crate) fn resolve_task_repo_for_config(home: &Path, task: &Task) -> Result<P
                 .clone()
                 .unwrap_or_else(|| format!("task-{}", task.id));
             let probe = crate::talk::probe_talk(&id, task.repo.clone());
-            Ok(recover_missing_worktree(&probe, Some(home))?.cwd)
+            Ok(recover_from_legacy_metadata(&probe, Some(home), task.chat.is_none())?.cwd)
         }
     }
 }
@@ -725,7 +725,7 @@ fn recover_missing_worktree(talk: &Talk, home: Option<&Path>) -> Result<Resolved
     if let Some(saved) = &talk.repo_identity {
         return recover_from_saved_identity(talk, saved);
     }
-    recover_from_legacy_metadata(talk, home)
+    recover_from_legacy_metadata(talk, home, false)
 }
 
 fn recover_from_saved_identity(talk: &Talk, saved: &RepoIdentity) -> Result<ResolvedCwd> {
@@ -812,6 +812,8 @@ struct LegacyRunEvidence {
     #[serde(default)]
     repo: PathBuf,
     #[serde(default)]
+    base_commit: String,
+    #[serde(default)]
     origin: Option<LegacyRunOrigin>,
     #[serde(default)]
     foreign_checkout: Option<LegacyForeignCheckout>,
@@ -833,6 +835,33 @@ struct LegacyForeignCheckout {
 #[derive(Debug, Deserialize)]
 struct LegacyCandidate {
     worktree: PathBuf,
+    #[serde(default)]
+    branch: String,
+}
+
+fn retained_candidate_common_dir(cand: &LegacyCandidate, base_commit: &str) -> Option<PathBuf> {
+    // A pathname alone is not evidence: it may have been reused since the run.
+    if cand.branch.is_empty()
+        || !matches!(base_commit.len(), 40 | 64)
+        || !base_commit.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let info = inspect_rev_parse(&cand.worktree).ok()??;
+    if !paths_match(&info.toplevel, &cand.worktree)
+        || paths_match(&info.git_dir, &info.git_common_dir)
+        || !unpruned_worktrees_match(&info.git_common_dir, &cand.worktree)
+    {
+        return None;
+    }
+    let branch = git_ro(Some(&cand.worktree), &["symbolic-ref", "HEAD"]).ok()?;
+    if !branch.status.success()
+        || std::str::from_utf8(&branch.stdout).ok()?.trim() != format!("refs/heads/{}", cand.branch)
+    {
+        return None;
+    }
+    let base = git_ro(Some(&cand.worktree), &["cat-file", "-t", base_commit]).ok()?;
+    (base.status.success() && base.stdout.trim_ascii() == b"commit").then_some(info.git_common_dir)
 }
 
 fn read_legacy_run(home: &Path, run_id: &str) -> Option<LegacyRunEvidence> {
@@ -980,7 +1009,11 @@ fn probe_unpruned_checkout(checkout: &Path, target_worktree: &Path) -> Option<Pa
     verify_git_common_dir(&candidate_common).ok()
 }
 
-fn recover_from_legacy_metadata(talk: &Talk, home: Option<&Path>) -> Result<ResolvedCwd> {
+fn recover_from_legacy_metadata(
+    talk: &Talk,
+    home: Option<&Path>,
+    allow_unreserved_task_config: bool,
+) -> Result<ResolvedCwd> {
     let Some(home) = home else {
         bail!(
             "saved working directory `{}` no longer exists and no durable repository identity \
@@ -1022,7 +1055,8 @@ fn recover_from_legacy_metadata(talk: &Talk, home: Option<&Path>) -> Result<Reso
         let task = Queue::at(home.join("queue")).get(id)?;
         ensure!(
             task.id == id
-                && task.chat.as_deref() == Some(talk.id.as_str())
+                && (task.chat.as_deref() == Some(talk.id.as_str())
+                    || (allow_unreserved_task_config && task.chat.is_none()))
                 && paths_match(&task.repo, &talk.repo)
                 && task.reassignments.is_empty()
                 && !task.runs.is_empty(),
@@ -1113,10 +1147,8 @@ fn recover_from_legacy_metadata(talk: &Talk, home: Option<&Path>) -> Result<Reso
                 run_common_dirs.insert(info.git_common_dir);
             }
             for cand in &ev.candidates {
-                if cand.worktree.is_dir()
-                    && let Ok(Some(info)) = inspect_rev_parse(&cand.worktree)
-                {
-                    run_common_dirs.insert(info.git_common_dir);
+                if let Some(common) = retained_candidate_common_dir(cand, &ev.base_commit) {
+                    run_common_dirs.insert(common);
                 }
             }
         }
@@ -1124,10 +1156,8 @@ fn recover_from_legacy_metadata(talk: &Talk, home: Option<&Path>) -> Result<Reso
         // Evidence B: exact `run.repo` match with `talk.repo` + retained candidate worktree.
         if paths_match(&ev.repo, &talk.repo) {
             for cand in &ev.candidates {
-                if cand.worktree.is_dir()
-                    && let Ok(Some(info)) = inspect_rev_parse(&cand.worktree)
-                {
-                    run_common_dirs.insert(info.git_common_dir);
+                if let Some(common) = retained_candidate_common_dir(cand, &ev.base_commit) {
+                    run_common_dirs.insert(common);
                 }
             }
         }
@@ -1656,7 +1686,7 @@ done
             "repo": wt,
             "origin": {"task": task_id},
             "base_branch": "main",
-            "base_commit": "0000000000000000000000000000000000000000",
+            "base_commit": git_ok(&canonical, &["rev-parse", "HEAD"]),
             "pr_head": "fix-switch-from-prompt",
             "pr_pushed_head": "1111111111111111111111111111111111111111",
             "candidates": [{
@@ -1691,6 +1721,25 @@ done
         std::fs::remove_file(&run_path).unwrap();
         assert!(resolve(&chat, Some(&home), false).is_err());
         std::fs::write(&run_path, &run_before).unwrap();
+        remove_worktree(&canonical, &review_wt, true);
+        let (unrelated, _) =
+            init_repo_with_origin(tmp.path(), "unrelated", "[graph]\nlanguage = \"ja\"\n");
+        std::fs::create_dir_all(&review_wt).unwrap();
+        git_ok(&review_wt, &["init", "-b", "main"]);
+        assert!(resolve(&chat, Some(&home), false).is_err());
+        std::fs::remove_dir_all(&review_wt).unwrap();
+        add_worktree(&unrelated, &review_wt, "magi/ad64/review");
+        assert!(resolve(&chat, Some(&home), false).is_err());
+        remove_worktree(&unrelated, &review_wt, true);
+        git_ok(
+            &canonical,
+            &[
+                "worktree",
+                "add",
+                &crate::git::path_arg(&review_wt),
+                "magi/ad64/review",
+            ],
+        );
         let discovered = chat
             .config_in(Some(&home))
             .expect("legacy chat discovers config via recovered canonical checkout");
@@ -1764,6 +1813,67 @@ done
         .unwrap_err();
         assert!(format!("{err:#}").contains("direct changes require a new chat"));
         assert!(!trace.join("1.cwd").exists());
+    }
+
+    #[test]
+    fn completion_chat_recovers_before_reservation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, _) = init_repo_with_origin(
+            tmp.path(),
+            "repo",
+            "[[agents]]\nid = \"w\"\nkind = \"command\"\ncommand = [\"w\"]\n[roles]\nchatter = [\"w\"]\n",
+        );
+        let wt = add_worktree(&repo, &tmp.path().join("wt/task"), "task-branch");
+        let review = add_worktree(&repo, &tmp.path().join("wt/review"), "review-branch");
+        let home = tmp.path().join("home");
+        let queue = Queue::at(home.join("queue"));
+        let talks = Talks::at(home.join("talks"));
+        let mut task = Task::new("t".into(), "work".into(), wt.clone(), Source::Human);
+        task.start("run-1".into());
+        let ctx = crate::queue::CompletionContext::new(
+            crate::queue::CompletionActor::DaemonSettle,
+            None,
+            &home,
+            &task,
+        );
+        task.succeed(ctx);
+        queue.put(&mut task).unwrap();
+        let run_dir = home.join("runs/run-1");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::write(
+            run_dir.join("run.json"),
+            serde_json::json!({
+                "id": "run-1",
+                "origin": {"task": task.id},
+                "repo": wt,
+                "base_commit": git_ok(&repo, &["rev-parse", "HEAD"]),
+                "candidates": [{"worktree": review, "branch": "review-branch"}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        remove_worktree(&repo, &wt, true);
+        let id = format!("task-{}", task.id);
+        assert!(task.chat.is_none());
+        assert!(resolve(&talk::probe_talk(&id, wt.clone()), Some(&home), false).is_err());
+        assert_eq!(
+            crate::chat_notify::sweep(&queue, &talks, &home, None),
+            vec![id.clone()]
+        );
+        let saved = queue.get(&task.id).unwrap();
+        assert_eq!(saved.chat.as_deref(), Some(id.as_str()));
+        assert_eq!(
+            saved.chat_reservation,
+            crate::queue::ChatReservation::Established
+        );
+        let chat = talks.get(&id).unwrap();
+        assert!(paths_match(&chat.repo, &wt));
+        assert!(paths_match(
+            &resolve(&chat, Some(&home), false).unwrap().cwd,
+            &repo
+        ));
+        assert_eq!(chat.pending_messages.len(), 1);
+        assert!(crate::chat_notify::sweep(&queue, &talks, &home, None).is_empty());
     }
 
     #[test]
@@ -1925,9 +2035,9 @@ done
         ambig_task.chat = Some("task-20261206-000020-2222".into());
         ambig_task.runs = vec!["20261206-000021-aaaa".into(), "20261206-000022-bbbb".into()];
         queue.put(&mut ambig_task).unwrap();
-        for (id, cand_wt) in [
-            ("20261206-000021-aaaa", &review_a),
-            ("20261206-000022-bbbb", &review_b),
+        for (id, cand_wt, branch) in [
+            ("20261206-000021-aaaa", &review_a, "rev-a"),
+            ("20261206-000022-bbbb", &review_b, "rev-b"),
         ] {
             let dir = home.join("runs").join(id);
             std::fs::create_dir_all(&dir).unwrap();
@@ -1937,7 +2047,8 @@ done
                     "id": id,
                     "origin": {"task": ambig_task.id},
                     "repo": wt_ambig,
-                    "candidates": [{"worktree": cand_wt}]
+                    "base_commit": git_ok(cand_wt, &["rev-parse", "HEAD"]),
+                    "candidates": [{"worktree": cand_wt, "branch": branch}]
                 }))
                 .unwrap(),
             )
