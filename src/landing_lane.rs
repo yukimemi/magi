@@ -39,6 +39,7 @@ use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
+use crate::fold_evidence::atomic_write;
 use crate::repo_lock::ResourceBlocked;
 
 /// Observations of an uncertain submission before the lane is quarantined.
@@ -369,13 +370,6 @@ fn read_receipt(dir: &Path, op: &str) -> Result<Option<Receipt>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
-}
-
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
 }
 
 /// Reopen a quarantined lane after the owner has resolved the submission.

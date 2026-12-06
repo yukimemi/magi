@@ -3485,7 +3485,7 @@ async fn lane_key(state: &RunState) -> crate::landing_lane::LaneKey {
 /// held grant covers the base synchronisation nested inside the merge stage.
 /// Waiting costs no attempt or repair budget: expiry is a refunded
 /// [`crate::repo_lock::ResourceBlocked`].
-async fn lane_grant(state: &RunState) -> Result<crate::landing_lane::LaneGrant> {
+pub(crate) async fn lane_grant(state: &RunState) -> Result<crate::landing_lane::LaneGrant> {
     let key = lane_key(state).await;
     crate::landing_lane::acquire(
         &crate::run::home(),

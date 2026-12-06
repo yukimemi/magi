@@ -629,9 +629,11 @@ standing or goal turn):
 ## Landing lanes: one final landing at a time per repository and target
 
 `src/landing_lane.rs` is the only coordination for the tail of a landing. Parallel
-work (candidates, review, ordinary tests, first publication) is untouched; the
-final base look, any base synchronisation publication, the integrated check wait
-and the merge hold a **lane**, one per canonical forge repository (host/owner/name,
+work (candidates, initial review, ordinary tests) is untouched; the graph takes
+its lane before the post-review base sync and gate, retaining it through
+publication and landing. The final base look, any base synchronisation
+publication, integrated check wait and merge hold a **lane**, one per canonical
+forge repository (host/owner/name,
 folded from any remote, SSH, HTTPS or pull request URL, so aliases and worktrees
 share it) and target branch. A repository without a forge keys on its shared git
 directory. Independent targets never wait on each other.
@@ -646,6 +648,9 @@ Invariants:
   lowest live ticket takes the lane. A crashed, cancelled or parked executor's
   ticket is dead and pruned by the next contender, so it cannot block successors.
   Standalone runs wait and prune themselves, so no daemon is needed for progress.
+- **Durable writes.** Sequence, generation, holder and receipt records use
+  `fold_evidence::atomic_write` to sync the file before atomic publication and
+  sync the containing directory on Unix.
 - **Hold only what must be exclusive.** `land_with` takes the grant after approval
   passes and before the fresh read, keeps it through a base sync and CI wait, and
   returns it by returning from the function before every owner approval wait. A

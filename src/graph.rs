@@ -2719,6 +2719,15 @@ impl Runner {
         if self.resource_halt()? {
             return Ok(());
         }
+        // Initial review stays parallel; serialize the final integration tail.
+        let _lane = if self.state.config.merge.mode != MergeMode::None
+            && review_conclusion(&self.state.reviews, self.state.config.graph.review_rounds)
+                == Some(RunStatus::Gating)
+        {
+            Some(land::lane_grant(&self.state).await?)
+        } else {
+            None
+        };
         self.sync_to_base().await?;
         if self.hold_base_sync().await? || self.resource_halt()? {
             return Ok(());
