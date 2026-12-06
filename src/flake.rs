@@ -286,7 +286,9 @@ pub fn file(
     for generation in 1..=MAX_GENERATIONS {
         let id = task_id(&flake.fingerprint, generation);
         let mut task = build_task(state, flake, label, id.clone());
+        let chat_cfg = crate::task_chat::prepare_filing(queue, &mut task);
         if queue.create_new(&mut task)? {
+            crate::task_chat::finish_filing(queue, &mut task, chat_cfg.as_ref());
             return Ok((id, true));
         }
         let existing = queue.get(&id)?;

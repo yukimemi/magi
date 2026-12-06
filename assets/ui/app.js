@@ -7988,13 +7988,13 @@ function renderTalkTasks(talk) {
   show(link, Boolean(progress && progress.state === "incomplete"));
   show($("talk-task-progress-note"), Boolean(progress && progress.state === "complete"));
   if (!progress) {
-    setText(text, "Tasks filed from this chat: not loaded yet.");
+    setText(text, "Linked tasks: not loaded yet.");
   } else if (progress.state === "none") {
-    setText(text, "No tasks filed from this chat.");
+    setText(text, "No linked tasks.");
   } else if (progress.state === "complete") {
-    setText(text, `Tasks filed from this chat: all ${progress.total} complete.`);
+    setText(text, `Linked tasks: all ${progress.total} complete.`);
   } else {
-    setText(text, "Tasks filed from this chat: ");
+    setText(text, "Linked tasks: ");
     setText(link, `${progress.total - progress.done} of ${progress.total} unfinished`);
     link.onclick = () => {
       panel.open = true;
@@ -8115,7 +8115,7 @@ function renderTalk() {
     show($("talk-tasks-panel"), false);
     renderTalkGoal(null);
     show($("talk-task-progress"), !gone);
-    setText($("talk-task-progress-text"), "Tasks filed from this chat: not loaded yet.");
+    setText($("talk-task-progress-text"), "Linked tasks: not loaded yet.");
     show($("talk-task-progress-open"), false);
     show($("talk-task-progress-note"), false);
     show($("talk-say"), false);

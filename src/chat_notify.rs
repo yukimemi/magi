@@ -840,7 +840,18 @@ pub fn sweep(
     explicit_config: Option<&Path>,
 ) -> Vec<String> {
     let mut posted = Vec::new();
-    for task in queue.list() {
+    for mut task in queue.list() {
+        if task.chat_reservation == ChatReservation::Pending {
+            if let Err(error) =
+                crate::task_chat::establish_pending(queue, talks, &task, explicit_config, None)
+            {
+                tracing::warn!("task chat for {} not ready: {error:#}", task.short());
+                continue;
+            }
+            if let Ok(current) = queue.get(&task.id) {
+                task = current;
+            }
+        }
         let recurrence = task.chat_notice_due().is_none()
             && task.filed_by_chat().is_some()
             && recovery_recurrence(home, &task).is_some()
@@ -1625,6 +1636,89 @@ mod tests {
             .unwrap();
             self.talks.put(&mut talk).unwrap();
         }
+    }
+
+    #[test]
+    fn queued_companion_is_lazy_and_children_inherit_it() {
+        let h = Home::new("");
+        let mut parent = Task::new("parent".into(), "work".into(), h.repo(), Source::Human);
+        let cfg = crate::task_chat::prepare_filing(&h.queue, &mut parent);
+        h.queue.put(&mut parent).unwrap();
+        crate::task_chat::finish_filing(&h.queue, &mut parent, cfg.as_ref());
+        let id = format!("task-{}", parent.id);
+        assert_eq!(parent.chat.as_deref(), Some(id.as_str()));
+        assert_eq!(parent.chat_reservation, ChatReservation::Established);
+        let chat = h.talks.get(&id).unwrap();
+        assert!(chat.turns.is_empty() && chat.pending_messages.is_empty());
+        parent.link_run("parent-run");
+        h.queue.put(&mut parent).unwrap();
+        let mut child = Task::new(
+            "child".into(),
+            "work".into(),
+            h.repo(),
+            Source::Agent {
+                run: "parent-run".into(),
+                node: "followup".into(),
+            },
+        );
+        let cfg = crate::task_chat::prepare_filing(&h.queue, &mut child);
+        h.queue.put(&mut child).unwrap();
+        crate::task_chat::finish_filing(&h.queue, &mut child, cfg.as_ref());
+        assert_eq!(child.chat, parent.chat);
+        assert!(h.talks.missing(&format!("task-{}", child.id)));
+        let mut filed = Task::new(
+            "chat".into(),
+            "work".into(),
+            h.repo(),
+            Source::Agent {
+                run: id.clone(),
+                node: crate::queue::CHAT_NODE.into(),
+            },
+        );
+        let cfg = crate::task_chat::prepare_filing(&h.queue, &mut filed);
+        h.queue.put(&mut filed).unwrap();
+        crate::task_chat::finish_filing(&h.queue, &mut filed, cfg.as_ref());
+        assert_eq!(filed.chat.as_deref(), Some(id.as_str()));
+        assert!(h.talks.missing(&format!("task-{}", filed.id)));
+    }
+
+    #[test]
+    fn queued_pending_is_retried_without_backfilling_history() {
+        let h = Home::new("");
+        let mut legacy = Task::new("legacy".into(), "work".into(), h.repo(), Source::Human);
+        h.queue.put(&mut legacy).unwrap();
+        let mut task = Task::new("new".into(), "work".into(), h.repo(), Source::Human);
+        let cfg = crate::task_chat::prepare_filing(&h.queue, &mut task);
+        h.queue.put(&mut task).unwrap();
+        let id = task.chat.clone().unwrap();
+        let obstruction = h.talks.path_of(&id);
+        std::fs::create_dir_all(&obstruction).unwrap();
+        crate::task_chat::finish_filing(&h.queue, &mut task, cfg.as_ref());
+        assert_eq!(task.chat_reservation, ChatReservation::Pending);
+        assert!(h.sweep().is_empty());
+        assert_eq!(
+            h.queue.get(&task.id).unwrap().chat_reservation,
+            ChatReservation::Pending
+        );
+        std::fs::remove_dir(obstruction).unwrap();
+        assert!(h.sweep().is_empty());
+        assert!(h.talks.get(&id).unwrap().turns.is_empty());
+        assert_eq!(
+            h.queue.get(&task.id).unwrap().chat_reservation,
+            ChatReservation::Established
+        );
+        assert!(h.queue.get(&legacy.id).unwrap().chat.is_none());
+    }
+
+    #[test]
+    fn queued_companion_respects_disabled_notifications() {
+        let h = Home::new("[talk]\ncompletion_chat = false");
+        let mut task = Task::new("new".into(), "work".into(), h.repo(), Source::Human);
+        let cfg = crate::task_chat::prepare_filing(&h.queue, &mut task);
+        h.queue.put(&mut task).unwrap();
+        crate::task_chat::finish_filing(&h.queue, &mut task, cfg.as_ref());
+        assert!(task.chat.is_none());
+        assert!(h.talks.missing(&format!("task-{}", task.id)));
     }
 
     // Model a crash between shared destination creation and its receipt.

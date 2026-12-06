@@ -911,6 +911,10 @@ pub(crate) fn build_task(filing: Filing, immediate: bool) -> Task {
             ..Default::default()
         });
     }
+    if let Some(id) = task.filed_by_chat().map(str::to_owned) {
+        task.chat = Some(id);
+        task.chat_reservation = crate::queue::ChatReservation::Established;
+    }
     task
 }
 
