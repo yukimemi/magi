@@ -70,7 +70,7 @@ pub enum Poll {
 
 /// Receives each finished answer of a resident session, in order, as the
 /// agent yields, with the context size the last model call reported.
-pub type Publish = Box<dyn Fn(&str, Option<u64>) + Send + Sync>;
+pub type Publish = Box<dyn Fn(&str, Option<u64>, &crate::agent::SeatState) + Send + Sync>;
 
 /// Keep the session open after it settles.
 pub struct Resident {
@@ -348,6 +348,7 @@ struct Driver<W> {
     published: u64,
     /// Input-side context the last assistant message reported.
     context: Option<u64>,
+    session: Option<String>,
     dirty: bool,
 }
 
@@ -424,18 +425,21 @@ fn deliver<W: AsyncWrite + Unpin>(
     hooks: Option<&Hooks>,
     resident: Option<&Resident>,
     idle: bool,
-) {
+    checkpoint: &impl Fn(Option<String>) -> Result<crate::agent::SeatState>,
+) -> Result<()> {
     let Some(resident) = resident else {
-        return;
+        return Ok(());
     };
     let Some((text, context)) = driver.take_answer() else {
-        return;
+        return Ok(());
     };
     if idle {
         driver.set_busy(false);
         driver.publish(hooks);
     }
-    (resident.publish)(&text, context);
+    let seat = checkpoint(driver.session.clone())?;
+    (resident.publish)(&text, context, &seat);
+    Ok(())
 }
 
 /// Drive a chat session: send `prompt`, deliver input the hooks hand over,
@@ -449,6 +453,7 @@ pub(crate) async fn drive<W, R>(
     prompt: String,
     hooks: Option<Arc<Hooks>>,
     log: Captured,
+    checkpoint: impl Fn(Option<String>) -> Result<crate::agent::SeatState>,
 ) -> Result<Ended>
 where
     W: AsyncWrite + Unpin,
@@ -483,6 +488,7 @@ where
         seen: 0,
         published: 0,
         context: None,
+        session: None,
         // Publish at once: the snapshot's presence tells the web a stop can
         // still be honoured.
         dirty: true,
@@ -589,6 +595,7 @@ where
                                 .and_then(Value::as_str)
                             {
                                 driver.record(&json!({"type": "session", "id": session}).to_string());
+                                driver.session = Some(session.to_owned());
                             }
                         } else if !ok && outstanding.iter().any(|p| p == id) {
                             // Refused before admission: no prompt_result follows.
@@ -622,7 +629,7 @@ where
                         push_answer(&mut ended.answers, &driver.last);
                         if status != Some("aborted") && !ended.stopped {
                             let idle = outstanding.is_empty() && settled;
-                            deliver(&mut driver, hooks, resident, idle);
+                            deliver(&mut driver, hooks, resident, idle, &checkpoint)?;
                         }
                     }
                     "session_settled" => {
@@ -632,7 +639,7 @@ where
                             // background job woke it, settles here.
                             push_answer(&mut ended.answers, &driver.last);
                             let idle = outstanding.is_empty();
-                            deliver(&mut driver, hooks, resident, idle);
+                            deliver(&mut driver, hooks, resident, idle, &checkpoint)?;
                         }
                     }
                     "message_start" => {
@@ -739,7 +746,7 @@ where
     // Earlier answers are already in the transcript. Hand over any new
     // completed assistant text from an aborted prompt before the stop note.
     if ended.stopped && driver.published > 0 {
-        deliver(&mut driver, hooks, resident, false);
+        deliver(&mut driver, hooks, resident, false, &checkpoint)?;
     }
     drop(guard);
     push_answer(&mut ended.answers, &driver.last);
@@ -781,6 +788,22 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, duplex};
+
+    async fn drive(
+        writer: DuplexStream,
+        reader: DuplexStream,
+        prompt: String,
+        hooks: Option<Arc<Hooks>>,
+        log: Captured,
+    ) -> Result<Ended> {
+        super::drive(writer, reader, prompt, hooks, log, |session| {
+            let mut seat = crate::agent::SeatState::new("chat", "test", 0);
+            seat.captured_session = session;
+            seat.turns = 1;
+            Ok(seat)
+        })
+        .await
+    }
 
     /// The test plays omp: reads the driver's commands, answers with frames.
     /// One pipe per direction, like a child's stdin and stdout, so the driver
@@ -989,7 +1012,10 @@ mod tests {
                 Box::new(move |_idle| Ok(queued.lock().unwrap().pop().unwrap_or(Poll::Nothing))),
             )
             .resident(Resident {
-                publish: Box::new(move |text, _| published.lock().unwrap().push(text.to_owned())),
+                publish: Box::new(move |text, _, seat| {
+                    assert_eq!(seat.captured_session.as_deref(), Some("s-1"));
+                    published.lock().unwrap().push(text.to_owned());
+                }),
                 idle_exit,
                 max_age: Duration::from_secs(3600),
             }),
@@ -1153,7 +1179,7 @@ mod tests {
                 }),
             )
             .resident(Resident {
-                publish: Box::new(|_, _| {}),
+                publish: Box::new(|_, _, _| {}),
                 idle_exit: Duration::from_secs(3600),
                 max_age: Duration::ZERO,
             }),
@@ -1181,7 +1207,7 @@ mod tests {
                 Box::new(|_| Ok(Poll::Nothing)),
             )
             .resident(Resident {
-                publish: Box::new(move |text, context| {
+                publish: Box::new(move |text, context, _| {
                     sink.lock().unwrap().push((text.to_owned(), context));
                 }),
                 idle_exit: Duration::ZERO,
@@ -1239,6 +1265,37 @@ mod tests {
             *published.lock().unwrap(),
             ["first answer", "second answer"]
         );
+    }
+
+    #[tokio::test]
+    async fn resident_error_after_an_answer_preserves_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let queued = Arc::new(Mutex::new(Vec::new()));
+        let published = Arc::new(Mutex::new(Vec::new()));
+        let hooks = resident_hooks(
+            dir.path(),
+            Arc::clone(&queued),
+            Arc::clone(&published),
+            Duration::from_secs(3600),
+        );
+        let (mut server, w, r) = pair();
+        let driven = tokio::spawn(drive(w, r, "x".into(), Some(hooks), Arc::default()));
+        server.handshake().await;
+        server.command().await;
+        server.answer("first answer").await;
+        server.emit(json!({"type": "prompt_result", "id": "p0", "status": "completed", "sessionSettled": true})).await;
+        until(|| published.lock().unwrap().len() == 1).await;
+        queued.lock().unwrap().push(Poll::Input(Input {
+            text: "second".into(),
+            steer: true,
+            accepted: None,
+        }));
+        assert_eq!(server.command().await["id"], "p1");
+        server.emit(json!({"type": "prompt_result", "id": "p1", "status": "error", "sessionSettled": true, "error": "second failed"})).await;
+        server.finish(None).await;
+        let ended = driven.await.unwrap().unwrap();
+        assert_eq!(ended.error.unwrap().message, "second failed");
+        assert_eq!(*published.lock().unwrap(), ["first answer"]);
     }
 
     #[tokio::test]

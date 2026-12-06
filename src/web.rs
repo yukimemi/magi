@@ -1557,7 +1557,7 @@ impl Ui {
             talk::live_path(&self.talks, id),
             talk::live_stop_path(&self.talks, id),
         );
-        if !crate::omp_rpc::request_stop(&live, &stop).unwrap_or(false) {
+        if !crate::omp_rpc::request_leave(&live, &stop).unwrap_or(false) {
             return;
         }
         for _ in 0..60 {
