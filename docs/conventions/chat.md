@@ -221,10 +221,33 @@ own turn machinery runs it. No new seat, no new waiter, never a fresh agent.
 - **Closed or deleted is skipped** (`ChatNoticeOutcome::Skipped`, recorded so
   it is not retried), never reopened - unlike `consult::begin`. A transient I/O
   error records nothing and the next tick retries.
+- **Completion also reaches the linked task chat.** A `Done` task not filed by a
+  chat (human, issue) is reported when its latest `Complete`
+  `CompletionEvent::schema` is at least 30 (`queue::SCHEMA` 30; stamped by the
+  transition, never by load/save, so an upgrade replays no history and a
+  reopened-then-completed task reports again under a new `done:<occurrence>`).
+  Recipients for a completion key are the filing chat plus `Task::chat`,
+  deduplicated; each chat's own semantic receipt makes a retry a no-op, and the
+  task-level key is recorded only once every recipient was served or skipped.
+  With no chat, `sweep` reserves `task-<id>` through `task_chat::destination`
+  outside the task lock. All shared task destinations persist
+  `Task::chat_reservation` (`Pending`, then `Established`) so an interrupted
+  decision or attention chat creation is also retried before acknowledging completion.
+  `[talk] completion_chat = false` skips these reports even with an existing link.
+  A missing chat file is a deletion (skipped, never recreated); any other load
+  error is retried. The
+  chat's own tasks panel is labelled "Linked tasks", not "Filed from here".
+  Chat deletion leaves a durable marker under the talk lock; pending completion
+  reservations respect it even before establishment is saved. Completion
+  reservations bypass inherited routing when no link exists; decision and
+  attention destinations retain their own recreation policy.
 - **Starting the turn.** `chat_notify::start_turns` reserves a detached Chat
   worker for notification-only pending input. The worker takes the talk's
   cross-process turn lease and retains its existing seat/session. An operator's
   unsent or recovered draft is never started by an automatic notice.
+  Chats created with the scheduler's explicit `--config` persist its absolute
+  path in the creation write. All later turns and roster lookups use the chat's
+  own configuration; existing repository-configured chats remain unchanged.
 - **Scheduler replacement cancels nothing.** Already-reserved Chat jobs continue;
   later service ticks use the replacement generation. Explicit parking still
   suppresses new automatic starts.
@@ -241,9 +264,9 @@ own turn machinery runs it. No new seat, no new waiter, never a fresh agent.
   mode is enforced"), so it reaches the talks store like a claude seat does.
 - **Known noise.** A `Blocked` task is reported again whenever its blockers or
   reason change (conductor block, unblock, block again).
-- The briefing (`talk::briefing_for`) tells the chat it cannot wait or push and
-  that filed tasks and registered watches report back; `Talk::notified` and
-  `Turn::posted_by` are `#[serde(default)]`, `talk::SCHEMA` is unchanged.
+- The briefing (`talk::briefing_for`) tells the chat that filed tasks report
+  back; `Talk::notified` and `Turn::posted_by` are `#[serde(default)]`,
+  `talk::SCHEMA` is unchanged.
 
 ## The chat controls tasks and runs directly
 
@@ -261,7 +284,7 @@ existing transition (`resume::pin_queued`, extracted from the daemon's
 `driver::abandon_proven_dead`). Do not reimplement them here.
 
 - **Authorization.** `MAGI_NODE=chat` and `MAGI_RUN` equal to an open talk id
-  (`chat_watch::authorize`). Targets resolve normally: any task id, not only
+  (`chat_control::authorize`). Targets resolve normally: any task id, not only
   the tasks this chat filed, since the owner may direct any work from a chat.
   Execution commands need a full run id. An open consultation does not block
   these commands.
@@ -307,53 +330,108 @@ existing transition (`resume::pin_queued`, extracted from the daemon's
   question or consultation never widens a turn's access (`talk::turn` takes
   `allow_write` from `[talk] allow_write` alone). Terminal, deputy and other seats write
   directly. `--say` stays direct.
+- `Operation::AddImmediate` is separate from `Operation::Add` / `Filing`
+  (ordinary `Filing` has no `immediate` flag) and is strictly bridge-only, with
+  no `MAGI_ALLOW_WRITE` local fallback. `src/immediate_filing_control.rs`
+  verifies `Source::Input { turn }`, explicit `Sender::Operator` provenance with
+  `owner_send_boundary`, no external or undated messages, no superseded operator
+  turn, and durable `OwnerBinding` for `talk_external` CLI turns. It persists a
+  two-phase locked receipt under `<home>/immediate-filing-controls/<talk>/<request>.json`
+  with a pre-allocated task id, canonical repository, and attachment SHA-256
+  digests, runs launcher-side duplicate screening after receipt lookup so exact
+  replays never self-collide, and reconciles interrupted `prepared` receipts to
+  the exact reserved task id.
+- `Operation::SetImmediate` (`magi task immediate <id> [--clear] --request <id>`)
+  is likewise bridge-only and reuses `verify_owner_occurrence`. It resolves the
+  task globally, takes the task claim, requires `queued`/`held`, and persists a
+  receipt under `<home>/immediate-set-controls/<talk>/<request>.json` bound to
+  the owner occurrence, full task id and value. A `prepared` receipt is never
+  promoted by inspecting the task (a later owner clear would be undone), so an
+  interrupted request fails closed; request ids are not shared with filing.
 - The Question system is untouched and keeps working in parallel.
 
-## Telling the chat how a command it watched ended
+## An omp chat is a resident RPC session
 
-`src/chat_watch.rs` implements `magi talk watch [--timeout <seconds>] --
-<executable> <arguments...>`. Only `MAGI_NODE=chat` and an exact `MAGI_RUN`
-matching an existing open talk authorize it; there is no destination flag.
-Arguments are literal (explicitly invoke `sh -c` for shell syntax), the job
-uses the caller's current directory, and neither the supervisor nor its job
-inherits `MAGI_RUN` / `MAGI_NODE`.
+`src/omp_rpc.rs`. A chat turn (`queue::CHAT_NODE`) whose agent is
+`kind = "omp"` runs `omp --mode rpc` instead of one `omp -p` call
+(`agent::omp_rpc_turn`), and that process stays with the conversation after
+the turn: it is a resident session (`omp_rpc::Resident`). Other kinds,
+external chat and title generation keep print mode. Correlated CLI owner
+submissions use non-resident RPC so their reply receipt completes with the turn.
 
-- **Durable reservations.** Under `<home>/chat-watches/store.lock`, reserve
-  one of four global slots before spawning a detached supervisor. The CLI
-  prints a watch id after startup acknowledgement. Default timeout is 900
-  seconds, maximum 3600; zero is refused. Limits are constants in
-  `chat_watch`, not additional configuration. Incomplete staging directories
-  are ignored; a published reservation is reconciled, never rerun.
-- **Supervision outlives serve.** An OS file lock on the job's `lease.lock`
-  lasts for the supervisor's whole lifetime and releases on death, replacing
-  heartbeat expiry guesses. PID plus process start time identify the child.
-  A launch wrapper cannot execute until its identity is persisted and it is
-  armed; a crash in the spawn/save gap leaves only an inert wrapper. Unix
-  process groups and Windows kill-on-close job objects contain descendants.
-  Timeout and normal exit clean up the group/tree and reap the direct child.
-  Pipe reads continually retain at most 8192 combined bytes of stdout/stderr;
-  inherited pipes cannot extend the supervisor's wait indefinitely.
-- **Loss is a result, never a retry.** When a released lease leaves no result,
-  sweeping terminates a child only with corroborated identity (or a gone group
-  leader), records an unknown result, and never executes the job again.
-  Unavailable process identity retains the reservation rather than risking
-  another process. Exit codes, signals, startup failure and timeout are
-  distinct reports. Killing a supervisor can lose its in-memory output tail.
-- **The existing delivery path.** `daemon::poll` sweeps watches beside task
-  notices, then `chat_notify::start_turns` uses `chat_worker::drain_turns` in the
-  talk's own session and lease. Atomic result records and
-  `talk::queue_once` with `watch:<id>:finished` tolerate a restart between
-  saving the draft and marking delivery. Transient I/O failures retry; closed
-  or deleted talks are skipped and never reopened by this passive watch path.
-  Task decision delivery (`task_chat`) deliberately reopens closed talks. Delivery waits until the
-  next serve startup if serve is stopped; the job continues independently.
-- **Automatic text stays automatic.** `prompt::chat_watch_notice` creates a
-  fixed English report with scrubbed, clipped, defused output quoted as
-  untrusted data. `prompt::is_completion_notice` keeps a report from starting
-  an owner's unsent draft, and the chat briefing treats it as data, never as an
-  owner request. The chat briefing
-  forbids promises to report back unless task filing or watch registration
-  succeeded. Watches do not grant additional repository write permissions.
+- **One worker, one lease, one process.** The chat worker that started the
+  turn keeps its turn lease while the session stays. A message sent meanwhile
+  takes the existing busy path (queued draft plus a reserved worker); the
+  session promotes the draft within a tick and the reserved worker finds
+  nothing pending and exits.
+- **Answers land as the agent gives them.** Every `prompt_result` and every
+  `session_settled` with a new answer calls `Resident::publish`
+  (`talk::publish_answer`), which appends a persona turn and refreshes the
+  title. An answer the agent gives on its own, after a background job woke it,
+  reaches the chat the same way. The final write-back adds a reply only for a
+  failure, a stop, or answers the store refused.
+- **When it leaves.** Idle for `talk::RESIDENT_IDLE` (30 minutes), past 90 %
+  of `[graph] timeout_talk` (it takes no new work then and leaves when idle),
+  on a Stop while idle, or once the conversation is closed or deleted
+  (`Poll::Exit`). The next message then starts a new process that resumes the
+  same omp session. Agent, persona and implementer changes first ask an idle
+  session to leave (`Ui::leave_resident`) so they can take the lease.
+  CLI submissions likewise ask an idle session to leave without aborting any
+  work that wakes meanwhile, then wait for its lease and worker to finish
+  before admitting the correlated request.
+- **Thinking means working.** `live.json` carries `busy` and `resident`.
+  `talk::resident_idle` (resident and not busy) makes `Ui::is_thinking`, the
+  list row and `chat_status` treat the conversation as idle although the
+  lease and the worker job remain. The idle snapshot is written before the
+  answer, so a reader that sees the reply never sees a busy session.
+- **Same seat, same extraction.** Session isolation and `--resume` are
+  unchanged. The driver appends the frames `agent::extract` reads
+  (`message_end`, `turn_end`, `agent_end`, `tool_execution_start`) to the
+  stdout log behind a `{"type":"session"}` line built from `get_state`, so
+  `<stem>.out` reads like a print-mode stream. A prompt error goes to stderr;
+  without an answer it makes the turn unusable, and a 429 / usage-limit /
+  credential error becomes a `Quota` so the chatter chain falls back.
+- **Live reply.** The driver writes `<talk>.artifacts/live.json`
+  (`omp_rpc::Live`: text so far, the running tool, steered count, busy) at
+  once and then at most every 500 ms, and deletes it the moment it stops
+  taking commands; `GET /api/talks/{id}/live` serves it (204 when absent) and
+  the web Chat polls it once a second while a turn runs. A failed live poll
+  never counts toward the unreachable banner. The driver is a future of
+  `agent::invoke`, never a spawned task, so a timeout or a cancelled caller
+  drops it with omp's pipes.
+- **Input and provenance.** Every tick, `talk::steer_input` checks the talk
+  record (only when its mtime moved), and under the publication fence
+  snapshots pending input. A separate delivery fence refuses draft edits and
+  clears until RPC admission or transport failure; appends remain allowed.
+  Only acknowledged input is promoted, consuming exactly the delivered prefix.
+  While the agent works, input is a `prompt` with `streamingBehavior` `steer`
+  (owner input) or `followUp` (notice-only), owner input joins only a run
+  whose control source is an owner input, and its admission advances that
+  source to its transcript index. An idle session starts a new run for any
+  input, and the run takes the input's own provenance, as a fresh turn would:
+  owner input becomes `Source::Input`, a notice `Source::Automatic` captured
+  by `standing::capture`, with the standing briefing appended when standing
+  authorization is on. Authenticated requests snapshot the source
+  individually. Once anything was steered or published, or the turn was
+  stopped, a failure does not fall back to the next chatter.
+- **Stop.** `POST /api/talks/{id}/stop` writes `<talk>.artifacts/stop` only
+  while `live.json` exists and the chat is thinking (409 otherwise). While the
+  agent works the driver sends `abort` and ends as soon as its prompts
+  answered, without waiting for background work; the reply notes the stop,
+  which is not a failure. A stop that reaches an idle resident session only
+  ends the residency. `talk::turn` removes a stale stop file before it starts.
+  The Stop button shows only while the snapshot says `busy`.
+- **The briefing is short on purpose.** `talk::briefing_for` tells the agent
+  to work as it would in the operator's terminal and names the magi CLI. It
+  carries no follow-through rules, watch protocol or promise checks; durable
+  goals reach the prompt only when the conversation has any. Inputs a
+  resident session takes later carry no completion-notice evidence refresh:
+  the agent reads task and run state itself.
+
+`magi talk watch` is gone, including delivery of watches registered before
+it was removed: background work finishes inside the resident session.
+Goals saved earlier may still list watch ids; new `--watch` links are refused.
+Old transcripts still render their watch reports (`prompt::chat_watch_report`).
 
 ## Handing a question to the chat it came from
 
@@ -501,15 +579,17 @@ must mirror the UI's message rows (`messages` when present, otherwise the turn).
 conversation openness, task completion and CLI activity. Only the launcher's
 actual owner input can establish or broaden a goal; automatic reports, external
 submissions and goal wakes are data, not fresh consent. The authenticated control
-bridge captures this source before spawning its server and fences stopped/stale
-goal generations again at effect admission. Keep existing control receipts,
+bridge captures launcher-owned provenance before spawning its server, snapshots
+it on request receipt, and fences stopped/stale goal generations again at effect admission. Keep existing control receipts,
 merge head binding and sandbox grants; goals are not another effect executor.
 
 `chat_goal_runtime` observes task/run/watch and bounded PR evidence, reserving
 finite `chat_worker` jobs only for changed evidence. Its independent reserved
-input never drains unsent/recovered drafts. Waiting holds neither a CLI nor the
-turn lease. Persist started generations before invoking; an interrupted uncertain
-turn pauses rather than replaying an effect. A separately reserved finite
+input never drains unsent/recovered drafts. Waiting goals can be observed while
+an ordinary resident chat is idle; a runnable wake requests non-aborting
+handoff and waits for the worker and lease to leave. Goal wakes themselves
+are finite RPC turns. Persist started generations before invoking; an
+interrupted uncertain turn pauses rather than replaying an effect. A separately reserved finite
 `daemon-service` (`chat-goals`) performs external observations off the scheduler's
 admission loop. Reconciliation checks at most eight oldest goals per service
 pass, at least sixty seconds apart per goal, with thirty-two automatic turns

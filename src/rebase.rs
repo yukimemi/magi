@@ -109,7 +109,11 @@ pub(crate) async fn rebase_prepared_with_exec(
     exec: &str,
 ) -> Result<Rebased> {
     let repo = state.repo.clone();
-    let cap = state.config.graph.review_rounds;
+    let cap = if state.stale_pr_recovery && state.pr.is_none() {
+        0
+    } else {
+        state.config.graph.review_rounds
+    };
     let orig = git::rev_parse(&repo, &format!("refs/heads/{branch}")).await?;
 
     let mut said = String::new();
@@ -206,7 +210,17 @@ pub(crate) async fn rebase_prepared_with_exec(
             .map_err(|e| sequencer_block(state, &said, e))?;
         let spent = stop_rounds(state, &orig, &onto_sha, &stop);
         if spent >= cap {
-            let why = reason(spent, cap, &paths, &said, "the rounds are spent");
+            let why = reason(
+                spent,
+                cap,
+                &paths,
+                &said,
+                if cap == 0 && state.stale_pr_recovery {
+                    "stale public PR requires an explicit grant-repair --kind base-conflict"
+                } else {
+                    "the rounds are spent"
+                },
+            );
             abandon(&repo, scratch, branch, &orig).await;
             return Ok(Rebased::Stopped(why));
         }

@@ -23,8 +23,10 @@ pub async fn drain_turns(
     let mut talk = talks.get(talk_id)?;
     let mut failed = None;
     loop {
-        while let Some(text) = talk::drain(&mut talk, talks)? {
-            if let Err(e) = talk::respond(&lease, &mut talk, talks, cfg, &text).await {
+        while let Some((text, index)) = talk::drain_indexed(&mut talk, talks)? {
+            if let Err(e) =
+                talk::respond_at(&lease, &mut talk, talks, cfg, &text, Some(index)).await
+            {
                 failed.get_or_insert(e);
             }
             if !lease.beat()? {
@@ -295,8 +297,8 @@ pub async fn run_turn_worker(home: &std::path::Path, payload: serde_json::Value)
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 continue;
             }
-            let (cfg, _) = Config::discover(&fresh.repo, None)?;
-            let text = if let Some(index) = recorded_turn {
+            let cfg = fresh.config()?;
+            let (text, turn_index) = if let Some(index) = recorded_turn {
                 let turn = fresh
                     .turns
                     .get(index)
@@ -308,25 +310,26 @@ pub async fn run_turn_worker(home: &std::path::Path, payload: serde_json::Value)
                 if recorded_answered(&fresh, index) {
                     return Ok(());
                 }
-                turn.body.clone()
+                (turn.body.clone(), index)
             } else {
-                let Some(text) = talk::drain(&mut fresh, &talks)? else {
+                let Some((text, index)) = talk::drain_indexed(&mut fresh, &talks)? else {
                     return Ok(());
                 };
-                text
+                (text, index)
             };
             drop(publication);
             // Exactly one invocation per job. A submission accepted by the
             // successor UI already owns a successor-generation reservation;
             // never pull it into this old worker after the current reply.
-            if automatic && cfg.talk.standing_authorization {
+            if automatic {
                 return crate::chat_goal::with_source(
                     crate::chat_goal::Source::Automatic,
-                    talk::respond(&lease, &mut fresh, &talks, &cfg, &text),
+                    talk::respond_at(&lease, &mut fresh, &talks, &cfg, &text, Some(turn_index)),
                 )
                 .await;
             }
-            return talk::respond(&lease, &mut fresh, &talks, &cfg, &text).await;
+            return talk::respond_at(&lease, &mut fresh, &talks, &cfg, &text, Some(turn_index))
+                .await;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }

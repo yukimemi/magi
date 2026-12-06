@@ -19,6 +19,7 @@ mod cli;
 use cli::{SEAT_ENV, WORKER_ENV};
 #[allow(unused_imports)]
 pub use cli::{magi_cli, magi_cli_env, magi_cli_environment};
+pub mod progress;
 pub mod seat_block;
 #[allow(unused_imports)]
 pub use seat_block::SeatBlock;
@@ -109,7 +110,7 @@ where
             .enable_all()
             .build()
             .expect("tokio runtime")
-            .block_on(body());
+            .block_on(Box::pin(body()));
         return;
     }
     let (lock, cv) = &*SLOTS;
@@ -224,6 +225,19 @@ if has "What was argued before this vote"; then ctx="$ctx argued"; fi
 if has "# The panel's votes and findings"; then ctx="$ctx panel"; fi
 printf '%s %s%s\n' "$MAGI_NODE" "$seat" "$ctx" >> "$artifacts/prompts.log"
 
+# Notification turns and chat titles operate in the original repository, not
+# an implementation worktree. Never fall through to the committing mock.
+case "$MAGI_NODE" in
+  chat)
+    printf 'Recorded the task update.\n'
+    exit 0
+    ;;
+  talk-title)
+    printf '{"title":"Task update"}\n'
+    exit 0
+    ;;
+esac
+
 # Failure knobs below fire only when this is satisfied: `MOCK_ONLY_NODE` names
 # the node, `MOCK_ONLY_HAS` a phrase the prompt must carry. Unset means always.
 only() {
@@ -266,9 +280,13 @@ fi
 # Owner-approved merge repair leaves metadata to the launcher.
 if has "Resolve the owner-authorized retained base merge conflict"; then
   echo "$seat" >> "$artifacts/base-conflict.log"
-  has "Choose 7200 and preserve history" || exit 9
+  has "Keep both notes" || has "Choose 7200 and preserve history" || exit 9
   if [ -n "$MOCK_BASE_CONFLICT_NOOP" ]; then exit 0; fi
-  printf 'timeout = 7200\n' > README.md
+  if has "Keep both notes"; then
+    { git show :2:note.txt; git show :3:note.txt; } > note.txt
+  else
+    printf 'timeout = 7200\n' > README.md
+  fi
   if [ -n "$MOCK_BASE_CONFLICT_STRAY" ]; then echo unauthorized > stray.txt; fi
   printf '{"addressed":[],"rejected":[],"notes":"resolved approved timeout"}\n'
   exit 0

@@ -18,7 +18,7 @@
 //! them with exactly the terminal's functions.
 //!
 //! - **Authorization.** `MAGI_NODE=chat` and `MAGI_RUN` equal to the exact id
-//!   of an open conversation ([`crate::chat_watch::authorize`]).
+//!   of an open conversation ([`authorize`]).
 //! - **Targets.** Any task (full or unambiguous-prefix id) and any recorded
 //!   run (full run id). Ids are checked against the queue, and a task is
 //!   re-read under its claim, never trusted from a lookup made before it.
@@ -110,6 +110,28 @@ pub enum Operation {
         /// Validated filing inputs, without task state or a caller-selected id.
         filing: Box<Filing>,
     },
+    /// File a new immediate task through the authenticated bridge on an
+    /// explicit owner chat turn, bound by a durable per-request receipt.
+    AddImmediate {
+        /// Durable idempotency key; reuse only for identical arguments in this turn.
+        request: String,
+        /// Validated filing inputs; only this path enables `Task::immediate`.
+        filing: Box<Filing>,
+        /// Skip launcher duplicate screening only when explicitly forced.
+        #[serde(default)]
+        force: bool,
+    },
+    /// Enable or clear `immediate` on one existing queued or held task through
+    /// the authenticated bridge on an explicit owner chat turn.
+    SetImmediate {
+        /// Durable idempotency key; reuse only for identical arguments in this turn.
+        request: String,
+        /// Task id or unambiguous prefix/suffix.
+        task: String,
+        /// Disable instead of enable.
+        #[serde(default)]
+        clear: bool,
+    },
     /// Mark a task complete using the terminal's transition.
     Done {
         /// Task id or unambiguous prefix.
@@ -117,6 +139,9 @@ pub enum Operation {
         /// Optional explanation retained with the completion event.
         #[serde(default)]
         reason: Option<String>,
+        /// Nonblank findings required to complete an investigation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<String>,
         /// Close unfinished work without deleting its runs or branches.
         #[serde(default)]
         discard: bool,
@@ -162,7 +187,17 @@ pub enum Operation {
     RecoverLandSync {
         /// Exact retained run ID.
         run: String,
-        /// Full 40-character HEAD SHA verified on both the retained worktree and open PR.
+        /// Full 40-character retained worktree HEAD SHA; the published PR head is bound separately.
+        head: String,
+        /// Durable idempotency key; reuse only for identical arguments.
+        request: String,
+    },
+    /// Adopt the task's revised instruction into its retained run and open PR,
+    /// then queue one bounded repair and fresh review of that same PR.
+    AdoptInstruction {
+        /// Exact retained run ID.
+        run: String,
+        /// Full 40-character HEAD SHA verified on the retained worktree, public branch and open PR.
         head: String,
         /// Durable idempotency key; reuse only for identical arguments.
         request: String,
@@ -265,8 +300,14 @@ pub struct Filing {
     pub instruction: String,
     /// Validated absolute repository path.
     pub repo: std::path::PathBuf,
+    /// Explicitly file a result-only investigation (exempt from landing audit).
+    #[serde(default)]
+    pub investigation: bool,
     /// Filing provenance prepared by the CLI.
     pub source: crate::queue::Source,
+    /// Imported issue, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<crate::queue::IssueRef>,
     /// Resolved implementation imports.
     pub sources: crate::refs::Sources,
     /// Optional initial hold reason.
@@ -317,9 +358,12 @@ pub async fn dispatch(
         Operation::Reassign { .. }
             | Operation::RecoverBase { .. }
             | Operation::RecoverLandSync { .. }
+            | Operation::AdoptInstruction { .. }
             | Operation::SyncBaseOnly { .. }
             | Operation::Goal { .. }
             | Operation::Standing { .. }
+            | Operation::AddImmediate { .. }
+            | Operation::SetImmediate { .. }
     ) {
         #[cfg(unix)]
         {
@@ -365,8 +409,8 @@ pub async fn dispatch(
     Box::pin(execute(queue, home, talks, talk, operation)).await
 }
 
-/// The transport supplies immutable launcher authority, never the CLI frame.
-async fn execute_authenticated(
+/// The transport supplies a launcher authority snapshot, never the CLI frame.
+pub(crate) async fn execute_authenticated(
     queue: &Queue,
     home: &Path,
     talks: &Talks,
@@ -498,10 +542,35 @@ async fn execute(
             outbox.settle(&inquiry, talk, &reason, replacement.as_deref())?;
             format!("settled decision {inquiry}: {reason}")
         }
-        Operation::Add { filing } => serde_json::to_string(&file_task(queue, *filing)?)?,
+        Operation::Add { filing } => {
+            ensure!(
+                matches!(&filing.source, crate::queue::Source::Agent { run, node }
+                    if run == talk && node == crate::queue::CHAT_NODE),
+                "filing must retain this conversation's provenance"
+            );
+            serde_json::to_string(&file_task(queue, *filing)?)?
+        }
+        Operation::AddImmediate {
+            request,
+            filing,
+            force,
+        } => serde_json::to_string(
+            &Box::pin(crate::immediate_filing_control::file(
+                queue, home, talks, talk, &request, *filing, force,
+            ))
+            .await?,
+        )?,
+        Operation::SetImmediate {
+            request,
+            task,
+            clear,
+        } => serde_json::to_string(&crate::immediate_filing_control::set(
+            queue, home, talks, talk, &request, &task, clear,
+        )?)?,
         Operation::Done {
             task,
             reason,
+            result,
             discard,
         } => {
             let claimed = claimed_for_chat(queue, &task, talks, talk)?;
@@ -511,6 +580,7 @@ async fn execute(
                 claimed,
                 crate::queue::CompletionActor::Chat(talk.to_owned()),
                 reason,
+                result,
                 discard,
             ))
             .await?;
@@ -672,6 +742,44 @@ async fn execute(
                 )
             }
         }
+        Operation::AdoptInstruction { run, head, request } => {
+            ensure!(
+                matches!(
+                    crate::chat_goal::current_source(),
+                    crate::chat_goal::Source::Input { .. }
+                ),
+                "adopt-instruction requires explicit owner input"
+            );
+            let result = Box::pin(crate::instruction_revision_control::adopt(
+                queue,
+                home,
+                crate::instruction_revision_control::Request {
+                    run,
+                    head,
+                    request,
+                    actor: talk.to_owned(),
+                },
+            ))
+            .await
+            .map_err(|error| {
+                if error.is::<crate::instruction_revision_control::BeforeWrite>() {
+                    anyhow::Error::new(BeforeEffect(error))
+                } else {
+                    error
+                }
+            })?;
+            if result.repeated {
+                format!(
+                    "This instruction adoption request was already applied to task {}; inspect its current status before continuing",
+                    result.task.id
+                )
+            } else {
+                format!(
+                    "{}; revised instruction adopted into the existing run and PR; the daemon resumes it for one bounded repair and fresh review",
+                    describe(&result.task, "instruction adoption queued for")
+                )
+            }
+        }
         Operation::Resume { run } => {
             let t = resume(queue, home, &run)?;
             format!(
@@ -783,8 +891,10 @@ async fn execute(
     })
 }
 
-fn file_task(queue: &Queue, filing: Filing) -> Result<Task> {
+pub(crate) fn build_task(filing: Filing, immediate: bool) -> Task {
     let mut task = Task::new(filing.title, filing.instruction, filing.repo, filing.source);
+    task.issue = filing.issue;
+    task.investigation = filing.investigation;
     task.sources = filing.sources;
     if let Some(reason) = filing.hold {
         task.hold_manual(Some(reason));
@@ -792,6 +902,7 @@ fn file_task(queue: &Queue, filing: Filing) -> Result<Task> {
     task.priority = filing.priority;
     task.solo = filing.solo;
     task.urgent = filing.urgent;
+    task.immediate = immediate;
     if filing.implementers.is_some() || filing.build_cache.is_some() {
         task.overrides = Some(crate::queue::RunOverrides {
             inherit_daemon_options: filing.implementers.is_none(),
@@ -800,10 +911,20 @@ fn file_task(queue: &Queue, filing: Filing) -> Result<Task> {
             ..Default::default()
         });
     }
-    if filing.attach.is_empty() {
+    if let Some(id) = task.filed_by_chat().map(str::to_owned) {
+        task.chat = Some(id);
+        task.chat_reservation = crate::queue::ChatReservation::Established;
+    }
+    task
+}
+
+fn file_task(queue: &Queue, filing: Filing) -> Result<Task> {
+    let attach = filing.attach.clone();
+    let mut task = build_task(filing, false);
+    if attach.is_empty() {
         queue.put(&mut task)?;
     } else {
-        queue.attach_and_put(&mut task, &filing.attach)?;
+        queue.attach_and_put(&mut task, &attach)?;
     }
     Ok(task)
 }
@@ -865,6 +986,16 @@ fn admit_goal_operation(
                 "goal filing must retain this conversation's provenance"
             );
         }
+        Operation::SetImmediate { .. } => {
+            bail!(
+                "automatic goal turns cannot change immediate settings; explicit owner input is required"
+            )
+        }
+        Operation::AddImmediate { .. } => {
+            bail!(
+                "automatic goal turns cannot file immediate tasks; explicit owner input is required"
+            )
+        }
         Operation::Done { discard: true, .. } | Operation::Reopen { .. } => {
             anyhow::bail!("task discard and reopen require an explicit owner turn");
         }
@@ -885,6 +1016,11 @@ fn admit_goal_operation(
         Operation::ReconcileRepairGrant { request } => {
             task_allowed(&request.task)?;
             run_allowed(&request.run)?;
+        }
+        Operation::AdoptInstruction { .. } => {
+            bail!(
+                "automatic goal turns cannot adopt a revised instruction; explicit owner input is required"
+            )
         }
         Operation::RecoverLandSync { .. } => {
             bail!(
@@ -1320,7 +1456,10 @@ async fn apply_local_decision(
         let mut close_guard = None;
         let message = match command {
             Operation::Done {
-                reason, discard, ..
+                reason,
+                result,
+                discard,
+                ..
             } => {
                 let (guards, context) = crate::task_completion::admit_close(
                     &task,
@@ -1332,9 +1471,13 @@ async fn apply_local_decision(
                             .context("decision has no chat")?,
                     ),
                     reason.clone(),
+                    result.clone(),
                     *discard,
                 )
                 .await?;
+                if !*discard && task.investigation {
+                    task.record_investigation_result(result.as_deref())?;
+                }
                 close_guard = Some(guards);
                 task.succeed(context);
                 crate::task_completion::describe(&task)
@@ -2564,8 +2707,11 @@ pub fn authorize(talks: &Talks, run: &str, node: &str) -> Result<Talk> {
     if node != crate::queue::CHAT_NODE || run.trim().is_empty() {
         bail!("task control requires MAGI_NODE=chat and MAGI_RUN from a standing chat");
     }
-    let id = crate::chat_watch::authorize(talks, run, node)?;
-    talks.get(&id)
+    let talk = talks.get(run)?;
+    if talk.id != run || !talk.status.open() {
+        bail!("task control requires the exact id of an open conversation");
+    }
+    Ok(talk)
 }
 
 /// The task that recorded `run` (a full run id).
@@ -2930,6 +3076,14 @@ mod tests {
                 crate::config::Config::default(),
             );
             run.status = status;
+            if status == RunStatus::Merged {
+                run.merge = Some(crate::run::MergeOutcome {
+                    mode: crate::config::MergeMode::Pr,
+                    ok: true,
+                    detail: "merged".into(),
+                    empty: false,
+                });
+            }
             run.driver_exited = true;
             run.reserve_under(home).unwrap();
             task.link_run(&run.id);
@@ -2943,6 +3097,7 @@ mod tests {
             Operation::Done {
                 task: task.id.clone(),
                 reason: None,
+                result: None,
                 discard: false,
             },
         )
@@ -3486,6 +3641,7 @@ mod goal_admission_tests {
             Operation::Done {
                 task: task.id.clone(),
                 reason: Some("discard unfinished work".into()),
+                result: None,
                 discard: true,
             },
         )
@@ -3507,12 +3663,22 @@ mod goal_admission_tests {
                 Operation::Done {
                     task: unrelated.id.clone(),
                     reason: None,
+                    result: None,
                     discard: false,
                 },
             )
             .await
             .is_err()
         );
+        // Goal task completion requires a confirmed landing or investigation findings.
+        // Mark as an investigation so the subsequent reopen check in this test has no
+        // merged run blocking reopen.
+        queue
+            .modify(&task.id, |t| {
+                t.investigation = true;
+                true
+            })
+            .unwrap();
         execute_authenticated(
             &queue,
             tmp.path(),
@@ -3522,6 +3688,7 @@ mod goal_admission_tests {
             Operation::Done {
                 task: task.id.clone(),
                 reason: Some("goal work finished".into()),
+                result: Some("goal findings recorded".into()),
                 discard: false,
             },
         )

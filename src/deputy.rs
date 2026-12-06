@@ -865,7 +865,6 @@ impl Job {
 
         let left = (deadline(&q, cfg.graph.answer_timeout) - now.as_second()).max(0) as u64;
         let artifacts = self.store.root().join(format!("{}.deputy", q.id));
-        let cache_dir = cfg.cache_dir();
         // `magi ask` writes the question record and its lock, which a read-only
         // sandbox refuses, so the seat cannot be read-only. It edits no
         // repository files; the daemon, not the deputy, applies outcomes.
@@ -892,7 +891,9 @@ impl Job {
                     // question.
                     run: &q.run,
                     node: NODE,
-                    cache_dir: cache_dir.as_deref(),
+                    // Store writes do not require a build cache, especially
+                    // during the potentially hours-long answer wait.
+                    cache_dir: None,
                     attachments: &[],
                     writable: &writable,
                 }

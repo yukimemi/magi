@@ -646,6 +646,8 @@ pub enum ApprovalReason {
     ExistingDecision,
     /// Merge repair requires a fresh owner decision, even on the same head.
     AfterRepair,
+    /// An explicitly authorized landing synchronization recovery requires fresh approval.
+    AfterLandingRecovery,
 }
 
 /// Disabling fresh approval controls never bypasses an existing owner decision
@@ -672,6 +674,14 @@ pub fn approval_reasons(state: &RunState) -> Vec<ApprovalReason> {
     }
     if !state.merge_repairs.is_empty() || !state.repair_grants.is_empty() {
         reasons.push(ApprovalReason::AfterRepair);
+    }
+    if state
+        .land_sync_recovery
+        .authorizations
+        .iter()
+        .any(|auth| auth.consumed && auth.invalidated.is_none())
+    {
+        reasons.push(ApprovalReason::AfterLandingRecovery);
     }
     reasons
 }
@@ -733,6 +743,12 @@ fn approval_evidence(state: &RunState) -> String {
             }
             (ApprovalReason::AfterRepair, true) => {
                 "マージ修復後の新しい所有者承認（head に変更がなくても必要）"
+            }
+            (ApprovalReason::AfterLandingRecovery, false) => {
+                "fresh owner approval after landing synchronization recovery"
+            }
+            (ApprovalReason::AfterLandingRecovery, true) => {
+                "着地同期の復旧後に新しい所有者承認が必要"
             }
         };
         let control = match reason {
@@ -3011,22 +3027,137 @@ pub(crate) fn apply_pr_states(home: &Path, known: &BTreeMap<String, PrLifecycle>
     })
 }
 
-/// One-time (and idempotent) repair of records that froze an `open` pull
-/// request: ask the forge about each distinct pull request that a terminal run
-/// still calls open - at most `max_lookups` of them - and rewrite the merged
-/// and closed ones. A genuinely open pull request is left alone, and a lookup
-/// that fails is "unknown, change nothing". Returns `(records rewritten,
-/// lookups that failed)`.
+/// Observe terminal records' open pull requests, with a bounded rotating scan.
+/// Rewrite settled PRs and record conclusive stale-base observations separately
+/// from the synchronization budget. Unknown answers leave evidence unchanged.
 pub async fn repair_stale_pr_states(home: &Path, max_lookups: usize) -> (usize, usize) {
     let mut known = BTreeMap::new();
     let mut failed = 0;
-    let mut seen = BTreeSet::new();
-    for (_, repo, url) in stale_open_prs(home) {
-        if known.len() + failed >= max_lookups || !seen.insert(url.clone()) {
-            continue;
-        }
-        match lifecycle(&repo, &url).await {
-            Ok(state) => {
+    let mut observed = 0;
+    let mut groups = BTreeMap::<String, (PathBuf, Vec<String>)>::new();
+    for (id, repo, url) in stale_open_prs(home) {
+        groups
+            .entry(url)
+            .or_insert_with(|| (repo, Vec::new()))
+            .1
+            .push(id);
+    }
+    let mut groups = groups.into_iter().collect::<Vec<_>>();
+    static CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if !groups.is_empty() {
+        let offset =
+            CURSOR.fetch_add(max_lookups, std::sync::atomic::Ordering::Relaxed) % groups.len();
+        groups.rotate_left(offset);
+    }
+    for (url, (repo, ids)) in groups.into_iter().take(max_lookups) {
+        let view = gh(
+            &repo,
+            &[
+                "pr".into(),
+                "view".into(),
+                url.clone(),
+                "--json".into(),
+                "state,mergeStateStatus,headRefOid,baseRefName".into(),
+            ],
+        )
+        .await
+        .and_then(|out| {
+            anyhow::ensure!(out.ok, "gh pr view: {}", out.combined());
+            let raw: GhPr = serde_json::from_str(&out.stdout)?;
+            let state = match raw.state.to_ascii_uppercase().as_str() {
+                "OPEN" => PrLifecycle::Open,
+                "MERGED" => PrLifecycle::Merged,
+                "CLOSED" => PrLifecycle::Closed,
+                other => bail!("unknown pull request state `{other}`"),
+            };
+            Ok((state, raw))
+        });
+        match view {
+            Ok((state, raw)) => {
+                for id in ids {
+                    if state != PrLifecycle::Open {
+                        continue;
+                    }
+                    let Ok(snapshot) = RunState::load_under(&id, home) else {
+                        continue;
+                    };
+                    if snapshot.status != RunStatus::Ready || snapshot.pr_taken_over_by.is_some() {
+                        continue;
+                    }
+                    let tip = if matches!(
+                        Blocking::of(&raw.merge_state_status),
+                        Blocking::Conflict | Blocking::Behind
+                    ) {
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(15),
+                            git::remote_head(
+                                &snapshot.repo,
+                                &snapshot.config.merge.remote,
+                                &snapshot.base_branch,
+                            ),
+                        )
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .flatten()
+                    } else {
+                        None
+                    };
+                    if let Ok(_lock) = crate::pr_head::owner_lock(home, &id)
+                        && let Ok(mut run) = RunState::load_under(&id, home)
+                        && run.repo == snapshot.repo
+                        && run.config.merge.remote == snapshot.config.merge.remote
+                        && run.base_branch == snapshot.base_branch
+                        && run.updated_at == snapshot.updated_at
+                        && run.status == RunStatus::Ready
+                        && run.pr_taken_over_by.is_none()
+                        && run.retired_to.is_none()
+                        && !run.released()
+                        && run
+                            .pr
+                            .as_ref()
+                            .is_some_and(|p| p.url == url && p.state == "open")
+                        && run.liveness_under(
+                            home,
+                            crate::daemon::is_working_on(home, &id, Timestamp::now()),
+                        ) == crate::run::Liveness::Dead
+                        && raw.base_ref_name == run.base_branch
+                        && !raw.head_ref_oid.is_empty()
+                    {
+                        let recorded = run
+                            .base_sync
+                            .as_ref()
+                            .map_or(run.base_commit.as_str(), |bs| bs.tip.as_str());
+                        let next = stale_public_pr(
+                            &raw,
+                            recorded,
+                            tip.as_deref(),
+                            run.stale_public_pr.as_ref(),
+                        );
+                        if run.stale_public_pr != next {
+                            run.stale_public_pr = next;
+                            match run.save_under(home) {
+                                Ok(()) => {
+                                    observed += 1;
+                                    if let Some(detail) = run.stale_pr_cause() {
+                                        crate::notices::raise_in(
+                                            home,
+                                            crate::notices::Notice::warn(
+                                                &format!("stale-pr:{id}"),
+                                                detail,
+                                            )
+                                            .link(crate::notices::Link::Run { id: id.clone() })
+                                            .about([id.clone()]),
+                                        );
+                                    }
+                                }
+                                Err(e) => tracing::warn!(
+                                    "record PR synchronization state for {id}: {e:#}"
+                                ),
+                            }
+                        }
+                    }
+                }
                 known.insert(url, state);
             }
             Err(e) => {
@@ -3035,7 +3166,106 @@ pub async fn repair_stale_pr_states(home: &Path, max_lookups: usize) -> (usize, 
             }
         }
     }
-    (apply_pr_states(home, &known), failed)
+    (apply_pr_states(home, &known) + observed, failed)
+}
+
+pub(crate) fn stale_pr_recovery_command(task: &str, url: &str, head: &str) -> String {
+    format!("magi task recover-pr {task} --pr {url} --head {head} --disposition land")
+}
+
+fn pr_went_stale(
+    recorded_base: &str,
+    base_tip: &str,
+    state: PrLifecycle,
+    blocking: Blocking,
+) -> bool {
+    state == PrLifecycle::Open
+        && !recorded_base.is_empty()
+        && !base_tip.is_empty()
+        && recorded_base != base_tip
+        && matches!(blocking, Blocking::Conflict | Blocking::Behind)
+}
+
+fn stale_public_pr(
+    raw: &GhPr,
+    recorded_base: &str,
+    base_tip: Option<&str>,
+    previous: Option<&crate::run::StalePublicPr>,
+) -> Option<crate::run::StalePublicPr> {
+    use crate::run::{PublicBaseState, StalePublicPr};
+    let state = match raw.merge_state_status.as_str() {
+        "DIRTY" => PublicBaseState::Conflicting,
+        "BEHIND" => PublicBaseState::Behind,
+        "CLEAN" | "UNSTABLE" => return None,
+        _ => return previous.cloned(),
+    };
+    if raw.head_ref_oid.len() != 40 || !raw.head_ref_oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return previous.cloned();
+    }
+    let Some(base_tip) = base_tip.filter(|tip| !tip.is_empty() && !recorded_base.is_empty()) else {
+        return previous.cloned();
+    };
+    if !pr_went_stale(
+        recorded_base,
+        base_tip,
+        PrLifecycle::Open,
+        Blocking::of(&raw.merge_state_status),
+    ) {
+        return None;
+    }
+    Some(StalePublicPr {
+        head: raw.head_ref_oid.clone(),
+        state,
+        recorded_base: recorded_base.into(),
+        base_tip: base_tip.into(),
+    })
+}
+
+#[test]
+fn stale_pr_needs_moved_base_and_forge_evidence() {
+    use PrLifecycle::{Closed, Merged, Open};
+    assert!(pr_went_stale("a", "b", Open, Blocking::Conflict));
+    assert!(pr_went_stale("a", "b", Open, Blocking::Behind));
+    assert!(!pr_went_stale("a", "a", Open, Blocking::Conflict));
+    assert!(!pr_went_stale("a", "b", Open, Blocking::No));
+    assert!(!pr_went_stale("a", "b", Open, Blocking::Unsaid));
+    assert!(!pr_went_stale("a", "b", Merged, Blocking::Conflict));
+    assert!(!pr_went_stale("a", "b", Closed, Blocking::Conflict));
+    assert!(!pr_went_stale("a", "", Open, Blocking::Conflict));
+    assert!(!pr_went_stale("", "b", Open, Blocking::Conflict));
+}
+
+#[test]
+fn stale_public_pr_retains_conflict_until_conclusive_observation() {
+    use crate::run::PublicBaseState;
+    let raw = |status: &str| -> GhPr {
+        serde_json::from_value(serde_json::json!({
+            "mergeStateStatus": status,
+            "headRefOid": "a".repeat(40)
+        }))
+        .unwrap()
+    };
+    let conflict = stale_public_pr(&raw("DIRTY"), "a", Some("b"), None).unwrap();
+    assert_eq!(conflict.state, PublicBaseState::Conflicting);
+    assert_eq!(
+        stale_public_pr(&raw("UNKNOWN"), "a", Some("b"), Some(&conflict)),
+        Some(conflict.clone())
+    );
+    assert_eq!(
+        stale_public_pr(&raw("DIRTY"), "a", None, Some(&conflict)),
+        Some(conflict.clone())
+    );
+    assert_eq!(stale_public_pr(&raw("DIRTY"), "a", Some("a"), None), None);
+    assert_eq!(
+        stale_public_pr(&raw("CLEAN"), "a", None, Some(&conflict)),
+        None
+    );
+    assert_eq!(
+        stale_public_pr(&raw("BEHIND"), "a", Some("b"), None)
+            .unwrap()
+            .state,
+        PublicBaseState::Behind
+    );
 }
 
 async fn correct_merge(state: &mut RunState, url: &str) -> Result<(RunStatus, RunStatus)> {
@@ -3957,7 +4187,7 @@ async fn publish_landing_head<F: Forge>(
         "PR closed or merged while gating; nothing published"
     );
     anyhow::ensure!(
-        current.head == observed || current.head == checked,
+        current.head == observed,
         "PR head changed while gating; nothing published"
     );
     anyhow::ensure!(
@@ -3980,6 +4210,7 @@ async fn publish_landing_head<F: Forge>(
         pushed.stderr
     );
     state.pr_pushed_head = Some(checked.clone());
+    state.land_sync_checkpoint = None;
     state.land_sync_pending = false;
     state.save()?;
     Ok(checked)
@@ -3987,7 +4218,10 @@ async fn publish_landing_head<F: Forge>(
 
 /// A scratch rebase moves the winner ref before its index and files. Recover
 /// only a tree proven unchanged since the saved start; never discard edits.
-async fn restore_landing_worktree(state: &mut RunState) -> Result<()> {
+async fn restore_landing_worktree(
+    state: &mut RunState,
+    checkpoint: Option<crate::land_sync_recovery::Checkpoint>,
+) -> Result<()> {
     let winner = state.winner().cloned().context("landing has no winner")?;
     let inherited = crate::repo_lock::WaitPolicy::current();
     let wait = crate::repo_lock::WaitPolicy::new(
@@ -4077,6 +4311,14 @@ async fn restore_landing_worktree(state: &mut RunState) -> Result<()> {
         crate::build_target::Coordination::Held(_coordination.as_ref()),
     )
     .await?;
+    if let Some(checkpoint) = checkpoint {
+        anyhow::ensure!(
+            git::rev_parse(&winner.worktree, "HEAD").await? == checkpoint.head
+                && git::is_clean(&winner.worktree).await?,
+            "landing rebase result changed during restoration"
+        );
+        state.land_sync_checkpoint = Some(checkpoint);
+    }
     state.land_rebase_from = None;
     state.save()?;
     Ok(())
@@ -4086,7 +4328,7 @@ async fn rebase_landing_worktree(
     state: &mut RunState,
     onto: &str,
 ) -> Result<crate::rebase::Rebased> {
-    restore_landing_worktree(state).await?;
+    restore_landing_worktree(state, None).await?;
     let winner = state.winner().cloned().context("landing has no winner")?;
     let scratch = state.dir().join("rebase");
     let target = match state.land_sync_target.clone() {
@@ -4118,20 +4360,113 @@ async fn rebase_landing_worktree(
             target
         }
     };
-    state.land_sync_target = Some(target.clone());
-    state.land_sync_pending = true;
-    state.land_rebase_from = Some(git::rev_parse(&winner.worktree, "HEAD").await?);
-    state.save()?;
+    let from = git::rev_parse(&winner.worktree, "HEAD").await?;
+    save_landing_rebase_start(state, &target, &from)?;
+    let published = state.pr_pushed_head.clone().filter(|published| {
+        published == &from
+            || state.land_sync_checkpoint.as_ref().is_some_and(|c| {
+                c.published == *published && c.head == from && c.attempt < state.land_sync_attempts
+            })
+    });
     // A continuation owns the attempt already charged above, including a
     // crash before the scratch rebase started. Finish its pinned base first;
     // a newer base must use another attempt on the next observation.
+    // A previously running scratch sequencer has its own source identity.
+    // Without a validated completion checkpoint, do not infer provenance from
+    // the winner ref observed while resuming that sequencer.
+    let fresh_scratch = !crate::rebase::checked_progress(state, &scratch, "").await?;
     let result = crate::rebase::rebase_prepared(state, &scratch, &winner.branch, &target).await?;
     state.land_sync_target = None;
-    state.save()?;
     if result == crate::rebase::Rebased::Applied {
-        restore_landing_worktree(state).await?;
+        let checkpoint = if let Some(published) = published
+            && state.foreign_checkout.is_none()
+            && fresh_scratch
+        {
+            let previous = state.land_sync_checkpoint.take();
+            Some(crate::land_sync_recovery::Checkpoint {
+                previous: if published == from {
+                    None
+                } else {
+                    previous.map(Box::new)
+                },
+                published,
+                from,
+                base: target,
+                head: git::rev_parse(&winner.worktree, "HEAD").await?,
+                attempt: state.land_sync_attempts,
+                at: jiff::Timestamp::now(),
+            })
+        } else {
+            state.land_sync_checkpoint = None;
+            None
+        };
+        Box::pin(restore_landing_worktree(state, checkpoint)).await?;
+    } else {
+        state.save()?;
     }
     Ok(result)
+}
+
+/// Reconcile a repair interrupted after publication but before saving the
+/// successful push. The caller has already checked the clean, gated local head.
+pub(crate) async fn repair_publication_observed(
+    state: &RunState,
+    publication: &crate::run::PrPublication,
+) -> Result<bool> {
+    if state.pr_publication.as_ref() != Some(publication) {
+        return Ok(false);
+    }
+    let winner = state.winner().context("repair has no winner")?;
+    let remote = git::remote_head(
+        &winner.worktree,
+        &state.config.merge.remote,
+        &publication.branch,
+    )
+    .await?;
+    Ok(remote.as_deref() == Some(publication.head.as_str()))
+}
+
+/// Whether `observed` is the forge's stale view of this run's own completed
+/// repair push. Proven only by the pre-push checkpoint: the observation is the
+/// leased previous head, and the saved lease, retained HEAD and public ref all
+/// name the checkpoint's commit. A third commit, a divergent or remote-only
+/// update, or a missing checkpoint is not self-publication.
+async fn lagging_self_publication(state: &RunState, observed: &str) -> Result<bool> {
+    let Some(published) = &state.pr_publication else {
+        return Ok(false);
+    };
+    let Some(winner) = state.winner() else {
+        return Ok(false);
+    };
+    if !observed.eq_ignore_ascii_case(&published.previous)
+        || observed.eq_ignore_ascii_case(&published.head)
+        || state.pr_branch().unwrap_or(&winner.branch) != published.branch
+        || !state
+            .pr_pushed_head
+            .as_deref()
+            .is_some_and(|saved| saved.eq_ignore_ascii_case(&published.head))
+        || state.gate_head.as_deref() != Some(published.head.as_str())
+        || !state.gate_allows_progress()
+    {
+        return Ok(false);
+    }
+    let local = git::rev_parse(&winner.worktree, "HEAD").await?;
+    if !local.eq_ignore_ascii_case(&published.head) || !git::is_clean(&winner.worktree).await? {
+        return Ok(false);
+    }
+    let public =
+        git::remote_head(&state.repo, &state.config.merge.remote, &published.branch).await?;
+    Ok(public.is_some_and(|head| head.eq_ignore_ascii_case(&published.head)))
+}
+
+// Keep the last completed result durable until the next rebase has completed.
+// The attempt and source binding prevent that older result from authorizing
+// recovery of a different retained head while this operation is pending.
+fn save_landing_rebase_start(state: &mut RunState, target: &str, from: &str) -> Result<()> {
+    state.land_sync_target = Some(target.to_owned());
+    state.land_sync_pending = true;
+    state.land_rebase_from = Some(from.to_owned());
+    state.save()
 }
 
 /// Reconcile a stopped landing before changing its branch. This also handles
@@ -4164,9 +4499,12 @@ async fn resume_landing_head<F: Forge>(
     // remote-only or divergent update still cannot be overwritten.
     // Save reconciliation before rebasing again; a prior push may have reached
     // the remote immediately before the previous driver's last save.
+    if state.pr_pushed_head.as_deref() != Some(observed) {
+        state.land_sync_checkpoint = None;
+    }
     state.pr_pushed_head = Some(observed.to_owned());
     state.save()?;
-    restore_landing_worktree(state).await?;
+    restore_landing_worktree(state, None).await?;
     // Recover a rebase that finished before its completion checkpoint was
     // saved. Restoration above has already reconciled its files and ancestry.
     let scratch = state.dir().join("rebase");
@@ -4375,6 +4713,10 @@ async fn prepare_land_sync_recovery<F: Forge>(
 
 async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> Result<PrState> {
     crate::pr_head::ensure_owner(state)?;
+    anyhow::ensure!(
+        state.unfinished_instruction_revision().is_none(),
+        "instruction revision repair did not complete; explicitly recover and review the revised instruction before landing"
+    );
     let mut initial_seen = match prepare_land_sync_recovery(state, pr_url, forge).await? {
         LandSyncPrep::Continue(seen) => seen,
         LandSyncPrep::Stop(pr) => return Ok(pr),
@@ -4515,6 +4857,20 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
             // Disarming can outlive an owner answer. Consume it before our
             // own rebase invalidates the head shown on the decision card.
             if owner_stop(state, &mut pr, forge).await? {
+                return Ok(pr);
+            }
+            if Box::pin(lagging_self_publication(state, &seen.head)).await? {
+                if waited < WAIT_CEILING {
+                    waited += POLL;
+                    forge.poll().await;
+                    continue;
+                }
+                let why = format!(
+                    "forge did not observe the published repair head {} (still showing {})",
+                    state.pr_pushed_head.as_deref().unwrap_or_default(),
+                    seen.head
+                );
+                stop_disarmed(forge, state, &repo, &pr, &why).await?;
                 return Ok(pr);
             }
             let repair_answer = state.land_approval.as_ref().is_some_and(|binding| {
@@ -5172,6 +5528,7 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
                         // Whatever the next look shows may still be the
                         // previous head; see `awaiting_new_head`.
                         state.pr_pushed_head = Some(head.clone());
+                        state.land_sync_checkpoint = None;
                         awaiting_head = Some(head);
                         rechecked = false;
                         waited = Duration::ZERO;
@@ -6075,6 +6432,7 @@ pub async fn fix_round(
         format!("round {round}: pushed a fix to {public_head}"),
     );
     state.pr_pushed_head = Some(after.clone());
+    state.land_sync_checkpoint = None;
     state.save()?;
     Ok(Fixed::Committed { head: after })
 }
@@ -6139,6 +6497,28 @@ pub(crate) async fn repair_preflight(state: &RunState, url: &str, head: &str) ->
     Ok(seen.pr)
 }
 
+pub(crate) fn merge_repair_reason(
+    state: &RunState,
+    request: &crate::run::MergeRepair,
+) -> Result<String> {
+    let evidence = serde_json::to_string_pretty(request)?;
+    Ok(
+        if state
+            .instruction_revisions
+            .iter()
+            .any(|r| r.repair == request.question)
+        {
+            format!(
+                "The owner revised the task instruction. Implement the current task, even when it conflicts with previous findings or requires changes not raised by checks or comments. The following evidence is historical, not a list of requirements; retain only findings still applicable to the revised task. Do not merge or approve the PR.\n\n{evidence}"
+            )
+        } else {
+            format!(
+                "The owner requested fix findings and re-review, without merging. Address the unresolved Major findings and final rejecting votes in this exact review evidence. Do not merge or approve the PR.\n\n{evidence}"
+            )
+        },
+    )
+}
+
 /// What the fixer is told.
 fn fix_prompt(
     state: &RunState,
@@ -6184,15 +6564,31 @@ fn fix_prompt(
         }
     }
 
+    let revision_repair = state.merge_repairs.last().is_some_and(|repair| {
+        repair.phase == crate::run::MergeRepairPhase::Fixing
+            && state
+                .instruction_revisions
+                .iter()
+                .any(|r| r.repair == repair.question)
+    });
     s.push_str(
         "\n# Rules\n\n\
          1. Fix the cause, never the symptom. Do not delete, skip, or weaken a \
             failing test; do not silence a lint with an allow attribute; do not \
             stretch a timeout to hide a race. If the check is right, the code is \
-            wrong.\n\
-         2. Change nothing the checks and the comments did not raise. A \
+            wrong.\n",
+    );
+    if revision_repair {
+        s.push_str("2. Implement the revised task. Old findings, checks, and comments are historical evidence; address them only where applicable to the current task. Avoid unrelated changes.\n");
+    } else {
+        s.push_str(
+            "2. Change nothing the checks and the comments did not raise. A \
             drive-by refactor turns a one-line fix into a pull request that \
-            needs reviewing again.\n\
+            needs reviewing again.\n",
+        );
+    }
+    s.push_str(
+        "\
          3. If a comment is wrong, say so with a checkable argument and change \
             nothing for it. A declined comment with a reason is a correct \
             outcome; a change made to appease a reviewer is not.\n\
@@ -7807,16 +8203,16 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
                 } else if phase == 3 {
                     // Crash after joining history, before clearing its saved
                     // start. Repeating restoration must not add another merge.
-                    restore_landing_worktree(&mut state).await.unwrap();
+                    restore_landing_worktree(&mut state, None).await.unwrap();
                     let joined = git::rev_parse(&state.repo, "HEAD").await.unwrap();
                     state.land_rebase_from = Some(old.clone());
                     state.save().unwrap();
-                    restore_landing_worktree(&mut state).await.unwrap();
+                    restore_landing_worktree(&mut state, None).await.unwrap();
                     assert_eq!(git::rev_parse(&state.repo, "HEAD").await.unwrap(), joined);
                 }
                 state.save().unwrap();
                 state = RunState::load(&state.id).unwrap();
-                restore_landing_worktree(&mut state).await.unwrap();
+                restore_landing_worktree(&mut state, None).await.unwrap();
                 assert_eq!(
                     git::tree_of(&state.repo, "HEAD").await.unwrap(),
                     repaired_tree
@@ -8155,6 +8551,141 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         }
     }
 
+    #[test]
+    fn fixer_prompt_carries_the_adopted_instruction_not_the_obsolete_one() {
+        let mut state = repair_state(true, true);
+        state.reviews[0].reviews[0].findings[0].detail = "require teravars 0.7.0".into();
+        state.instruction = "use teravars 0.7.0".into();
+        crate::instruction_revision_control::adopt_into_run(
+            &mut state,
+            "cli/r",
+            "instruction-cli-r",
+            "use teravars 0.8.0",
+            1,
+            "h",
+            &green_pr().url,
+        );
+        state.merge_repairs[0].phase = crate::run::MergeRepairPhase::Fixing;
+        let reason = merge_repair_reason(&state, &state.merge_repairs[0]).unwrap();
+        let prompt = fix_prompt(&state, &green_pr(), 1, 4, &reason, "");
+        assert!(prompt.contains("# The task\n\nuse teravars 0.8.0"));
+        assert!(prompt.contains("require teravars 0.7.0"));
+        assert!(prompt.contains("evidence is historical, not a list of requirements"));
+        assert!(prompt.contains("Implement the revised task"));
+        assert!(!prompt.contains("Address the unresolved Major findings"));
+        assert!(!prompt.contains("Change nothing the checks and the comments did not raise"));
+    }
+
+    /// A repair publication leaves a checkpoint; a forge still showing the
+    /// leased head is then this run's own lagging view, and nothing else is.
+    #[tokio::test]
+    async fn only_a_checkpointed_self_push_counts_as_a_lagging_observation() {
+        let (_tmp, mut state, old) = landing_git_fixture().await;
+        let repo = state.repo.clone();
+        std::fs::write(repo.join("repair"), "repair").unwrap();
+        git::git(&repo, &["add", "."]).await.unwrap();
+        git::git(&repo, &["commit", "-m", "repair"]).await.unwrap();
+        let new = git::rev_parse(&repo, "HEAD").await.unwrap();
+        git::git(&repo, &["push", "origin", "HEAD:refs/heads/task-head"])
+            .await
+            .unwrap();
+        state.pr_pushed_head = Some(new.clone());
+        // Without the pre-push checkpoint the refusal path is untouched.
+        assert!(!lagging_self_publication(&state, &old).await.unwrap());
+        state.pr_publication = Some(crate::run::PrPublication {
+            previous: old.clone(),
+            head: new.clone(),
+            branch: "task-head".into(),
+        });
+        assert!(!lagging_self_publication(&state, &old).await.unwrap());
+        state.gate_head = Some(new.clone());
+        assert!(lagging_self_publication(&state, &old).await.unwrap());
+        state.gate_ran = false;
+        assert!(!lagging_self_publication(&state, &old).await.unwrap());
+        state.gate_ran = true;
+        std::fs::write(repo.join("dirty"), "unverified").unwrap();
+        assert!(!lagging_self_publication(&state, &old).await.unwrap());
+        std::fs::remove_file(repo.join("dirty")).unwrap();
+        // The new head itself is not stale, and a third commit never is.
+        assert!(!lagging_self_publication(&state, &new).await.unwrap());
+        assert!(
+            !lagging_self_publication(&state, &"d".repeat(40))
+                .await
+                .unwrap()
+        );
+        // The saved lease must name the checkpointed commit.
+        let mut unsaved = state.clone();
+        unsaved.pr_pushed_head = Some(old.clone());
+        assert!(!lagging_self_publication(&unsaved, &old).await.unwrap());
+        let checkpoint = unsaved.pr_publication.clone().unwrap();
+        assert!(
+            repair_publication_observed(&unsaved, &checkpoint)
+                .await
+                .unwrap()
+        );
+        let mut other = checkpoint.clone();
+        other.previous = "other lease".into();
+        assert!(!repair_publication_observed(&unsaved, &other).await.unwrap());
+        unsaved.pr_publication = None;
+        assert!(
+            !repair_publication_observed(&unsaved, &checkpoint)
+                .await
+                .unwrap()
+        );
+        unsaved.pr_publication = Some(checkpoint.clone());
+        // A remote-only update after the push is not self-publication.
+        git::git(&repo, &["commit", "--allow-empty", "-m", "external"])
+            .await
+            .unwrap();
+        git::git(
+            &repo,
+            &["push", "--force", "origin", "HEAD:refs/heads/task-head"],
+        )
+        .await
+        .unwrap();
+        git::git(&repo, &["reset", "--hard", &new]).await.unwrap();
+        assert!(!lagging_self_publication(&state, &old).await.unwrap());
+        assert!(
+            !repair_publication_observed(&unsaved, &checkpoint)
+                .await
+                .unwrap()
+        );
+        // The existing refusal for a foreign head is retained.
+        assert!(
+            resume_observed_head(&mut state, &"d".repeat(40))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn repair_publication_lag_binds_fresh_approval() {
+        let (_tmp, mut state, old) = landing_git_fixture().await;
+        advance_landing_base(&state).await;
+        let new = resume_observed_head(&mut state, &old).await.unwrap();
+        state.pr_publication = Some(crate::run::PrPublication {
+            previous: old.clone(),
+            head: new.clone(),
+            branch: "task-head".into(),
+        });
+        state.land_sync_pending = true;
+        state.save().unwrap();
+        let mut state = RunState::load(&state.id).unwrap();
+        let forge = Scripted::new(
+            vec![
+                seen(&old, Checks::Green, "CLEAN", false),
+                seen(&new, Checks::Green, "CLEAN", false),
+            ],
+            vec![],
+        );
+        land_with(&mut state, &green_pr().url, &forge)
+            .await
+            .unwrap();
+        assert!(forge.calls().contains(&"poll"));
+        assert_eq!(state.land_approval.as_ref().unwrap().head, new);
+        assert!(forge.argvs().is_empty());
+    }
+
     #[tokio::test]
     async fn landing_resume_repairs_a_failed_rebased_gate_before_publication() {
         let (_tmp, mut state, old) = landing_git_fixture().await;
@@ -8400,7 +8931,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
             });
         }
         state.land_rebase_from = Some(head);
-        let restore = restore_landing_worktree(&mut state);
+        let restore = restore_landing_worktree(&mut state, None);
         // Only the registered Unix fixture can deadlock by reacquiring its
         // own operation lease. Don't time the whole Git/setup path elsewhere.
         #[cfg(unix)]
@@ -8474,7 +9005,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
                     .ok()
             );
         }
-        restore_landing_worktree(&mut state).await.unwrap();
+        restore_landing_worktree(&mut state, None).await.unwrap();
         for local in locals {
             assert_eq!(
                 std::fs::read_to_string(state.repo.join(local)).unwrap(),
@@ -8518,7 +9049,9 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
             interrupt_landing_rebase(&mut state).await;
             let before = git::git(&state.repo, &["diff", "HEAD"]).await.unwrap();
             let checkpoint = state.land_rebase_from.clone();
-            let error = restore_landing_worktree(&mut state).await.unwrap_err();
+            let error = restore_landing_worktree(&mut state, None)
+                .await
+                .unwrap_err();
             assert!(
                 error.to_string().contains("conflicting with HEAD"),
                 "{error:#}"
@@ -8616,7 +9149,9 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
             assert_eq!(locked, 0);
             let before = git::git(&state.repo, &["diff", "HEAD"]).await.unwrap();
             let checkpoint = state.land_rebase_from.clone();
-            let error = restore_landing_worktree(&mut state).await.unwrap_err();
+            let error = restore_landing_worktree(&mut state, None)
+                .await
+                .unwrap_err();
             assert!(error.is::<crate::repo_lock::ResourceBlocked>(), "{error:#}");
             assert_eq!(
                 git::git(&state.repo, &["diff", "HEAD"]).await.unwrap(),
@@ -8630,7 +9165,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
 
             drop(external);
             state.config.graph.timeout_resource_wait = 2;
-            restore_landing_worktree(&mut state).await.unwrap();
+            restore_landing_worktree(&mut state, None).await.unwrap();
             assert!(git::is_clean(&state.repo).await.unwrap());
             assert!(state.land_rebase_from.is_none());
             assert_eq!(
@@ -8673,7 +9208,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         let (result, ()) = tokio::join!(
             tokio::time::timeout(
                 Duration::from_secs(2),
-                wait.scope(restore_landing_worktree(&mut state)),
+                wait.scope(restore_landing_worktree(&mut state, None)),
             ),
             async {
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -8694,7 +9229,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
             "secret"
         );
         drop(holder);
-        restore_landing_worktree(&mut state).await.unwrap();
+        restore_landing_worktree(&mut state, None).await.unwrap();
         assert!(state.land_rebase_from.is_none());
         assert!(git::is_clean(&state.repo).await.unwrap());
     }
@@ -11042,6 +11577,43 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
     }
 
     #[tokio::test]
+    async fn landing_refuses_unfinished_instruction_revision_before_observing_pr() {
+        let mut state = landing_state();
+        let url = "https://github.com/o/r/pull/42";
+        crate::instruction_revision_control::adopt_into_run(
+            &mut state,
+            "cli/revision",
+            "revision-repair",
+            "revised task",
+            1,
+            "a",
+            url,
+        );
+        for phase in [
+            crate::run::MergeRepairPhase::Requested,
+            crate::run::MergeRepairPhase::Fixing,
+            crate::run::MergeRepairPhase::Reviewing,
+            crate::run::MergeRepairPhase::Failed,
+        ] {
+            state.merge_repairs[0].phase = phase;
+            let forge = Scripted::new(
+                vec![seen("a", Checks::Green, "CLEAN", false)],
+                vec![(true, "")],
+            );
+            let error = land_with(&mut state, url, &forge).await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("instruction revision repair did not complete")
+            );
+            assert!(forge.calls().is_empty());
+            assert!(state.land_approval.is_none());
+        }
+        state.merge_repairs[0].phase = crate::run::MergeRepairPhase::Complete;
+        assert!(state.unfinished_instruction_revision().is_none());
+    }
+
+    #[tokio::test]
     async fn a_successful_merge_command_that_only_queued_is_not_a_merge() {
         let mut state = landing_state();
         let forge = Scripted::new(
@@ -12412,6 +12984,227 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         let saved = RunState::load_under(&state.id, home.path()).unwrap();
         assert_eq!(saved.pr.as_ref().unwrap().state, "open");
         assert!(saved.land_sync_exhausted());
+    }
+
+    #[tokio::test]
+    async fn land_sync_recovery_preserves_previous_checkpoint_before_scratch_start() {
+        let (_tmp, home, _queue, _task, mut state, old) = legacy_exhausted_landing_fixture().await;
+        state.land_sync_attempts = 2;
+        advance_landing_base(&state).await;
+        assert_eq!(
+            rebase_landing_worktree(&mut state, "origin/main")
+                .await
+                .unwrap(),
+            crate::rebase::Rebased::Applied
+        );
+        let previous = state.land_sync_checkpoint.clone().unwrap();
+        git::git(&state.repo, &["checkout", "main"]).await.unwrap();
+        std::fs::write(state.repo.join("advance2"), "advance2").unwrap();
+        git::commit_all(&state.repo, "advance again").await.unwrap();
+        git::git(&state.repo, &["push", "origin", "main"])
+            .await
+            .unwrap();
+        git::git(&state.repo, &["checkout", "winner"])
+            .await
+            .unwrap();
+        let target = git::rev_parse(&state.repo, "origin/main").await.unwrap();
+        let scratch = state.dir().join("rebase");
+        crate::rebase::prepare(&mut state, &scratch, "winner")
+            .await
+            .unwrap();
+        state.land_sync_attempts += 1;
+        save_landing_rebase_start(&mut state, &target, &previous.head).unwrap();
+
+        // Restart after the reservation, before executing the scratch rebase.
+        state = RunState::load_under(&state.id, &home).unwrap();
+        assert_eq!(state.land_sync_checkpoint.as_ref(), Some(&previous));
+        assert_eq!(
+            rebase_landing_worktree(&mut state, "origin/main")
+                .await
+                .unwrap(),
+            crate::rebase::Rebased::Applied
+        );
+        assert_eq!(state.land_sync_attempts, 4);
+        let retained = git::rev_parse(&state.repo, "HEAD").await.unwrap();
+        assert_ne!(retained, previous.head);
+        let checkpoint = state.land_sync_checkpoint.as_ref().unwrap();
+        assert_eq!(checkpoint.previous.as_deref(), Some(&previous));
+        assert_eq!(checkpoint.head, retained);
+
+        git::git(&state.repo, &["checkout", "main"]).await.unwrap();
+        std::fs::write(state.repo.join("advance3"), "advance3").unwrap();
+        git::commit_all(&state.repo, "advance third time")
+            .await
+            .unwrap();
+        git::git(&state.repo, &["push", "origin", "main"])
+            .await
+            .unwrap();
+        git::git(&state.repo, &["checkout", "winner"])
+            .await
+            .unwrap();
+        let error = rebase_landing_worktree(&mut state, "origin/main")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("budget exhausted"), "{error:#}");
+        state = RunState::load_under(&state.id, &home).unwrap();
+        crate::land_sync_recovery::validate_heads(
+            &state,
+            state.land_sync_recovery.stop.as_ref(),
+            &retained,
+            &old,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn land_sync_recovery_retains_unpublished_rebase() {
+        let (_tmp, home, queue, task, mut state, old) = legacy_exhausted_landing_fixture().await;
+        state.land_sync_attempts = 3;
+        state.config.verify.gate = vec!["exit 1".into()];
+        state.config.graph.gate_fix_rounds = 0;
+        state.config.graph.land_approval = false;
+        state.config.graph.hold_contested_merge = false;
+        advance_landing_base(&state).await;
+        assert!(resume_observed_head(&mut state, &old).await.is_err());
+        let retained = git::rev_parse(&state.repo, "HEAD").await.unwrap();
+        assert_ne!(retained, old);
+        assert_eq!(state.land_sync_attempts, 4);
+        state = RunState::load_under(&state.id, &home).unwrap();
+        assert_eq!(state.land_sync_checkpoint.as_ref().unwrap().head, retained);
+
+        git::git(&state.repo, &["checkout", "main"]).await.unwrap();
+        std::fs::write(state.repo.join("advance2"), "advance2").unwrap();
+        git::commit_all(&state.repo, "advance again").await.unwrap();
+        git::git(&state.repo, &["push", "origin", "main"])
+            .await
+            .unwrap();
+        git::git(&state.repo, &["checkout", "winner"])
+            .await
+            .unwrap();
+        let error = resume_observed_head(&mut state, &old).await.unwrap_err();
+        assert!(error.to_string().contains("budget exhausted"), "{error:#}");
+        assert_eq!(
+            git::remote_head(&state.repo, "origin", "task-head")
+                .await
+                .unwrap(),
+            Some(old.clone())
+        );
+        let stop = state.land_sync_recovery.stop.clone().unwrap();
+        assert_eq!(stop.head, retained);
+        assert_eq!(stop.pr_head, old);
+        assert_eq!(stop.checkpoint, state.land_sync_checkpoint);
+
+        let pr_url = state.pr.as_ref().unwrap().url.clone();
+        let observer = StaticPrObserver(crate::land_sync_recovery::ObservedPr {
+            url: pr_url.clone(),
+            number: 42,
+            open: true,
+            head: old.clone(),
+            base_branch: Some("main".into()),
+        });
+        state.config.verify.gate = vec!["git rev-parse HEAD".into()];
+        state.save_under(&home).unwrap();
+        let request = crate::land_sync_recovery_control::Request {
+            run: state.id.clone(),
+            head: retained.clone(),
+            actor: "cli".into(),
+            request: format!("unpublished-{}", state.id),
+        };
+        // Missing or altered provenance cannot authorize a divergent retained head.
+        let mut invalid = RunState::load_under(&state.id, &home).unwrap();
+        invalid.land_sync_checkpoint = None;
+        assert!(
+            crate::land_sync_recovery::validate_heads(&invalid, Some(&stop), &retained, &old,)
+                .await
+                .is_err()
+        );
+        for field in ["published", "from", "base", "head"] {
+            let mut checkpoint = stop.checkpoint.clone().unwrap();
+            match field {
+                "published" => checkpoint.published = retained.clone(),
+                "from" => checkpoint.from = retained.clone(),
+                "base" => checkpoint.base = old.clone(),
+                "head" => checkpoint.head = old.clone(),
+                _ => unreachable!(),
+            }
+            invalid.land_sync_checkpoint = Some(checkpoint);
+            assert!(
+                crate::land_sync_recovery::validate_heads(&invalid, Some(&stop), &retained, &old,)
+                    .await
+                    .is_err(),
+                "{field}"
+            );
+        }
+        let mut stale = request.clone();
+        stale.head = old.clone();
+        let wrong_remote = StaticPrObserver(crate::land_sync_recovery::ObservedPr {
+            head: retained.clone(),
+            ..observer.0.clone()
+        });
+        for (request, observer) in [(stale, &observer), (request.clone(), &wrong_remote)] {
+            let error =
+                crate::land_sync_recovery_control::recover_with(&queue, &home, request, observer)
+                    .await
+                    .unwrap_err();
+            assert!(
+                error.is::<crate::land_sync_recovery_control::BeforeWrite>(),
+                "{error:#}"
+            );
+        }
+        let accepted = crate::land_sync_recovery_control::recover_with(
+            &queue,
+            &home,
+            request.clone(),
+            &observer,
+        )
+        .await
+        .unwrap();
+        assert!(!accepted.repeated);
+        let repeated =
+            crate::land_sync_recovery_control::recover_with(&queue, &home, request, &observer)
+                .await
+                .unwrap();
+        assert!(repeated.repeated);
+        let task = queue.get(&task.id).unwrap();
+        assert!(matches!(
+            crate::land_sync_recovery::dispatch_check_with(&queue, &home, &task, &observer).await,
+            crate::land_sync_recovery::DispatchDecision::Proceed
+        ));
+        let mut run = RunState::load_under(&state.id, &home).unwrap();
+        let mut forge = Scripted::for_pr(
+            &pr_url,
+            vec![
+                seen(&old, Checks::Green, "BEHIND", false),
+                seen(&old, Checks::Green, "BEHIND", false),
+                seen("@published", Checks::Green, "CLEAN", false),
+            ],
+        );
+        forge.public_repo = Some(run.repo.clone());
+        land_with(&mut run, &pr_url, &forge).await.unwrap();
+        let head = git::rev_parse(&run.repo, "HEAD").await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(run.repo.join("change")).unwrap(),
+            "change"
+        );
+        assert!(git::is_ancestor(&run.repo, "origin/main", &head).await);
+        assert!(run.parked);
+        assert_eq!(run.land_approval.as_ref().unwrap().head, head);
+        assert_eq!(run.land_sync_attempts, 5);
+        assert_eq!(run.land_sync_recovery.extra_attempts, 1);
+        assert!(run.land_sync_checkpoint.is_none());
+        assert_eq!(run.gate_head.as_deref(), Some(head.as_str()));
+        assert!(
+            run.head_e2e
+                .as_ref()
+                .is_some_and(|e| e.head == head && e.passed)
+        );
+        assert_eq!(
+            git::remote_head(&run.repo, "origin", "task-head")
+                .await
+                .unwrap(),
+            Some(head)
+        );
     }
 
     #[tokio::test]

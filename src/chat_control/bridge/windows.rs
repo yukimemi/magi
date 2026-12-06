@@ -19,6 +19,15 @@ pub const CHANNEL_ENV: &str = "MAGI_CHAT_CONTROL_PIPE";
 const CAP_ENV: &str = "MAGI_CHAT_CONTROL_CAP";
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
+fn operation_timeout(operation: &Operation) -> Duration {
+    // Immediate filing includes duplicate lookup and a 45-second judge budget.
+    if matches!(operation, Operation::AddImmediate { .. }) {
+        Duration::from_secs(90)
+    } else {
+        IO_TIMEOUT
+    }
+}
+
 #[link(name = "bcrypt")]
 unsafe extern "system" {
     fn BCryptGenRandom(algorithm: *mut c_void, buffer: *mut u8, length: u32, flags: u32) -> i32;
@@ -120,7 +129,7 @@ impl Bridge {
     pub fn start(home: &Path, talk: &str, _artifacts: &Path) -> Result<Self> {
         let talks = crate::talk::Talks::at(home.join("talks"));
         super::super::authorize(&talks, talk, crate::queue::CHAT_NODE)?;
-        let source = crate::chat_goal::current_source();
+        let source = crate::chat_goal::current_source_handle();
         let name = format!(r"\\.\pipe\magi-chat-{}", secret()?);
         let token = secret()?;
         let mut incoming = listen(&name, true)?;
@@ -149,31 +158,37 @@ impl Bridge {
                             let active = active.clone();
                             let source = source.clone();
                             connections.spawn(async move {
-                                let _ = tokio::time::timeout(IO_TIMEOUT, async {
-                                    // Authenticate before parsing or executing an operation.
-                                    let mut supplied = [0; 64];
-                                    pipe.read_exact(&mut supplied).await?;
-                                    ensure!(super::constant_eq(&supplied, token.as_bytes()), "invalid control capability");
-                                    let len = pipe.read_u32().await? as usize;
-                                    ensure!(len <= MAX_FRAME, "control request too large");
-                                    let mut body = vec![0; len];
-                                    pipe.read_exact(&mut body).await?;
-                                    let Request { id, operation } = serde_json::from_slice(&body)?;
+                                let _ = async {
+                                    let Request { id, operation } = tokio::time::timeout(IO_TIMEOUT, async {
+                                        // Authenticate before parsing or executing an operation.
+                                        let mut supplied = [0; 64];
+                                        pipe.read_exact(&mut supplied).await?;
+                                        ensure!(super::constant_eq(&supplied, token.as_bytes()), "invalid control capability");
+                                        let len = pipe.read_u32().await? as usize;
+                                        ensure!(len <= MAX_FRAME, "control request too large");
+                                        let mut body = vec![0; len];
+                                        pipe.read_exact(&mut body).await?;
+                                        Ok::<Request, anyhow::Error>(serde_json::from_slice(&body)?)
+                                    }).await??;
+                                    let provenance = source.snapshot();
                                     ensure!(active.load(Ordering::Acquire), "control capability revoked");
-                                    let talks = crate::talk::Talks::at(home.join("talks"));
-                                    let result = super::super::execute_authenticated(
-                                        &crate::queue::Queue::at(home.join("queue")),
-                                        &home, &talks, &talk, source, operation,
-                                    ).await.map_err(|e| format!("{e:#}"));
-                                    let response = serde_json::to_vec(&Response { id, result })?;
-                                    ensure!(response.len() <= MAX_FRAME, "control response too large");
-                                    pipe.write_u32(response.len() as u32).await?;
-                                    pipe.write_all(&response).await?;
-                                    // Keep the server handle alive until the client reads the response.
-                                    let mut done = [0];
-                                    let _ = pipe.read(&mut done).await?;
-                                    Ok::<_, anyhow::Error>(())
-                                }).await;
+                                    let timeout = operation_timeout(&operation);
+                                    tokio::time::timeout(timeout, async {
+                                        let talks = crate::talk::Talks::at(home.join("talks"));
+                                        let result = super::super::execute_authenticated(
+                                            &crate::queue::Queue::at(home.join("queue")),
+                                            &home, &talks, &talk, provenance, operation,
+                                        ).await.map_err(|e| format!("{e:#}"));
+                                        let response = serde_json::to_vec(&Response { id, result })?;
+                                        ensure!(response.len() <= MAX_FRAME, "control response too large");
+                                        pipe.write_u32(response.len() as u32).await?;
+                                        pipe.write_all(&response).await?;
+                                        // Keep the server handle alive until the client reads the response.
+                                        let mut done = [0];
+                                        let _ = pipe.read(&mut done).await?;
+                                        Ok::<_, anyhow::Error>(())
+                                    }).await?
+                                }.await;
                             });
                         }
                         _ = connections.join_next(), if !connections.is_empty() => {}
@@ -215,7 +230,12 @@ pub async fn request(operation: &Operation) -> Result<String> {
 }
 
 async fn request_at(name: &str, token: &str, operation: &Operation) -> Result<String> {
-    tokio::time::timeout(IO_TIMEOUT, async {
+    let timeout = if matches!(operation, Operation::AddImmediate { .. }) {
+        IO_TIMEOUT + operation_timeout(operation)
+    } else {
+        IO_TIMEOUT
+    };
+    tokio::time::timeout(timeout, async {
         let mut pipe = loop {
             match connect(name) {
                 Ok(pipe) => break pipe,
@@ -249,6 +269,50 @@ async fn request_at(name: &str, token: &str, operation: &Operation) -> Result<St
 mod tests {
     use super::*;
     use crate::queue::{Queue, Source, Task, TaskStatus};
+
+    #[tokio::test]
+    async fn connected_bridge_uses_new_owner_occurrence_after_rpc_admission() {
+        use crate::chat_goal::{Command, Completion, SourceHandle};
+        let tmp = tempfile::tempdir().unwrap();
+        let talks = crate::talk::Talks::at(tmp.path().join("talks"));
+        let mut talk = crate::talk::seeded_for_test("rpc-owner", tmp.path().into());
+        talks.put(&mut talk).unwrap();
+        crate::talk::queue(&mut talk, &talks, "first request", vec![]).unwrap();
+        crate::talk::drain(&mut talk, &talks).unwrap();
+        let source = SourceHandle::from(crate::chat_goal::Source::Input { turn: 0 });
+        let bridge = crate::chat_goal::with_source_handle(source.clone(), async {
+            Bridge::start(tmp.path(), &talk.id, tmp.path()).unwrap()
+        })
+        .await;
+        let goal = |id: &str| Operation::Goal {
+            command: Command::Establish {
+                id: id.into(),
+                repo: None,
+                purpose: "Verify".into(),
+                scope: "Current repository".into(),
+                condition: "Owner reviews".into(),
+                completion: Completion::OwnerReview,
+                tasks: vec![],
+                runs: vec![],
+                watches: vec![],
+            },
+        };
+        request_at(&bridge.name, &bridge.token, &goal("first"))
+            .await
+            .unwrap();
+        crate::talk::queue(&mut talk, &talks, "second request", vec![]).unwrap();
+        let (_, index) = crate::talk::drain_indexed(&mut talk, &talks)
+            .unwrap()
+            .unwrap();
+        source.advance_owner_input(index);
+        request_at(&bridge.name, &bridge.token, &goal("second"))
+            .await
+            .unwrap();
+        let saved = talks.get(&talk.id).unwrap();
+        assert_eq!(saved.goals[0].source_turn, 0);
+        assert_eq!(saved.goals[1].source_turn, index);
+        assert_eq!(saved.goals[1].owner_input, "second request");
+    }
 
     #[tokio::test]
     async fn authenticated_connections_are_isolated_and_revoked() {

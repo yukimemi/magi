@@ -70,6 +70,11 @@ fn status_word(state: &RunState) -> String {
     }
     let text = state.status.display_label();
     if state.needs_attention() {
+        if state.status == RunStatus::Ready {
+            return bold(&yellow(&format!(
+                "{text} - public PR needs base synchronization"
+            )));
+        }
         return bold(&yellow(&format!("{text} - release needs a human")));
     }
     match state.status {
@@ -1069,6 +1074,9 @@ pub fn run_with_liveness(state: &RunState, liveness: Option<&LivenessAssessment>
             );
         }
     }
+    if let Some(detail) = state.stale_pr_cause() {
+        let _ = writeln!(s, "\n{}", yellow(&detail));
+    }
 
     if let Some(bs) = &state.base_sync {
         let _ = writeln!(s, "\n{}", bold("base sync"));
@@ -1081,6 +1089,8 @@ pub fn run_with_liveness(state: &RunState, liveness: Option<&LivenessAssessment>
             ))
         } else if let Some(c) = &bs.conflict {
             red(&format!("stopped: {}", first_line(c)))
+        } else if state.stale_pr().is_some() {
+            red("stale public PR")
         } else if bs.behind == 0 {
             green("in sync")
         } else {

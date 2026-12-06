@@ -13,7 +13,7 @@ pub(crate) struct Running {
     witness: Option<std::fs::File>,
     owner: Option<std::ffi::OsString>,
     #[cfg(windows)]
-    job: Option<crate::chat_watch::windows::Containment>,
+    job: Option<crate::win_job::Containment>,
 }
 
 impl Running {
@@ -131,7 +131,7 @@ impl Running {
                 let handle = child
                     .raw_handle()
                     .ok_or_else(|| std::io::Error::other("missing build handle"))?;
-                let job = crate::chat_watch::windows::Containment::assign_handle(handle)?;
+                let job = crate::win_job::Containment::assign_handle(handle)?;
                 job.resume_suspended(pid)?;
                 Ok::<_, std::io::Error>(job)
             })();
@@ -227,7 +227,7 @@ fn cleanup(
     group: Option<u32>,
     witness: Option<std::fs::File>,
     owner: Option<std::ffi::OsString>,
-    #[cfg(windows)] job: Option<crate::chat_watch::windows::Containment>,
+    #[cfg(windows)] job: Option<crate::win_job::Containment>,
 ) -> tokio::sync::oneshot::Receiver<()> {
     let (done, receiver) = tokio::sync::oneshot::channel();
     // Retain a fallback owner if the OS cannot start a cleanup thread. Losing

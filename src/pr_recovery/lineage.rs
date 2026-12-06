@@ -126,7 +126,8 @@ pub(super) async fn prove(
         .context("source-run has no owning task")?;
     ensure!(
         run.id == id
-            && selected.branch == crate::run::task_pr_branch_name(task, run.task_assignment),
+            && (selected.branch == crate::run::task_pr_branch_name(task, run.task_assignment)
+                || run.pr_head.as_deref() == Some(selected.branch.as_str())),
         "source-run belongs to another task or repository assignment"
     );
     let original = run.pr_recovery.as_ref().context(

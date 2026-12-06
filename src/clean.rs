@@ -64,8 +64,7 @@ pub struct Housekeeping {
     /// opening one itself — and corrected automatically. See
     /// [`reconcile_external_merges`].
     pub external_merges_recorded: usize,
-    /// Run records that still called their pull request open after it was
-    /// merged or closed, and were rewritten (see
+    /// Run records updated from the forge's current PR state (see
     /// [`crate::land::repair_stale_pr_states`]).
     pub stale_pr_states_repaired: usize,
 }
@@ -116,10 +115,17 @@ pub async fn housekeep(
             tracing::warn!("housekeep: prune worktree registrations: {e:#}");
         }
         out.external_merges_recorded = reconcile_external_merges(&runs, home, &cfg.disk, now).await;
-        // Bounded: a handful of forge lookups a pass keeps this cheap, and the
-        // pass is idempotent, so a backlog drains over several passes.
-        out.stale_pr_states_repaired = crate::land::repair_stale_pr_states(home, 5).await.0;
     }
+    // Observe public PRs independently of whether worktree auto-folding is enabled.
+    out.stale_pr_states_repaired = crate::land::repair_stale_pr_states(home, 5).await.0;
+    // Bounded and timeout-guarded; audits done tasks without transitioning them
+    // and promotes held awaiting-landing tasks once landing is confirmed.
+    crate::landing::audit_pass(
+        home,
+        crate::landing::Limits::default(),
+        crate::landing::MAX_PER_PASS,
+    )
+    .await;
     match prune_cache_if_over_limit(cfg, home) {
         Ok(Some(pruned)) => {
             out.cache_files = pruned.files;

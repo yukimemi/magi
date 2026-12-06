@@ -1585,6 +1585,19 @@ pub struct ReviewRound {
     pub verdict: Option<ReviewVote>,
 }
 
+/// A repair publication saved before its push: the lease taken, the exact
+/// verified commit sent and the public branch. Observation freshness may be
+/// judged against it; it never authorizes overwriting anything.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrPublication {
+    /// Public head the push leased (the head the forge showed before it).
+    pub previous: String,
+    /// Verified commit pushed.
+    pub head: String,
+    /// Public branch pushed to.
+    pub branch: String,
+}
+
 /// A merge-approval question and the head commit it was asked about.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LandApproval {
@@ -2555,6 +2568,31 @@ pub struct PrRecord {
     pub red_at_merge: Vec<String>,
 }
 
+/// Why an open public PR is no longer synchronized with its base.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PublicBaseState {
+    /// The forge requires the head to catch up to its base.
+    Behind,
+    /// The forge reports a content conflict.
+    Conflicting,
+}
+
+/// Forge evidence after the run stopped, not a synchronization attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StalePublicPr {
+    /// Full public HEAD at the time of observation.
+    pub head: String,
+    /// Conclusive forge base state.
+    pub state: PublicBaseState,
+    /// Base SHA recorded at the last synchronization.
+    #[serde(default)]
+    pub recorded_base: String,
+    /// Fetched remote base SHA at the time of observation.
+    #[serde(default)]
+    pub base_tip: String,
+}
+
 /// What the post-merge release-bump step did, and whether it needs a human.
 ///
 /// Recorded next to the `bump` events rather than instead of them: the events
@@ -2680,6 +2718,10 @@ pub struct RunState {
     /// Authored task criteria before review scaffolding was generated.
     #[serde(default)]
     pub task_instruction: Option<String>,
+    /// Authored instruction generation ([`crate::queue::Task::instruction_rev`])
+    /// active when this run started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_instruction_rev: Option<u64>,
     /// When the run was created.
     pub created_at: Timestamp,
     /// Last state flush.
@@ -2811,6 +2853,9 @@ pub struct RunState {
     /// Winner tip before a landing rebase, retained until worktree setup finishes.
     #[serde(default)]
     pub land_rebase_from: Option<String>,
+    /// Launcher-validated unpublished landing rebase result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub land_sync_checkpoint: Option<crate::land_sync_recovery::Checkpoint>,
     /// Fix rounds a failing gate has already spent, oldest first. Persisted
     /// right after each fixer call so a resumed run spends only what is left
     /// of `graph.gate_fix_rounds` instead of starting the budget over.
@@ -2868,6 +2913,12 @@ pub struct RunState {
     /// Repair history on this same PR and run; no second task owns the branch.
     #[serde(default)]
     pub merge_repairs: Vec<MergeRepair>,
+    /// Owner-adopted instruction revisions on this same PR and run, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub instruction_revisions: Vec<crate::instruction_revision_control::Revision>,
+    /// Durable pre-push checkpoint of this run's last repair publication.
+    #[serde(default)]
+    pub pr_publication: Option<PrPublication>,
     /// Owner stop/withdraw/replacement checkpoint, independent of PR head movement.
     #[serde(default)]
     pub merge_decision: Option<crate::merge_decision::Decision>,
@@ -3087,6 +3138,12 @@ pub struct RunState {
     /// winner to check.
     #[serde(default)]
     pub base_sync: Option<BaseSync>,
+    /// Last conclusive stale-base observation of the open public PR.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_public_pr: Option<StalePublicPr>,
+    /// A successor of a stopped Ready owner must ask before resolving a content conflict.
+    #[serde(default)]
+    pub stale_pr_recovery: bool,
     /// Stable stop identity and single-use owner authorizations, with prior evidence.
     #[serde(default)]
     pub base_sync_recovery: crate::base_sync_recovery::Recovery,
@@ -3325,6 +3382,7 @@ impl RunState {
             fetched_base: None,
             instruction,
             task_instruction: None,
+            task_instruction_rev: None,
             created_at: now,
             updated_at: now,
             output_activity_at: Some(now),
@@ -3361,6 +3419,7 @@ impl RunState {
             land_sync_attempts: 0,
             land_sync_target: None,
             land_rebase_from: None,
+            land_sync_checkpoint: None,
             gate_fixes: Vec::new(),
             gate_repair_e2e: None,
             sequencer_stop: None,
@@ -3374,6 +3433,8 @@ impl RunState {
             land_unrelated: None,
             land_approval: None,
             merge_repairs: Vec::new(),
+            instruction_revisions: Vec::new(),
+            pr_publication: None,
             merge_decision: None,
             abandonment_receipts: BTreeMap::new(),
             replaces: None,
@@ -3416,6 +3477,8 @@ impl RunState {
             release_bump: None,
             bump_decision_attempts: Vec::new(),
             base_sync: None,
+            stale_public_pr: None,
+            stale_pr_recovery: false,
             base_sync_recovery: Default::default(),
             land_sync_recovery: Default::default(),
             head_e2e_resumptions: Vec::new(),
@@ -3467,6 +3530,9 @@ impl RunState {
     /// Public head for a queue competition. Review-only and standalone runs
     /// keep their existing branch. Invalid task ids cannot become git refs.
     pub fn task_pr_branch(&self) -> Option<String> {
+        if let Some(selection) = &self.pr_recovery {
+            return Some(selection.branch.clone());
+        }
         if self.reviewed_commits.is_some()
             || self
                 .candidates
@@ -3768,8 +3834,44 @@ impl RunState {
             .filter(|pass| !self.base_sync_blocked() && !pass.result.succeeded())
     }
 
+    pub(crate) fn stale_pr(&self) -> Option<&StalePublicPr> {
+        self.stale_public_pr.as_ref().filter(|_| {
+            self.status == RunStatus::Ready
+                && self.pr_taken_over_by.is_none()
+                && self.retired_to.is_none()
+                && !self.released()
+                && self.pr.as_ref().is_some_and(|pr| pr.state == "open")
+        })
+    }
+
+    pub(crate) fn stale_pr_cause(&self) -> Option<String> {
+        let stale = self.stale_pr()?;
+        let pr = self.pr.as_ref()?;
+        let relation = match stale.state {
+            PublicBaseState::Behind => "behind its base",
+            PublicBaseState::Conflicting => "conflicting with its base",
+        };
+        let mut detail = format!("Open PR {} is {relation}; synchronization is stale", pr.url);
+        if !stale.recorded_base.is_empty() && !stale.base_tip.is_empty() {
+            detail.push_str(&format!(
+                " ({} moved from {} to {})",
+                self.base_branch, stale.recorded_base, stale.base_tip
+            ));
+        }
+        if let Some(task) = self.origin.as_ref().and_then(|o| o.task.as_ref()) {
+            detail.push_str(&format!(
+                "; run `{}`",
+                crate::land::stale_pr_recovery_command(task, &pr.url, &stale.head)
+            ));
+        }
+        Some(detail)
+    }
+
     /// Structured current failures take precedence over successful progress events.
     pub fn verification_blocking_cause(&self) -> Option<String> {
+        if let Some(cause) = self.stale_pr_cause() {
+            return Some(cause);
+        }
         if let Some(pass) = self.sync_only_passes.last()
             && self
                 .passes
@@ -4685,13 +4787,12 @@ impl RunState {
                 .is_some_and(|m| m.mode == MergeMode::None)
     }
 
-    /// Did a step after the merge leave something only a human can finish?
-    ///
-    /// Derived, not a status: the merge happened, so `status` stays `Merged`
-    /// and everything that branches on it keeps working. Display code asks
-    /// this so a merged run with an unmerged release PR does not read as
-    /// plain green.
+    /// A terminal result still requiring operator attention, without changing
+    /// its terminal status or making its graph resumable.
     pub fn needs_attention(&self) -> bool {
+        if self.status == RunStatus::Ready {
+            return self.stale_pr().is_some();
+        }
         self.status == RunStatus::Merged
             && self
                 .release_bump

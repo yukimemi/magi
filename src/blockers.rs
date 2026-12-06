@@ -69,6 +69,28 @@ enum Dep<'a> {
     Unknown,
 }
 
+#[derive(Debug)]
+pub(crate) struct ResolvedDecision {
+    pub(crate) id: String,
+    pub(crate) status: QuestionStatus,
+    pub(crate) summary: String,
+    pub(crate) routed_task: Option<String>,
+    pub(crate) routed_chat: Option<String>,
+    pub(crate) view: BlockerView,
+}
+
+/// Read-only resolution result used by the web Dependencies projection so it
+/// shares [`Inventory`]'s exact reference-resolution and decision-routing rules
+/// without duplicating them.
+#[derive(Debug)]
+pub(crate) enum ResolvedBlocker<'a> {
+    Task(&'a Task),
+    Decision(Box<ResolvedDecision>),
+    Missing,
+    Ambiguous,
+    Unavailable,
+}
+
 type Roots = Option<BTreeSet<String>>;
 
 /// Read-only dependency presentation. Decision records are interpreted only
@@ -176,9 +198,9 @@ impl Inventory {
     /// navigation as dependencies, with triage's exact pending predicate.
     pub(crate) fn recovery_views(
         task: &Task,
-        questions: &crate::ask::Questions,
+        recovery: &crate::triage::RecoveryIndex,
     ) -> Vec<BlockerView> {
-        crate::triage::pending_recovery_questions(questions, task).iter().map(|q| {
+        recovery.pending(task).iter().map(|q| {
             let mut view = decision_view(&DecisionRecord::from(q));
             view.kind = "recovery decision";
             view.next = if q.status.open() {
@@ -241,6 +263,25 @@ impl Inventory {
             Err(_) => inventory.complete = false,
         }
         inventory
+    }
+
+    /// Enumeration failure is fatal to the overview; unreadable records are
+    /// counted separately without changing reference resolution or scheduling.
+    pub(crate) fn overview_unreadable(
+        &self,
+        queue: &crate::queue::Queue,
+        questions: &crate::ask::Questions,
+    ) -> anyhow::Result<usize> {
+        anyhow::ensure!(self.complete, "Dependency store enumeration failed");
+        let tasks = crate::queue::record_ids(queue.root(), "json")?
+            .into_iter()
+            .filter(|id| !self.tasks.contains_key(id))
+            .count();
+        let decisions = crate::queue::record_ids(questions.root(), "json")?
+            .into_iter()
+            .filter(|id| !self.questions.contains_key(id))
+            .count();
+        Ok(tasks + decisions)
     }
 
     /// Read only the dependency closure for a detail view. Names across both
@@ -481,6 +522,49 @@ impl Inventory {
         match self.dep(id) {
             Dep::Task(t) => Some(t),
             _ => None,
+        }
+    }
+
+    pub(crate) fn is_complete(&self) -> bool {
+        self.complete
+    }
+
+    pub(crate) fn tasks(&self) -> &BTreeMap<String, Task> {
+        &self.tasks
+    }
+
+    pub(crate) fn resolve_blocker(&self, id: &str) -> ResolvedBlocker<'_> {
+        let to_decision = |q: &DecisionRecord| {
+            ResolvedBlocker::Decision(Box::new(ResolvedDecision {
+                id: q.id.clone(),
+                status: q.status,
+                summary: q.summary.clone(),
+                routed_task: q.routed_task.clone(),
+                routed_chat: q.routed_chat.clone(),
+                view: decision_view(q),
+            }))
+        };
+        if let Some(t) = self.tasks.get(id) {
+            return ResolvedBlocker::Task(t);
+        }
+        if let Some(q) = self.questions.get(id) {
+            return to_decision(q);
+        }
+        if !self.complete {
+            return ResolvedBlocker::Unavailable;
+        }
+        match crate::queue::resolve_reference(id, self.ids.iter().map(String::as_str)) {
+            crate::queue::Reference::Found(full) => {
+                if let Some(t) = self.tasks.get(&full) {
+                    ResolvedBlocker::Task(t)
+                } else if let Some(q) = self.questions.get(&full) {
+                    to_decision(q)
+                } else {
+                    ResolvedBlocker::Unavailable
+                }
+            }
+            crate::queue::Reference::Missing => ResolvedBlocker::Missing,
+            crate::queue::Reference::Ambiguous => ResolvedBlocker::Ambiguous,
         }
     }
 }

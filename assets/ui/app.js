@@ -31,6 +31,7 @@ const API = {
   seatDiff: (id, head) => `/api/runs/${encodeURIComponent(id)}/seat-evidence/${encodeURIComponent(head)}`,
   reportJson: (id) => `/api/runs/${encodeURIComponent(id)}/report.json`,
   queue: "/api/queue",
+  dependencies: "/api/dependencies",
   search: (scope, q) => `/api/search?scope=${scope}&q=${encodeURIComponent(q)}`,
   task: (id) => `/api/queue/${encodeURIComponent(id)}`,
   /* Aggregated over every readable run plus the live queue — the same
@@ -69,6 +70,8 @@ const API = {
   talks: "/api/talks",
   talk: (id) => `/api/talks/${encodeURIComponent(id)}`,
   talkSay: (id) => `/api/talks/${encodeURIComponent(id)}/say`,
+  talkLive: (id) => `/api/talks/${encodeURIComponent(id)}/live`,
+  talkStop: (id) => `/api/talks/${encodeURIComponent(id)}/stop`,
   talkPending: (id) => `/api/talks/${encodeURIComponent(id)}/pending`,
   talkPendingResume: (id) => `/api/talks/${encodeURIComponent(id)}/pending/resume`,
   talkPendingClear: (id) => `/api/talks/${encodeURIComponent(id)}/pending/clear`,
@@ -758,6 +761,10 @@ const state = {
   /* The Backlog's id search box. Lives only in memory, same reasoning as
      runsFilter above: a reload starts from the unfiltered backlog. */
   queueSearch: "",
+  /* The Backlog toolbar's scope (section ± repo) and state chip. Memory only,
+     like the Runs equivalents above: a reload starts from "active". */
+  queueFilter: { section: null, repo: null },
+  queueStateFilter: "active",
   /* Full-text search, one slot per page. `text` is what the box holds; the
      rest describes the last request: `status` is idle | loading | ok | error,
      `forText` the query the stored `hits` answer, `seq` the newest request
@@ -1991,15 +1998,22 @@ function selectRunStateFilter(key) {
    there are only five of these, but a full rebuild on every SSE tick would
    still steal keyboard focus off whichever chip the operator just tapped. */
 function renderRunStateChips(runs) {
-  const bar = $("runs-state-chips");
+  syncStateChips($("runs-state-chips"), RUN_STATE_FILTERS, state.runsStateFilter, runs, selectRunStateFilter);
+}
+
+/* Shared by Runs and Backlog: the state segmented control. Built once and
+   then updated in place (count + aria-checked), so a live refresh never
+   steals focus off the chip the operator just tapped. Counts come from the
+   full, unfiltered `items` list. */
+function syncStateChips(bar, defs, selectedKey, items, onSelect) {
   if (!bar.childElementCount) {
-    for (const def of RUN_STATE_FILTERS) {
+    for (const def of defs) {
       bar.append(el("button", {
         class: "state-chip",
         type: "button",
         role: "radio",
         "data-key": def.key,
-        onclick: () => selectRunStateFilter(def.key),
+        onclick: () => onSelect(def.key),
       },
         el("span", { class: "state-chip-label", text: def.label }),
         el("span", { class: "state-chip-count" }),
@@ -2007,17 +2021,9 @@ function renderRunStateChips(runs) {
     }
   }
   for (const node of bar.children) {
-    const def = RUN_STATE_FILTERS.find((f) => f.key === node.dataset.key);
-    // Counted from the full, unfiltered /api/runs list, not from `heads` —
-    // a folded-away earlier attempt (see foldRuns) never gets its own card,
-    // but it is still a real done/waiting/in-flight run and belongs in the
-    // census this badge is reporting. Counting from `heads` instead would
-    // make a completed retry disappear from the "Done" badge entirely
-    // (0 where the fleet plainly has one), and it would still shift the
-    // moment the run in question got folded under a new attempt — the same
-    // unreadable-number failure mode this full-list count exists to avoid.
-    setText(node.querySelector(".state-chip-count"), String(runs.filter(def.match).length));
-    setAttr(node, "aria-checked", state.runsStateFilter === def.key ? "true" : "false");
+    const def = defs.find((f) => f.key === node.dataset.key);
+    setText(node.querySelector(".state-chip-count"), String(items.filter(def.match).length));
+    setAttr(node, "aria-checked", selectedKey === def.key ? "true" : "false");
   }
 }
 
@@ -2095,13 +2101,17 @@ const repoLabel = (run) => run.repo_name || run.repo || "Unknown repository";
    it. Sections and repos with nothing in them are left out rather than shown
    at zero: an empty branch is not something to file into. */
 function buildRunsTree(bySection) {
+  return buildScopeSections(bySection, RUN_SECTIONS, repoLabel);
+}
+
+function buildScopeSections(bySection, definitions, repositoryLabel) {
   const sections = [];
-  for (const { key, label } of RUN_SECTIONS) {
+  for (const { key, label } of definitions) {
     const heads = bySection.get(key);
     if (heads.length === 0) continue;
     const byRepo = new Map();
     for (const run of heads) {
-      const repo = repoLabel(run);
+      const repo = repositoryLabel(run);
       if (!byRepo.has(repo)) byRepo.set(repo, 0);
       byRepo.set(repo, byRepo.get(repo) + 1);
     }
@@ -2182,11 +2192,19 @@ function clearRunsFilter() {
    options change, so a live refresh never closes an open picker or moves
    focus; the selection is then derived from state.runsFilter every time. */
 function renderRunsScope(sections) {
-  const wrap = $("runs-scope-wrap");
-  const select = $("runs-scope");
+  syncScopeSelect($("runs-scope-wrap"), $("runs-scope"), sections, state.runsFilter);
+}
+
+/* Shared by Runs and Backlog. `sections` is [{ key, label, count, repos:
+   [{ repo, count }] }]; `current` is { section, repo }. Option values are
+   JSON [section, repo|null] (see parseScopeValue). The select is rebuilt only
+   when its options change (signature), so an open picker survives live
+   refreshes. */
+function syncScopeSelect(wrap, select, sections, current) {
   show(wrap, sections.length > 0);
   if (sections.length === 0) {
     clear(select);
+    delete select.dataset.signature;
     return;
   }
   const options = [["", "All sections and repositories"]];
@@ -2208,10 +2226,14 @@ function renderRunsScope(sections) {
         ...group.items.map(([value, text]) => el("option", { value, text }))));
     }
   }
-  const { section, repo } = state.runsFilter;
+  const { section, repo } = current;
   const want = section ? JSON.stringify([section, repo || null]) : "";
   if (select.value !== want) select.value = want;
   setAttr(select, "data-active", want ? "1" : null);
+}
+
+function parseScopeValue(value) {
+  return value ? JSON.parse(value) : [null, null];
 }
 
 function clearRunsScope() {
@@ -3477,13 +3499,123 @@ function queueSection(task) {
   return "done";
 }
 
-/* Section order preserved from QUEUE_SECTIONS; task order within a section
-   preserved from the order tasks arrived in, which is /api/queue's own
-   priority-then-recency order. */
+/* Sections follow QUEUE_SECTIONS; rows follow dispatch order, including
+   upgrade resumes ahead of ordinary priority-then-oldest ordering. */
 function groupQueueBySection(tasks) {
   const bySection = new Map(QUEUE_SECTIONS.map((s) => [s.key, []]));
   for (const task of [...tasks].sort(queueOrder)) bySection.get(queueSection(task)).push(task);
   return bySection;
+}
+
+/* ---- queue: toolbar filters --------------------------------------------- *
+ * Scope (section ± repo) and a state chip, ANDed, sharing syncScopeSelect /
+ * syncStateChips with Runs. In memory only, like Runs. */
+const QUEUE_STATE_FILTERS = [
+  { key: "active", label: "Active", match: (task) => queueSection(task) !== "done" },
+  { key: "all", label: "All", match: () => true },
+];
+
+/* Same derivation as the task card's repo label. */
+function queueRepoName(task) {
+  return String(task.repo || "").split(/[\\/]/).filter(Boolean).pop() || "(unknown)";
+}
+
+function matchesQueueState(task) {
+  const def = QUEUE_STATE_FILTERS.find((f) => f.key === state.queueStateFilter) || QUEUE_STATE_FILTERS[0];
+  return def.match(task);
+}
+
+function matchesQueueScope(task) {
+  const { section, repo } = state.queueFilter;
+  if (!section) return true;
+  if (queueSection(task) !== section) return false;
+  return !repo || queueRepoName(task) === repo;
+}
+
+function passesQueueFilters(task) {
+  return matchesQueueState(task) && matchesQueueScope(task);
+}
+
+function queueScopeCompatible(section, key) {
+  const def = QUEUE_STATE_FILTERS.find((f) => f.key === key);
+  return !def || section !== "done" || def.match({ status_str: "done" });
+}
+
+function buildQueueTree(tasks) {
+  return buildScopeSections(groupQueueBySection(tasks), QUEUE_SECTIONS, queueRepoName);
+}
+
+function selectQueueScope(value) {
+  const [section, repo] = parseScopeValue(value);
+  state.queueFilter = section ? { section, repo: repo || null } : { section: null, repo: null };
+  if (section && !queueScopeCompatible(section, state.queueStateFilter)) state.queueStateFilter = "all";
+  renderQueue();
+}
+
+function selectQueueStateFilter(key) {
+  if (state.queueStateFilter === key) return;
+  state.queueStateFilter = key;
+  if (state.queueFilter.section && !queueScopeCompatible(state.queueFilter.section, key)) {
+    state.queueFilter = { section: null, repo: null };
+  }
+  renderQueue();
+}
+
+function clearQueueFilters() {
+  state.queueFilter = { section: null, repo: null };
+  state.queueStateFilter = "all";
+  renderQueue();
+}
+
+function clearQueueSearchBox() {
+  state.queueSearch = "";
+  const input = $("queue-search-input");
+  if (input) input.value = "";
+  state.queueSearchJump = null;
+}
+
+/* Makes a task findable: drops a search and whatever filters hide it.
+   Returns true when something changed and the caller must re-render. */
+function revealQueueTask(id) {
+  let changed = false;
+  if (state.queueSearch.trim() !== "") {
+    clearQueueSearchBox();
+    changed = true;
+  }
+  const task = (state.queue || []).find((t) => t.id === id);
+  if (task && !passesQueueFilters(task)) {
+    if (!matchesQueueState(task)) state.queueStateFilter = "all";
+    if (!matchesQueueScope(task)) state.queueFilter = { section: null, repo: null };
+    changed = true;
+  }
+  return changed;
+}
+
+/* Same for a whole section (stats tile): search, scope and a chip that would
+   hide the section are all dropped. */
+function revealQueueSectionFilters(key) {
+  let changed = false;
+  if (state.queueSearch.trim() !== "") {
+    clearQueueSearchBox();
+    changed = true;
+  }
+  if (state.queueFilter.section || state.queueFilter.repo) {
+    state.queueFilter = { section: null, repo: null };
+    changed = true;
+  }
+  if (!queueScopeCompatible(key, state.queueStateFilter)) {
+    state.queueStateFilter = "all";
+    changed = true;
+  }
+  return changed;
+}
+
+function jumpToTaskRevealing(id) {
+  if (jumpToTask(id)) return;
+  if (revealQueueTask(id)) {
+    renderQueue();
+    jumpToTask(id);
+  }
 }
 
 function createQueueSection(def) {
@@ -3720,15 +3852,19 @@ function setRunsSearch(value) {
 /* Search results are a flat list rather than the sectioned view below: a
    section that starts collapsed (Held, Done) would otherwise hide the very
    card the operator typed an id to find. */
-function renderQueueSearch(tasks, query, allowSearchJump = false) {
+function renderQueueSearch(tasks, query, allowSearchJump = false, allTasks = tasks) {
   const results = $("queue-search-results");
-  const matches = tasks.filter((t) => state.search.tasks.hits.has(t.id) || matchesTaskId(t.id, query));
+  const matches = [...groupQueueBySection(tasks.filter((t) =>
+    state.search.tasks.hits.has(t.id) || matchesTaskId(t.id, query))).values()].flat();
+  const hiddenByFilters = allTasks.filter((t) => state.search.tasks.hits.has(t.id) || matchesTaskId(t.id, query)).length
+    - matches.length;
 
   /* "Nothing matches" is only said once the search has actually answered; a
      request still in flight or a failed one is its own sentence, never zero. */
   const kind = renderSearchStatus("tasks", $("queue-search-status"), "tasks", matches.length);
   show(results, matches.length > 0 && kind !== "error");
   show($("queue-search-empty"), false);
+  show($("queue-filter-empty"), kind === "ok" && matches.length === 0 && hiddenByFilters > 0);
   if (kind === "error") {
     syncList(results, [], (t) => t.id, createTaskCard, updateTaskCard);
     return;
@@ -3772,7 +3908,7 @@ function scrollToSearchHit(row) {
 /* ---- stats dashboard ---------------------------------------------------
  * Reuses exactly what /api/stats hands back - the same aggregation
  * `magi stats` prints from - and draws it with plain <div>s the way
- * .dep-graph and .phases already do elsewhere in this file. No canvas, no
+ * .phases already does elsewhere in this file. No canvas, no
  * charting library, nothing that needs a build step. */
 function renderStats() {
   const s = state.stats;
@@ -4462,19 +4598,26 @@ function renderQueue(allowSearchJump = false) {
   setText($("queue-count"), tasks.length === 0 ? "Nothing waiting" : parts.join(", "));
 
   renderQueueFocusStatus(tasks);
+  show($("queue-toolbar"), tasks.length > 0);
   show($("queue-search"), tasks.length > 0);
+  syncScopeSelect($("queue-scope-wrap"), $("queue-scope"), buildQueueTree(tasks), state.queueFilter);
+  show($("queue-state-chips"), tasks.length > 0);
+  syncStateChips($("queue-state-chips"), QUEUE_STATE_FILTERS, state.queueStateFilter, tasks, selectQueueStateFilter);
   show($("queue-empty"), tasks.length === 0);
-const query = state.queueSearch.trim().toLowerCase();
+  const query = state.queueSearch.trim().toLowerCase();
   show($("queue-search-clear"), query !== "");
+  const visible = tasks.filter(passesQueueFilters);
   if (query === "") {
     show($("queue-search-results"), false);
     show($("queue-search-empty"), false);
     show($("queue-search-status"), false);
+    show($("queue-filter-empty"), tasks.length > 0 && visible.length === 0);
     show(sectionsRoot, true);
-    syncQueueSections(sectionsRoot, groupQueueBySection(tasks));
+    syncQueueSections(sectionsRoot, groupQueueBySection(visible));
   } else {
+    show($("queue-filter-empty"), false);
     show(sectionsRoot, false);
-    renderQueueSearch(tasks, query, allowSearchJump);
+    renderQueueSearch(visible, query, allowSearchJump, tasks);
   }
   /* The strip's wording depends on how many tasks are runnable, so it is
      re-rendered from the queue rather than only from health: "off, with two
@@ -4522,11 +4665,7 @@ function consumeQueueFocus() {
     state.queueFocus = null;
     return;
   }
-  if (state.queueSearch.trim() !== "") {
-    state.queueSearch = "";
-    const input = $("queue-search-input");
-    if (input) input.value = "";
-    state.queueSearchJump = null;
+  if (revealQueueTask(id)) {
     renderQueue();
     return;
   }
@@ -4563,11 +4702,7 @@ function renderQueueFocusStatus(tasks) {
 function consumeQueueSectionFocus() {
   const key = state.queueSectionFocus;
   if (!key || state.queue === null) return;
-  if (state.queueSearch.trim() !== "") {
-    state.queueSearch = "";
-    const input = $("queue-search-input");
-    if (input) input.value = "";
-    state.queueSearchJump = null;
+  if (revealQueueSectionFilters(key)) {
     renderQueue();
     return;
   }
@@ -4606,240 +4741,1120 @@ function classifyBlockedBy(blockedBy, tasksById, questionsById) {
   return { tasks, questions, unknown };
 }
 
-function dependencyEdges(tasks, questionsById) {
-  const byId = new Map(tasks.map((t) => [t.id, t]));
-  const questionNodes = new Map();
-  const edges = [];
-  for (const task of tasks) {
-    for (const dep of Array.isArray(task.blocked_by) ? task.blocked_by : []) {
-      if (dep === task.id) continue;
-      if (byId.has(dep)) {
-        edges.push({ from: task.id, to: dep });
-      } else if (questionsById.has(dep)) {
-        questionNodes.set(dep, questionsById.get(dep));
-        edges.push({ from: task.id, to: dep });
-      }
-    }
-  }
-  return { byId, questionNodes, edges };
-}
+/* ---- dependencies explorer ---------------------------------------------- *
+ * Read-only projection from `GET /api/dependencies` built on the server's
+ * `blockers::Inventory`. Vertical-first layout: grouped root blockers with
+ * inline expandable downstream work, plus a bidirectional relationship
+ * inspector showing explicit upstream prerequisites and downstream dependents.
+ * No SVG coordinate layout, no horizontal viewport overflow, no silent drops. */
+const DEP_GROUPS = [
+  { id: "all", label: "All" },
+  { id: "action", label: "Needs attention" },
+  { id: "progressing", label: "Progressing" },
+  { id: "settling", label: "Settled" },
+  { id: "issues", label: "Cycles & issues" },
+];
 
-/* Rank 0 is a task nothing here waits on further; a task blocked on one of
-   those is rank 1, and so on up a chain. Drawn top (highest rank, the most
-   blocked) to bottom (rank 0, next to unblock) so a glance up the arrows
-   reads the same way `magi task show`'s "blocked on" chases it one hop at a
-   time. `visiting` breaks a cycle by handing back rank 0 rather than
-   recursing forever - the queue is not supposed to produce one, but a
-   drawing must never hang on the strength of that alone. */
-function dependencyRanks(nodeIds, outEdges) {
-  const ranks = new Map();
-  function rankOf(id, visiting) {
-    if (ranks.has(id)) return ranks.get(id);
-    if (visiting.has(id)) return 0;
-    visiting.add(id);
-    const deps = outEdges.get(id) || [];
-    const r = deps.length ? 1 + Math.max(...deps.map((d) => rankOf(d, visiting))) : 0;
-    visiting.delete(id);
-    ranks.set(id, r);
-    return r;
-  }
-  for (const id of nodeIds) rankOf(id, new Set());
-  return ranks;
-}
+const DEP_BUCKET_META = {
+  action: {
+    title: "Needs attention",
+    sub: "Blocked behind held tasks, open or abandoned questions, cycles, or missing/unavailable references.",
+  },
+  progressing: {
+    title: "Progressing automatically",
+    sub: "Waiting on queued, running, retrying, or parked work. No operator action is needed for these blockers.",
+  },
+  settling: {
+    title: "Settled, awaiting reconciliation",
+    sub: "Already done or answered; waiting for the scheduler to clear the dependency.",
+  },
+};
 
-const DEP_NODE_W = 220;
-const DEP_NODE_H = 88;
-const DEP_NODE_PAD_X = 12;
-const DEP_COL_GAP = 24;
-const DEP_ROW_GAP = 48;
+const DEP_STATUS_EXTRA = {
+  cycle: { glyph: "\u21bb", tone: "rust" },
+  missing: { glyph: "!", tone: "rust" },
+  unavailable: { glyph: "?", tone: "rust" },
+  ambiguous: { glyph: "?", tone: "rust" },
+};
 
-/* A uniform view of a graph node regardless of whether `id` resolved to a
-   `TaskView` or a question - everything past this point (sorting,
-   positioning, drawing) reads only this shape and never branches on kind
-   again except for the one thing that has to differ: where a click goes. */
-function depNode(id, byId, questionNodes) {
-  const t = byId.get(id);
-  if (t) {
-    const status = String(t.status_str || t.status || "");
-    return {
-      id,
-      kind: "task",
-      label: t.title || t.instruction || t.id,
-      status,
-      tone: toneOf(status, TASK_STATUS),
-      detail: t.block_reason ? `Waiting on: ${t.block_reason}` : "",
-    };
+const DEP_INLINE_LIMIT = 24;
+const DEP_MAX_INDENT = 3;
+
+const dependenciesState = {
+  data: null,
+  dataKey: null,
+  renderKey: null,
+  loaded: false,
+  loading: false,
+  error: null,
+  lastOkAt: null,
+  generation: 0,
+  controller: null,
+  retryTimer: null,
+  expandedRoots: new Set(),
+  showAllRoots: new Set(),
+  trail: [],
+  pendingFocusMove: false,
+};
+
+function depRouteParams(route = state.route) {
+  if (!route || route.name !== "dependencies") {
+    return { focus: null, q: "", group: "all", repo: "", comp: "" };
   }
-  const q = questionNodes.get(id);
-  const status = String(q.status || "");
+  const group = DEP_GROUPS.some((g) => g.id === route.group) ? route.group : "all";
   return {
-    id,
-    kind: "question",
-    label: q.summary || q.id,
-    status,
-    tone: toneOf(status, QUESTION_STATUS),
-    detail: "",
+    focus: route.id || null,
+    q: typeof route.q === "string" ? route.q : "",
+    group,
+    repo: typeof route.repo === "string" ? route.repo : "",
+    comp: typeof route.comp === "string" ? route.comp : "",
   };
 }
 
-const dependencies = {
-  queue: null, questions: null, failures: new Set(), key: null,
-};
-
-// Backlog can render progressive pages. Only a settled store read can
-// replace the graph's complete snapshot.
-function dependenciesLoaded(name, error) {
-  if (error) dependencies.failures.add(name);
-  else {
-    dependencies.failures.delete(name);
-    dependencies[name] = state[name];
-  }
-  if (state.route.name === "dependencies") renderDependencies();
+function buildDependenciesHash(params) {
+  const query = new URLSearchParams();
+  if (params.focus) query.set("focus", params.focus);
+  if (params.q) query.set("q", params.q);
+  if (params.group && params.group !== "all") query.set("group", params.group);
+  if (params.repo) query.set("repo", params.repo);
+  if (params.comp) query.set("comp", params.comp);
+  const qs = query.toString();
+  return qs ? `#/dependencies?${qs}` : "#/dependencies";
 }
 
-function renderDependencies() {
-  const { queue, questions, failures } = dependencies;
-  const host = $("dependencies-graph");
-  const ready = queue !== null && questions !== null;
-  let message = "";
-  if (failures.size) {
-    message = `Could not load ${[...failures].sort().join(" and ")}.`;
-    if (dependencies.key !== null) message += " Showing the last successful snapshot.";
-  } else if (!ready) {
-    message = "Loading dependencies…";
-  } else {
-    renderDependencyGraph(host, queue, new Map(questions.map(q => [q.id, q])));
-    if (host.hidden) message = "No task or question dependencies to show.";
+function setDependenciesParams(patch, { push = false, moveFocus = false } = {}) {
+  const next = { ...depRouteParams(), ...patch };
+  const hash = buildDependenciesHash(next);
+  dependenciesState.pendingFocusMove = Boolean(moveFocus);
+  if (push) {
+    if (location.hash === hash) {
+      renderDependencies({ force: true });
+    } else {
+      location.hash = hash;
+    }
+    return;
   }
-  setText($("dependencies-message"), message);
-  show($("dependencies-status"), Boolean(message));
-  show($("dependencies-retry"), failures.size > 0);
+  if (location.hash !== hash) {
+    try {
+      history.replaceState(null, "", hash);
+    } catch (_) {
+      location.hash = hash;
+      return;
+    }
+  }
+  state.route = parseRoute();
+  renderDependencies({ force: true });
+}
+
+function syncDependenciesToolbar(params = depRouteParams()) {
+  const search = $("dependencies-search-input");
+  if (search && search.value !== params.q) search.value = params.q;
+  show($("dependencies-search-clear"), Boolean(params.q));
+  const repoSel = $("dependencies-repo");
+  if (repoSel && repoSel.value !== params.repo) repoSel.value = params.repo;
+  const compSel = $("dependencies-component");
+  if (compSel && compSel.value !== params.comp) compSel.value = params.comp;
+}
+
+function recordDependencyTrail(key) {
+  const data = dependenciesState.data;
+  if (!key || !data) return;
+  const nodesByKey = new Map(data.nodes.map((n) => [n.key, n]));
+  const rootsByKey = new Map(data.roots.map((r) => [r.key, r]));
+  const target = nodesByKey.get(key) || rootsByKey.get(key);
+  const short = target ? target.short_id : shortId(key);
+  const label = target ? target.title : key;
+  const idx = dependenciesState.trail.findIndex((item) => item.key === key);
+  if (idx >= 0) {
+    dependenciesState.trail = dependenciesState.trail.slice(0, idx + 1);
+  } else {
+    dependenciesState.trail.push({ key, short, label });
+    if (dependenciesState.trail.length > 6) {
+      dependenciesState.trail = dependenciesState.trail.slice(-6);
+    }
+  }
+}
+
+function focusDependencyItem(key, { clearTrail = false } = {}) {
+  if (!key) {
+    dependenciesState.trail = [];
+    setDependenciesParams({ focus: null }, { push: true, moveFocus: true });
+    return;
+  }
+  if (clearTrail) dependenciesState.trail = [];
+  recordDependencyTrail(key);
+  setDependenciesParams({ focus: key }, { push: true, moveFocus: true });
+}
+
+async function loadDependencies({ background = false } = {}) {
+  clearTimeout(dependenciesState.retryTimer);
+  dependenciesState.retryTimer = null;
+  const generation = ++dependenciesState.generation;
+  if (dependenciesState.controller) dependenciesState.controller.abort();
+  const controller = new AbortController();
+  dependenciesState.controller = controller;
+  dependenciesState.loading = true;
+  if (!dependenciesState.loaded) {
+    dependenciesState.error = null;
+    renderDependencies({ force: true });
+  }
+  try {
+    const result = await getJson(API.dependencies, { signal: controller.signal });
+    if (generation !== dependenciesState.generation) return;
+    dependenciesState.data = result;
+    dependenciesState.dataKey = JSON.stringify({
+      complete: result.complete,
+      summary: result.summary,
+      components: result.components,
+      cycles: result.cycles,
+      roots: result.roots,
+      nodes: result.nodes,
+      edges: result.edges,
+    });
+    dependenciesState.loaded = true;
+    dependenciesState.loading = false;
+    dependenciesState.error = null;
+    dependenciesState.lastOkAt = result.generated_at || new Date().toISOString();
+    ok();
+    if (state.route.name === "dependencies") renderDependencies();
+  } catch (error) {
+    if (generation !== dependenciesState.generation || error.name === "AbortError") return;
+    dependenciesState.loading = false;
+    dependenciesState.error = error.message || "Request failed";
+    if (!background) failBackground(`Could not load dependencies: ${dependenciesState.error}`, error);
+    if (state.route.name === "dependencies") renderDependencies();
+    // Recover even if the failed refresh followed the final change event.
+    if (state.route.name === "dependencies") {
+      dependenciesState.retryTimer = setTimeout(() => {
+        dependenciesState.retryTimer = null;
+        if (state.route.name === "dependencies") loadDependencies({ background: true });
+      }, 3000);
+    }
+  }
 }
 
 function retryDependencies() {
-  if (dependencies.failures.has("queue")) loadQueue();
-  if (dependencies.failures.has("questions")) loadQuestions();
+  loadDependencies();
 }
 
-function renderDependencyGraph(host, tasks, questionsById) {
-  const { byId, questionNodes, edges } = dependencyEdges(tasks, questionsById);
-  edges.sort((a, b) => a.from.localeCompare(b.from) || a.to.localeCompare(b.to));
-  const nodeIds = new Set();
-  for (const e of edges) { nodeIds.add(e.from); nodeIds.add(e.to); }
-  const nodes = new Map([...nodeIds].map(id => [id, depNode(id, byId, questionNodes)]));
-  const key = JSON.stringify([edges, [...nodes.values()]]);
-  if (key === dependencies.key) return;
-  dependencies.key = key;
+function depStatusTable(kind) {
+  if (kind === "question") return { ...QUESTION_STATUS, ...DEP_STATUS_EXTRA };
+  return { ...TASK_STATUS, ...DEP_STATUS_EXTRA };
+}
 
-  const count = $("dependencies-count");
-  show(count, nodeIds.size > 0);
-  if (!nodeIds.size) {
-    if (host.contains(document.activeElement)) $("dependencies-h").focus({ preventScroll: true });
-    show(host, false);
-    clear(host);
+function depKindLabel(kind) {
+  switch (kind) {
+    case "task": return "Task";
+    case "question": return "Question";
+    case "cycle": return "Cycle";
+    case "missing": return "Missing ref";
+    case "unavailable": return "Unavailable ref";
+    default: return kind || "Item";
+  }
+}
+
+function depSearchWords(q) {
+  return String(q || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+}
+
+function depNodeMatchesWords(node, words) {
+  if (!words.length) return true;
+  const hay = [
+    node.title,
+    node.id,
+    node.short_id,
+    node.repo,
+    node.repo_path,
+    node.status,
+    node.kind,
+    node.reason,
+    node.next,
+    node.hold_source,
+    ...(node.recovery_decisions || []).map((d) => `${d.summary} ${d.status}`),
+  ].filter(Boolean).join(" ").toLowerCase();
+  return words.every((word) => hay.includes(word));
+}
+
+function depRootMatchesWords(root, words, nodesByKey) {
+  if (!words.length) return true;
+  const rootHay = [
+    root.title,
+    root.key,
+    root.short_id,
+    root.repo,
+    root.repo_path,
+    root.status,
+    root.kind,
+    root.reason,
+    root.next,
+    root.hold_source,
+  ].filter(Boolean).join(" ").toLowerCase();
+  if (words.every((w) => rootHay.includes(w))) return true;
+  for (const key of [...(root.node_keys || []), ...(root.all_affected || []), ...(root.external_blockers || [])]) {
+    const node = nodesByKey.get(key);
+    if (node && depNodeMatchesWords(node, words)) return true;
+  }
+  return false;
+}
+
+function depRootMatchesGroup(root, group) {
+  if (group === "all") return true;
+  if (group === "issues") return root.kind === "cycle" || root.kind === "missing" || root.kind === "unavailable";
+  return root.bucket === group;
+}
+
+function depRootMatchesRepo(root, repo, nodesByKey) {
+  if (!repo) return true;
+  if (root.repo === repo) return true;
+  for (const key of [...(root.node_keys || []), ...(root.all_affected || [])]) {
+    const node = nodesByKey.get(key);
+    if (node && node.repo === repo) return true;
+  }
+  return false;
+}
+
+/* Walk a directed chain (upstream or downstream) safely without infinite
+   recursion or exponential DAG blowup. Every item carries its exact hop
+   distance, immediate parent, whether it is already listed via another path
+   (shared diamond node), and whether the step closes a cycle. */
+function buildChainRows(startKeys, direction, nodesByKey) {
+  const rows = [];
+  const visited = new Set(startKeys);
+  const ancestors = new Set(startKeys);
+  const neighbors = (key) => {
+    const node = nodesByKey.get(key);
+    return (direction === "up" ? node?.upstream_ids : node?.downstream_ids) || [];
+  };
+  for (const start of startKeys) {
+    const stack = [{ key: start, ids: neighbors(start), index: 0 }];
+    while (stack.length) {
+      const frame = stack[stack.length - 1];
+      if (frame.index === frame.ids.length) {
+        stack.pop();
+        if (frame.key !== start) ancestors.delete(frame.key);
+        continue;
+      }
+      const childKey = frame.ids[frame.index++];
+      const child = nodesByKey.get(childKey);
+      if (!child) continue;
+      const depth = stack.length;
+      const isCycleBack = ancestors.has(childKey);
+      const alreadyListed = !isCycleBack && visited.has(childKey);
+      rows.push({
+        key: childKey,
+        node: child,
+        parentKey: frame.key,
+        parentShort: nodesByKey.get(frame.key).short_id,
+        depth,
+        indent: Math.min(depth - 1, DEP_MAX_INDENT),
+        isCycleBack,
+        alreadyListed,
+      });
+      if (isCycleBack || alreadyListed) continue;
+      visited.add(childKey);
+      ancestors.add(childKey);
+      stack.push({ key: childKey, ids: neighbors(childKey), index: 0 });
+    }
+  }
+  return rows;
+}
+
+// URL filters identify a node, not the component's position in the current sort.
+function selectedDependencyComponent(data, anchor) {
+  return data.nodes.find((node) => node.key === anchor)?.component_id;
+}
+
+function depDetailLink(dest, controlKey, { quiet = true } = {}) {
+  if (!dest || !dest.href) return null;
+  return el("a", {
+    class: quiet ? "btn btn-quiet" : "btn btn-gold",
+    href: dest.href,
+    text: dest.label || "Open details",
+    "data-dep-control-key": controlKey,
+  });
+}
+
+function depMetaRow(item, { componentCount = 1, showCycle = true, showStuck = true } = {}) {
+  const row = el("div", { class: "dep-meta" },
+    el("span", { class: "dep-kind", text: depKindLabel(item.kind) }),
+    chip(item.status, depStatusTable(item.kind)),
+    el("code", { class: "dep-id", title: item.id || item.key, text: item.short_id || shortId(item.key) }));
+  if (item.repo) {
+    row.append(el("span", { class: "dep-badge", title: item.repo_path || item.repo, text: item.repo }));
+  }
+  if (item.hold_source) {
+    const label = item.hold_source === "disk_wait" ? "Disk wait"
+      : item.hold_source === "manual" ? "Manual hold"
+      : item.hold_source === "machine" ? "Machine hold" : item.hold_source;
+    row.append(el("span", { class: "dep-badge", "data-tone": "rust", text: label }));
+  }
+  if (item.question_routing === "routed_chat") {
+    row.append(el("span", { class: "dep-badge", "data-tone": "gold", text: "In task chat" }));
+  } else if (item.question_routing === "pending_delivery") {
+    row.append(el("span", { class: "dep-badge", "data-tone": "rust", text: "Pending chat delivery" }));
+  }
+  if (showCycle && item.cycle_id) {
+    row.append(el("span", { class: "dep-badge", "data-tone": "rust", text: "In cycle" }));
+  }
+  if (showStuck && (item.is_stuck || item.stuck_affected > 0)) {
+    row.append(el("span", { class: "dep-badge", "data-tone": "rust", text: "Stuck" }));
+  }
+  if (componentCount > 1 && item.component_id) {
+    row.append(el("span", { class: "dep-badge", text: `Component #${item.component_id}` }));
+  }
+  return row;
+}
+
+function depRecoveryBlock(decisions, keyPrefix) {
+  if (!decisions || !decisions.length) return null;
+  const box = el("div", { class: "dep-recovery-list" },
+    el("strong", { text: "Pending recovery decision (informational, not a dependency edge):" }));
+  for (const decision of decisions) {
+    const item = el("div", { class: "dep-recovery-item" },
+      el("span", { text: `${decision.short_id} (${decision.status}): ${decision.summary}` }),
+      el("span", { text: decision.next }));
+    if (decision.destination && decision.destination.href) {
+      item.append(el("a", {
+        href: decision.destination.href,
+        text: decision.destination.label || "Open decision",
+        "data-dep-control-key": `${keyPrefix}:recovery:${decision.id}`,
+      }));
+    }
+    box.append(item);
+  }
+  return box;
+}
+
+function renderChainItem(row, direction, keyPrefix, { showReason = true } = {}) {
+  const { node, depth, indent, parentShort, isCycleBack, alreadyListed } = row;
+  const hopParts = [];
+  if (direction === "up") {
+    hopParts.push(depth === 1 ? "Direct prerequisite" : `Prerequisite · ${depth} hops (via ${parentShort})`);
+  } else {
+    hopParts.push(depth === 1 ? `Directly waits on ${parentShort}` : `Dependent · ${depth} hops (via ${parentShort})`);
+  }
+  if (isCycleBack) hopParts.push("Cycle back — loop stops here");
+  else if (alreadyListed) hopParts.push("Shared — already listed above");
+  else if (direction === "down" && (node.upstream_ids || []).length > 1) {
+    hopParts.push(`Shared · waits on ${node.upstream_ids.length} prerequisites`);
+  } else if (direction === "up" && (node.downstream_ids || []).length > 1) {
+    hopParts.push(`Shared · blocks ${node.downstream_ids.length} tasks`);
+  }
+
+  const li = el("li", {
+    class: "dep-chain-item",
+    style: `--dep-indent: ${indent}`,
+    "data-dir": direction,
+    "data-node-key": node.key,
+    "data-cycle": isCycleBack || node.cycle_id ? "1" : null,
+    "data-repeat": alreadyListed ? "1" : null,
+  },
+    el("div", { class: "dep-chain-hop", text: hopParts.join(" · ") }),
+    depMetaRow(node, { componentCount: 1, showCycle: !isCycleBack, showStuck: false }),
+    el("p", { class: "dep-chain-title", text: node.title }));
+
+  if (showReason && node.reason) {
+    li.append(el("p", { class: "dep-chain-reason", text: `Why: ${node.reason}` }));
+  }
+
+  const actions = el("div", { class: "dep-chain-actions" },
+    el("button", {
+      class: "btn btn-quiet",
+      type: "button",
+      text: "Inspect",
+      "data-dep-focus": node.key,
+      "data-dep-control-key": `${keyPrefix}:focus:${node.key}:${depth}:${parentShort}`,
+      onclick: () => focusDependencyItem(node.key),
+    }));
+  const detail = depDetailLink(node.destination, `${keyPrefix}:detail:${node.key}:${depth}:${parentShort}`);
+  if (detail) actions.append(detail);
+  li.append(actions);
+  return li;
+}
+
+function renderRootCard(root, data, nodesByKey, focusedKey) {
+  const isCurrent = focusedKey === root.key;
+  const primaryNode = nodesByKey.get(root.key) || null;
+  const card = el("li", {
+    class: "dep-card",
+    "data-root-key": root.key,
+    "data-bucket": root.bucket,
+    "data-kind": root.kind,
+    "aria-current": isCurrent ? "true" : null,
+  },
+    depMetaRow(root, { componentCount: data.summary.component_count }),
+    el("h3", { class: "dep-title", text: root.title }));
+
+  if (root.reason) {
+    const label = root.kind === "task" && root.status === "held" ? "Hold reason: "
+      : root.kind === "task" && root.status === "blocked" ? "Block reason: "
+      : "Reason: ";
+    card.append(el("p", { class: "dep-reason" },
+      el("span", { class: "dep-reason-label", text: label }),
+      root.reason));
+  }
+  if (root.next) {
+    card.append(el("p", { class: "dep-next", text: root.next }));
+  }
+  if (primaryNode && primaryNode.recovery_decisions && primaryNode.recovery_decisions.length) {
+    card.append(depRecoveryBlock(primaryNode.recovery_decisions, `root:${root.key}`));
+  }
+
+  // For cycle roots, show cycle members and any external prerequisites alongside.
+  if (root.kind === "cycle") {
+    const peersBox = el("div", { class: "dep-cycle-peers" },
+      el("p", { class: "dep-cycle-peers-title", text: `Tasks in this cycle (${root.node_keys.length}):` }));
+    const peerList = el("ul", { class: "dep-peer-list" });
+    for (const memberKey of root.node_keys) {
+      const m = nodesByKey.get(memberKey);
+      if (!m) continue;
+      const peerActions = el("div", { class: "dep-chain-actions" },
+        el("button", {
+          class: "btn btn-quiet",
+          type: "button",
+          text: "Inspect",
+          "data-dep-focus": m.key,
+          "data-dep-control-key": `cycle:${root.key}:focus:${m.key}`,
+          onclick: () => focusDependencyItem(m.key),
+        }));
+      const detail = depDetailLink(m.destination, `cycle:${root.key}:detail:${m.key}`);
+      if (detail) peerActions.append(detail);
+      peerList.append(el("li", { class: "dep-chain-item", "data-cycle": "1" },
+        depMetaRow(m, { componentCount: 1, showCycle: false, showStuck: false }),
+        el("p", { class: "dep-chain-title", text: m.title }),
+        m.reason ? el("p", { class: "dep-chain-reason", text: `Why: ${m.reason}` }) : null,
+        peerActions));
+    }
+    peersBox.append(peerList);
+    if (root.external_blockers && root.external_blockers.length) {
+      peersBox.append(el("p", {
+        class: "dep-cycle-peers-title",
+        text: `Also blocked outside the cycle by (${root.external_blockers.length}):`,
+      }));
+      const extList = el("ul", { class: "dep-peer-list" });
+      for (const extKey of root.external_blockers) {
+        const ext = nodesByKey.get(extKey);
+        if (!ext) continue;
+        const extActions = el("div", { class: "dep-chain-actions" },
+          el("button", {
+            class: "btn btn-quiet",
+            type: "button",
+            text: "Inspect",
+            "data-dep-focus": ext.key,
+            "data-dep-control-key": `cycle:${root.key}:ext-focus:${ext.key}`,
+            onclick: () => focusDependencyItem(ext.key),
+          }));
+        const detail = depDetailLink(ext.destination, `cycle:${root.key}:ext-detail:${ext.key}`);
+        if (detail) extActions.append(detail);
+        extList.append(el("li", { class: "dep-chain-item", "data-dir": "up" },
+          depMetaRow(ext, { componentCount: 1, showCycle: false, showStuck: false }),
+          el("p", { class: "dep-chain-title", text: ext.title }),
+          extActions));
+      }
+      peersBox.append(extList);
+    }
+    card.append(peersBox);
+  }
+
+  const impactText = root.kind === "cycle"
+    ? `Affects ${plural(root.total_affected, "blocked task", "blocked tasks")} (${plural(root.node_keys.length, "task", "tasks")} in cycle${root.direct_dependents.length ? `, ${plural(root.direct_dependents.length, "direct outside dependent", "direct outside dependents")}` : ""})`
+    : `Blocks ${plural(root.direct_affected, "direct task", "direct tasks")} · ${plural(root.total_affected, "total downstream task", "total downstream tasks")}`;
+  card.append(el("p", { class: "dep-impact", text: impactText }));
+
+  const expanded = dependenciesState.expandedRoots.has(root.key);
+  const chainRegionId = `dep-chain-${encodeURIComponent(root.key).replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+  const hasExpandable = root.kind === "cycle"
+    ? root.direct_dependents.length > 0
+    : root.total_affected > 0;
+
+  const actions = el("div", { class: "dep-actions" },
+    el("button", {
+      class: isCurrent ? "btn btn-gold" : "btn btn-quiet",
+      type: "button",
+      text: isCurrent ? "Inspecting chain" : "Inspect chain",
+      "aria-pressed": isCurrent ? "true" : "false",
+      "data-dep-focus": root.key,
+      "data-dep-control-key": `root:focus:${root.key}`,
+      onclick: () => focusDependencyItem(root.key, { clearTrail: true }),
+    }));
+
+  if (hasExpandable) {
+    const downCount = root.kind === "cycle"
+      ? root.all_affected.filter((k) => !root.node_keys.includes(k)).length
+      : root.total_affected;
+    actions.append(el("button", {
+      class: "btn btn-quiet",
+      type: "button",
+      text: expanded ? `Hide downstream (${downCount})` : `Show downstream (${downCount})`,
+      "aria-expanded": expanded ? "true" : "false",
+      "aria-controls": chainRegionId,
+      "data-dep-control-key": `root:expand:${root.key}`,
+      onclick: () => {
+        if (dependenciesState.expandedRoots.has(root.key)) {
+          dependenciesState.expandedRoots.delete(root.key);
+        } else {
+          dependenciesState.expandedRoots.add(root.key);
+        }
+        renderDependencies({ force: true });
+      },
+    }));
+  }
+
+  // Exact server-authoritative detail link (omitted for missing/unavailable/undelivered).
+  if (root.kind !== "cycle") {
+    const detail = depDetailLink(root.destination, `root:detail:${root.key}`);
+    if (detail) actions.append(detail);
+  }
+  card.append(actions);
+
+  if (expanded && hasExpandable) {
+    const startKeys = root.kind === "cycle" ? root.node_keys : [root.key];
+    const allRows = buildChainRows(startKeys, "down", nodesByKey).filter(
+      (row) => root.kind !== "cycle" || !root.node_keys.includes(row.key),
+    );
+    const showAll = dependenciesState.showAllRoots.has(root.key);
+    const visibleRows = showAll ? allRows : allRows.slice(0, DEP_INLINE_LIMIT);
+    const wrap = el("div", { class: "dep-chain-wrap", id: chainRegionId });
+    const list = el("ol", { class: "dep-chain-list" });
+    for (const row of visibleRows) {
+      list.append(renderChainItem(row, "down", `root-chain:${root.key}`));
+    }
+    wrap.append(list);
+    if (!showAll && allRows.length > DEP_INLINE_LIMIT) {
+      wrap.append(el("button", {
+        class: "btn btn-quiet",
+        type: "button",
+        text: `Show all ${allRows.length} downstream links`,
+        "data-dep-control-key": `root:show-all:${root.key}`,
+        onclick: () => {
+          dependenciesState.showAllRoots.add(root.key);
+          renderDependencies({ force: true });
+        },
+      }));
+    }
+    card.append(wrap);
+  }
+  return card;
+}
+
+function renderInspector(data, nodesByKey, cyclesByKey, params) {
+  const host = $("dependencies-inspector");
+  const focusKey = params.focus;
+  const wide = Boolean(splitMedia && splitMedia.matches);
+
+  if (!focusKey) {
+    if (!wide) {
+      show(host, false);
+      clear(host);
+      return;
+    }
+    show(host, true);
+    const box = el("div", { class: "dep-inspector-placeholder" },
+      el("h2", { class: "dep-bucket-title", text: "Relationship inspector" }),
+      el("p", {
+        text: "Select \"Inspect chain\" on any root blocker or downstream task to trace its upstream prerequisites and downstream impact side by side.",
+      }));
+    if (data.components.length > 1) {
+      box.append(el("h3", { class: "dep-section-head", text: `Connected components (${data.components.length})` }));
+      const list = el("ul", { class: "dep-comp-list" });
+      for (const comp of data.components) {
+        const active = selectedDependencyComponent(data, params.comp) === comp.id;
+        list.append(el("li", {}, el("button", {
+          class: active ? "btn btn-gold dep-comp-btn" : "btn btn-quiet dep-comp-btn",
+          type: "button",
+          "aria-pressed": active ? "true" : "false",
+          "data-dep-control-key": `inspector:comp:${comp.anchor}`,
+          onclick: () => setDependenciesParams({ comp: active ? "" : comp.anchor }),
+        },
+          el("span", { text: `Component #${comp.id}${comp.has_cycle ? " · cycle" : ""}` }),
+          el("span", {
+            text: `${plural(comp.blocked_count, "blocked", "blocked")} · ${plural(comp.root_keys.length, "root", "roots")}`,
+          }))));
+      }
+      box.append(list);
+    }
+    host.replaceChildren(box);
     return;
   }
-  const taskNodeCount = nodeIds.size - questionNodes.size;
-  const questionNodeCount = questionNodes.size;
-  const nodeCountText = questionNodeCount
-    ? `${plural(taskNodeCount, "task", "tasks")}, ${plural(questionNodeCount, "question", "questions")}`
-    : plural(taskNodeCount, "task", "tasks");
-  setText(count, `${nodeCountText} · ${plural(edges.length, "dependency", "dependencies")}`);
 
-  const outEdges = new Map();
-  for (const id of nodeIds) outEdges.set(id, []);
-  for (const e of edges) outEdges.get(e.from).push(e.to);
-
-  /* Every question node is a sink - nothing here waits on further via this
-     graph - so it lands at rank 0, the same as a task nothing here waits on,
-     without `dependencyRanks` needing to know kind exists. */
-  const ranks = dependencyRanks(nodeIds, outEdges);
-  const maxRank = Math.max(...ranks.values());
-  const rows = Array.from({ length: maxRank + 1 }, () => []);
-  const focused = host.contains(document.activeElement) ? document.activeElement.getAttribute("href") : null;
-  const { scrollLeft, scrollTop } = host;
-  for (const id of nodeIds) rows[ranks.get(id)].push(nodes.get(id));
-  /* Stable, content-derived order rather than arrival order: a graph that
-     reshuffles its columns on every poll is harder to read than one that
-     shuffles its rows. */
-  for (const row of rows) row.sort((a, b) => a.label.localeCompare(b.label));
-
-  const cols = Math.max(1, ...rows.map((row) => row.length));
-  const nodeWidth = cols * (DEP_NODE_W + DEP_COL_GAP) + DEP_COL_GAP;
-  const skipCount = edges.filter(e => ranks.get(e.from) - ranks.get(e.to) > 1).length;
-  const laneGap = 12;
-  const width = nodeWidth + skipCount * laneGap;
-  const height = (maxRank + 1) * (DEP_NODE_H + DEP_ROW_GAP) + DEP_ROW_GAP;
-
-  const pos = new Map();
-  rows.forEach((row, rank) => {
-    const y = height - DEP_ROW_GAP - DEP_NODE_H / 2 - rank * (DEP_NODE_H + DEP_ROW_GAP);
-    row.forEach((node, i) => pos.set(node.id, {
-      x: DEP_COL_GAP + DEP_NODE_W / 2 + i * (DEP_NODE_W + DEP_COL_GAP), y,
-    }));
-  });
-
-  const root = svg("svg", {
-    viewBox: `0 0 ${width} ${height}`,
-    width, height,
-    class: "dep-graph",
-  });
-
-  let lane = 0;
-  for (const e of edges) {
-    const a = pos.get(e.from);
-    const b = pos.get(e.to);
-    if (!a || !b) continue;
-    const startY = a.y + DEP_NODE_H / 2;
-    const endY = b.y - DEP_NODE_H / 2;
-    const midY = (startY + endY) / 2;
-    let path = `M ${a.x} ${startY} C ${a.x} ${midY}, ${b.x} ${midY}, ${b.x} ${endY}`;
-    if (ranks.get(e.from) - ranks.get(e.to) > 1) {
-      // Cross intervening ranks outside the node columns. Enter and leave
-      // the gutter in the row gaps, using ports separate from adjacent edges.
-      const x = nodeWidth + lane++ * laneGap;
-      const exitY = startY + DEP_ROW_GAP / 2;
-      const enterY = endY - DEP_ROW_GAP / 2;
-      path = `M ${a.x + 24} ${startY} C ${a.x + 24} ${exitY}, ${x} ${startY}, ${x} ${exitY} V ${enterY} C ${x} ${endY}, ${b.x + 24} ${enterY}, ${b.x + 24} ${endY}`;
-    }
-    root.append(svg("path", {
-      class: "dep-edge",
-      d: path,
-      "aria-hidden": "true",
-      "marker-end": "url(#dep-arrow)",
-    }));
-  }
-  root.append(svg("defs", {}, svg("marker", {
-    id: "dep-arrow", viewBox: "0 0 10 10", refX: 8, refY: 5,
-    markerWidth: 7, markerHeight: 7, orient: "auto-start-reverse",
-  }, svg("path", { d: "M0,0 L10,5 L0,10 z", fill: "var(--line-2)" }))));
-
-  let focusTarget = host;
-  for (const row of rows.reverse()) for (const node of row) {
-    const { x, y } = pos.get(node.id);
-    const left = x - DEP_NODE_W / 2;
-    const top = y - DEP_NODE_H / 2;
-    const href = `#/${node.kind === "task" ? "tasks" : "questions"}/${encodeURIComponent(node.id)}`;
-    const link = svg("a", {
-      href,
-      class: "dep-node",
-      "data-tone": node.tone,
-      "data-kind": node.kind,
-      "aria-label": `${node.label}, ${node.kind} ${node.status}${node.detail ? `. ${node.detail}` : ""}`,
-    },
-    svg("title", { text: [node.label, node.status, node.detail].filter(Boolean).join("\n") }),
-    svg("rect", { x: left, y: top, width: DEP_NODE_W, height: DEP_NODE_H, rx: 10 }),
-    svg("foreignObject", { x: left + DEP_NODE_PAD_X, y: top + 10, width: DEP_NODE_W - 2 * DEP_NODE_PAD_X, height: 48 },
-      el("div", { class: "dep-node-title", text: node.label })),
-    svg("text", { x, y: top + 74, class: "dep-node-meta", "text-anchor": "middle", text: `${shortId(node.id)} · ${node.status}` }));
-    if (href === focused) focusTarget = link;
-    root.append(link);
-  }
   show(host, true);
-  host.replaceChildren(root);
-  if (focused) focusTarget.focus({ preventScroll: true });
-  host.scrollLeft = scrollLeft;
-  host.scrollTop = scrollTop;
+  const node = nodesByKey.get(focusKey) || null;
+  const cycle = cyclesByKey.get(focusKey) || null;
+
+  const card = el("div", { class: "dep-inspector-card" });
+  const bar = el("div", { class: "dep-inspector-bar" },
+    el("button", {
+      class: "btn btn-quiet",
+      type: "button",
+      text: "\u2190 All blockers",
+      "data-dep-control-key": "inspector:back",
+      onclick: () => focusDependencyItem(null),
+    }));
+  const compId = node ? node.component_id : (cycle ? cycle.component_id : null);
+  if (compId && data.summary.component_count > 1) {
+    bar.append(el("span", { class: "dep-badge", text: `Component #${compId} of ${data.summary.component_count}` }));
+  }
+  card.append(bar);
+
+  if (dependenciesState.trail.length > 1) {
+    const trail = el("nav", { class: "dep-trail", "aria-label": "Inspection trail" });
+    dependenciesState.trail.forEach((step, idx) => {
+      if (idx > 0) trail.append(el("span", { "aria-hidden": "true", text: "\u2192" }));
+      const isLast = step.key === focusKey;
+      trail.append(el("button", {
+        class: "dep-trail-btn",
+        type: "button",
+        title: step.label,
+        "aria-current": isLast ? "step" : null,
+        "data-dep-control-key": `inspector:trail:${step.key}`,
+        text: step.short,
+        onclick: () => focusDependencyItem(step.key),
+      }));
+    });
+    card.append(trail);
+  }
+
+  if (!node && !cycle) {
+    card.append(
+      el("h2", { class: "dep-title", id: "dependencies-inspector-h", tabindex: "-1", text: `Focused item ${shortId(focusKey)} is no longer active` }),
+      el("p", {
+        class: "dep-next",
+        text: "This task or question is no longer part of an active dependency chain (it may have completed, been answered, or been released).",
+      }));
+    host.replaceChildren(card);
+    return;
+  }
+
+  const filterActive = Boolean(params.q || params.group !== "all" || params.repo || params.comp);
+  if (filterActive) {
+    card.append(el("p", {
+      class: "dep-section-empty",
+      text: "Showing the complete upstream and downstream relationships for this item regardless of active overview filters.",
+    }));
+  }
+
+  // 1. UPSTREAM SECTION (what this item waits on)
+  const upKeys = cycle ? cycle.members : [node.key];
+  const upRows = buildChainRows(upKeys, "up", nodesByKey).filter(
+    (row) => !cycle || !cycle.members.includes(row.key),
+  );
+  const upSection = el("section", { class: "dep-section", "aria-label": "Upstream prerequisites" },
+    el("h2", {
+      class: "dep-section-head",
+      text: `\u2191 Upstream \u2014 Waits on (${upRows.length ? new Set(upRows.map((r) => r.key)).size : 0})`,
+    }));
+  if (upRows.length) {
+    const list = el("ol", { class: "dep-chain-list" });
+    for (const row of upRows) {
+      list.append(renderChainItem(row, "up", `insp-up:${focusKey}`));
+    }
+    upSection.append(list);
+  } else {
+    upSection.append(el("p", {
+      class: "dep-section-empty",
+      text: cycle
+        ? "No prerequisites outside this cycle; every member waits only on tasks inside the cycle."
+        : "Root blocker — nothing upstream in the dependency graph.",
+    }));
+  }
+  card.append(upSection);
+
+  // 2. FOCUSED ITEM CENTER CARD
+  const centerSection = el("section", { class: "dep-section", "aria-label": "Focused item" },
+    el("h2", { class: "dep-section-head", text: "Focused item" }));
+  const center = el("div", { class: "dep-focus-center" });
+  if (node) {
+    center.append(
+      depMetaRow(node, { componentCount: data.summary.component_count }),
+      el("h3", { class: "dep-title", id: "dependencies-inspector-h", tabindex: "-1", text: node.title }));
+    if (node.reason) {
+      const label = node.status === "held" ? "Hold reason: " : node.status === "blocked" ? "Block reason: " : "Reason: ";
+      center.append(el("p", { class: "dep-reason" },
+        el("span", { class: "dep-reason-label", text: label }),
+        node.reason));
+    }
+    if (node.next) center.append(el("p", { class: "dep-next", text: node.next }));
+    if (node.recovery_decisions && node.recovery_decisions.length) {
+      center.append(depRecoveryBlock(node.recovery_decisions, `insp:${node.key}`));
+    }
+    if (node.cycle_id && cyclesByKey.has(node.cycle_id)) {
+      const c = cyclesByKey.get(node.cycle_id);
+      const others = c.members.filter((m) => m !== node.key);
+      center.append(el("p", {
+        class: "dep-next",
+        text: others.length
+          ? `Part of a ${c.members.length}-task dependency cycle with ${others.map((k) => shortId(k)).join(", ")}.`
+          : "Self-dependency cycle: this task directly waits on itself.",
+      }));
+    }
+    const detail = depDetailLink(node.destination, `insp:detail:${node.key}`, { quiet: false });
+    if (detail) center.append(el("div", { class: "dep-actions" }, detail));
+  } else if (cycle) {
+    const rootObj = data.roots.find((r) => r.key === cycle.key);
+    center.append(
+      depMetaRow(rootObj || { kind: "cycle", status: "cycle", key: cycle.key, short_id: shortId(cycle.members[0]) },
+        { componentCount: data.summary.component_count }),
+      el("h3", {
+        class: "dep-title",
+        id: "dependencies-inspector-h",
+        tabindex: "-1",
+        text: rootObj ? rootObj.title : `Dependency cycle (${cycle.members.length} tasks)`,
+      }),
+      el("p", {
+        class: "dep-next",
+        text: "Dependency cycle: inspect the linked tasks and use task triage or an owning chat to break the wait.",
+      }));
+    const membersList = el("ul", { class: "dep-chain-list" });
+    for (const memberKey of cycle.members) {
+      const m = nodesByKey.get(memberKey);
+      if (!m) continue;
+      const acts = el("div", { class: "dep-chain-actions" },
+        el("button", {
+          class: "btn btn-quiet",
+          type: "button",
+          text: "Inspect task",
+          "data-dep-focus": m.key,
+          "data-dep-control-key": `insp-cycle:focus:${m.key}`,
+          onclick: () => focusDependencyItem(m.key),
+        }));
+      const d = depDetailLink(m.destination, `insp-cycle:detail:${m.key}`);
+      if (d) acts.append(d);
+      membersList.append(el("li", { class: "dep-chain-item", "data-cycle": "1" },
+        depMetaRow(m, { componentCount: 1, showCycle: false, showStuck: false }),
+        el("p", { class: "dep-chain-title", text: m.title }),
+        acts));
+    }
+    center.append(membersList);
+  }
+  centerSection.append(center);
+  card.append(centerSection);
+
+  // 3. DOWNSTREAM SECTION (what waits on this item)
+  const downKeys = cycle ? cycle.members : [node.key];
+  const downRows = buildChainRows(downKeys, "down", nodesByKey).filter(
+    (row) => !cycle || !cycle.members.includes(row.key),
+  );
+  const uniqueDown = new Set(downRows.map((r) => r.key)).size;
+  const downSection = el("section", { class: "dep-section", "aria-label": "Downstream dependents" },
+    el("h2", {
+      class: "dep-section-head",
+      text: `\u2193 Downstream \u2014 Blocked by this (${uniqueDown})`,
+    }));
+  if (downRows.length) {
+    const list = el("ol", { class: "dep-chain-list" });
+    for (const row of downRows) {
+      list.append(renderChainItem(row, "down", `insp-down:${focusKey}`));
+    }
+    downSection.append(list);
+  } else {
+    downSection.append(el("p", {
+      class: "dep-section-empty",
+      text: "Leaf task — no other tasks are currently waiting on this item.",
+    }));
+  }
+  card.append(downSection);
+
+  host.replaceChildren(card);
+}
+
+function renderDependenciesToolbarControls(data, params) {
+  const groupsHost = $("dependencies-groups");
+  const issueCount = data.roots.filter(
+    (r) => r.kind === "cycle" || r.kind === "missing" || r.kind === "unavailable",
+  ).length;
+  const groupCounts = {
+    all: data.roots.length,
+    action: data.summary.action_root_count,
+    progressing: data.summary.progressing_root_count,
+    settling: data.summary.settling_root_count,
+    issues: issueCount,
+  };
+  const visibleGroups = DEP_GROUPS.filter((g) => g.id === "all" || g.id === "action" || groupCounts[g.id] > 0);
+  groupsHost.replaceChildren(...visibleGroups.map((g) => el("button", {
+    class: "state-chip",
+    type: "button",
+    role: "radio",
+    "aria-checked": params.group === g.id ? "true" : "false",
+    "data-group": g.id,
+    "data-dep-control-key": `toolbar:group:${g.id}`,
+    text: `${g.label} (${groupCounts[g.id]})`,
+    onclick: () => setDependenciesParams({ group: g.id }),
+  })));
+
+  const repoSel = $("dependencies-repo");
+  const repos = data.summary.repos || [];
+  const showRepo = repos.length > 1 || Boolean(params.repo);
+  show(repoSel, showRepo);
+  if (showRepo) {
+    const options = [el("option", { value: "", text: `All repos (${repos.length})` })];
+    for (const r of repos) options.push(el("option", { value: r, text: r }));
+    if (params.repo && !repos.includes(params.repo)) {
+      options.push(el("option", { value: params.repo, text: `${params.repo} (no matches)` }));
+    }
+    repoSel.replaceChildren(...options);
+    repoSel.value = params.repo;
+  }
+
+  const compSel = $("dependencies-component");
+  const comps = data.components || [];
+  const selectedComp = selectedDependencyComponent(data, params.comp);
+  const showComp = comps.length > 1 || Boolean(params.comp);
+  show(compSel, showComp);
+  if (showComp) {
+    const options = [el("option", { value: "", text: `All groups (${comps.length})` })];
+    for (const c of comps) {
+      options.push(el("option", {
+        value: c.id === selectedComp ? params.comp : c.anchor,
+        text: `Component #${c.id} (${plural(c.blocked_count, "blocked", "blocked")}${c.has_cycle ? ", cycle" : ""})`,
+      }));
+    }
+    if (params.comp && selectedComp === undefined) {
+      options.push(el("option", { value: params.comp, text: "Selected component (no matches)" }));
+    }
+    compSel.replaceChildren(...options);
+    compSel.value = params.comp;
+  }
+  show($("dependencies-selects"), showRepo || showComp);
+  syncDependenciesToolbar(params);
+}
+
+function renderDependencies({ force = false } = {}) {
+  const { data, loaded, loading, error, lastOkAt } = dependenciesState;
+  const statusBox = $("dependencies-status");
+  const msgEl = $("dependencies-message");
+  const retryBtn = $("dependencies-retry");
+  const partialEl = $("dependencies-partial");
+  const emptyEl = $("dependencies-empty");
+  const explorerEl = $("dependencies-explorer");
+  const countEl = $("dependencies-count");
+  const layoutEl = $("dependencies-layout");
+  const overviewEl = $("dependencies-overview");
+  const inspectorEl = $("dependencies-inspector");
+  const params = depRouteParams();
+
+  // Honest status / error / loading states (never misleadingly claim a snapshot
+  // when none was ever loaded or when the last successful check was empty).
+  const hasSnapshotData = Boolean(loaded && data && data.nodes.length > 0);
+  const timeText = lastOkAt ? clock(lastOkAt) : "";
+  let statusMessage = "";
+  let isErrorBanner = false;
+  if (!loaded && error) {
+    statusMessage = `Could not load dependencies: ${error}.`;
+    isErrorBanner = true;
+  } else if (!loaded) {
+    statusMessage = "Loading dependencies…";
+  } else if (error && !data.complete) {
+    statusMessage = `Refresh failed (${error}). Showing the last incomplete scan${timeText ? ` from ${timeText}` : ""}; data may be stale.`;
+    isErrorBanner = true;
+  } else if (error && !hasSnapshotData) {
+    statusMessage = `Refresh failed (${error}). No active dependencies were present at the last successful check${timeText ? ` (${timeText})` : ""}; current status may be out of date.`;
+    isErrorBanner = true;
+  } else if (error && hasSnapshotData) {
+    statusMessage = `Refresh failed (${error}). Showing the last successful snapshot${timeText ? ` from ${timeText}` : ""}; data may be stale.`;
+    isErrorBanner = true;
+  }
+  setText(msgEl, statusMessage);
+  setAttr(statusBox, "data-error", isErrorBanner ? "1" : null);
+  show(statusBox, Boolean(statusMessage));
+  show(retryBtn, Boolean(error));
+
+  if (!loaded || !data) {
+    show(partialEl, false);
+    show(emptyEl, false);
+    show(explorerEl, false);
+    show(countEl, false);
+    return;
+  }
+
+  const partialWarning = !data.complete
+    ? "Some task or question records could not be read. Showing readable dependencies only; affected work and totals may be incomplete."
+    : "";
+  setText(partialEl, partialWarning);
+  show(partialEl, Boolean(partialWarning));
+
+  if (!data.nodes.length) {
+    const viewEl = $("view-dependencies");
+    if (explorerEl.contains(document.activeElement)) $("dependencies-h").focus({ preventScroll: true });
+    show(countEl, false);
+    show(explorerEl, false);
+    show(emptyEl, !error && data.complete);
+    dependenciesState.renderKey = `empty:${data.complete}:${error || ""}`;
+    return;
+  }
+
+  show(emptyEl, false);
+  show(explorerEl, true);
+
+  const wide = Boolean(splitMedia && splitMedia.matches);
+  const renderKey = JSON.stringify([
+    dependenciesState.dataKey,
+    params,
+    wide,
+    [...dependenciesState.expandedRoots].sort(),
+    [...dependenciesState.showAllRoots].sort(),
+    dependenciesState.trail.map((t) => t.key),
+  ]);
+  if (!force && renderKey === dependenciesState.renderKey) return;
+  dependenciesState.renderKey = renderKey;
+
+  const s = data.summary;
+  const countParts = [
+    plural(s.blocked_tasks, "blocked task", "blocked tasks"),
+    plural(s.root_count, "root blocker", "root blockers"),
+  ];
+  if (s.action_root_count > 0) countParts.push(`${s.action_root_count} needing attention`);
+  if (s.cycle_count > 0) countParts.push(plural(s.cycle_count, "cycle", "cycles"));
+  if (s.component_count > 1) countParts.push(plural(s.component_count, "component", "components"));
+  setText(countEl, countParts.join(" · "));
+  show(countEl, true);
+
+  // Preserve keyboard focus & scroll across live refreshes.
+  const active = document.activeElement;
+  const activeInRebuilt = active && (overviewEl.contains(active) || inspectorEl.contains(active) || $("dependencies-groups").contains(active));
+  const savedControlKey = activeInRebuilt ? active.getAttribute("data-dep-control-key") : null;
+  const savedScrollY = window.scrollY;
+  const savedInspectorScroll = inspectorEl.scrollTop;
+
+  renderDependenciesToolbarControls(data, params);
+  setAttr(explorerEl, "data-focused", params.focus ? "1" : null);
+  setAttr(layoutEl, "data-focused", params.focus ? "1" : null);
+
+  const nodesByKey = new Map(data.nodes.map((n) => [n.key, n]));
+  const cyclesByKey = new Map(data.cycles.map((c) => [c.key, c]));
+  const words = depSearchWords(params.q);
+  const selectedComp = selectedDependencyComponent(data, params.comp);
+
+  const filteredRoots = data.roots.filter((root) => (
+    depRootMatchesGroup(root, params.group)
+    && depRootMatchesRepo(root, params.repo, nodesByKey)
+    && (!params.comp || root.component_id === selectedComp)
+    && depRootMatchesWords(root, words, nodesByKey)
+  ));
+
+  const matchingBlockedTasks = words.length
+    ? data.nodes.filter((n) => (
+      n.kind === "task" && n.status === "blocked"
+      && (!params.repo || n.repo === params.repo)
+      && (!params.comp || n.component_id === selectedComp)
+      && depNodeMatchesWords(n, words)
+    ))
+    : [];
+
+  const filterActive = Boolean(words.length || params.group !== "all" || params.repo || params.comp);
+  const filterNote = $("dependencies-filter-note");
+  if (filterActive) {
+    setText(filterNote, `Showing ${plural(filteredRoots.length, "root blocker", "root blockers")} of ${data.roots.length}${matchingBlockedTasks.length ? ` · ${plural(matchingBlockedTasks.length, "matching blocked task", "matching blocked tasks")}` : ""}.`);
+    show(filterNote, true);
+  } else {
+    show(filterNote, false);
+  }
+
+  const overviewFrag = document.createDocumentFragment();
+  if (!filteredRoots.length && !matchingBlockedTasks.length) {
+    overviewFrag.append(el("div", { class: "empty" },
+      el("p", { text: "No root blockers or tasks match the current filters." }),
+      el("button", {
+        class: "btn btn-quiet",
+        type: "button",
+        text: "Reset filters",
+        "data-dep-control-key": "overview:reset-filters",
+        onclick: () => setDependenciesParams({ q: "", group: "all", repo: "", comp: "" }),
+      })));
+  } else {
+    for (const bucket of ["action", "progressing", "settling"]) {
+      const groupRoots = filteredRoots.filter((r) => r.bucket === bucket);
+      if (!groupRoots.length) continue;
+      const meta = DEP_BUCKET_META[bucket];
+      const section = el("section", { class: "dep-bucket", "data-bucket": bucket },
+        el("div", { class: "dep-bucket-head" },
+          el("h2", { class: "dep-bucket-title", text: `${meta.title} (${groupRoots.length})` }),
+          el("p", { class: "dep-bucket-sub", text: meta.sub })));
+      const list = el("ul", { class: "dep-card-list" });
+      for (const root of groupRoots) {
+        list.append(renderRootCard(root, data, nodesByKey, params.focus));
+      }
+      section.append(list);
+      overviewFrag.append(section);
+    }
+
+    if (matchingBlockedTasks.length) {
+      const section = el("section", { class: "dep-bucket", "data-bucket": "matches" },
+        el("div", { class: "dep-bucket-head" },
+          el("h2", { class: "dep-bucket-title", text: `Matching blocked tasks (${matchingBlockedTasks.length})` }),
+          el("p", { class: "dep-bucket-sub", text: "Direct search hits among blocked tasks; inspect any task to see all of its upstream prerequisites." })));
+      const list = el("ul", { class: "dep-card-list" });
+      for (const task of matchingBlockedTasks) {
+        const isCurrent = params.focus === task.key;
+        const card = el("li", {
+          class: "dep-card",
+          "data-bucket": task.is_stuck ? "action" : "progressing",
+          "data-kind": task.kind,
+          "aria-current": isCurrent ? "true" : null,
+        },
+          depMetaRow(task, { componentCount: data.summary.component_count }),
+          el("h3", { class: "dep-title", text: task.title }),
+          task.reason ? el("p", { class: "dep-reason" },
+            el("span", { class: "dep-reason-label", text: "Block reason: " }), task.reason) : null,
+          el("p", {
+            class: "dep-impact",
+            text: `Waits on ${plural(task.upstream_ids.length, "direct prerequisite", "direct prerequisites")} · blocks ${plural(task.downstream_count, "downstream task", "downstream tasks")}`,
+          }));
+        const acts = el("div", { class: "dep-actions" },
+          el("button", {
+            class: isCurrent ? "btn btn-gold" : "btn btn-quiet",
+            type: "button",
+            text: isCurrent ? "Inspecting chain" : "Inspect chain",
+            "data-dep-focus": task.key,
+            "data-dep-control-key": `match:focus:${task.key}`,
+            onclick: () => focusDependencyItem(task.key, { clearTrail: true }),
+          }));
+        const d = depDetailLink(task.destination, `match:detail:${task.key}`);
+        if (d) acts.append(d);
+        card.append(acts);
+        list.append(card);
+      }
+      section.append(list);
+      overviewFrag.append(section);
+    }
+  }
+  overviewEl.replaceChildren(overviewFrag);
+  renderInspector(data, nodesByKey, cyclesByKey, params);
+
+  if (dependenciesState.pendingFocusMove) {
+    dependenciesState.pendingFocusMove = false;
+    const target = params.focus
+      ? $("dependencies-inspector-h") || inspectorEl.querySelector("button, a")
+      : $("dependencies-h");
+    if (target) target.focus({ preventScroll: true });
+  } else if (savedControlKey) {
+    const restored = $("view-dependencies").querySelector(
+      `[data-dep-control-key="${CSS.escape(savedControlKey)}"]`,
+    );
+    if (restored) restored.focus({ preventScroll: true });
+    else $("dependencies-h").focus({ preventScroll: true });
+    window.scrollTo({ top: savedScrollY });
+    inspectorEl.scrollTop = savedInspectorScroll;
+  }
+}
+
+function wireDependencies() {
+  $("dependencies-retry").addEventListener("click", retryDependencies);
+  const searchInput = $("dependencies-search-input");
+  const searchClear = $("dependencies-search-clear");
+  searchInput.addEventListener("input", () => {
+    setDependenciesParams({ q: searchInput.value });
+  });
+  searchClear.addEventListener("click", () => {
+    searchInput.value = "";
+    setDependenciesParams({ q: "" });
+    searchInput.focus({ preventScroll: true });
+  });
+  $("dependencies-repo").addEventListener("change", (event) => {
+    setDependenciesParams({ repo: event.target.value });
+  });
+  $("dependencies-component").addEventListener("change", (event) => {
+    setDependenciesParams({ comp: event.target.value });
+  });
 }
 
 /* Opens a Backlog section (if closed) and persists that the same way every
@@ -6950,7 +7965,7 @@ function afterTalkPaint() {
 function acceptTalkUpdate(talk) {
   if (state.talkDetail.id !== talk.id) return;
   cancelDetailSections();
-  state.talkDetail.talk = { ...state.talkDetail.talk, ...talk };
+  state.talkDetail.talk = { ...state.talkDetail.talk, pending_messages: [], ...talk };
   loadTalk(talk.id, { background: true });
 }
 
@@ -6978,7 +7993,9 @@ async function loadTalk(id, { background = false, recoverVersion = true } = {}) 
       trackTalkThinking(talk, observed);
       if (!current()) return;
       detail.coreLoaded = true;
-      detail.talk = { ...detail.talk, ...talk };
+      // The server omits an empty queue, so a merged snapshot would keep the
+      // last non-empty one after the session took it.
+      detail.talk = { ...detail.talk, pending_messages: [], ...talk };
       applyTalkSections(detail);
       sectionNotice("talk-meta", "talk-core-state", "");
       renderTalk();
@@ -7105,13 +8122,13 @@ function renderTalkTasks(talk) {
   show(link, Boolean(progress && progress.state === "incomplete"));
   show($("talk-task-progress-note"), Boolean(progress && progress.state === "complete"));
   if (!progress) {
-    setText(text, "Tasks filed from this chat: not loaded yet.");
+    setText(text, "Linked tasks: not loaded yet.");
   } else if (progress.state === "none") {
-    setText(text, "No tasks filed from this chat.");
+    setText(text, "No linked tasks.");
   } else if (progress.state === "complete") {
-    setText(text, `Tasks filed from this chat: all ${progress.total} complete.`);
+    setText(text, `Linked tasks: all ${progress.total} complete.`);
   } else {
-    setText(text, "Tasks filed from this chat: ");
+    setText(text, "Linked tasks: ");
     setText(link, `${progress.total - progress.done} of ${progress.total} unfinished`);
     link.onclick = () => {
       panel.open = true;
@@ -7232,7 +8249,7 @@ function renderTalk() {
     show($("talk-tasks-panel"), false);
     renderTalkGoal(null);
     show($("talk-task-progress"), !gone);
-    setText($("talk-task-progress-text"), "Tasks filed from this chat: not loaded yet.");
+    setText($("talk-task-progress-text"), "Linked tasks: not loaded yet.");
     show($("talk-task-progress-open"), false);
     show($("talk-task-progress-note"), false);
     show($("talk-say"), false);
@@ -7365,12 +8382,14 @@ function renderTalk() {
   const uploading = talkAttachmentsBusy();
   $("f-talk-say").disabled = state.talkStatusRequests.has(talk.id);
   $("talk-send").disabled = uploading || state.talkStatusRequests.has(talk.id);
-  setText($("talk-send"), uploading ? "Uploading…" : busy ? "Queue next" : "Send");
+  // A message sent while an omp turn runs is steered into it.
+  setText($("talk-send"), uploading ? "Uploading…" : busy ? "Steer" : "Send");
   renderTalkPending(talk);
   renderTalkAgent(talk, busy);
   renderTalkPersona(talk, busy);
   renderTalkImplementers(talk, busy);
   show($("talk-wait"), busy);
+  if (!busy) show($("talk-live"), false);
   renderTalkDelete(talk);
 }
 
@@ -7701,6 +8720,7 @@ function tickTalkWaits() {
   const wait = state.talkDetail.id ? state.talkWaits.get(state.talkDetail.id) : undefined;
   if (!wait) {
     show(box, false);
+    show($("talk-live"), false);
     return;
   }
   const secs = Math.max(Math.round((now - wait.waitFrom) / 1000), 0);
@@ -7709,6 +8729,50 @@ function tickTalkWaits() {
     : "The agent is looking into it.");
   setText(box.querySelector(".waiting-secs"), `${secs}s`);
   show(box, true);
+  pollTalkLive(state.talkDetail.id);
+}
+
+/* An omp turn streams: `GET /api/talks/{id}/live` holds the reply so far and
+   the tool it is running. Polled once a second by the wait timer, one request
+   at a time, with plain fetch so the global busy indicator stays quiet. */
+let talkLiveInFlight = false;
+async function pollTalkLive(id) {
+  if (talkLiveInFlight) return;
+  talkLiveInFlight = true;
+  try {
+    const res = await fetch(API.talkLive(id), { priority: "low" });
+    if (state.talkDetail.id !== id || !state.talkWaits.has(id)) return;
+    const live = res.status === 200 ? await res.json() : null;
+    renderTalkLive(live);
+  } catch {
+    /* The next tick asks again; a missed snapshot only delays the stream. */
+  } finally {
+    talkLiveInFlight = false;
+  }
+}
+
+function renderTalkLive(live) {
+  const box = $("talk-live");
+  const text = live?.text?.trim() || "";
+  const activity = live?.stopping ? "Stopping…" : (live?.activity || "");
+  setText(box.querySelector(".talk-live-activity"), activity);
+  show(box.querySelector(".talk-live-activity"), Boolean(activity));
+  setText(box.querySelector(".talk-live-text"), text);
+  show(box.querySelector(".talk-live-text"), Boolean(text));
+  show(box, Boolean(text || activity));
+  // Only a working omp session can stop; an idle resident one just waits.
+  show($("talk-stop"), Boolean(live?.busy) && !live.stopping);
+}
+
+async function stopTalkTurn() {
+  const id = state.talkDetail.id;
+  if (!id) return;
+  try {
+    await request(API.talkStop(id), { method: "POST" });
+    announce("Asked the agent to stop.");
+  } catch (error) {
+    talkError(`Could not stop the agent: ${error.message}`);
+  }
 }
 
 function beginTalkTurn(id, since, target, pending = null) {
@@ -7723,7 +8787,10 @@ function beginTalkTurn(id, since, target, pending = null) {
 function endTalkTurn(id) {
   if (!state.talkWaits.has(id)) return;
   state.talkWaits.delete(id);
-  if (state.talkDetail.id === id) show($("talk-wait"), false);
+  if (state.talkDetail.id === id) {
+    show($("talk-wait"), false);
+    show($("talk-live"), false);
+  }
   if (state.talkWaits.size === 0 && state.talkWaitTimer) {
     clearInterval(state.talkWaitTimer);
     state.talkWaitTimer = null;
@@ -10791,7 +11858,7 @@ function loadQueue(change) {
     state.queue = list;
     renderStoreList(partial, renderQueue);
     refreshSearch("tasks");
-  }, error => dependenciesLoaded("queue", error));
+  });
 }
 
 async function loadStats({ background = false, queueOnly = false } = {}) {
@@ -10909,7 +11976,7 @@ function loadQuestions() {
     if (state.route.name === "run" && state.detail.run) renderRunDetail();
     if (state.questions.length) loadQuestionOrigins();
     else sectionNotice("questions-h", "questions-origin-state", "");
-  }, error => dependenciesLoaded("questions", error));
+  });
 }
 
 /* ---- notification centre ------------------------------------------------
@@ -11553,6 +12620,7 @@ async function applyRevisions_(source) {
   /* Same reason, read before the revisions are overwritten. */
   const taskStale = queueRev !== state.rev.queue || runsRev !== state.rev.runs
     || questionsRev !== state.rev.questions;
+  const dependenciesStale = queueRev !== state.rev.queue || questionsRev !== state.rev.questions;
   const talkStale = queueRev !== state.rev.queue || talksRev !== state.rev.talks;
   /* Row status is derived from tasks, decisions and questions as well as the
      transcript, so those moving refreshes the list with no new message. */
@@ -11582,6 +12650,9 @@ async function applyRevisions_(source) {
   }
   if (statsStale && state.route.name === "stats") {
     jobs.push(loadStats({ background: true, queueOnly: runsRev === state.rev.runs }));
+  }
+  if (dependenciesStale && state.route.name === "dependencies") {
+    jobs.push(loadDependencies({ background: true }));
   }
   if (questionsRev !== state.rev.questions) {
     state.rev.questions = questionsRev;
@@ -11664,7 +12735,22 @@ function subscribe() {
 
 /* ---- routing ----------------------------------------------------------- */
 function parseRoute() {
-  const parts = location.hash.replace(/^#\/?/, "").split("/").filter(Boolean);
+  const rawHash = location.hash.replace(/^#\/?/, "");
+  const [depPath, depQuery = ""] = rawHash.split("?");
+  if (depPath === "dependencies" || depPath.startsWith("dependencies/")) {
+    const depParts = depPath.split("/").filter(Boolean);
+    const params = new URLSearchParams(depQuery);
+    const group = params.get("group") || "all";
+    return {
+      name: "dependencies",
+      id: params.get("focus") || (depParts[1] ? decodeURIComponent(depParts[1]) : null),
+      q: params.get("q") || "",
+      group: DEP_GROUPS.some((g) => g.id === group) ? group : "all",
+      repo: params.get("repo") || "",
+      comp: params.get("comp") || "",
+    };
+  }
+  const parts = rawHash.split("/").filter(Boolean);
   if (parts[0] === "tasks" && parts[1]) return { name: "task", id: decodeURIComponent(parts[1]) };
   if (parts[0] === "queue" && parts[1] && parts[2] === "runs" && parts[3]) {
     /* A run opened from a task: the Backlog stays the list beside it. */
@@ -11676,7 +12762,6 @@ function parseRoute() {
   }
   if (parts[0] === "queue" && parts[1]) return { name: "queue", id: decodeURIComponent(parts[1]) };
   if (parts[0] === "queue") return { name: "queue", id: null };
-  if (parts[0] === "dependencies") return { name: "dependencies", id: null };
   if (parts[0] === "stats") return { name: "stats", id: null };
   if (parts[0] === "settings") return { name: "settings", id: null };
   if (parts[0] === "questions") return { name: "questions", id: parts[1] ? decodeURIComponent(parts[1]) : null };
@@ -11851,8 +12936,17 @@ function markSelected() {
 }
 
 function applyRoute() {
+  const prevRoute = state.route;
   const route = parseRoute();
-  const changed = route.name !== state.route.name || route.id !== state.route.id || route.inquiry !== state.route.inquiry;
+  const changed = route.name !== prevRoute.name || route.id !== prevRoute.id || route.inquiry !== prevRoute.inquiry;
+  const depParamsChanged = route.name === "dependencies" && (
+    prevRoute.name !== "dependencies"
+    || route.id !== prevRoute.id
+    || route.q !== prevRoute.q
+    || route.group !== prevRoute.group
+    || route.repo !== prevRoute.repo
+    || route.comp !== prevRoute.comp
+  );
   if (changed) {
     cancelDetailSections();
     cancelTalkPosition();
@@ -11940,7 +13034,7 @@ function applyRoute() {
   if (changed && split) {
     const pane = split.detail ? $(`view-${split.detail}`) : null;
     if (pane) pane.scrollTop = 0;
-  } else if (changed) {
+  } else if (changed && !(route.name === "dependencies" && prevRoute.name === "dependencies" && splitMedia && splitMedia.matches)) {
     window.scrollTo({ top: 0 });
   }
   markSelected();
@@ -11966,7 +13060,13 @@ function applyRoute() {
     state.queueFocus = route.id;
     renderQueue();
   }
-  if (changed && route.name === "dependencies") renderDependencies();
+  if (route.name === "dependencies") {
+    syncDependenciesToolbar(depRouteParams(route));
+    if (dependenciesState.loaded) renderDependencies({ force: depParamsChanged });
+    if (prevRoute.name !== "dependencies" || !dependenciesState.loaded) {
+      loadDependencies({ background: dependenciesState.loaded });
+    }
+  }
   /* Fetched on arrival rather than at boot - see state.stats's own comment -
      so every visit re-reads the current numbers even if nothing changed on
      the stream since the last visit. */
@@ -13115,7 +14215,7 @@ function onPageShow(event) {
 
 function wire() {
   splitDivider.wireUp();
-  $("dependencies-retry").addEventListener("click", retryDependencies);
+  wireDependencies();
   $("stats-unreadable-close").addEventListener("click", () => {
     if (state.stats) {
       saveUnreadableDismissed(state.stats.runs_unreadable);
@@ -13166,6 +14266,8 @@ function wire() {
   $("runs-filter-clear").addEventListener("click", clearRunsFilter);
 
   wireSearchBox("tasks", $("queue-search-input"), $("queue-search-clear"), setQueueSearch);
+  $("queue-scope").addEventListener("change", (event) => selectQueueScope(event.target.value));
+  $("queue-filter-clear").addEventListener("click", clearQueueFilters);
   wireSearchBox("runs", $("runs-search-input"), $("runs-search-clear"), setRunsSearch);
   wireSearchBox("chats", $("talks-search-input"), $("talks-search-clear"), setTalksSearch);
 
@@ -13206,6 +14308,7 @@ function wire() {
   $("talks-mark-all-read").addEventListener("click", markAllTalksRead);
   $("talk-say").addEventListener("submit", sendTalkTurn);
   $("talk-close-go").addEventListener("click", closeTalk);
+  $("talk-stop").addEventListener("click", stopTalkTurn);
   $("f-talk-say").addEventListener("input", () => renderTalkClose());
   $("talk-agent").addEventListener("change", switchTalkAgent);
   $("talk-persona").addEventListener("change", switchTalkPersona);
@@ -13214,7 +14317,7 @@ function wire() {
   wireRunPanels();
   wireRunTabs();
   $("runs-scope").addEventListener("change", (event) => {
-    const [section, repo] = event.target.value ? JSON.parse(event.target.value) : [null, null];
+    const [section, repo] = parseScopeValue(event.target.value);
     if (!section) clearRunsScope();
     else selectRunsFilter(section, repo, true);
   });

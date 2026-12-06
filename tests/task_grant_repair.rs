@@ -51,6 +51,8 @@ async fn stopped(review: bool) -> (common::Fixture, Task, Runner, Request) {
     let request = Request {
         replace_request: None,
         evidence_digest: None,
+        reopen_occurrence: None,
+        confirm_legacy_reopen_hold: None,
         tip: None,
         instruction: None,
         task: task.id.clone(),
@@ -90,6 +92,12 @@ fn command(request: &Request) -> std::process::Command {
         "--reason",
         &request.reason,
     ]);
+    if let Some(occurrence) = &request.reopen_occurrence {
+        command.args(["--reopen-occurrence", occurrence]);
+    }
+    if let Some(confirmation) = &request.confirm_legacy_reopen_hold {
+        command.args(["--confirm-legacy-reopen-hold", confirmation]);
+    }
     command
 }
 
@@ -155,7 +163,8 @@ async fn exhausted_gate_grant_is_idempotent_and_repairs_the_exact_queued_run() {
     let after = RunState::load(&request.run).unwrap();
     let queued = Queue::open().get(&task.id).unwrap();
     assert_eq!(queued.runs, vec![request.run.clone()]);
-    assert_eq!(queued.status, TaskStatus::Done, "{:?}", queued.last_error);
+    assert_eq!(queued.status, TaskStatus::Held, "{:?}", queued.last_error);
+    assert!(queued.has_awaiting_landing_cause(), "{:?}", queued.hold_reason);
     assert_eq!(serde_json::to_value(&after.config).unwrap(), snapshot);
     assert_eq!(after.repair_grants.len(), 1);
     assert_eq!(after.repair_grants[0].spent, 1);
@@ -169,7 +178,9 @@ async fn exhausted_gate_grant_is_idempotent_and_repairs_the_exact_queued_run() {
     assert_eq!(after.gate_head.as_ref(), Some(&head));
     assert!(after.gate.iter().all(|o| o.ok()));
     assert_eq!(accepted(&request), receipt, "settled retries do not queue another pass");
-    assert_eq!(Queue::open().get(&task.id).unwrap().status, TaskStatus::Done);
+    let settled = Queue::open().get(&task.id).unwrap();
+    assert_eq!(settled.status, TaskStatus::Held);
+    assert!(settled.has_awaiting_landing_cause());
 }
 }
 
@@ -254,6 +265,119 @@ async fn accepted_grant_survives_restart_but_changed_head_or_decision_prevents_c
 }
 }
 
+/// Same shape as a mistaken bulk completion: review budget spent, task Done,
+/// reopened into a manual hold, then repaired in place by one explicit grant.
+fn reopened(request: &mut Request, task: &Task) -> String {
+    let queue = Queue::open();
+    let mut held = queue.get(&task.id).unwrap();
+    held.status = TaskStatus::Done;
+    let state = RunState::load(&request.run).unwrap();
+    held.reopen(magi::queue::CompletionContext::from_run(
+        magi::queue::CompletionActor::Cli,
+        Some("completion was mistaken".into()),
+        &held.clone(),
+        &state,
+    ))
+    .unwrap();
+    queue.put(&mut held).unwrap();
+    assert_eq!(held.status, TaskStatus::Held);
+    let occurrence = held.completion_history.last().unwrap().occurrence.clone();
+    request.reopen_occurrence = Some(occurrence.clone());
+    occurrence
+}
+
+common::e2e! {
+async fn reopen_hold_is_lifted_only_by_its_own_occurrence_and_repairs_the_same_run() {
+    let (_fx, task, runner, mut request) = stopped(true).await;
+    let occurrence = reopened(&mut request, &task);
+    let ordinary = Request { reopen_occurrence: None, ..request.clone() };
+    refused(&ordinary, "owner hold");
+    let wrong = Request { reopen_occurrence: Some("other".into()), ..request.clone() };
+    refused(&wrong, "not the unchanged hold");
+    let receipt = accepted(&request);
+    assert_eq!(accepted(&request), receipt, "a retry returns the receipt without a second grant");
+    let queued = Queue::open().get(&task.id).unwrap();
+    assert_eq!(queued.status, TaskStatus::Queued);
+    assert_eq!(queued.repair_grants.len(), 1);
+    assert_eq!(queued.runs, task.runs);
+    assert_eq!(queued.resume_override.as_ref().unwrap().pinned_run.as_ref(), Some(&request.run));
+    assert_eq!(queued.completion_history.last().unwrap().occurrence, occurrence);
+    let mut resumed = Runner::resume(&request.run).unwrap();
+    resumed.execute().await.unwrap();
+    assert_eq!(resumed.state.id, runner.state.id);
+    assert_eq!(resumed.state.repair_grants[0].spent, 1);
+    assert!(resumed.state.reviews.len() > runner.state.reviews.len());
+}
+}
+
+common::e2e! {
+async fn a_later_hold_or_foreign_reopen_claim_keeps_the_hold_even_with_the_same_reason() {
+    let (_fx, task, _runner, mut request) = stopped(true).await;
+    reopened(&mut request, &task);
+    let queue = Queue::open();
+    let mut again = queue.get(&task.id).unwrap();
+    let mut stale = again.clone();
+    let reason = again.hold_reason.clone();
+    again.hold_manual(reason);
+    queue.put(&mut again).unwrap();
+    queue.put(&mut stale).unwrap();
+    let confirmed = Request {
+        confirm_legacy_reopen_hold: Some(format!(
+            "{}/{}",
+            again.held_at.unwrap(), again.operator_decided_at.unwrap()
+        )),
+        ..request.clone()
+    };
+    refused(&confirmed, "not the unchanged hold");
+    refused(&request, "not the unchanged hold");
+    assert_eq!(RunState::load(&request.run).unwrap().repair_grants.len(), 0);
+    assert_eq!(Queue::open().get(&task.id).unwrap().status, TaskStatus::Held);
+}
+}
+
+common::e2e! {
+async fn legacy_reopen_requires_explicit_current_hold_confirmation() {
+    let (_fx, task, runner, mut request) = stopped(true).await;
+    reopened(&mut request, &task);
+    let queue = Queue::open();
+    let path = queue.path_of(&task.id);
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    record.as_object_mut().unwrap().remove("reopen_hold");
+    record["schema"] = serde_json::json!(26);
+    let reopened_at = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(5);
+    record["completion_history"].as_array_mut().unwrap().last_mut().unwrap()["at"] =
+        serde_json::json!(reopened_at);
+    record["held_at"] = serde_json::json!(reopened_at);
+    // A later same-reason hold preserves held_at but stamps a new decision.
+    let decided = reopened_at + jiff::SignedDuration::from_secs(1);
+    record["operator_decided_at"] = serde_json::json!(decided);
+    std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+    refused(&request, "not the unchanged hold");
+    let mut held = queue.get(&task.id).unwrap();
+    assert_eq!(held.status, TaskStatus::Held);
+    assert!(held.repair_grants.is_empty());
+    assert!(held.resume_override.is_none());
+    assert!(RunState::load(&request.run).unwrap().repair_grants.is_empty());
+    // A routine save must preserve the ambiguous provenance across upgrades.
+    queue.put(&mut held).unwrap();
+    request.confirm_legacy_reopen_hold = Some(format!("{reopened_at}/{reopened_at}"));
+    refused(&request, "not the unchanged hold");
+    request.confirm_legacy_reopen_hold = Some(format!("{reopened_at}/{decided}"));
+    let receipt = accepted(&request);
+    assert_eq!(accepted(&request), receipt);
+    let queued = queue.get(&task.id).unwrap();
+    assert_eq!(queued.status, TaskStatus::Queued);
+    assert_eq!(queued.runs, task.runs);
+    assert_eq!(queued.resume_override.as_ref().unwrap().pinned_run.as_ref(), Some(&request.run));
+    let mut resumed = Runner::resume(&request.run).unwrap();
+    resumed.execute().await.unwrap();
+    assert_eq!(resumed.state.id, runner.state.id);
+    assert_eq!(resumed.state.repair_grants[0].spent, 1);
+    assert!(resumed.state.reviews.len() > runner.state.reviews.len());
+}
+}
+
 common::e2e! {
 async fn automatic_budget_hold_admits_only_an_explicit_same_run_repair() {
     let mut fx = fixture(home_lock().await, Judges::Unanimous, true);
@@ -292,7 +416,8 @@ async fn automatic_budget_hold_admits_only_an_explicit_same_run_repair() {
         head: magi::git::rev_parse(&run.winner().unwrap().worktree, "HEAD").await.unwrap(),
         expect_pass: run.passes.last().unwrap().index, request: "budget-review-1".into(),
         reason: "Repair the retained review once".into(), tip: None, instruction: None,
-        replace_request: None, evidence_digest: None,
+        replace_request: None, evidence_digest: None, reopen_occurrence: None,
+        confirm_legacy_reopen_hold: None,
     };
     // Launch a fixture chat seat so the control bridge, not the CLI environment,
     // distinguishes an automatic report from the owner's current request.
@@ -448,7 +573,8 @@ async fn automatic_budget_hold_admits_only_an_explicit_same_run_repair() {
     queue.put(&mut stale_queued).unwrap();
     assert_eq!(accepted(&request), receipt);
     let finished = queue.get(&task.id).unwrap();
-    assert_eq!(finished.status, TaskStatus::Done);
+    assert_eq!(finished.status, TaskStatus::Held);
+    assert!(finished.has_awaiting_landing_cause());
     assert_eq!(finished.runs, held.runs);
     assert!(finished.resume_override.is_none());
 }
@@ -1119,6 +1245,8 @@ async fn stopped_with_pre_gate(
     let request = Request {
         replace_request: None,
         evidence_digest: None,
+        reopen_occurrence: None,
+        confirm_legacy_reopen_hold: None,
         tip: None,
         instruction: None,
         task: task.id.clone(),

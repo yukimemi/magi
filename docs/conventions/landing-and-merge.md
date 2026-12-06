@@ -126,6 +126,19 @@ findings, contested hand-off, approval, and armed head. None is copied from the
 predecessor. Checks start unknown and land awaits the newly pushed SHA before
 deciding. Follow-ups are filed only after this run confirms merge; the old
 run's deputy tasks naming this PR remain held with a `[superseded]` reason.
+
+**A stopped `Ready` owner remains terminal.** The bounded PR observation
+pass compares the recorded base SHA with a freshly fetched base tip and
+requires a `DIRTY` or `BEHIND` open PR. Both SHAs appear in the attention
+detail and the `stale-pr:<run>` warning notice, independently of the old
+run's base-sync budget. Recover its task with `magi task recover-pr <task> --pr
+<url> --head <public-full-sha> --disposition land`. The successor selects
+the public implementation by lease, rebases locally, and verifies before
+updating the same PR. A content conflict stops with the exact head and
+base tip for `magi task grant-repair --kind base-conflict`; it is not an
+automatic fixer dispatch. Fresh landing approval is mandatory. Unknown
+forge observations neither authorize recovery nor erase the stale marker.
+
 Legacy PR heads (`magi/<run>/<label>`) are not migrated or automatically closed
 by task-head publication; existing evidence-based closure rules still apply.
 
@@ -584,3 +597,31 @@ return `land::GhOutput { ok, stdout, stderr }` (keeping `GH_REPO` stripped):
   (including `404` responses and refused-merge output) are preserved.
 - Non-empty `stderr` on exit 0 is logged via `tracing::debug!` inside
   `GhOutput::from_output` without recording command arguments.
+
+## Revised instruction on a retained run (`instruction_revision_control`)
+
+`retry` edits only the task; a run holding an older `task_instruction_rev` stays
+unresumable (`daemon::compatible_run_instruction`), and that fence is not
+loosened. The one way across it is `magi task control adopt-instruction <run>
+--request <id> --head <sha>` (terminal or explicit owner chat input, never a
+standing or goal turn):
+
+- Receipt phases `prepared` → `authorized` → `applied`; the same request id and
+  arguments replay from the saved phase, other arguments are refused.
+- Admission proves, under the task claim, owner lock and maintenance lease: a
+  dead driver, latest task ownership, a newer task generation, no in-flight
+  repair or owner stop, spare `land_rounds`, and local HEAD = saved
+  `pr_pushed_head` = public branch = observed open PR head = `--head`.
+- Adoption rewrites `instruction`/`task_instruction`/`task_instruction_rev`,
+  records a `Revision`, files one `MergeRepair` on the same PR, and drops
+  `land_approval`, `land_armed_head` and the head verification. Queued answers
+  to the revoked approval resolve `Stale` (`approval_revoked_by_revision`). The
+  existing repair path then runs the fixer, a fresh review wave, E2E and gate,
+  and asks a new head-bound approval.
+- A failed revision repair stays held on ordinary resume. Only completion of
+  the repair bound to the latest instruction revision permits normal landing;
+  explicit recovery must review the revised instruction, not reuse the old review.
+- `run.pr_publication` is saved before a repair push. `land` treats a forge
+  still showing the leased head as lagging only when that checkpoint, the saved
+  lease, retained HEAD and the public ref all name the new commit; any other
+  head still refuses with `public head moved outside this run`.

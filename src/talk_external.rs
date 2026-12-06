@@ -100,6 +100,44 @@ fn owner_input(
     Ok(owner.is_some())
 }
 
+/// Verify that `turn_index` is either not a CLI submission or carries a valid,
+/// uncorrupted durable [`OwnerBinding`] matching the persisted transcript turn.
+///
+/// Returns `Ok(Some(request_id))` for a verified `send-owner` turn, `Ok(None)`
+/// when `turn_index` was not submitted via CLI ingress, and `Err` for external
+/// or unbound/tampered CLI turns.
+pub(crate) fn verify_owner_turn(
+    store: &Talks,
+    talk: &Talk,
+    turn_index: usize,
+) -> Result<Option<String>> {
+    let matches: Vec<&Request> = talk
+        .external_requests
+        .iter()
+        .filter(|r| r.input_turn == turn_index)
+        .collect();
+    if matches.is_empty() {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        matches.len() == 1,
+        "ambiguous CLI submission provenance for this turn"
+    );
+    let record = matches[0];
+    let binding = read_binding(store, &record.request)?;
+    let is_owner = owner_input(
+        &talk.id,
+        talk.turns.get(turn_index),
+        record,
+        binding.as_ref(),
+    )?;
+    anyhow::ensure!(
+        is_owner,
+        "external CLI submissions cannot authorize immediate task filing"
+    );
+    Ok(Some(record.request.clone()))
+}
+
 fn ingress(owner: bool) -> &'static str {
     if owner { "owner" } else { "external" }
 }
@@ -367,6 +405,21 @@ async fn submit(
             None => Ok(binding_status(&binding)),
         };
     }
+    // CLI requests need their own correlated turn and worker. Let an idle
+    // resident finish and release ownership, without holding the publication
+    // fence while waiting (its successor may need that fence to finish).
+    if crate::omp_rpc::request_leave(
+        &live_path(store, &talk.id),
+        &live_stop_path(store, &talk.id),
+    )? {
+        let deadline = std::time::Instant::now() + Duration::from_secs(35);
+        while store.turn_held(&talk.id) || crate::chat_worker::turn_worker_active(store, &talk.id) {
+            if std::time::Instant::now() >= deadline {
+                return Ok(json!({"talk":talk.id,"request":request,"status":"busy"}));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
     let Some(_publication) = crate::chat_worker::try_publication_guard(store, &talk.id)? else {
         return Ok(json!({"talk":talk.id,"request":request,"status":"busy"}));
     };
@@ -591,7 +644,7 @@ pub(crate) async fn run_worker(store: &Talks, id: &str, request: &str) -> Result
                 .body
                 .clone();
             drop(publication);
-            let (cfg, _) = Config::discover(&talk.repo, None)?;
+            let cfg = talk.config()?;
             return super::respond_at(&lease, &mut talk, store, &cfg, &text, Some(index)).await;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;

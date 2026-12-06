@@ -465,10 +465,23 @@ consuming ordinary or urgent concurrency slots.
   Dependencies (`blocked`), manual/machine holds, the active interrupt gate,
   quota cooldown, disk admission, repository coordination, resource waits,
   merge approvals, and claim exclusivity remain enforced.
-- **Owner-only & independent of urgent:** agent seats, chats, and standing
-  recovery cannot enable `--immediate`. `immediate` and `urgent` are stored
-  independently so both may be set on the same task; clearing immediate leaves
-  a saved `urgent` setting intact.
+- **Owner-only & independent of urgent:** ordinary agent seats, external
+  messages, automatic/goal turns, and standing recovery cannot enable
+  `--immediate`. From an explicit owner chat turn (Web Chat or local
+  `magi talk send-owner`), `magi task add --immediate --request <id> ...`
+  dispatches `Operation::AddImmediate` exclusively over the authenticated chat
+  control bridge (never falling back to local store writes), binds the durable
+  request receipt to the conversation, owner turn occurrence, normalized
+  repository, and complete filing parameters, and preserves idempotency across
+  exact retries. `magi task immediate <ID> [--clear]` changes an existing
+  unclaimed queued or held task from the terminal; in an explicit owner chat
+  turn, `magi task immediate <ID> [--clear] --request <id>` does the same
+  through `Operation::SetImmediate` over the authenticated bridge only (any
+  repository; no hold release, urgent or priority change; running/done/claimed
+  tasks refused; the receipt is bound to the owner turn, full task id and
+  value; replays return the saved result; an interrupted request fails closed).
+  `immediate` and `urgent` are stored independently so both may be set on the
+  same task; clearing immediate leaves a saved `urgent` setting intact.
 - **Persisted mode, reservation lane, and admission status:** immediate tasks
   reserve the dedicated `immediate` lane (separate from `ordinary`, `urgent`,
   and decision-only `decision` resumes) across scheduler replacement and
@@ -480,15 +493,16 @@ consuming ordinary or urgent concurrency slots.
 
 | verb | |
 |---|---|
-| `magi task add` | file work; text, `--file`, `--issue`, or stdin |
+| `magi task add` | file work; text, `--file`, `--issue`, `--investigation`, or stdin |
 | `magi task list` | the backlog, newest first |
 | `magi task show <id>` | one task in full |
 | `magi task immediate <id> [--clear]` | owner-only: enable or disable immediate execution on an unclaimed queued or held task |
 | `magi task urgent <id> [--clear]` | enable or disable urgent on an unclaimed queued or held task |
+| `magi task investigation <id> [--clear]` | mark a task as an investigation (findings-only, exempt from landing audit) or return it to a change task |
 | `magi task implementers <id> <count>` | change implementers on a queued or held task (1 = Solo, 2–3 = competition) |
 | `magi task build-cache <id> shared\|isolated\|default` | set or clear the build cache override on an unclaimed queued or held task |
 | `magi task hold` / `release` | park work, or give it a real second chance |
-| `magi task done` | mark it finished, for work that landed by a route the loop did not see |
+| `magi task done` | mark it finished once landing is confirmed (or with `--result` for investigations, or `--discard --reason`) |
 | `magi task rm` | delete it |
 
 `done` and `release` are one keystroke apart and do opposite things. Reach for
@@ -551,9 +565,22 @@ Without a chat control channel, `magi task done` records a supplied chat ID
 as actor provenance even if no conversation record exists. The ID does not
 authorize chat control operations.
 
-**Done is not proof of merge.** Closing an unfinished latest run requires
+**Done requires confirmed landing (or explicit discard / investigation findings).**
+A `Ready` run without a confirmed merge into its target base settles to **Held**
+(awaiting landing) with its branch and attempt count preserved rather than
+closing the task or re-competing. Closing an unlanded change task requires
 `--discard --reason "<text>"` (or the Web discard confirmation and reason); this
-records an intentional closure, not a successful delivery. Web **Mark done**
+records an intentional closure, not a successful delivery. Investigations
+(`magi task add --investigation` or `magi task investigation <ID>`) are exempt
+from landing holds and auditing, but require nonblank findings bound to the
+current instruction generation (`--result "<text>"`); editing the instruction
+invalidates earlier findings even if later reverted (title-only edits preserve
+them). Housekeeping also runs a bounded, timeout-guarded landing audit over
+completed change tasks (caching `landed` / `not_landed` / `unknown` without
+changing task state, alerting only on confirmed non-landings) and promotes
+awaiting-landing holds once landing is confirmed. Aggregated audit alerts
+are delivered to a dedicated conversation per repository, without changing
+any member task's chat association. Web **Mark done**
 opens that explicit confirmation when the server refuses unmerged work, showing
 the retained run, status, branches and PR. Every completion
 path records its evidence, including automatic settlement and structured done.
@@ -981,9 +1008,8 @@ cannot approve merges, answer owner decisions, file or mutate tasks, or use
 the standing-chat control bridge. External turns run as
 `MAGI_NODE=external-chat`; the CLI rejects mutating commands early, allowing
 task `list`/`show` and other read-only inspection instead. They cannot send,
-post, or register watches recursively. Existing `talk post` (task-seat
-transcript reports) and `talk watch` (authorized standing-chat background jobs)
-retain their separate behavior. This restriction does **not** change the OS
+or post recursively. Existing `talk post` (task-seat transcript reports)
+retains its separate behavior. This restriction does **not** change the OS
 file sandbox, repository write policy, network access, or the permissions of
 the account running either CLI; a sender label is not an OS security boundary.
 
@@ -1073,13 +1099,13 @@ Unix のチャット席では継承 FD、Windows ではローカル名前付き�
 | command | effect |
 |---|---|
 | `magi task control reconcile-repair-grant <task> --run <run> --receipt <id> --head <sha> --expect-pass <n> --question <id> --answer-at <timestamp> --request <id> --reason <text>` | Re-queue an accepted, unspent repair receipt invalidated by its original answer being applied after acceptance. Requires explicit owner authorization and exact original answer evidence; adds no repair budget. See [repair budget workflow](docs/repair-budget.md). |
-| `magi task grant-repair <task> --run <run> --kind gate\|review\|base-conflict --rounds <1..=3> --head <sha> --expect-pass <n> --request <id> --reason <text>` | Queue an additional bounded repair on the exact stopped run. The chat equivalent is `magi task control grant-repair` with the same arguments. See [repair budget workflow](docs/repair-budget.md) for receipts, retries and ownership checks. No merge approval is granted. |
+| `magi task grant-repair <task> --run <run> --kind gate\|review\|base-conflict --rounds <1..=3> --head <sha> --expect-pass <n> --request <id> --reason <text> [--reopen-occurrence <id>]` | Queue an additional bounded repair on the exact stopped run. The chat equivalent is `magi task control grant-repair` with the same arguments. `--reopen-occurrence` (review/gate only) lifts the manual hold left by that `task control reopen` while pinning the same run. Legacy ambiguous holds additionally require `--confirm-legacy-reopen-hold <held_at>/<operator_decided_at>` and fresh owner approval. See [repair budget workflow](docs/repair-budget.md) for receipts, retries and ownership checks. No merge approval is granted. |
 | `magi task reassign <task> --repo <selector>` | changes the repository for future execution, preserving task identity, conversation, evidence and run history. Accepts the same paths, owner/repo and unique short names as task add. Queued tasks remain queued; held tasks remain held; stopped failed/parked tasks become held and need release. Active or unknown drivers, retained PRs, unfinished receipts and repository-bound review/import selections must be resolved first. Old runs and questions cannot resume the previous repository, even after moving back. Branches and PRs are never moved or adopted. |
 | `magi task control reassign <task> --repo <selector>` | the same transaction through the authenticated standing-chat bridge. Use it for a clear owner request to move implementation elsewhere; if the channel is unavailable, report the launcher/backend infrastructure error. Reopening the conversation does not repair descriptor propagation. Never edit queue files or repeatedly resume the old run. Queue task actions also offer repository reassignment. |
 | `magi task control recover-base <full run id> --request <id> --head <retained-sha>` | explicitly authorizes bounded recovery of exhausted base movement and queues that exact run through the inherited chat channel. Inspect the retained HEAD; reuse identical request arguments after interruption. Generic resume grants no recovery budget. |
 | `magi task control recover-base <full run id> --request <id> --head <full-sha> --evidence-digest <digest>` | for the recognized Windows scratch-preparation failure only, use the digest from `magi task inspect-base-stop <task> --run <run>`. Explicit owner input is required; the current preparation path is probed at authorization, and only the existing remaining synchronization budget is available. The digest identifies saved stop evidence independently of the current tracking ref; authorization separately binds the fetched base for consumption. |
 | `magi run --resume <full run id> --recover-base --evidence-digest <digest>` | terminal equivalent for the recognized preparation failure, with the same evidence and live Git checks. |
-| `magi task control recover-land-sync <full run id> --request <id> --head <full-sha>` | explicitly authorizes 1 bounded recovery attempt (up to 4 lifetime grants) for exhausted landing base synchronization on an existing open PR and queues that exact run. Works from the operator terminal or from chat on explicit owner input only (refused on standing or automatic goal turns); `--head` must match both the clean retained worktree HEAD and live open PR head. Revalidated at dispatch and execution; fresh head-bound E2E, gate, and approval (when required) still run before publication. See [landing base-sync recovery](docs/land-sync-recovery.md). |
+| `magi task control recover-land-sync <full run id> --request <id> --head <full-sha>` | explicitly authorizes 1 bounded recovery attempt (up to 4 lifetime grants) for exhausted landing base synchronization on an existing open PR and queues that exact run. Works from the operator terminal or from chat on explicit owner input only (refused on standing or automatic goal turns); `--head` must match the clean retained worktree HEAD, and the live open PR must match the saved published head. Different heads require a matching launcher rebase checkpoint. Revalidated at dispatch and execution; fresh head-bound E2E and gate run before publication, and fresh approval is required before merging. See [landing base-sync recovery](docs/land-sync-recovery.md). |
 | `magi task control resume <full run id>` | pins the owning task to that run and queues it; the loop resumes it under the graph's execution lease (same checks as the Web resume). It starts no driver itself, so it needs `magi serve` |
 | `magi task control resume <full run id> --sync-base-only` | queues a Git-only pass on the latest held, pre-publication winner. Requires an explicit owner request through the authenticated chat channel. |
 | `magi task control hold <task> [reason]` / `release <task>` | the same transitions as `magi task hold` / `release` |
@@ -2220,13 +2246,14 @@ a dedicated built-in avatar. Operator sends and conversation persona replies
 keep their own names and icons. Older operator records retain their original
 attribution; message text alone is not evidence that MAGI wrote them.
 
-Chat agents must route work that outlives their turn to `magi talk watch` or
-`magi task add`, never a plain background shell job. A later-report promise
-requires a successful command to print a watch or task ID. After a successful
-reply, MAGI adds a warning note for explicit English or Japanese promises
-without a new registration during that turn (including fallback attempts).
-The reply is unchanged; no decision or task is created. Quoted/code examples
-are ignored, and unreadable registration evidence suppresses the warning.
+A chat on an `omp` agent keeps one `omp --mode rpc` session alive, like omp in
+your own terminal: the reply streams into the Chat while the agent works, each
+answer lands as soon as the agent gives it, a message sent meanwhile is steered
+into the running session, and the next message goes to the same process. When
+background work the agent started finishes, its report reaches the Chat on its
+own. **Stop** aborts the running work. The session leaves after 30 minutes
+idle, when the conversation is closed, or when its agent, persona or
+implementers change; the next message resumes it.
 
 In the web **Settings** page, use **MAGI sender icon** to choose an image from
 your phone's image picker. Review the preview and tap **Save MAGI icon**, or
@@ -2454,27 +2481,6 @@ files remain available to the passive history decoder.
 ではなく inquiry として残す。更新後の収束、証拠だけによる再照合、所有者による
 明示的な精算は [履歴の判断の復旧手順](docs/historical-decisions.md) を参照。
 
-
-判断待ち基盤の追加検証（2026-11-02）:
-`watch_supervisor_loss_is_reported_without_reexecuting_the_command` の既報の失敗は、
-watch 登録後、コマンドが `starts` を作成するまでの5秒待ちで発生しており、
-SIGKILL 後の効果再実行や判断待ちへの投影まで到達していない。
-第1修正ラウンドでは実際の CLI・supervisor・コマンドを使う同テストが2回とも通過した。
-その時点の `src/chat_watch.rs` と `tests/chat_notify.rs` は、固定された基点
-`4eda9559dff7c6a9fac29100d549d8e22bddcea2` との差分がないことを確認した。
-したがって今回導入した判断状態の変更による回帰を示す証拠は得られていないが、
-既報のタイムアウトの根本原因は未特定であり、修正済みとは扱わない。
-再発時の診断用に、同じ5秒制限の失敗メッセージへ永続ジョブと
-`armed` / `executing` / `spawn-error` の状態を追加した。
-本番の wrapper 起動猶予は10秒で、登録成功はコマンドの最初の書込み完了を保証しない。
-この差から起動遅延は調査候補になるが、既報の実測原因だとは断定できない。
-テストの時間制限、強制終了、通知内容と一度だけの実行の検証は維持している。
-第2修正ラウンドでも、`RUSTUP_TOOLCHAIN=stable cargo test --locked --test chat_notify
-watch_supervisor_loss_is_reported_without_reexecuting_the_command -- --nocapture`
-を3回実行してすべて通過し、既報の失敗は再現しなかった。
-第1修正時点と基点の同一性は `git diff 4eda9559dff7c6a9fac29100d549d8e22bddcea2
-f93acf27 -- src/chat_watch.rs tests/chat_notify.rs` が空であることから再確認できる。
-全対象テストと最終ゲートは親実行で確認する。
 
 run を持つ従来型問い合わせも維持対象となる。新規 CLI 問い合わせは
 所有タスクがないため foreground 経路を選んだことを `legacy_foreground` に保存する。

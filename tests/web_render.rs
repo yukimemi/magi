@@ -221,11 +221,7 @@ enum ClientProbe {
     Upgrade,
     TalkScroll,
     Goals,
-    Dependencies {
-        older_queue: DependencyGate,
-        questions: DependencyGate,
-        question_origins: DependencyGate,
-    },
+    Dependencies { dependencies: DependencyGate },
 }
 
 // Expose the live module's functions without installing a second client that
@@ -269,7 +265,7 @@ async fn serve_with_client_probe(
         ),
         ClientProbe::TalkScroll => Some("state, renderTalk, applyRoute, scheduleTalkPosition"),
         ClientProbe::Goals => Some("state, loadTalk, detailSections"),
-        ClientProbe::Dependencies { .. } => Some("loadQueue, loadQuestions"),
+        ClientProbe::Dependencies { .. } => Some("loadDependencies, dependenciesState"),
         ClientProbe::Upgrade => {
             Some("state, upgrade, renderLoop, renderUpgradeError, loadHealth, ok")
         }
@@ -321,22 +317,11 @@ async fn serve_with_client_probe(
             next.run(request).await
         },
     ));
-    let router = if let ClientProbe::Dependencies {
-        older_queue,
-        questions,
-        question_origins,
-    } = probe
-    {
+    let router = if let ClientProbe::Dependencies { dependencies } = probe {
         router.layer(axum::middleware::from_fn(
             move |request: axum::extract::Request, next: axum::middleware::Next| {
-                let gate = match request.uri().path() {
-                    "/api/queue/page" if request.uri().query().is_some() => {
-                        Some(older_queue.clone())
-                    }
-                    "/api/questions/core" => Some(questions.clone()),
-                    "/api/questions/origins" => Some(question_origins.clone()),
-                    _ => None,
-                };
+                let gate =
+                    (request.uri().path() == "/api/dependencies").then(|| dependencies.clone());
                 async move {
                     if let Some(mut gate) = gate {
                         let _ = gate.wait_for(|mode| *mode != DependencyRead::Wait).await;
@@ -2360,6 +2345,21 @@ async fn queue_row_click_previews_task_in_split_pane() {
             .open_page(&format!("{base}#/queue"), width, 900, false)
             .await
             .expect("open");
+        browser
+            .wait_for(
+                &page,
+                "!!document.querySelector('#queue-state-chips [data-key=all]')",
+                w,
+            )
+            .await
+            .expect("queue toolbar");
+        browser
+            .eval(
+                &page,
+                "document.querySelector('#queue-state-chips [data-key=all]').click()",
+            )
+            .await
+            .expect("show done rows too");
         let all = ids
             .iter()
             .map(|id| format!("!!document.querySelector('a[href=\"#/queue/{id}\"]')"))
@@ -3285,7 +3285,8 @@ async fn unreachable_banner_waits_out_transient_failures() {
           await tick();
           out.talkFirstQuiet = !shown();
           out.talkPolls = polls.length;
-          out.talkCoreOnly = polls.every(url => url.endsWith('/core'));
+          out.talkCoreOnly = polls.every(url => url.endsWith('/core') || url.endsWith('/live'));
+          out.talkLivePolls = polls.filter(url => url.endsWith('/live')).length;
           out.talkFailures = deck.unreachable.failures;
           await deck.loadHealth();
           clock += 10000;
@@ -3401,8 +3402,10 @@ async fn unreachable_banner_waits_out_transient_failures() {
     assert_eq!(r["storeQuiet"], true);
     assert_eq!(r["loopQuiet"], true);
     assert_eq!(r["talkFirstQuiet"], true);
-    // Both waits poll core; failed core reads must not start sections.
-    assert_eq!(r["talkPolls"], 2);
+    // Both waits poll core, and the shown one its live reply; failed reads
+    // must not start sections, and a failed live poll counts as nothing.
+    assert_eq!(r["talkPolls"], 3);
+    assert_eq!(r["talkLivePolls"], 1);
     assert_eq!(r["talkCoreOnly"], true);
     assert_eq!(r["talkFailures"], 0);
     assert_eq!(r["talkEarlyQuiet"], true);
@@ -5285,6 +5288,20 @@ async fn queue_compact_controls_and_edit_save_fit_and_preserve_drafts() {
     let home = fx.tmp.path().join("magi-home");
     let queue = Queue::at(home.join("queue"));
     let ids = seed_tasks(&queue, &fx.repo, "run");
+    // Mark the exercised task as an investigation with recorded findings so
+    // title-only editing preserves its result and clicking "Yes, mark done"
+    // satisfies the completion contract without needing a merged run.
+    queue
+        .modify(&ids[1], |t| {
+            t.investigation = true;
+            t.completion_result = Some(magi::queue::InvestigationResult {
+                text: "Confirmed findings".into(),
+                instruction_rev: t.instruction_rev,
+                recorded_at: jiff::Timestamp::now(),
+            });
+            true
+        })
+        .unwrap();
     let original = queue.get(&ids[1]).unwrap();
     let base = serve_with_client_probe(
         &home,
@@ -5427,11 +5444,14 @@ async fn queue_compact_controls_and_edit_save_fit_and_preserve_drafts() {
           card.querySelector('.task-action-menu').open = true;
           card.querySelector('.task-done-box button').click();
           assert(card.querySelector('.task-done-box .stakes-confirm'), 'done asks for confirmation');
-          await clickUntil(card.querySelectorAll('.task-done-box button')[1],
-            () => taskCard()?.querySelector('.chip')?.textContent.toLowerCase().includes('done'));
+          await clickUntil(card.querySelectorAll('.task-done-box button')[1], () => !taskCard());
           await deck.loadQueue();
           const done = await (await fetch(`/api/queue/${{id}}`)).json();
           assert(done.status_str === 'done', 'done keeps task record');
+          assert(!taskCard(), 'Active hides done tasks');
+          document.querySelector('#queue-state-chips [data-key=all]').click();
+          assert(taskCard()?.querySelector('.chip')?.textContent.toLowerCase().includes('done'),
+            'All reveals done tasks');
           card = document.querySelector(`#queue-sections li.card[data-task-id="${{id}}"]`);
           card.querySelector('.task-action-menu').open = true;
           card.querySelector('.task-delete-box button').click();
@@ -5767,7 +5787,7 @@ async fn chat_notification_display_hides_machine_context_on_phone_and_desktop() 
         &task,
     ));
     queue.put(&mut task).unwrap();
-    magi::chat_notify::sweep(&queue, &talks, &home);
+    magi::chat_notify::sweep(&queue, &talks, &home, None);
     talk::drain(&mut conversation, &talks).unwrap();
     let watch = magi::prompt::chat_watch_notice(
         "watch-123",
@@ -6420,7 +6440,7 @@ async fn chat_task_progress_refreshes_and_survives_operation_races() {
         assert!(
             got.as_str()
                 .unwrap()
-                .contains("Tasks filed from this chat: all 7 complete"),
+                .contains("Linked tasks: all 7 complete"),
             "{got}"
         );
         assert!(
@@ -6516,7 +6536,7 @@ async fn chat_task_progress_refreshes_and_survives_operation_races() {
                 deck.renderTalkTasks({ id });
                 out.unknown = document.getElementById('talk-task-progress-text').textContent.includes('not loaded yet');
                 deck.renderTalkTasks({ id, tasks: [], task_progress: { state: 'none', total: 0, done: 0, counts: {}, unfinished_ids: [] } });
-                out.empty = document.getElementById('talk-task-progress-text').textContent === 'No tasks filed from this chat.'
+                out.empty = document.getElementById('talk-task-progress-text').textContent === 'No linked tasks.'
                     && document.getElementById('talk-tasks-panel').hidden;
             } finally { window.fetch = native; }
             return out;
@@ -9848,6 +9868,19 @@ async fn chat_unread_only_toggle_filters_list_and_tracks_updates() {
         )
         .await
         .expect("mobile detail opened");
+    // Rendering the turns precedes the paint barrier that marks them read.
+    // Stay on the conversation until that read is reflected in the list.
+    browser
+        .wait_for(
+            &mobile,
+            &format!(
+                "document.querySelector('#talks-list a[data-talk-id=\"{}\"]') === null",
+                unread_open_older.id
+            ),
+            w,
+        )
+        .await
+        .expect("mobile conversation marked read");
     browser
         .eval(
             &mobile,

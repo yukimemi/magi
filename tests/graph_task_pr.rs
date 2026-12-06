@@ -459,6 +459,208 @@ async fn selected_fixture() -> (
     (fx, task, selected, bin)
 }
 
+async fn stale_ready_recovery(conflicting: bool) {
+    let (fx, mut task, selected, bin) = Box::pin(selected_fixture()).await;
+    let queue = magi::queue::Queue::open();
+    queue.put(&mut task).unwrap();
+    let old_id = task.runs[0].clone();
+    let old = RunState::load(&old_id).unwrap();
+    assert_eq!(old.status, magi::run::RunStatus::Ready);
+    let path = if conflicting {
+        "note.txt"
+    } else {
+        "new-base.txt"
+    };
+    std::fs::write(fx.repo.join(path), "base moved\n").unwrap();
+    git::git(&fx.repo, &["add", path]).await.unwrap();
+    git::git(&fx.repo, &["commit", "-m", "advance base"])
+        .await
+        .unwrap();
+    git::git(&fx.repo, &["push", "origin", "main"])
+        .await
+        .unwrap();
+    let base = git::rev_parse(&fx.repo, "HEAD").await.unwrap();
+    let merge_state = if conflicting { "DIRTY" } else { "BEHIND" };
+    let view = serde_json::json!({
+        "state": "OPEN", "mergeStateStatus": merge_state,
+        "headRefOid": selected.head, "baseRefName": "main",
+    });
+    std::fs::write(bin.join("view-override"), view.to_string()).unwrap();
+    magi::land::repair_stale_pr_states(&magi::run::home(), 5).await;
+    let stale = RunState::load(&old_id).unwrap();
+    assert!(stale.needs_attention());
+    let evidence = stale.stale_public_pr.as_ref().unwrap();
+    assert_eq!(evidence.base_tip, base);
+    assert_eq!(
+        evidence.recorded_base,
+        old.base_sync
+            .as_ref()
+            .map_or(&old.base_commit, |bs| &bs.tip)
+            .as_str()
+    );
+    let notice = magi::notices::Notices::at(magi::run::home().join("notifications"))
+        .get(&magi::notices::id_of(&format!("stale-pr:{old_id}")))
+        .unwrap();
+    assert_eq!(notice.severity, magi::notices::Severity::Warn);
+    assert!(notice.message.contains(&base));
+    assert!(notice.message.contains(&evidence.recorded_base));
+    assert!(notice.message.contains(&format!(
+        "magi task recover-pr {} --pr {} --head {} --disposition land",
+        task.id, selected.url, selected.head
+    )));
+    assert!(
+        stale
+            .verification_blocking_cause()
+            .unwrap()
+            .contains("recover-pr")
+    );
+    assert!(
+        task.stale_pr_attention(&magi::run::home())
+            .unwrap()
+            .contains("recover-pr")
+    );
+    let hits = magi::dupes::check_with(
+        &queue,
+        &magi::run::home().join("runs"),
+        &fx.repo,
+        "resolve conflicts in PR #1",
+        None,
+        None,
+        &|_, _| Some(selected.url.clone()),
+        &|_, _| Some(magi::land::PrLifecycle::Open),
+    );
+    let refusal = magi::dupes::Duplicate::new(hits).to_string();
+    assert!(
+        refusal.contains(&format!(
+            "magi task recover-pr {} --pr {} --head {}",
+            task.id, selected.url, selected.head
+        )),
+        "{refusal}"
+    );
+    std::fs::remove_file(bin.join("view-override")).unwrap();
+    let config_path = fx.tmp.path().join("recovery.toml");
+    std::fs::write(&config_path, toml::to_string(&fx.config).unwrap()).unwrap();
+    let recover = |head: &str| {
+        common::magi_cli(&magi::run::home())
+            .args([
+                "task",
+                "recover-pr",
+                &task.id,
+                "--pr",
+                &selected.url,
+                "--head",
+                head,
+                "--disposition",
+                "land",
+                "--config",
+            ])
+            .arg(&config_path)
+            .env("MAGI_HOME", magi::run::home())
+            .output()
+            .unwrap()
+    };
+    assert!(
+        !recover(selected.source()).status.success(),
+        "a different public HEAD must be refused"
+    );
+    let output = recover(&selected.head);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut task = queue.get(&task.id).unwrap();
+    let opts = magi::daemon::Opts {
+        repo: fx.repo.clone(),
+        ..Default::default()
+    };
+    Box::pin(magi::daemon::run_claimed(&opts, &queue, &mut task)).await;
+    let mut new = RunState::load(task.runs.last().unwrap()).unwrap();
+    assert_ne!(new.id, old_id);
+    assert!(new.stale_pr_recovery);
+    if conflicting {
+        use magi::repair_budget::{Kind, Request};
+        assert_eq!(new.status, magi::run::RunStatus::Blocked);
+        let stop = new.base_sync_recovery.stop.as_ref().unwrap();
+        assert_eq!(serde_json::to_value(&stop.kind).unwrap(), "conflict");
+        assert_eq!(stop.tip, base);
+        assert_eq!(stop.head, selected.head);
+        assert!(
+            new.rebase_fixes.is_empty(),
+            "no unauthorized fixer dispatch"
+        );
+        assert!(new.reviews.is_empty());
+        assert_eq!(
+            git::remote_head(&fx.repo, "origin", &selected.branch)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(selected.head.as_str())
+        );
+        let request = Request {
+            task: task.id.clone(),
+            run: new.id.clone(),
+            kind: Kind::BaseConflict,
+            rounds: 1,
+            head: stop.head.clone(),
+            tip: Some(stop.tip.clone()),
+            expect_pass: new.passes.last().unwrap().index,
+            request: "resolve-stale-pr".into(),
+            reason: "Resolve inspected conflict".into(),
+            instruction: Some("Keep both notes".into()),
+            replace_request: None,
+            evidence_digest: None,
+            reopen_occurrence: None,
+            confirm_legacy_reopen_hold: None,
+        };
+        magi::repair_budget::grant(&queue, &magi::run::home(), request)
+            .await
+            .unwrap();
+        task = queue.get(&task.id).unwrap();
+        let recovery_id = new.id.clone();
+        Box::pin(magi::daemon::run_claimed(&opts, &queue, &mut task)).await;
+        new = RunState::load(task.runs.last().unwrap()).unwrap();
+        assert_eq!(new.id, recovery_id);
+        assert_eq!(new.repair_grants[0].spent, 1);
+        assert!(new.repair_grants[0].succeeded);
+    }
+    assert_eq!(new.pr.as_ref().unwrap().url, selected.url);
+    let head = new.pr_pushed_head.as_ref().unwrap();
+    assert!(git::is_ancestor(&fx.repo, &base, head).await);
+    assert_ne!(head, &selected.head);
+    assert_eq!(&new.land_approval.as_ref().unwrap().head, head);
+    assert_eq!(
+        RunState::load(&old_id).unwrap().pr_taken_over_by.as_deref(),
+        Some(new.id.as_str())
+    );
+    assert!(new.parked);
+}
+
+fn stale_ready_scene(name: &'static str, conflicting: bool) {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || common::isolated(name, || stale_ready_recovery(conflicting)))
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn stale_ready_pr_recovery_rebases_and_updates_the_same_pr() {
+    stale_ready_scene(
+        "stale_ready_pr_recovery_rebases_and_updates_the_same_pr",
+        false,
+    );
+}
+
+#[test]
+fn stale_ready_pr_recovery_requires_owner_grant_for_conflicts() {
+    stale_ready_scene(
+        "stale_ready_pr_recovery_requires_owner_grant_for_conflicts",
+        true,
+    );
+}
+
 common::e2e! {
 async fn selected_delivery_reconciles_review_override_preserves_fix_and_waits_for_fresh_approval() {
     let (fx, mut task, selected, bin) = Box::pin(selected_fixture()).await;
@@ -528,7 +730,7 @@ async fn selected_delivery_reconciles_review_override_preserves_fix_and_waits_fo
     magi::daemon::finish_attempt(3, &queue, &mut task, &runner.state, &[], result);
     assert_ne!(task.status, magi::queue::TaskStatus::Done);
     let mut resumed = Runner::resume(&runner.state.id).unwrap();
-    resumed.execute().await.unwrap();
+    Box::pin(resumed.execute()).await.unwrap();
     assert_eq!(resumed.state.pr_recovery, Some(selected.clone()));
     assert_eq!(resumed.state.land_approval.as_ref().unwrap().question, approval.question);
     assert!(resumed.state.parked);
@@ -538,7 +740,7 @@ async fn selected_delivery_reconciles_review_override_preserves_fix_and_waits_fo
     magi::ask::Questions::open().update(&approval.question, |q|
         q.answer(magi::ask::Answer::Choice("merge".into()))).unwrap();
     std::fs::write(bin.join("allow-merge"), "").unwrap();
-    let result = resumed.execute().await;
+    let result = Box::pin(resumed.execute()).await;
     assert!(result.is_ok(), "{result:?}");
     assert!(resumed.state.public_delivery_complete(), "{:?}", resumed.state.events);
     let mut incomplete = resumed.state.clone();
@@ -575,7 +777,7 @@ async fn selected_review_with_no_verification_finishes_locally_without_public_de
     assert!(runner.state.events.iter().any(|e| e.message.contains("not tested")));
     assert_eq!(git::remote_head(&fx.repo, "origin", &selected.branch).await.unwrap().as_deref(), Some(selected.head.as_str()));
     magi::daemon::finish_attempt(3, &queue, &mut task, &runner.state, &[], result);
-    assert_eq!(task.status, magi::queue::TaskStatus::Done);
+    assert!(task.has_awaiting_landing_cause());
 }
 }
 

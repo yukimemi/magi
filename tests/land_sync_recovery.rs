@@ -644,3 +644,92 @@ async fn no_regression_to_prepublication_base_sync_recovery_and_reporting() {
     let updated_pre = RunState::load_under(&pre_pub.id, home).unwrap();
     assert_eq!(updated_pre.base_sync_recovery.authorizations.len(), 1);
 }
+
+#[tokio::test]
+async fn admission_replays_unpublished_checkpoint_without_spending_grant() {
+    use magi::land_sync_recovery::{Checkpoint, EXHAUSTED_DETAIL, Stop};
+
+    let fx = Fixture::new_legacy_landing_exhausted();
+    let home = fx.tmp.path();
+    git(&fx.repo, &["rebase", "main"]);
+    let retained = git(&fx.repo, &["rev-parse", "HEAD"]);
+    let tip = git(&fx.repo, &["rev-parse", "main"]);
+    assert_ne!(retained, fx.head);
+
+    let mut state = fx.state();
+    let checkpoint = Checkpoint {
+        published: fx.head.clone(),
+        from: fx.head.clone(),
+        base: tip.clone(),
+        head: retained.clone(),
+        attempt: state.land_sync_attempts,
+        at: jiff::Timestamp::now(),
+        previous: None,
+    };
+    let mut stop = Stop {
+        attempts: state.land_sync_attempts,
+        limit: state.land_sync_budget(),
+        head: retained.clone(),
+        pr_head: fx.head.clone(),
+        checkpoint: None,
+        pr_url: PR_URL.into(),
+        pr_number: 42,
+        tip,
+        detail: EXHAUSTED_DETAIL.into(),
+        at: checkpoint.at,
+    };
+    state.land_sync_recovery.stop = Some(stop.clone());
+    state.land_sync_recovery.stops.push(stop.clone());
+    state.save_under(home).unwrap();
+    let request = Request {
+        run: state.id.clone(),
+        head: retained.clone(),
+        actor: "cli".into(),
+        request: "req-unpublished".into(),
+    };
+    let observer = fx.observer();
+    let receipt = land_sync_recovery_control::receipt_path(home, "cli", &request.request);
+    let err = land_sync_recovery_control::recover_with(&fx.queue, home, request.clone(), &observer)
+        .await
+        .unwrap_err();
+    assert!(err.is::<BeforeWrite>(), "{err:#}");
+    assert!(!receipt.exists());
+
+    stop.checkpoint = Some(checkpoint.clone());
+    state.land_sync_checkpoint = Some(checkpoint);
+    state.land_sync_recovery.stop = Some(stop.clone());
+    state.land_sync_recovery.stops.push(stop.clone());
+    state.save_under(home).unwrap();
+    let moved = StaticObserver(ObservedPr {
+        head: retained.clone(),
+        ..observer.0.clone()
+    });
+    let err = land_sync_recovery_control::recover_with(&fx.queue, home, request.clone(), &moved)
+        .await
+        .unwrap_err();
+    assert!(err.is::<BeforeWrite>(), "{err:#}");
+    assert!(!receipt.exists());
+
+    let first =
+        land_sync_recovery_control::recover_with(&fx.queue, home, request.clone(), &observer)
+            .await
+            .unwrap();
+    assert!(!first.repeated);
+    let replay = land_sync_recovery_control::recover_with(&fx.queue, home, request, &observer)
+        .await
+        .unwrap();
+    assert!(replay.repeated);
+    let saved = fx.state();
+    assert_eq!(saved.land_sync_recovery.authorizations.len(), 1);
+    assert_eq!(saved.land_sync_recovery.authorizations[0].stop, stop);
+    assert_eq!(saved.land_sync_recovery.extra_attempts, 0);
+    assert!(saved.land_sync_recovery_pending());
+    assert_eq!(git(&fx.repo, &["rev-parse", "HEAD"]), retained);
+    assert_eq!(
+        git(
+            &home.join("origin.git"),
+            &["rev-parse", "refs/heads/task-head"]
+        ),
+        fx.head
+    );
+}

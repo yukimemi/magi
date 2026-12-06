@@ -459,7 +459,17 @@ pub async fn invoke(
     seat: &mut SeatState,
     inv: &Invocation<'_>,
 ) -> Result<AgentOutput> {
-    Box::pin(invoke_on_heap(spec, seat, inv, &mut false)).await
+    Box::pin(invoke_on_heap(spec, seat, inv, &mut false, None)).await
+}
+
+/// A wave holds the shared-cache lease across all its seats.
+pub(crate) async fn invoke_in_wave(
+    spec: &AgentSpec,
+    seat: &mut SeatState,
+    inv: &Invocation<'_>,
+    cache_guard: Option<&crate::cache::Guard>,
+) -> Result<AgentOutput> {
+    Box::pin(invoke_on_heap(spec, seat, inv, &mut false, cache_guard)).await
 }
 
 /// Record entry into spawning, not successful launch: a spawn error can
@@ -470,7 +480,7 @@ pub(crate) async fn invoke_tracking_spawn(
     inv: &Invocation<'_>,
     spawn_attempted: &mut bool,
 ) -> Result<AgentOutput> {
-    Box::pin(invoke_on_heap(spec, seat, inv, spawn_attempted)).await
+    Box::pin(invoke_on_heap(spec, seat, inv, spawn_attempted, None)).await
 }
 
 async fn invoke_on_heap(
@@ -478,6 +488,7 @@ async fn invoke_on_heap(
     seat: &mut SeatState,
     inv: &Invocation<'_>,
     spawn_attempted: &mut bool,
+    wave_cache_guard: Option<&crate::cache::Guard>,
 ) -> Result<AgentOutput> {
     let home = crate::run::home();
     // Graph writers use their saved configuration on every turn.
@@ -541,11 +552,43 @@ async fn invoke_on_heap(
         );
         target = Some((path, head));
     }
+    // Direct invocations (land, rebase, chat and waiter delivery) do not
+    // necessarily run in a graph wave. Never export an unleased cache.
+    let requested_cache = inv
+        .cache_dir
+        .filter(|_| inv.allow_write && target.is_none());
+    let mut shared_guard = None;
+    let shared_cache = if let Some(cache) = requested_cache {
+        if wave_cache_guard.is_some() {
+            Some(cache)
+        } else {
+            let owner = crate::cache::Owner::here(inv.run, inv.node, &seat.key, inv.cwd, "");
+            match crate::cache::try_acquire(&home, cache, &owner) {
+                Ok(crate::cache::AcquireOutcome::Acquired(guard)) => {
+                    shared_guard = Some(guard);
+                    Some(cache)
+                }
+                Ok(crate::cache::AcquireOutcome::Busy(busy)) => {
+                    tracing::info!(seat = %seat.key, reason = %busy.describe(), "shared build cache unavailable");
+                    None
+                }
+                Err(error) => {
+                    tracing::warn!(seat = %seat.key, %error, "could not lease shared build cache");
+                    None
+                }
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(cache) = shared_cache {
+        crate::cache::invalidate_identity(&home, cache);
+    }
     let inv = &Invocation {
         cache_dir: target
             .as_ref()
             .map(|(path, _)| path.as_path())
-            .or(inv.cache_dir.filter(|_| inv.allow_write)),
+            .or(shared_cache),
         ..inv.clone()
     };
     // Wait for repository scheduling before spawning or starting a seat's
@@ -584,13 +627,9 @@ async fn invoke_on_heap(
         })? {
             outputs.push(guard);
         }
-        if let Some(cache) = inv.cache_dir {
-            outputs.push(crate::retention::OutputLease::cache(
-                &crate::run::home(),
-                cache,
-                false,
-            )?);
-        }
+    }
+    if let Some(cache) = inv.cache_dir {
+        outputs.push(crate::retention::OutputLease::cache(&home, cache, false)?);
     }
     if let (Some(config), Some((path, head))) = (isolated, &target) {
         crate::build_target::ensure_fresh(&home, path, inv.cwd, head, config)
@@ -602,9 +641,8 @@ async fn invoke_on_heap(
     }
 
     let mut prompt = inv.prompt.to_owned();
-    if inv.node == crate::queue::CHAT_NODE {
-        prompt.push_str("\n\n");
-        prompt.push_str(crate::prompt::CHAT_FOLLOW_THROUGH);
+    if requested_cache.is_some() && shared_cache.is_none() {
+        prompt.push_str("\n\nThe shared Cargo cache is currently unavailable. Do not set its path manually; any necessary build must use the checkout's own target directory.");
     }
     if let Some(lease) = lease.as_ref().filter(|lease| lease.delegated) {
         prompt.push_str(&format!("\n\nRepository coordination: the launcher holds the exclusive repository lock at {} for this invocation. Do not acquire a second lock or release/delete it. Repository access remains read-only.", lease.path.display()));
@@ -694,7 +732,7 @@ async fn invoke_on_heap(
         .env("MAGI_PROMPT_FILE", &prompt_path)
         .env("MAGI_ALLOW_WRITE", if inv.allow_write { "1" } else { "0" })
         .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(if plan.stdin.is_some() {
+        .stdin(if plan.stdin.is_some() || plan.rpc {
             Stdio::piped()
         } else {
             Stdio::null()
@@ -790,7 +828,9 @@ async fn invoke_on_heap(
     // Feed stdin from a task rather than inline: a `command` agent that never
     // reads its stdin, or a prompt larger than the pipe buffer, would
     // otherwise deadlock here before the process is ever waited on.
-    if let (Some(body), Some(mut sink)) = (plan.stdin.clone(), running.child().stdin.take()) {
+    if let Some(body) = plan.stdin.clone()
+        && let Some(mut sink) = running.child().stdin.take()
+    {
         tokio::spawn(async move {
             sink.write_all(body.as_bytes()).await.ok();
             sink.shutdown().await.ok();
@@ -813,8 +853,44 @@ async fn invoke_on_heap(
     //
     // Now the readers own the bytes, so a timeout keeps whatever arrived, and
     // the wait ends at exit even if a stray handle stays open.
-    let (out_buf, out_reader) = drain(running.child().stdout.take());
     let (err_buf, err_reader) = drain(running.child().stderr.take());
+    // An RPC chat turn reads stdout through the protocol driver, which logs the
+    // frames the extraction below reads into the same kind of buffer. The
+    // driver is a future of this invocation, not a spawned task: a timeout,
+    // disk pressure or a cancelled caller drops it together with omp's pipes.
+    let (out_buf, out_reader, mut rpc_driver) = if plan.rpc {
+        let log: Captured = Arc::new(Mutex::new(Vec::new()));
+        let writer = running
+            .child()
+            .stdin
+            .take()
+            .context("omp rpc has no stdin")?;
+        let reader = running
+            .child()
+            .stdout
+            .take()
+            .context("omp rpc has no stdout")?;
+        let session = omp_session.clone().expect("omp rpc session");
+        let initial = seat.clone();
+        let driver = Box::pin(crate::omp_rpc::drive(
+            writer,
+            reader,
+            inv.prompt.to_owned(),
+            crate::omp_rpc::current(),
+            Arc::clone(&log),
+            move |reported| {
+                let mut checkpoint = initial.clone();
+                session.clone().record(&mut checkpoint, reported, true)?;
+                checkpoint.turns += 1;
+                Ok(checkpoint)
+            },
+        ));
+        (log, None, Some(driver))
+    } else {
+        let (buf, reader) = drain(running.child().stdout.take());
+        (buf, reader, None)
+    };
+    let mut rpc_outcome = None;
 
     #[cfg(all(test, unix))]
     let min_free = test_watchdog::floor(inv.run, min_free);
@@ -824,7 +900,20 @@ async fn invoke_on_heap(
     }
     let mut pressure = None;
     let waited = tokio::select! {
-        waited = tokio::time::timeout(inv.timeout, running.child().wait()) => Some(waited),
+        waited = tokio::time::timeout(inv.timeout, async {
+            let Some(driver) = rpc_driver.take() else {
+                return running.child().wait().await;
+            };
+            rpc_outcome = Some(driver.await);
+            // The driver closed omp's stdin; give the session time to dispose.
+            match tokio::time::timeout(RPC_EXIT_GRACE, running.child().wait()).await {
+                Ok(status) => status,
+                Err(_) => {
+                    running.child().kill().await?;
+                    running.child().wait().await
+                }
+            }
+        }) => Some(waited),
         reason = crate::retention::emergency(paths, min_free, isolated.is_some()) => {
             pressure = Some(reason);
             None
@@ -853,13 +942,42 @@ async fn invoke_on_heap(
         }
     };
     running.finish().await;
+    drop(shared_guard);
 
     // The child is gone either way, so the readers are bounded now. A grace
     // window rather than an unbounded await: a surviving grandchild can still
     // hold the write end open, and losing a few trailing bytes beats hanging
     // the graph on a process we no longer control.
     let stdout = collect(&out_buf, out_reader, PIPE_GRACE).await;
-    let stderr = collect(&err_buf, err_reader, PIPE_GRACE).await;
+    let mut stderr = collect(&err_buf, err_reader, PIPE_GRACE).await;
+    // A failed RPC turn says why on stderr, where a print-mode CLI would.
+    let mut rpc_quota = None;
+    let mut rpc_failed = false;
+    let mut rpc_answers = Vec::new();
+    let rpc_error = match rpc_outcome {
+        Some(Ok(ended)) => {
+            rpc_answers = ended.answers;
+            for notice in &ended.notices {
+                if !stderr.is_empty() {
+                    stderr.push('\n');
+                }
+                stderr.push_str(&format!("omp notice: {notice}"));
+            }
+            ended.error.map(|error| {
+                rpc_quota = omp_quota(&error);
+                format!("omp: {}", error.message)
+            })
+        }
+        Some(Err(error)) => Some(format!("{error:#}")),
+        None => None,
+    };
+    if let Some(error) = rpc_error {
+        if !stderr.is_empty() {
+            stderr.push('\n');
+        }
+        stderr.push_str(&error);
+        rpc_failed = true;
+    }
 
     let out_path = inv.artifacts.join(format!("{}.out", inv.stem));
     let err_path = inv.artifacts.join(format!("{}.err", inv.stem));
@@ -885,9 +1003,27 @@ async fn invoke_on_heap(
     }
 
     let mut extracted = extract(spec.kind, &stdout);
+    // A steered RPC turn answered several messages; the stream's last text
+    // alone would drop the earlier answers.
+    if rpc_answers.len() > 1 {
+        extracted.text = rpc_answers.join("\n\n");
+    }
     if spec.kind == AgentKind::Antigravity && extracted.quota.is_none() {
         extracted.quota = agy_quota(&stdout, &stderr);
     }
+    if extracted.quota.is_none() {
+        extracted.quota = rpc_quota;
+    }
+    // An error after a real answer still delivers that answer; without one,
+    // the stderr explanation must not read as the agent's reply.
+    let resident_failed = rpc_failed
+        && plan.rpc
+        && crate::omp_rpc::current().is_some_and(|hooks| hooks.resident.is_some());
+    let code = if resident_failed || (rpc_failed && extracted.text.trim().is_empty()) {
+        Some(1)
+    } else {
+        code
+    };
     if let Some(quota) = &mut extracted.quota {
         quota.agent.clone_from(&spec.id);
         if quota.cause == QuotaCause::Authentication {
@@ -923,9 +1059,12 @@ async fn invoke_on_heap(
     {
         tracing::warn!(seat = %seat.key, status = %status, "agent reported a non-success status");
     }
-    let text = if extracted.text.trim().is_empty() {
-        // A CLI that printed only to stderr still told us something.
-        if stdout.trim().is_empty() {
+    let text = if resident_failed {
+        stderr.trim().to_owned()
+    } else if extracted.text.trim().is_empty() {
+        // A CLI that printed only to stderr still told us something. An RPC
+        // turn's stdout is the protocol log, never something to show.
+        if plan.rpc || stdout.trim().is_empty() {
             stderr.trim().to_owned()
         } else {
             stdout.trim().to_owned()
@@ -960,6 +1099,7 @@ fn file_name(p: &Path) -> String {
         .into_owned()
 }
 
+#[derive(Clone)]
 enum OmpSession {
     Fresh(PathBuf),
     Resume,
@@ -1141,6 +1281,41 @@ fn omp_continues(dir: &Path, previous: &str, reported: &str) -> Result<bool> {
 struct Plan {
     argv: Vec<String>,
     stdin: Option<String>,
+    /// Speak omp's RPC protocol over stdin/stdout ([`crate::omp_rpc`]).
+    rpc: bool,
+}
+
+/// A chat turn on omp runs as an RPC session: streamed, steerable, stoppable.
+fn omp_rpc_turn(spec: &AgentSpec, inv: &Invocation<'_>) -> bool {
+    spec.kind == AgentKind::Omp && inv.node == crate::queue::CHAT_NODE
+}
+
+/// Grace for omp to dispose its session after the driver closed stdin.
+const RPC_EXIT_GRACE: Duration = Duration::from_secs(15);
+
+/// A usage limit or credential failure omp reported for a prompt.
+fn omp_quota(error: &crate::omp_rpc::PromptError) -> Option<Quota> {
+    let message = error.message.to_ascii_lowercase();
+    let cause = if matches!(error.http_status, Some(401 | 403))
+        || message.contains("authenticat")
+        || message.contains("credential")
+    {
+        QuotaCause::Authentication
+    } else if error.http_status == Some(429)
+        || error.code.as_deref() == Some("cost_cap")
+        || ["usage limit", "rate limit", "quota"]
+            .iter()
+            .any(|needle| message.contains(needle))
+    {
+        QuotaCause::UsageLimit
+    } else {
+        return None;
+    };
+    Some(Quota {
+        cause,
+        agent: String::new(),
+        reset: None,
+    })
 }
 
 impl Plan {
@@ -1205,6 +1380,7 @@ fn build_command(
 ) -> Result<Plan> {
     let mut argv: Vec<String> = Vec::new();
     let mut stdin: Option<String> = None;
+    let rpc = omp_rpc_turn(spec, inv);
     let delivery = spec.delivery();
     let resuming = has_session(spec.kind, seat, inv.sessions);
 
@@ -1410,12 +1586,17 @@ fn build_command(
             }
         }
         AgentKind::Omp => {
-            // `omp` reads the prompt from stdin in print mode (see
-            // `AgentSpec::delivery`), so the whole instruction arrives without
-            // an argv length limit - the same reason codex gets stdin.
+            // Print mode reads the prompt from stdin (see
+            // `AgentSpec::delivery`); a chat turn speaks the RPC protocol
+            // instead and sends the prompt as its first command.
             argv.push("omp".to_owned());
-            argv.push("-p".to_owned());
-            argv.push("--mode=json".to_owned());
+            if rpc {
+                argv.push("--mode".to_owned());
+                argv.push("rpc".to_owned());
+            } else {
+                argv.push("-p".to_owned());
+                argv.push("--mode=json".to_owned());
+            }
             // `--auto-approve` is required, and is the same trade opencode's
             // `--auto` makes: it gates *every* permission, reads included, so
             // without it a non-interactive seat cannot even open the prompt
@@ -1487,12 +1668,13 @@ fn build_command(
             // agy has no text stdin path; fall back to the pointer file.
             argv.push(pointer(spec.kind, prompt_path));
         }
+        Delivery::Stdin if rpc => {}
         Delivery::Stdin => stdin = Some(inv.prompt.to_owned()),
         Delivery::Argv => argv.push(inv.prompt.to_owned()),
         Delivery::File => argv.push(pointer(spec.kind, prompt_path)),
     }
 
-    Ok(Plan { argv, stdin })
+    Ok(Plan { argv, stdin, rpc })
 }
 
 /// What a CLI's stdout yielded.
@@ -1599,21 +1781,25 @@ fn context_tokens(kind: AgentKind, stdout: &str) -> Option<u64> {
                 }
             })
             .filter(|m| m.get("role").and_then(|r| r.as_str()) == Some("assistant"))
-            .filter_map(|m| {
-                input_side(
-                    m.get("usage")?,
-                    &["input", "input_tokens"],
-                    &[
-                        "cacheRead",
-                        "cacheWrite",
-                        "cache_read_tokens",
-                        "cache_write_tokens",
-                    ],
-                )
-            })
+            .filter_map(|m| omp_message_context(&m))
             .next_back(),
         AgentKind::Command => None,
     }
+}
+
+/// The input-side context one omp assistant message reports: the unit of
+/// [`context_tokens`]' omp walk, read on its own by a resident chat session.
+pub(crate) fn omp_message_context(message: &serde_json::Value) -> Option<u64> {
+    input_side(
+        message.get("usage")?,
+        &["input", "input_tokens"],
+        &[
+            "cacheRead",
+            "cacheWrite",
+            "cache_read_tokens",
+            "cache_write_tokens",
+        ],
+    )
 }
 
 /// The answer text of a stored `<stem>.out`, through the same per-CLI
@@ -4177,6 +4363,63 @@ mod tests {
             out.text.contains(cache.to_string_lossy().as_ref()),
             "the seat must see CARGO_TARGET_DIR = the shared cache"
         );
+    }
+
+    #[tokio::test]
+    async fn direct_writer_does_not_borrow_another_runs_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("magi-cache");
+        let spec = command_helper("no-cache");
+        let home = crate::run::home();
+        let owner = crate::cache::Owner::here("other-run", "e2e", "e2e", dir.path(), "");
+        let crate::cache::AcquireOutcome::Acquired(guard) =
+            crate::cache::try_acquire(&home, &cache, &owner).unwrap()
+        else {
+            panic!("could not acquire fixture cache");
+        };
+        let mut seat = SeatState::new("fix", "a", 7);
+        let inv = Invocation {
+            coordination: None,
+            fetched_base: None,
+            cwd: dir.path(),
+            prompt: "unused",
+            timeout: Duration::from_secs(30),
+            allow_write: true,
+            sessions: false,
+            artifacts: &dir.path().join("artifacts"),
+            stem: "fix",
+            run: "test-run",
+            node: "test",
+            cache_dir: Some(&cache),
+            attachments: &[],
+            writable: &[],
+        };
+        let out = invoke(&spec, &mut seat, &inv).await.unwrap();
+        assert!(out.text.contains("ABSENT"), "{}", out.text);
+        drop(guard);
+        let wave_owner = crate::cache::Owner::here("test-run", "test", "*", dir.path(), "");
+        let crate::cache::AcquireOutcome::Acquired(guard) =
+            crate::cache::try_acquire(&home, &cache, &wave_owner).unwrap()
+        else {
+            panic!("could not acquire wave cache");
+        };
+        let out = invoke_in_wave(&spec, &mut seat, &inv, Some(&guard))
+            .await
+            .unwrap();
+        assert!(
+            out.text.contains(cache.to_string_lossy().as_ref()),
+            "{}",
+            out.text
+        );
+        assert!(crate::cache::in_use(&home, &cache));
+        drop(guard);
+        let out = invoke(&spec, &mut seat, &inv).await.unwrap();
+        assert!(
+            out.text.contains(cache.to_string_lossy().as_ref()),
+            "{}",
+            out.text
+        );
+        assert!(!crate::cache::in_use(&home, &cache));
     }
 
     #[tokio::test]

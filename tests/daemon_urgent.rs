@@ -69,7 +69,7 @@ async fn an_urgent_task_starts_alongside_an_already_running_task() {
         repo: fx.repo.clone(),
         config: Some(config_path),
         once: false,
-        poll: Duration::from_millis(20),
+        poll: Duration::from_millis(200),
         worktrees_root: Some(fx.tmp.path().join("wt")),
         ..Opts::default()
     };
@@ -121,14 +121,14 @@ async fn an_urgent_task_starts_alongside_an_already_running_task() {
 
     block.release();
 
-    let is_complete = |t: &Task| t.status == TaskStatus::Done;
+    let is_complete = Task::has_awaiting_landing_cause;
     poll_for_completion(
         &mut serve,
         || {
             poll_task_completion(&queue, &ordinary.id, is_complete)
                 .and(poll_task_completion(&queue, &urgent.id, is_complete))
         },
-        "both tasks never reached a terminal status",
+        "both tasks never reached Ready/awaiting-landing",
     )
     .await;
 
@@ -142,7 +142,11 @@ async fn an_urgent_task_starts_alongside_an_already_running_task() {
     let after_ordinary = queue.get(&ordinary.id).unwrap();
     assert_eq!(
         after_ordinary.status,
-        TaskStatus::Done,
+        TaskStatus::Held,
+        "{after_ordinary:?}"
+    );
+    assert!(
+        after_ordinary.has_awaiting_landing_cause(),
         "{after_ordinary:?}"
     );
     assert_eq!(
@@ -152,7 +156,8 @@ async fn an_urgent_task_starts_alongside_an_already_running_task() {
     );
 
     let after_urgent = queue.get(&urgent.id).unwrap();
-    assert_eq!(after_urgent.status, TaskStatus::Done, "{after_urgent:?}");
+    assert_eq!(after_urgent.status, TaskStatus::Held, "{after_urgent:?}");
+    assert!(after_urgent.has_awaiting_landing_cause(), "{after_urgent:?}");
     assert_eq!(after_urgent.runs.len(), 1);
 }
 }
@@ -180,7 +185,7 @@ async fn an_ordinary_task_still_waits_for_the_ordinary_slot_to_free() {
         repo: fx.repo.clone(),
         config: Some(config_path),
         once: false,
-        poll: Duration::from_millis(20),
+        poll: Duration::from_millis(200),
         worktrees_root: Some(fx.tmp.path().join("wt")),
         ..Opts::default()
     };
@@ -201,32 +206,41 @@ async fn an_ordinary_task_still_waits_for_the_ordinary_slot_to_free() {
     );
     queue.put(&mut plain).expect("file the second task");
 
-    // Give the loop several ordinary poll intervals to prove it is *not*
-    // starting the second task, not merely that it has not started it yet.
-    for _ in 0..10 {
-        tokio::select! {
-            biased;
-            out = &mut serve => {
-                panic!("daemon exited while checking plain task stays queued: {out:?}");
+    // Wait for a real dispatch decision, not an assumed number of scans.
+    // A scan includes disk and worker reconciliation and can take longer
+    // than the configured sleep under concurrent test load.
+    poll_for_completion(
+        &mut serve,
+        || {
+            if let Some(reason) =
+                task_ended(&queue, &ordinary.id).or_else(|| task_ended(&queue, &plain.id))
+            {
+                return PollOutcome::Failed(reason);
             }
-            _ = tokio::time::sleep(Duration::from_millis(20)) => {}
-        }
-        if let Some(reason) =
-            task_ended(&queue, &ordinary.id).or_else(|| task_ended(&queue, &plain.id))
-        {
-            panic!("task settled while ordinary run was still blocked: {reason}");
-        }
-        assert_eq!(
-            queue.get(&plain.id).unwrap().status,
-            TaskStatus::Queued,
-            "an ordinary task must not dispatch while the one ordinary slot \
-             is already spent on the blocked task"
-        );
-    }
+            assert_eq!(
+                queue.get(&plain.id).unwrap().status,
+                TaskStatus::Queued,
+                "an ordinary task must not dispatch while the one ordinary slot \
+                 is already spent on the blocked task"
+            );
+            if daemon::read_status(&magi::run::home()).is_some_and(|status| {
+                status
+                    .dispatch_skips
+                    .get(&plain.id)
+                    .is_some_and(|reason| reason == "ordinary_capacity")
+            }) {
+                PollOutcome::Ready
+            } else {
+                PollOutcome::Pending
+            }
+        },
+        "the daemon never observed the second task waiting for ordinary capacity",
+    )
+    .await;
 
     block.release();
 
-    let is_complete = |t: &Task| t.status == TaskStatus::Done;
+    let is_complete = Task::has_awaiting_landing_cause;
     poll_for_completion(
         &mut serve,
         || {
@@ -256,11 +270,16 @@ async fn an_ordinary_task_still_waits_for_the_ordinary_slot_to_free() {
     let after_ordinary = queue.get(&ordinary.id).unwrap();
     assert_eq!(
         after_ordinary.status,
-        TaskStatus::Done,
+        TaskStatus::Held,
+        "{after_ordinary:?}"
+    );
+    assert!(
+        after_ordinary.has_awaiting_landing_cause(),
         "{after_ordinary:?}"
     );
     let after_plain = queue.get(&plain.id).unwrap();
-    assert_eq!(after_plain.status, TaskStatus::Done, "{after_plain:?}");
+    assert_eq!(after_plain.status, TaskStatus::Held, "{after_plain:?}");
+    assert!(after_plain.has_awaiting_landing_cause(), "{after_plain:?}");
 }
 }
 

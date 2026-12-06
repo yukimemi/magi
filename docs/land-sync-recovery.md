@@ -36,12 +36,19 @@ magi task control recover-land-sync <saved-run> --request <unique-id> --head <fu
   automatic goal wakes. Receipts are stored under
   `<home>/land-sync-recovery-controls/<talk-id>/<request>.json`.
 
-`--head` must be the exact full 40-character hex SHA matching:
+`--head` must be the exact full 40-character hex SHA matching the clean retained
+winner worktree `HEAD` and `refs/heads/<winner.branch>`. Independently, the
+live open pull request's `headRefOid` must match the run's saved `pr_pushed_head`.
 
-1. the clean retained winner worktree `HEAD`,
-2. `refs/heads/<winner.branch>`,
-3. the run's saved `pr_pushed_head`, and
-4. the live open pull request's `headRefOid` from the forge.
+The retained and published SHAs can differ after the launcher finished a rebase
+but stopped during verification before publishing it. Such a stop is recoverable
+only if the run and its immutable stop contain the same launcher checkpoint:
+the published SHA, exact rebase source, target base, restored HEAD and charged
+attempt. Consecutive unpublished rebases must link to the previous exact result.
+The checkpoint is recorded after successful restoration and cleared on publication.
+It is not inferred from an exhausted stop, a Git ancestry relationship alone, or
+an externally changed branch. A legacy divergent stop without this provenance
+requires manual inspection; do not edit its record to manufacture authorization.
 
 ## Budget Bounds and Legacy Runs
 
@@ -124,7 +131,7 @@ inside `land.rs` after acquiring the execution lease, before changing `status` t
   Pre-gate outcomes and their original `pre_gate_commit` are retained only
   in the authorization's archive, not in `verification_history`.
 - Prior merge approval questions asked before the consumed recovery are never
-  reused; fresh head-bound owner approval is requested whenever required.
+  reused; fresh head-bound owner approval is required before merging.
 
 ## Inspecting Diagnostics and History
 

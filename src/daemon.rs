@@ -1088,6 +1088,13 @@ where
     // overruled by it, while a hold or release after it supersedes it.
     let decision_at = q.answered_at.unwrap_or(q.asked_at);
     if task.operator_decided_at.is_some_and(|at| at > decision_at) {
+        if (repair || stopping)
+            && let ask::ChoiceAction::Resume { run } = action
+            && task.execution_runs().last() == Some(run)
+            && load(run).is_ok_and(|s| s.approval_revoked_by_revision(&q.id))
+        {
+            return ActionDecision::Stale;
+        }
         return if repair || stopping {
             ActionDecision::Refuse(format!(
                 "{} answer {} was superseded by a later operator decision; the task stays held. Inspect `magi show {}`; if this action is still wanted, explicitly release the existing owner with `magi task release {}`",
@@ -1118,6 +1125,9 @@ where
                 ));
             }
             match load(run) {
+                // An answer given for an approval that the owner's later
+                // instruction revision revoked must never resume or merge.
+                Ok(s) if s.approval_revoked_by_revision(&q.id) => ActionDecision::Stale,
                 Ok(s) if stopping => {
                     if s.merge_decision.as_ref().is_some_and(|d| d.closed)
                         || !s
@@ -2061,8 +2071,58 @@ fn settle_in(
         {
             task.hold_manual(Some("Public delivery is not confirmed. Inspect the selected PR and run, then use recover-pr --disposition land with the intended source and validation configuration.".into()));
         }
-        RunStatus::Merged | RunStatus::Ready => task.succeed(completion(task)),
-        RunStatus::AlreadyInBase => task.already_landed(detail, completion(task)),
+        RunStatus::Merged => {
+            if task.investigation && task.current_investigation_result().is_none() {
+                task.hold_unrequested_retry(Some(
+                    "Investigation finished without recorded findings; complete it with a nonblank --result."
+                        .into(),
+                ));
+            } else {
+                task.succeed(completion(task));
+            }
+        }
+        RunStatus::Ready => {
+            if task.investigation {
+                if task.current_investigation_result().is_some() {
+                    task.succeed(completion(task));
+                } else {
+                    task.hold_unrequested_retry(Some(
+                        "Investigation finished without recorded findings; complete it with a nonblank --result."
+                            .into(),
+                    ));
+                }
+            } else if state.is_some_and(crate::landing::run_landed_for_settle) {
+                task.succeed(completion(task));
+            } else {
+                // `Ready` means mergeable, not merged: `[merge] mode = "none"`,
+                // an empty winner, or an unmerged PR all stop here. Keep the
+                // branch and attempt intact without re-competing.
+                let reason = "Ready but not landed: the run finished without a confirmed merge \
+                    into the base branch, so the task is not done. Review the retained branch \
+                    and land it (then `magi task done`), release the task to run it again, or \
+                    mark it with `magi task investigation` if it was never meant to change the \
+                    repository."
+                    .to_owned();
+                if let Some(run_id) = state
+                    .map(|s| s.id.clone())
+                    .or_else(|| task.execution_runs().last().cloned())
+                {
+                    task.hold_awaiting_landing(run_id, reason);
+                } else {
+                    task.hold_unrequested_retry(Some(reason));
+                }
+            }
+        }
+        RunStatus::AlreadyInBase => {
+            if task.investigation && task.current_investigation_result().is_none() {
+                task.hold_unrequested_retry(Some(
+                    "Investigation finished without recorded findings; complete it with a nonblank --result."
+                        .into(),
+                ));
+            } else {
+                task.already_landed(detail, completion(task));
+            }
+        }
         RunStatus::Stalled if verdict.quota_hit => task.stall(detail),
         RunStatus::Failed if verdict.quota_hit && verdict.no_viable_candidates => {
             task.stall(detail)
@@ -2234,12 +2294,19 @@ fn settle_and_diagnose(
             return;
         }
         if (d.choice == md::WITHDRAW && d.closed) || d.choice == md::DISMISS {
-            task.succeed(CompletionContext::from_run(
-                CompletionActor::DaemonSettle,
-                Some(format!("Owner merge decision {}: {}", d.question, d.choice)),
-                task,
-                state,
-            ));
+            if task.investigation && task.current_investigation_result().is_none() {
+                task.hold_unrequested_retry(Some(
+                    "Investigation finished without recorded findings; complete it with a nonblank --result."
+                        .into(),
+                ));
+            } else {
+                task.succeed(CompletionContext::from_run(
+                    CompletionActor::DaemonSettle,
+                    Some(format!("Owner merge decision {}: {}", d.question, d.choice)),
+                    task,
+                    state,
+                ));
+            }
         } else if let Some(agent) = md::selected_agent(&d.choice).filter(|_| d.closed) {
             if state.liveness(false) != Liveness::Dead {
                 task.hold_manual(Some("Previous driver is still live; replacement held until it exits. Release the task after checking the driver.".into()));
@@ -2429,12 +2496,19 @@ fn settle_and_diagnose(
         )
     {
         if state.pr_recovery == task.pr_recovery && state.public_delivery_complete() {
-            task.succeed(CompletionContext::from_run(
-                CompletionActor::DaemonSettle,
-                Some(detail.to_owned()),
-                task,
-                state,
-            ));
+            if task.investigation && task.current_investigation_result().is_none() {
+                task.hold_unrequested_retry(Some(
+                    "Investigation finished without recorded findings; complete it with a nonblank --result."
+                        .into(),
+                ));
+            } else {
+                task.succeed(CompletionContext::from_run(
+                    CompletionActor::DaemonSettle,
+                    Some(detail.to_owned()),
+                    task,
+                    state,
+                ));
+            }
         } else {
             task.hold_manual(Some("Selected PR delivery is incomplete: local review or publication is not a confirmed public merge. Inspect the run and PR; use recover-pr --disposition land with --source-head <reviewed-full-SHA> and the required verification configuration. No automatic new attempt will start.".into()));
         }
@@ -2506,6 +2580,12 @@ fn settle_and_diagnose(
             task.land_sync_notice(state);
         } else if let Some(stop) = &head_e2e_stop {
             task.head_e2e_notice(stop);
+        } else if task.has_awaiting_landing_cause() {
+            task.notice_cause(
+                "awaiting-landing",
+                Some(&state.id),
+                state.passes.last().map(|p| p.index),
+            );
         } else if state.prep_failure.is_none() {
             task.notice_cause(
                 label(verdict.status),
@@ -2513,7 +2593,9 @@ fn settle_and_diagnose(
                 state.passes.last().map(|p| p.index),
             );
         }
-        task.diagnostic = diagnostic(state);
+        if !task.has_awaiting_landing_cause() {
+            task.diagnostic = diagnostic(state);
+        }
         note_open_question(task, &state.id, p);
     }
 }
@@ -2996,6 +3078,7 @@ pub async fn run_task_worker(home: &Path, payload: serde_json::Value) -> Result<
     let _claim = loop {
         match queue.claim(&request.task) {
             Ok(claim) => break claim,
+            Err(e) if e.is::<crate::queue::InstructionAdoptionPending>() => return Ok(()),
             // Only contention (the claim file exists) is worth waiting out; an
             // I/O failure must end this worker instead of pinning its lane.
             Err(e) if e.chain().any(|c| c.is::<std::io::Error>()) => {
@@ -3032,6 +3115,11 @@ pub async fn run_task_worker(home: &Path, payload: serde_json::Value) -> Result<
                         .and_then(|body| serde_json::from_slice(&body).ok())
                         .unwrap_or(crate::run::ParkCause::Operator);
                     stop.park(cause);
+                    // Publication of the control precedes delivery to the
+                    // pause handle. Record delivery for observers.
+                    if let Err(error) = std::fs::write(park_path.with_extension("ack"), "") {
+                        tracing::warn!("could not record park delivery: {error}");
+                    }
                     return;
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
@@ -3053,6 +3141,8 @@ pub async fn run_task_worker(home: &Path, payload: serde_json::Value) -> Result<
         .await
     };
     watcher.abort();
+    let _ = watcher.await;
+    let _ = std::fs::remove_file(park_path.with_extension("ack"));
     let _ = std::fs::remove_file(park_path);
     persist_cooldown(home, &quota).await?;
     Ok(())
@@ -4275,6 +4365,9 @@ impl AdmissionSnapshot {
                         .unwrap_or("current head verify.e2e failed");
                     format!("head e2e hold ({detail})")
                 }
+                Some(crate::queue::MachineHoldCause::AwaitingLanding { reason, .. }) => {
+                    format!("awaiting landing ({reason})")
+                }
                 None if task.hold_source == Some(crate::queue::HoldSource::Machine) => {
                     let detail = task.hold_reason.as_deref().unwrap_or("held by daemon");
                     if let Some(rest) = detail.strip_prefix("[resource] ") {
@@ -4664,6 +4757,7 @@ fn conductor_work(queue: &Queue, home: &Path) -> (Vec<Task>, Vec<Task>, Vec<Task
         .into_iter()
         .filter(|t| !live.contains(&t.id) && !stalled_ids.contains(&t.id))
         .filter(|t| !awaiting_resume_with(t, |id| RunState::load_under(id, home)))
+        .filter(|t| !t.has_awaiting_landing_cause())
         .collect();
     let queued = queued_tasks(queue)
         .into_iter()
@@ -5240,6 +5334,17 @@ fn task_worker_spawn_error(home: &Path, request: &TaskWorker, error: anyhow::Err
     })
 }
 
+fn once_queue_service(job: &crate::worker::Job) -> bool {
+    job.kind == "daemon-service"
+        && matches!(
+            job.key.as_str(),
+            "service:daemon-housekeeping"
+                | "service:daemon-conductor"
+                | "service:daemon-maintenance"
+                | "service:daemon-decisions"
+        )
+}
+
 async fn poll(
     opts: &Opts,
     queue: &Queue,
@@ -5260,7 +5365,9 @@ async fn poll(
     let mut previous = std::collections::BTreeSet::<String>::new();
     let mut previous_skips = DispatchSkips::new();
     while !stop.stopped() {
-        let jobs: Vec<_> = crate::worker::active(home)?
+        let active = crate::worker::active(home)?;
+        let settling_queue_service = opts.once && active.iter().any(once_queue_service);
+        let jobs: Vec<_> = active
             .into_iter()
             .filter(|job| job.kind == "task")
             .collect();
@@ -5332,9 +5439,8 @@ async fn poll(
         triage::apply_answers(queue, &questions);
         reconcile_task_questions(queue, &questions);
         let talks = crate::talk::Talks::at(home.join("talks"));
-        crate::chat_notify::sweep(queue, &talks, home);
+        crate::chat_notify::sweep(queue, &talks, home, opts.config.as_deref());
         crate::notice_delivery::sweep(queue, &talks, home, &opts.repo);
-        crate::chat_watch::sweep(home, &talks);
         if let Err(error) = crate::chat_control::reconcile_decisions(queue, home) {
             tracing::warn!("decision receipt reconciliation remains pending: {error:#}");
         }
@@ -5541,20 +5647,16 @@ async fn poll(
             continue;
         }
         if owned.is_empty() && opts.once {
+            let first_settlement = !settling_once_services;
             settling_once_services = true;
-            // These finite services can own queue claims or publish answers.
-            // A skipped claim is not an idle queue until they have finished;
-            // scan again afterwards so their changes are actually scheduled.
-            if crate::worker::active(home)?.iter().any(|job| {
-                job.kind == "daemon-service"
-                    && matches!(
-                        job.key.as_str(),
-                        "service:daemon-housekeeping"
-                            | "service:daemon-conductor"
-                            | "service:daemon-maintenance"
-                    )
-            }) {
+            // A service may release its claim after the dispatch scan but
+            // before the final liveness check. Scan again without launching
+            // new periodic services even if it has already finished.
+            if crate::worker::active(home)?.iter().any(once_queue_service) {
                 stop.idle(RECHECK_WHILE_BUSY.min(opts.poll)).await;
+                continue;
+            }
+            if first_settlement || settling_queue_service {
                 continue;
             }
             break;
@@ -5599,6 +5701,16 @@ async fn resume_owner_lock(home: &Path, id: &str) -> Result<crate::pr_head::Owne
     crate::pr_head::owner_lock_wait(home, id, Duration::from_secs(wait)).await
 }
 
+fn run_directory_present(dir: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => {
+            Err(error).with_context(|| format!("inspect run directory {}", dir.display()))
+        }
+    }
+}
+
 /// Historical successors do not revoke a still-resumable public owner. Scan
 /// under the same lock as publication/driver claims, and fail closed on unknown
 /// history before spending another attempt.
@@ -5609,6 +5721,11 @@ pub(crate) async fn public_resume_owner(
 ) -> Result<Option<RunState>> {
     let mut owner = None;
     for id in runs.iter().collect::<std::collections::BTreeSet<_>>() {
+        let dir = home.join("runs").join(id);
+        if !run_directory_present(&dir)? {
+            tracing::info!(run = id, path = %dir.display(), "skipping missing run directory in public ownership scan");
+            continue;
+        }
         let _lock = resume_owner_lock(home, id).await?;
         let state = RunState::load_under(id, home)?;
         if state.released()
@@ -5673,7 +5790,8 @@ async fn attempt(
         repo.display()
     );
 
-    let public_owner = match public_resume_owner(&crate::run::home(), &task.runs, &repo).await {
+    let home = crate::run::home();
+    let public_owner = match public_resume_owner(&home, &task.runs, &repo).await {
         Ok(owner) => owner,
         Err(e) => {
             task.hold_machine(Some(format!(
@@ -5893,7 +6011,7 @@ async fn attempt(
         task.replacement.is_none()
             && task.pr_recovery.as_ref().is_some_and(|selected| {
                 selected
-                    .check_task_assignment(&task.id, &task.instruction, task.reassignments.len())
+                    .check_retained_task(task, &crate::run::home())
                     .is_ok()
                     && selected_starter(selected, Some(run), unfinished.as_deref())
                         == Starter::Resume(run.id.clone())
@@ -6115,7 +6233,7 @@ async fn attempt(
         Starter::Resume(previous.as_ref().unwrap().id.clone())
     } else if let Some(selected) = &task.pr_recovery {
         if selected
-            .check_task_assignment(&task.id, &task.instruction, task.reassignments.len())
+            .check_retained_task(task, &crate::run::home())
             .is_ok()
         {
             selected_starter(selected, previous.as_ref(), unfinished.as_deref())
@@ -6211,12 +6329,11 @@ async fn attempt(
         record(queue, task);
         return Vec::new();
     }
-    if let Some(reason) = retained_attempt_hold(
-        task,
-        &starter,
-        config.disk.retained_attempt_limit,
-        RunState::load,
-    ) {
+    if let Some(reason) =
+        retained_attempt_hold(task, &starter, config.disk.retained_attempt_limit, |id| {
+            load_retained_attempt(&home, id)
+        })
+    {
         // The review choice was consumed above. Preserve it across this hold
         // so a later release cannot silently become a fresh implementation.
         if let Starter::Review(branch) = &starter {
@@ -6255,7 +6372,7 @@ async fn attempt(
     let started = wait.scope(Box::pin(async { match &starter {
         Starter::Review(_) if task.pr_recovery.is_some() => {
             let selected = task.pr_recovery.clone().expect("selected recovery");
-            match selected.check_task_assignment(&task.id, &task.instruction, task.reassignments.len()) {
+            match selected.check_retained_task(task, &crate::run::home()) {
                 Ok(()) => Runner::recover_pr(&repo, &task.id, selected, config)
                     .await
                     .map(|mut r| {
@@ -6539,6 +6656,7 @@ async fn attempt(
         }
     }
     runner.state.task_instruction = Some(task.instruction.clone());
+    runner.state.task_instruction_rev = Some(task.instruction_rev);
     // The follow-up depth is fixed now, while the task certainly exists:
     // deleting it later must not reset the cap (`crate::followup`).
     runner.state.followup_generation = Some(task.followup.as_ref().map_or(0, |f| f.generation));
@@ -7128,7 +7246,7 @@ async fn janitor(repo: &Path, opts: &Opts, home: &Path, worktrees_root: &Path) {
     }
     if out.stale_pr_states_repaired > 0 {
         tracing::info!(
-            "housekeep: rewrote {} run record(s) whose pull request had already settled",
+            "housekeep: updated {} run record(s) from the current pull request state",
             out.stale_pr_states_repaired
         );
     }
@@ -7589,6 +7707,21 @@ enum Starter {
     Start,
 }
 
+fn load_retained_attempt(home: &Path, id: &str) -> Result<Option<RunState>> {
+    match RunState::load_under(id, home) {
+        Ok(state) => Ok(Some(state)),
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                && !run_directory_present(&home.join("runs").join(id))? =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// A second bound independent of inputs and the resettable failure counter.
 /// Count execution and failed-startup recovery records once per run. Startup
 /// failures can retain unrecorded preparation assets without an execution pass.
@@ -7597,7 +7730,7 @@ fn retained_attempt_hold(
     task: &Task,
     starter: &Starter,
     limit: usize,
-    mut load: impl FnMut(&str) -> Result<RunState>,
+    mut load: impl FnMut(&str) -> Result<Option<RunState>>,
 ) -> Option<String> {
     if limit == 0 || matches!(starter, Starter::Resume(_)) {
         return None;
@@ -7610,7 +7743,15 @@ fn retained_attempt_hold(
         .collect::<std::collections::BTreeSet<_>>()
     {
         let state = match load(id) {
-            Ok(state) if state.id == *id => state,
+            Ok(Some(state)) if state.id == *id => state,
+            Ok(None)
+                if !task
+                    .startup_failures
+                    .iter()
+                    .any(|failure| failure.run == *id) =>
+            {
+                continue;
+            }
             _ => {
                 return Some(format!(
                     "[recovery-backlog] Cannot verify historical run {id}. Restore its record and inspect the recovery lineage before starting another attempt. Existing history was retained."
@@ -7746,6 +7887,9 @@ fn may_resume_run(run: &RunState, task: &Task) -> bool {
 
 /// Review scaffolding is execution context, not evidence of an operator edit.
 pub(crate) fn compatible_run_instruction(run: &RunState, task: &Task) -> bool {
+    if run.task_instruction_rev.unwrap_or(0) != task.instruction_rev {
+        return false;
+    }
     if let Some(authored) = &run.task_instruction {
         return compatible_instruction(authored, task);
     }
@@ -8768,6 +8912,7 @@ mod tests {
         t.review_of = None;
         t.instruction = "Fix Clippy on approved head".into();
         run.task_instruction = None;
+        run.task_instruction_rev = Some(t.instruction_rev);
         run.instruction = format!(
             "{}\n\n# Work already on branch `approved-head` (commit subjects)\n\nCommit log",
             t.instruction
@@ -10075,7 +10220,7 @@ mod tests {
         // run status, resulting task status, attempts still standing after one
         let table = [
             (RunStatus::Merged, TaskStatus::Done, 1),
-            (RunStatus::Ready, TaskStatus::Done, 1),
+            (RunStatus::Ready, TaskStatus::Held, 1),
             (RunStatus::Stalled, TaskStatus::Failed, 0),
             (RunStatus::Blocked, TaskStatus::Failed, 1),
             (RunStatus::Failed, TaskStatus::Failed, 1),
@@ -10878,24 +11023,21 @@ mod tests {
         t.start(state.id.clone());
         // The final state is newer than disk, as when a worker settles its
         // in-memory outcome or recovery is passed an already loaded run.
-        state.status = RunStatus::Ready;
+        state.status = RunStatus::Merged;
         settle_and_diagnose(
             &mut t,
-            unstarted_verdict(RunStatus::Ready),
-            "Verified local delivery",
+            unstarted_verdict(RunStatus::Merged),
+            "Verified delivery",
             2,
             &state,
         );
         let completion = t.completion_history.last().unwrap();
         assert_eq!(completion.actor, CompletionActor::DaemonSettle);
         assert_eq!(completion.prior_status, TaskStatus::Running);
-        assert_eq!(
-            completion.reason.as_deref(),
-            Some("Verified local delivery")
-        );
+        assert_eq!(completion.reason.as_deref(), Some("Verified delivery"));
         let snapshot = completion.run.as_ref().unwrap();
         assert_eq!(snapshot.id, state.id);
-        assert_eq!(snapshot.status, Some(RunStatus::Ready));
+        assert_eq!(snapshot.status, Some(RunStatus::Merged));
         assert_eq!(
             RunState::load_under(&state.id, dir.path()).unwrap().status,
             RunStatus::Blocked,
@@ -11703,8 +11845,17 @@ mod tests {
         reclaim(&mut t, Some(run_state(RunStatus::Ready)), 2, "en");
         assert_eq!(
             t.status,
+            TaskStatus::Held,
+            "an unlanded Ready run settles to held awaiting landing rather than staying `running`"
+        );
+        assert!(t.has_awaiting_landing_cause());
+        let mut merged = task();
+        merged.start("20260904-000000-4044".to_owned());
+        reclaim(&mut merged, Some(run_state(RunStatus::Merged)), 2, "en");
+        assert_eq!(
+            merged.status,
             TaskStatus::Done,
-            "a run that actually finished must not stay `running` forever"
+            "a merged run closes the task cleanly"
         );
     }
 
@@ -12551,6 +12702,7 @@ mod tests {
                 title: "direct".into(),
                 repo: repo.clone(),
                 source: crate::queue::Source::Human,
+                issue: None,
                 solo: false,
                 overrides,
                 review_of: None,
@@ -13320,6 +13472,16 @@ mod tests {
         let mut task = task();
         task.repo = opts.repo.clone();
         task.chat = Some("decision-chat".into());
+        let mut state = run_state(RunStatus::Merged);
+        state.repo = task.repo.clone();
+        state.merge = Some(crate::run::MergeOutcome {
+            mode: MergeMode::Pr,
+            ok: true,
+            detail: "confirmed merge".into(),
+            empty: false,
+        });
+        task.link_run(&state.id);
+        state.save_under(&home).unwrap();
         task.hold_machine(Some("waiting for a decision".into()));
         queue.put(&mut task).unwrap();
         let questions = Questions::at(home.join("questions"));
@@ -13437,17 +13599,28 @@ mod tests {
 
     #[tokio::test]
     async fn once_drain_rechecks_answers_after_queue_services_release_their_claims() {
-        for operation in ["conductor", "maintenance", "housekeeping"] {
+        for operation in ["conductor", "maintenance", "housekeeping", "decisions"] {
             let dir = tempfile::tempdir().unwrap();
             let (mut opts, queue, _, home, worktrees) = idle_loop(dir.path());
             opts.once = true;
             opts.poll = Duration::from_millis(1);
             // This test exercises answer scheduling, not explicit discard:
-            // ordinary Done requires a completed retained execution.
-            let mut state = run_state(RunStatus::Ready);
+            // ordinary Done requires confirmed landing.
+            let mut state = run_state(RunStatus::Merged);
+            state.merge = Some(crate::run::MergeOutcome {
+                mode: MergeMode::Pr,
+                ok: true,
+                detail: "confirmed merge".into(),
+                empty: false,
+            });
             state.reserve_under(&home).unwrap();
             state.save_under(&home).unwrap();
             let mut task = task();
+            // Completing a human task would reserve a task chat and start a
+            // chat worker; this fixture only exercises answer scheduling. A
+            // linked chat that does not exist is skipped, never created.
+            task.chat = Some("task-fixture".into());
+            task.chat_reservation = crate::queue::ChatReservation::Established;
             task.runs.push(state.id.clone());
             queue.put(&mut task).unwrap();
             let claim = queue.claim(&task.id).unwrap();
@@ -15120,11 +15293,7 @@ mod tests {
             command: "verify".into(),
             code: Some(1),
             output_tail: "previous verification failed".into(),
-            duration_ms: 0,
-            resource_blocked: false,
-            artifact: None,
-            failure_evidence: None,
-            rerun_comparison: None,
+            ..Default::default()
         });
         state.reviews.push(unresolved);
         state.base_sync = Some(crate::run::BaseSync {
@@ -15313,12 +15482,36 @@ mod tests {
         let repo = tempfile::tempdir().unwrap();
         crate::git::git(repo.path(), &["init"]).await.unwrap();
         owner.repo = crate::git::toplevel(repo.path()).await.unwrap();
-        owner.id = "20260101-000000-aaaa".into();
+        owner.id = "20260101-000001-bbbb".into();
         owner.save_under(home.path()).unwrap();
         let mut successor = run_state(RunStatus::Blocked);
-        successor.id = "20260101-000001-bbbb".into();
+        successor.id = "20260101-000002-cccc".into();
         successor.save_under(home.path()).unwrap();
-        let runs = vec![owner.id.clone(), successor.id.clone()];
+        let pruned = "20260101-000000-aaaa".to_owned();
+        let pruned_dir = home.path().join("runs").join(&pruned);
+        let nonowners = vec![pruned.clone(), successor.id.clone()];
+        assert!(
+            public_resume_owner(home.path(), &nonowners, &owner.repo)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(!pruned_dir.exists());
+
+        let lock_path = home
+            .path()
+            .join("runs")
+            .join(&successor.id)
+            .join("pr-owner.lock");
+        std::fs::remove_file(&lock_path).unwrap();
+        std::fs::create_dir(&lock_path).unwrap();
+        let error = public_resume_owner(home.path(), &nonowners, &owner.repo)
+            .await
+            .expect_err("an invalid lock path must stop the scan");
+        assert!(error.downcast_ref::<std::io::Error>().is_some());
+        std::fs::remove_dir(lock_path).unwrap();
+
+        let runs = vec![pruned, owner.id.clone(), successor.id.clone()];
         assert_eq!(
             public_resume_owner(home.path(), &runs, &owner.repo)
                 .await
@@ -15356,6 +15549,18 @@ mod tests {
             public_resume_owner(home.path(), &runs, different.path())
                 .await
                 .is_err()
+        );
+        let mut other_owner = owner.clone();
+        other_owner.id = "20260101-000003-dddd".into();
+        other_owner.save_under(home.path()).unwrap();
+        let mut multiple = runs.clone();
+        multiple.push(other_owner.id);
+        assert!(
+            public_resume_owner(home.path(), &multiple, &owner.repo)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("multiple retained public owners")
         );
         // Explicit retirement leaves the historical approval on disk but
         // removes the predecessor from public-delivery admission.
@@ -15873,6 +16078,33 @@ mod tests {
     }
 
     #[test]
+    fn retained_attempt_load_ignores_only_missing_run_directories() {
+        let home = tempfile::tempdir().unwrap();
+        let mut run = run_state(RunStatus::Ready);
+        let dir = home.path().join("runs").join(&run.id);
+        assert!(
+            load_retained_attempt(home.path(), &run.id)
+                .unwrap()
+                .is_none()
+        );
+        run.save_under(home.path()).unwrap();
+        assert_eq!(
+            load_retained_attempt(home.path(), &run.id)
+                .unwrap()
+                .unwrap()
+                .id,
+            run.id
+        );
+        std::fs::remove_file(dir.join("run.json")).unwrap();
+        assert!(load_retained_attempt(home.path(), &run.id).is_err());
+        std::fs::write(dir.join("run.json"), "invalid").unwrap();
+        assert!(load_retained_attempt(home.path(), &run.id).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::write(&dir, "not a directory").unwrap();
+        assert!(load_retained_attempt(home.path(), &run.id).is_err());
+    }
+
+    #[test]
     fn retained_attempt_bound_survives_changed_bases_releases_and_duplicate_history() {
         let mut task = Task::new(
             "recover work".into(),
@@ -15894,8 +16126,9 @@ mod tests {
             task.requeue();
         }
         let check = |task: &Task, starter: &Starter, limit| {
-            retained_attempt_hold(task, starter, limit, |id| Ok(history[id].clone()))
+            retained_attempt_hold(task, starter, limit, |id| Ok(history.get(id).cloned()))
         };
+        task.runs.push("20260101-000001-aaaa".into());
         assert!(
             check(&task, &Starter::Start, 8)
                 .unwrap()
@@ -15947,13 +16180,18 @@ mod tests {
         assert_eq!(task.attempts, 0);
         let starter = Starter::Review("selected-public-head".into());
         assert!(
-            retained_attempt_hold(&task, &starter, 1, |_| Ok(failed.clone()))
+            retained_attempt_hold(&task, &starter, 1, |_| Ok(Some(failed.clone())))
                 .unwrap()
                 .contains("1 unretired")
         );
-        assert!(retained_attempt_hold(&task, &starter, 2, |_| Ok(failed.clone())).is_none());
+        assert!(retained_attempt_hold(&task, &starter, 2, |_| Ok(Some(failed.clone()))).is_none());
         assert!(
             retained_attempt_hold(&task, &starter, 2, |_| anyhow::bail!("unreadable"))
+                .unwrap()
+                .contains("Cannot verify")
+        );
+        assert!(
+            retained_attempt_hold(&task, &starter, 2, |_| Ok(None))
                 .unwrap()
                 .contains("Cannot verify")
         );
@@ -15963,9 +16201,14 @@ mod tests {
         mixed
             .startup_failures
             .push(task.startup_failures[0].clone());
-        assert!(retained_attempt_hold(&mixed, &starter, 2, |_| Ok(failed.clone())).is_none());
+        assert!(retained_attempt_hold(&mixed, &starter, 2, |_| Ok(Some(failed.clone()))).is_none());
+        assert!(
+            retained_attempt_hold(&mixed, &starter, 2, |_| Ok(None))
+                .unwrap()
+                .contains("Cannot verify")
+        );
         failed.retired_to = Some("verified-recovery-owner".into());
-        assert!(retained_attempt_hold(&task, &starter, 1, |_| Ok(failed.clone())).is_none());
+        assert!(retained_attempt_hold(&task, &starter, 1, |_| Ok(Some(failed.clone()))).is_none());
         assert!(
             retained_attempt_hold(&task, &Starter::Resume(failed.id.clone()), 1, |_| {
                 panic!("resuming the existing owner must not allocate a new attempt")
@@ -15991,12 +16234,18 @@ mod tests {
         let mut run = run_state(RunStatus::Superseded);
         run.candidates.clear();
         task.runs.push(run.id.clone());
-        assert!(retained_attempt_hold(&task, &Starter::Start, 1, |_| Ok(run.clone())).is_some());
+        assert!(
+            retained_attempt_hold(&task, &Starter::Start, 1, |_| Ok(Some(run.clone()))).is_some()
+        );
         run.retired_to = Some("authority".into());
-        assert!(retained_attempt_hold(&task, &Starter::Start, 1, |_| Ok(run.clone())).is_none());
+        assert!(
+            retained_attempt_hold(&task, &Starter::Start, 1, |_| Ok(Some(run.clone()))).is_none()
+        );
         run.retired_to = None;
         run.released_to = Some("authority".into());
-        assert!(retained_attempt_hold(&task, &Starter::Start, 1, |_| Ok(run.clone())).is_none());
+        assert!(
+            retained_attempt_hold(&task, &Starter::Start, 1, |_| Ok(Some(run.clone()))).is_none()
+        );
         assert!(
             retained_attempt_hold(&task, &Starter::Start, 8, |_| anyhow::bail!("unreadable"))
                 .unwrap()
@@ -16205,15 +16454,41 @@ mod tests {
         for answered_at in [q.answered_at, None] {
             let mut older = q.clone();
             older.answered_at = answered_at;
-            let refused = decide_action(&home, &task, &older, &PHRASES_EN, |_| {
-                panic!("a later manual hold must prevent dispatch")
-            });
+            let refused = decide_action(&home, &task, &older, &PHRASES_EN, |_| Ok(state.clone()));
             let ActionDecision::Refuse(reason) = refused else {
                 panic!("expected an actionable refusal, got {refused:?}");
             };
             assert!(reason.contains("later operator decision"));
             assert!(reason.contains(&format!("magi task release {}", task.id)));
         }
+        let mut revised = state.clone();
+        crate::instruction_revision_control::adopt_into_run(
+            &mut revised,
+            "cli/revision",
+            "revision-repair",
+            "new task",
+            1,
+            "current-head",
+            "pr",
+        );
+        task.status = TaskStatus::Queued;
+        assert_eq!(
+            decide_action(&home, &task, &q, &PHRASES_EN, |_| Ok(revised.clone())),
+            ActionDecision::Stale
+        );
+        let mut stop = q.clone();
+        stop.status = ask::QuestionStatus::Open;
+        stop.answer = None;
+        let choice = crate::merge_decision::WITHDRAW;
+        stop.choices.push(choice.into());
+        stop.actions.insert(choice.into(), resume_action(&state.id));
+        stop.answer(ask::Answer::Choice(choice.into())).unwrap();
+        stop.answered_at = q.answered_at;
+        assert_eq!(
+            decide_action(&home, &task, &stop, &PHRASES_EN, |_| Ok(revised)),
+            ActionDecision::Stale
+        );
+        task.status = TaskStatus::Parked;
         task.operator_decided_at = None;
         let mut superseded = state.clone();
         superseded.land_approval.as_mut().unwrap().question = "fresh-decision".into();
@@ -16732,7 +17007,13 @@ mod tests {
         let questions = Questions::at(dir.path().join("questions"));
         let home = dir.path().join("home");
         // Execution finished before task settlement; Done is not a discard.
-        let mut state = run_state(RunStatus::Ready);
+        let mut state = run_state(RunStatus::Merged);
+        state.merge = Some(crate::run::MergeOutcome {
+            mode: MergeMode::Pr,
+            ok: true,
+            detail: "confirmed merge".into(),
+            empty: false,
+        });
         state.id = "20260101-000000-act4".to_owned();
         state.save_under(&home).unwrap();
         let mut t = held_task_with(&state.id);

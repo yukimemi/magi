@@ -4,7 +4,7 @@
 # publishes as `yui-cli`: the repo, the binary and the library all stay `magi`,
 # only the published package name carries the suffix.
 name = "magi-cli"
-version = "0.272.1"
+version = "0.280.0"
 edition = "2024"
 rust-version = "1.85"
 authors = ["yukimemi <yukimemi@gmail.com>"]
@@ -29,7 +29,7 @@ path = "src/main.rs"
 bench = false
 
 [dependencies]
-clap = { version = "4.6.7", features = ["derive"] }
+clap = { version = "4.6.10", features = ["derive"] }
 clap_complete = "4.6.12"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
@@ -61,7 +61,7 @@ ansi-to-tui = "9.0.0"
 jiff = { version = "0.2.46", features = ["serde"] }
 dirs = "7.0.0"
 kaishin = "0.7.5"
-teravars = { version = "0.5.0", features = ["merge"] }
+teravars = { version = "0.8.0", features = ["merge"] }
 # Web UI. `axum` for the API and its built-in SSE, `tokio-stream` to turn the
 # change-notification channel into the stream SSE wants. No `tower-http` and no
 # JS toolchain: the front end is three files embedded with `include_str!`, so

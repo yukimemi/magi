@@ -42,7 +42,7 @@ fn before_write<T>(result: Result<T>) -> Result<T> {
 pub struct Request {
     /// Full retained run ID.
     pub run: String,
-    /// Full 40-character HEAD SHA inspected on both the retained worktree and open PR.
+    /// Full 40-character retained worktree HEAD; the public head is bound separately.
     pub head: String,
     /// Actor namespace (`"cli"` or chat talk ID).
     pub actor: String,
@@ -143,7 +143,7 @@ pub async fn recover_with<O: PrObserver>(
             .open(dir.join(format!("{}.lock", request.request)))
             .map_err(Into::into),
     )?;
-    before_write(crate::pr_head::try_lock_file(&lock).map_err(Into::into))?;
+    let _lock = before_write(crate::pr_head::OwnerLock::acquire(lock).map_err(Into::into))?;
 
     let path = dir.join(format!("{}.json", request.request));
     let key = format!("{}/{}", request.actor, request.request);
@@ -389,11 +389,14 @@ pub async fn recover_with<O: PrObserver>(
         .as_deref()
         .context("run has no recorded published PR head")
         .map_err(&wrap_err)?;
-    if !pushed_head.eq_ignore_ascii_case(&local_head) {
-        return Err(wrap_err(anyhow!(
-            "retained HEAD ({local_head}) does not match recorded published PR head ({pushed_head})"
-        )));
-    }
+    crate::land_sync_recovery::validate_heads(
+        &state,
+        state.land_sync_recovery.stop.as_ref(),
+        &local_head,
+        pushed_head,
+    )
+    .await
+    .map_err(&wrap_err)?;
     let pr_record = state
         .pr
         .as_ref()
@@ -418,8 +421,8 @@ pub async fn recover_with<O: PrObserver>(
             "observed pull request head is unreadable"
         );
         ensure!(
-            observed_pr.head.eq_ignore_ascii_case(&local_head),
-            "published PR head ({}) does not match retained HEAD ({local_head})",
+            observed_pr.head.eq_ignore_ascii_case(pushed_head),
+            "published PR head ({}) does not match recorded published HEAD ({pushed_head})",
             observed_pr.head
         );
         if let Some(base) = &observed_pr.base_branch

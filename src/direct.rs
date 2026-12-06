@@ -37,6 +37,8 @@ pub struct Filing {
     pub repo: PathBuf,
     /// Who asked: the operator, or the agent seat named by `MAGI_RUN` / `MAGI_NODE`.
     pub source: Source,
+    /// Imported issue, if any.
+    pub issue: Option<crate::queue::IssueRef>,
     /// `--solo`.
     pub solo: bool,
     /// Command-line choices carried onto the task.
@@ -50,6 +52,7 @@ pub struct Filing {
 impl Filing {
     fn into_task(self) -> Task {
         let mut task = Task::new(self.title, self.instruction, self.repo, self.source);
+        task.issue = self.issue;
         task.sources = self.sources;
         task.solo = self.solo;
         task.review_of = self.review_of;
@@ -94,6 +97,11 @@ pub fn file(
     force_local: bool,
 ) -> Result<Filed> {
     let mut task = filing.into_task();
+    let chat_cfg = if force_local {
+        None
+    } else {
+        crate::task_chat::prepare_filing(queue, &mut task)
+    };
     let owner = if force_local {
         None
     } else {
@@ -103,12 +111,16 @@ pub fn file(
         Some(pid) => {
             task.urgent = true;
             queue.put(&mut task).context("file the task")?;
+            crate::task_chat::finish_filing(queue, &mut task, chat_cfg.as_ref());
             Ok(Filed::Daemon { task, pid })
         }
         None => {
             // Claimed as the task is filed, on the id that was reserved:
             // between `put` and the claim a loop could take it.
             let claim = queue.file_claimed(&mut task).context("file the task")?;
+            if !force_local {
+                crate::task_chat::finish_filing(queue, &mut task, chat_cfg.as_ref());
+            }
             Ok(Filed::Standalone { task, claim })
         }
     }
@@ -263,7 +275,9 @@ pub fn claim_resume_owner(
     );
     task.sources = sources.clone();
     task.link_run(run);
+    let chat_cfg = crate::task_chat::prepare_filing(queue, &mut task);
     let claim = queue.file_claimed(&mut task)?;
+    crate::task_chat::finish_filing(queue, &mut task, chat_cfg.as_ref());
     Ok((task, claim))
 }
 
@@ -359,9 +373,11 @@ fn adopt_in(
         Source::Human,
     );
     task.start(state.id.clone());
+    let chat_cfg = crate::task_chat::prepare_filing(&queue, &mut task);
     let claim = queue
         .file_claimed(&mut task)
         .with_context(|| format!("could not file a new task for run {}", state.id))?;
+    crate::task_chat::finish_filing(&queue, &mut task, chat_cfg.as_ref());
     Ok(Some(Adopted {
         queue,
         task: Some(task),
@@ -399,6 +415,7 @@ mod tests {
             title: "review x".to_owned(),
             repo: repo.to_path_buf(),
             source: Source::Human,
+            issue: None,
             solo: false,
             overrides: RunOverrides {
                 merge: Some("none".to_owned()),

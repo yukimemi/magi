@@ -410,7 +410,7 @@ pub(crate) async fn sweep(talks: &crate::talk::Talks, parking: bool) {
         if !talk.status.open() || !talk.pending.is_empty() || !talk.pending_attachments.is_empty() {
             continue;
         }
-        if talks.turn_held(&talk.id) || crate::chat_worker::turn_worker_active(talks, &talk.id) {
+        if turn_active(talks, &talk.id) && !crate::talk::resident_idle(talks, &talk.id) {
             continue;
         }
         for goal in &talk.goals {
@@ -440,6 +440,22 @@ async fn reconcile(talks: &crate::talk::Talks, chat: &str, id: &str) -> Result<(
     Ok(())
 }
 
+fn turn_active(talks: &crate::talk::Talks, chat: &str) -> bool {
+    talks.turn_held(chat) || crate::chat_worker::turn_worker_active(talks, chat)
+}
+
+/// A goal wake is separately admitted, never steered into a resident run.
+fn handoff_wake(talks: &crate::talk::Talks, chat: &str, generation: u64) -> Result<Option<u64>> {
+    if !turn_active(talks, chat) {
+        return Ok(Some(generation));
+    }
+    crate::omp_rpc::request_leave(
+        &crate::talk::live_path(talks, chat),
+        &crate::talk::live_stop_path(talks, chat),
+    )?;
+    Ok(None)
+}
+
 async fn reconcile_with(
     talks: &crate::talk::Talks,
     chat: &str,
@@ -451,7 +467,12 @@ async fn reconcile_with(
     let Some(goal) = talk.goals.iter().find(|goal| goal.id == id) else {
         return Ok(None);
     };
-    if crate::chat_worker::turn_worker_active(talks, chat) || talks.turn_held(chat) {
+    if !talk.status.open() || !talk.pending.is_empty() || !talk.pending_attachments.is_empty() {
+        return Ok(None);
+    }
+    if turn_active(talks, chat)
+        && (goal.started.is_some() || !crate::talk::resident_idle(talks, chat))
+    {
         return Ok(None);
     }
     if goal.started.is_some() {
@@ -485,7 +506,13 @@ async fn reconcile_with(
         .last_checked
         .is_some_and(|last| now.as_second() - last.as_second() < 60)
     {
-        return Ok(None);
+        // A persisted wake can be retried as soon as the resident worker
+        // releases the lease, without spending another evidence probe.
+        return if goal.state == State::Runnable && goal.wake > goal.handled {
+            handoff_wake(talks, chat, goal.wake)
+        } else {
+            Ok(None)
+        };
     }
     let observation = observe_with(
         talks.home(),
@@ -496,12 +523,14 @@ async fn reconcile_with(
         observer,
     )
     .await;
-    talks.mutate(chat, |fresh| {
+    let wake = talks.mutate(chat, |fresh| {
         let repo = &fresh.repo;
         let Some(current) = fresh.goals.iter_mut().find(|goal| goal.id == id) else {
             return Ok(None);
         };
         if !fresh.status.open()
+            || !fresh.pending.is_empty()
+            || !fresh.pending_attachments.is_empty()
             || current.started.is_some()
             || current.rev != goal.rev
             || current.effective_repo(repo) != goal.effective_repo(&talk.repo)
@@ -517,7 +546,11 @@ async fn reconcile_with(
         } else {
             Ok(None)
         }
-    })
+    })?;
+    match wake {
+        Some(generation) => handoff_wake(talks, chat, generation),
+        None => Ok(None),
+    }
 }
 
 /// Separate reserved input: no draft is promoted, cleared, or implicitly sent.
@@ -544,7 +577,7 @@ pub(crate) async fn run_wake(
     // Conversation settings still control its seat, cwd and sandbox. Git and
     // forge observations use the goal target, and typed effects resolve against
     // their own verified task/run records, not this invocation configuration.
-    let (cfg, _) = crate::config::Config::discover(&talk.repo, None)?;
+    let cfg = talk.config()?;
     run_wake_with_config(talks, chat, id, generation, &cfg).await
 }
 
@@ -664,6 +697,62 @@ mod tests {
             "tasks":[],"runs":["run"],"watches":[],"evidence":"","wake":0,"handled":0,
             "started":null,"wakes":0,"last_checked":null,"fingerprint":""
         })).unwrap()
+    }
+
+    #[tokio::test]
+    async fn goal_wake_hands_off_an_idle_resident_without_aborting() {
+        let temp = tempfile::tempdir().unwrap();
+        let talks = crate::talk::Talks::at(temp.path().join("talks"));
+        let mut talk = crate::talk::seeded_for_test("resident-goal", temp.path().into());
+        talk.goals.push(goal());
+        talks.put(&mut talk).unwrap();
+        let lease = talks.claim_turn(&talk.id).unwrap().unwrap();
+        let live = crate::talk::live_path(&talks, &talk.id);
+        let stop = crate::talk::live_stop_path(&talks, &talk.id);
+        std::fs::create_dir_all(live.parent().unwrap()).unwrap();
+        let mut snapshot = crate::omp_rpc::Live {
+            turn: "resident".into(),
+            resident: true,
+            busy: true,
+            ..Default::default()
+        };
+        let observer = FakeObserver::default();
+        std::fs::write(&live, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        assert_eq!(
+            reconcile_with(&talks, &talk.id, "goal", &observer)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(talks.get(&talk.id).unwrap().goals[0].rechecks, 0);
+        assert!(!stop.with_extension("leave").exists());
+
+        snapshot.busy = false;
+        std::fs::write(&live, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        assert_eq!(
+            reconcile_with(&talks, &talk.id, "goal", &observer)
+                .await
+                .unwrap(),
+            None
+        );
+        let saved = talks.get(&talk.id).unwrap();
+        assert_eq!(saved.goals[0].state, State::Runnable);
+        assert_eq!(saved.goals[0].rechecks, 1);
+        assert_eq!(
+            std::fs::read_to_string(stop.with_extension("leave")).unwrap(),
+            "resident"
+        );
+        assert!(!stop.exists());
+
+        drop(lease);
+        std::fs::remove_file(live).unwrap();
+        assert_eq!(
+            reconcile_with(&talks, &talk.id, "goal", &observer)
+                .await
+                .unwrap(),
+            Some(saved.goals[0].wake)
+        );
+        assert_eq!(talks.get(&talk.id).unwrap().goals[0].rechecks, 1);
     }
 
     #[derive(Default)]

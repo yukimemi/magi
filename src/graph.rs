@@ -1009,7 +1009,10 @@ impl Runner {
     ) -> Result<Self> {
         selection.configure(&mut config)?;
         let assignment = crate::run::task_assignment_for(task)?;
-        selection.check_task_assignment(task, &selection.instruction, assignment)?;
+        match crate::queue::Queue::open().get(task) {
+            Ok(owner) => selection.check_retained_task(&owner, &crate::run::home())?,
+            Err(_) => selection.check_task_assignment(task, &selection.instruction, assignment)?,
+        }
         let base_branch =
             git::merge_base_branch(repo, &config.merge.remote, config.merge.base.as_deref())
                 .await?;
@@ -1044,6 +1047,28 @@ impl Runner {
         state.set_origin(crate::run::Origin::queue(task))?;
         state.pr_head = Some(selection.branch.clone());
         state.pr_recovery = Some(selection.clone());
+        state.stale_pr_recovery = selection.disposition
+            == Some(crate::pr_recovery::Disposition::Land)
+            && !git::is_ancestor(repo, &base_commit, &selection.head).await
+            && crate::queue::Queue::open().get(task).is_ok_and(|task| {
+                task.execution_runs().iter().any(|id| {
+                    RunState::load(id).is_ok_and(|old| {
+                        old.status == RunStatus::Ready
+                            && !old.released()
+                            && old.retired_to.is_none()
+                            && old.pr_taken_over_by.is_none()
+                            && task.assignment_accepts(&old)
+                            && old.pr_branch() == Some(selection.branch.as_str())
+                            && old
+                                .pr
+                                .as_ref()
+                                .is_some_and(|pr| pr.state == "open" && pr.url == selection.url)
+                    })
+                })
+            });
+        if state.stale_pr_recovery {
+            state.event("recovery", "stale public PR: a content conflict requires an explicit base-conflict repair grant");
+        }
         Self::open_selected(repo, state, roles, max_parallel, base_commit, selection).await
     }
 
@@ -2283,6 +2308,30 @@ impl Runner {
             .await?;
         }
         self.state.configure_recovery_resume()?;
+        // A revision is not reviewed until its own repair completes. No
+        // other resume checkpoint may reuse the preceding instruction's review.
+        if let Some(revision) = self.state.unfinished_instruction_revision() {
+            if self.state.merge_repairs.last().is_some_and(|repair| {
+                repair.question == revision.repair
+                    && matches!(
+                        repair.phase,
+                        crate::run::MergeRepairPhase::Requested
+                            | crate::run::MergeRepairPhase::Fixing
+                            | crate::run::MergeRepairPhase::Reviewing
+                    )
+            }) {
+                if self.repair_merge_review().await? {
+                    self.run_land().await?;
+                }
+                self.settle_questions();
+            } else {
+                self.state.status = RunStatus::Blocked;
+                self.state.parked = false;
+                self.state.event("repair", "instruction revision repair did not complete; normal resume cannot land it. Inspect the retained branch and explicitly recover the PR for a fresh review of the revised instruction");
+                self.state.save()?;
+            }
+            return Ok(());
+        }
         if self
             .state
             .repair_grants
@@ -7348,6 +7397,23 @@ impl Runner {
                                 .join(", "),
                         ),
                     );
+                    // A follow-up reviews the predecessor's work, not a new
+                    // task instruction. Preserve its authored generation even
+                    // if the queue instruction has since been edited.
+                    if let Some(id) = self.state.origin.as_ref().and_then(|o| o.task.as_deref()) {
+                        let authored = crate::queue::Queue::open()
+                            .get(id)
+                            .ok()
+                            .filter(|task| {
+                                crate::daemon::compatible_run_instruction(&self.state, task)
+                            })
+                            .map(|task| task.instruction);
+                        follow_up.state.task_instruction = authored
+                            .or_else(|| self.state.task_instruction.clone())
+                            .or_else(|| Some(self.state.instruction.clone()));
+                        follow_up.state.task_instruction_rev =
+                            Some(self.state.task_instruction_rev.unwrap_or(0));
+                    }
                     follow_up.state.save()?;
                     let follow_up_id = follow_up.state.id.clone();
                     // The follow-up is a run like any other: it belongs to the
@@ -10412,6 +10478,7 @@ impl Runner {
                 } else {
                     if self.state.foreign_checkout.is_some() {
                         self.state.pr_pushed_head = Some(delivery_head.clone());
+                        self.state.land_sync_checkpoint = None;
                     }
                     // A retry or resume of a run whose branch already has an
                     // open pull request adopts it rather than failing on a
@@ -10692,12 +10759,7 @@ impl Runner {
             self.state.land_approval = None;
             self.state.land_armed_head = None;
             self.state.save()?;
-            // Serialize the exact records, including finding ids/details,
-            // reconsideration reasons, final votes and verification output.
-            let evidence = serde_json::to_string_pretty(&request)?;
-            let reason = format!(
-                "The owner requested fix findings and re-review, without merging. Address the unresolved Major findings and final rejecting votes in this exact review evidence. Do not merge or approve the PR.\n\n{evidence}"
-            );
+            let reason = land::merge_repair_reason(&self.state, &request)?;
             let budget = self.state.config.graph.land_rounds;
             let result = land::fix_round(&mut self.state, &pr, i + 1, budget, &reason, "").await;
             match result {
@@ -10781,22 +10843,38 @@ impl Runner {
         }
         let lease = format!("--force-with-lease=refs/heads/{public}:{expected}");
         let refspec = format!("{after}:refs/heads/{public}");
-        let push = git::git_raw(
-            &winner.worktree,
-            &["push", &lease, &self.state.config.merge.remote, &refspec],
-        )
-        .await;
-        match push {
-            Ok(out) if out.ok() => self.state.pr_pushed_head = Some(after),
-            Ok(out) => {
-                self.hold_merge_repair(i, format!("publishing reviewed repair failed: {}; inspect the PR head and resume review explicitly", out.stderr))?;
-                return Ok(false);
-            }
-            Err(e) => {
-                self.hold_merge_repair(i, format!("publishing reviewed repair failed: {e:#}; inspect the PR head and resume review explicitly"))?;
-                return Ok(false);
+        // Saved before the push: lease, verified commit and branch. A forge
+        // that still shows the leased head afterwards is then recognisably
+        // this run's own lagging view, not someone else's push.
+        let publication = crate::run::PrPublication {
+            previous: expected.clone(),
+            head: after.clone(),
+            branch: public.clone(),
+        };
+        let already_published =
+            Box::pin(land::repair_publication_observed(&self.state, &publication)).await?;
+        self.state.pr_publication = Some(publication);
+        self.state.save()?;
+        if !already_published {
+            let push = git::git_raw(
+                &winner.worktree,
+                &["push", &lease, &self.state.config.merge.remote, &refspec],
+            )
+            .await;
+            match push {
+                Ok(out) if out.ok() => {}
+                Ok(out) => {
+                    self.hold_merge_repair(i, format!("publishing reviewed repair failed: {}; inspect the PR head and resume review explicitly", out.stderr))?;
+                    return Ok(false);
+                }
+                Err(e) => {
+                    self.hold_merge_repair(i, format!("publishing reviewed repair failed: {e:#}; inspect the PR head and resume review explicitly"))?;
+                    return Ok(false);
+                }
             }
         }
+        self.state.pr_pushed_head = Some(after);
+        self.state.land_sync_checkpoint = None;
         self.state.merge_repairs[i].phase = Phase::Complete;
         self.state.status = RunStatus::Landing;
         self.state.event(
@@ -11786,6 +11864,7 @@ async fn wave(
     } else {
         None
     };
+    let cache_guard = cache_guard.map(Arc::new);
     // Every job keeps its whole budget: the wait above was not the agent's.
     // Restart the seats' clocks so "started" means "being spawned now".
     state.seats_spawning(node, attempt);
@@ -11810,7 +11889,7 @@ async fn wave(
     let repository_wait = repository_wait(state, pauses);
     for (i, mut job) in jobs.into_iter().enumerate() {
         job.prompt = prompt::with_overlay(job.prompt, overlay.clone());
-        if cache.is_some() {
+        if cache.is_some() && (!job.allow_write || cache_guard.is_some()) {
             job.prompt.push('\n');
             job.prompt
                 .push_str(&prompt::build_cache_note(node, job.allow_write));
@@ -11838,6 +11917,7 @@ async fn wave(
         let cache = cache
             .filter(|_| job.allow_write && cache_guard.is_some())
             .map(Path::to_path_buf);
+        let cache_guard = cache_guard.clone();
         let spawned_tx = spawned_tx.clone();
         let repository_wait = repository_wait.clone();
         let coordination = state.config.coordination.clone();
@@ -11864,7 +11944,7 @@ async fn wave(
             spawned_tx.send(job.seat.key.clone()).ok();
             let mut seat = job.seat;
             let out = repository_wait
-                .scope(agent::invoke(
+                .scope(agent::invoke_in_wave(
                     &job.spec,
                     &mut seat,
                     &Invocation {
@@ -11883,6 +11963,7 @@ async fn wave(
                         attachments: &attachments,
                         writable: &[],
                     },
+                    cache_guard.as_deref(),
                 ))
                 .await;
             let cache_block = out
@@ -12022,20 +12103,7 @@ async fn wave(
             tracing::warn!("could not persist the end of a wave: {e:#}");
         }
     }
-    // Whether or not the lease above was actually held, several worktrees
-    // may just have built into the cache with nothing here able to name one
-    // coherent (worktree, head) for it - see `cache::invalidate_identity`'s
-    // own doc. Forgetting the old record costs the next `e2e`/`gate` one
-    // clean it might not have strictly needed; trusting a stale match would
-    // cost it a wrong answer.
-    if let Some(cache_dir) = cache
-        && jobs_had_a_writer
-    {
-        crate::cache::invalidate_identity(&crate::run::home(), cache_dir);
-    }
-    if let Some(guard) = cache_guard {
-        guard.release();
-    }
+    drop(cache_guard);
     collected.into_iter().flatten().collect()
 }
 
@@ -12922,7 +12990,7 @@ where
             &home,
             cache_dir,
             &identity,
-            &state.config.verify.cargo_manifests(),
+            &state.config.verify.cargo_targets(),
         );
         if let Err(e) = fresh {
             record_cache_error(state, node, &e);
@@ -13304,6 +13372,26 @@ async fn run_commands(
         let mut outputs = Vec::new();
         let mut cache = None;
         let home = crate::run::home();
+        if isolated {
+            let prepared = (|| -> Result<()> {
+                let plan = crate::build_target::command::plan(command)?;
+                if let Some(dir) = &plan.dir {
+                    cmd.current_dir(crate::build_target::command::resolve_dir(cwd, dir)?);
+                }
+                cmd.arg(plan.script);
+                Ok(())
+            })();
+            if let Err(e) = prepared {
+                out.push(CommandOutcome {
+                    command: command.clone(),
+                    code: Some(1),
+                    output_tail: format!("{e:#}"),
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    ..Default::default()
+                });
+                continue;
+            }
+        }
         let head = if isolated {
             Some(git::rev_parse(cwd, "HEAD").await)
         } else {
@@ -13315,7 +13403,6 @@ async fn run_commands(
                 let target = VERIFY_TARGET
                     .try_with(Clone::clone)
                     .context("isolated verification has no target lease")?;
-                cmd.arg(crate::build_target::command::normalize(command)?);
                 crate::build_target::command::configure(&mut cmd, &target)?;
                 Some(target)
             } else {
@@ -21195,6 +21282,56 @@ esac
         }
     }
 
+    #[tokio::test]
+    async fn failed_instruction_revision_repair_cannot_resume_into_landing() {
+        crate::run::pin_test_home();
+        let mut runner = runner_at(RunStatus::Landing);
+        let old = merge_repair_request(crate::run::MergeRepairPhase::Complete);
+        runner.state.reviews = old.reviews.clone();
+        runner.state.gate = old.gate.clone();
+        runner.state.gate_ran = true;
+        runner.state.merge = Some(MergeOutcome {
+            mode: MergeMode::Pr,
+            ok: true,
+            detail: old.pr.clone(),
+            empty: false,
+        });
+        runner.state.merge_repairs.push(old.clone());
+        crate::instruction_revision_control::adopt_into_run(
+            &mut runner.state,
+            "cli/revision",
+            "revision-repair",
+            "revised task",
+            1,
+            &old.head,
+            &old.pr,
+        );
+        runner.hold_merge_repair(1, "fixer failed".into()).unwrap();
+        runner.execute().await.unwrap();
+        let saved = RunState::load(&runner.state.id).unwrap();
+        assert_eq!(saved.status, RunStatus::Blocked);
+        assert_eq!(
+            saved.merge_repairs[0].phase,
+            crate::run::MergeRepairPhase::Complete
+        );
+        assert_eq!(
+            saved.merge_repairs[1].phase,
+            crate::run::MergeRepairPhase::Failed
+        );
+        assert_eq!(
+            saved.merge_repairs[1].failure.as_deref(),
+            Some("fixer failed")
+        );
+        assert!(saved.land_approval.is_none());
+        assert!(!saved.gate_ran);
+        assert_eq!(saved.reviews.len(), 1);
+        assert!(
+            saved.events.iter().any(|event| event.node == "repair"
+                && event.message.contains("normal resume cannot land"))
+        );
+        assert!(!saved.events.iter().any(|event| event.node == "land"));
+    }
+
     /// `park_here` folding in the reason `Pause::park_because` recorded -
     /// this is what lets an operator reading a run's events tell an
     /// interrupt-driven park from an ordinary shutdown park.
@@ -22942,6 +23079,39 @@ esac
             "pre\ngate\ne2e\npre\ngate\n"
         );
         assert_worker();
+    }
+
+    #[tokio::test]
+    async fn missing_verification_directory_is_a_command_failure() {
+        crate::run::pin_test_home();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.verify.build_cache = crate::config::BuildCache::Isolated;
+        config.verify.e2e = vec!["cd src-tauri && cargo test".into()];
+        let commands = config.verify.e2e.clone();
+        let mut state = RunState::new(
+            tmp.path().to_owned(),
+            "main".into(),
+            "base".into(),
+            "verification directory".into(),
+            config,
+        );
+        let (outcomes, _) = run_commands(
+            &mut state,
+            "e2e",
+            "e2e",
+            1,
+            &["sh".into(), "-c".into()],
+            &commands,
+            tmp.path(),
+            Duration::from_secs(10),
+        )
+        .await;
+        assert_eq!(outcomes.len(), 1);
+        assert!(!outcomes[0].ok());
+        assert!(!outcomes[0].resource_blocked);
+        assert!(outcomes[0].output_tail.contains("src-tauri"));
+        assert!(state.resource_block.is_none());
     }
 
     #[cfg(unix)]

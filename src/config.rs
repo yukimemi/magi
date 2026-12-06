@@ -845,11 +845,26 @@ impl Verify {
             .find_map(|cmd| crate::disk::extract_cargo_target_dir(cmd))
     }
 
-    /// Every `--manifest-path` the e2e and gate commands pass to cargo, for the
-    /// shared cache's freshness check in repositories with no root manifest.
-    pub fn cargo_manifests(&self) -> Vec<PathBuf> {
+    /// Cargo freshness targets retain the directory from which Cargo is run,
+    /// independently of any explicit root-relative manifest argument.
+    pub fn cargo_targets(&self) -> Vec<crate::cache::Target> {
+        use crate::cache::Target;
         let all: Vec<String> = self.e2e.iter().chain(self.gate.iter()).cloned().collect();
-        crate::cache::extract_manifest_paths(&all)
+        let mut targets: Vec<_> = crate::cache::extract_manifest_paths(&all)
+            .into_iter()
+            .map(Target::Manifest)
+            .collect();
+        for dir in all
+            .iter()
+            .chain(&self.pre_gate)
+            .filter_map(|cmd| crate::build_target::command::directory(cmd))
+        {
+            let target = Target::Directory(dir);
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
+        }
+        targets
     }
 }
 
@@ -1633,7 +1648,7 @@ pub struct Notify {
 }
 
 /// Policy for [`crate::talk`], the standing conversation.
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Talk {
     /// Let the conversation's agent edit files in the repository instead of
@@ -1648,6 +1663,11 @@ pub struct Talk {
     /// Allow bounded recovery on automatic chat turns; only the machine layer can set it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub standing_authorization: bool,
+    /// Report a finished task that no chat filed (human, issue) to its linked
+    /// task chat, creating the canonical `task-<id>` chat when it has none.
+    /// On by default; off reserves no chat and starts no chat worker for such
+    /// tasks. Independent of goals, watches and `[notify]`.
+    pub completion_chat: bool,
     /// Extra chat personas, `[[talk.personas]]`. They add to the built-ins in
     /// [`crate::persona`]; an entry with a built-in's id replaces it. Like every
     /// array outside [`array_merge_policy`]'s append list, declaring it in two
@@ -1661,6 +1681,18 @@ pub struct Talk {
 
 /// Longest accepted `[talk] operator_name`, in characters.
 pub const OPERATOR_NAME_MAX: usize = 64;
+
+impl Default for Talk {
+    fn default() -> Self {
+        Self {
+            allow_write: false,
+            standing_authorization: false,
+            completion_chat: true,
+            personas: Vec::new(),
+            operator_name: None,
+        }
+    }
+}
 
 impl Talk {
     /// The trimmed operator name, `None` when unset or blank.
@@ -2638,6 +2670,7 @@ impl Config {
              # What the chat calls you (persona address and the Chat's turn label).\n\
              # [talk]\n\
              # standing_authorization = false # machine layer only; bounded chat recovery\n\
+             # completion_chat = true # report human/issue-filed task completion to its task chat\n\
              # operator_name = \"Commander\"\n\n\
              # Chat personas (tone only; the web Chat picks one per conversation).\n\
              # Built in: magi, rei, misato, ritsuko, shinji, asuka, kaworu. Entries add to\n\

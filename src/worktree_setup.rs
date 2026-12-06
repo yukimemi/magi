@@ -68,7 +68,7 @@ pub(crate) async fn prepare_with(
         // them first, so an unsupported one stops setup before anything ran.
         for (i, step) in steps.iter().enumerate() {
             if let Some(command) = &step.run {
-                crate::build_target::command::normalize(command).with_context(|| {
+                crate::build_target::command::plan(command).with_context(|| {
                     format!(
                         "worktree setup step {}/{total} ({}) failed",
                         i + 1,
@@ -252,10 +252,14 @@ pub(crate) async fn run_command(
     pre_clean: bool,
     target: Option<(&Path, u64)>,
 ) -> Result<()> {
-    let script = target
-        .map(|_| crate::build_target::command::normalize(command))
-        .transpose()?
-        .unwrap_or(command);
+    let plan = target
+        .map(|_| crate::build_target::command::plan(command))
+        .transpose()?;
+    let script = plan.as_ref().map_or(command, |plan| plan.script);
+    let dir = match plan.as_ref().and_then(|plan| plan.dir.as_deref()) {
+        Some(dir) => crate::build_target::command::resolve_dir(wt, dir)?,
+        None => wt.to_owned(),
+    };
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let log = std::env::temp_dir().join(format!(
         "magi-setup-{}-{}.out",
@@ -271,7 +275,7 @@ pub(crate) async fn run_command(
     cmd.quiet();
     cmd.args(&shell[1..])
         .arg(script)
-        .current_dir(wt)
+        .current_dir(&dir)
         .env_remove("MAGI_RUN")
         .env_remove("MAGI_NODE")
         .env_remove(crate::build_id::EXPECT_ENV)

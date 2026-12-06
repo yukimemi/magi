@@ -1310,7 +1310,7 @@ li[data-tone="wait"] > .card-tail { border-left-color: var(--gold-line); border-
    in its summary, not just a count, and that string's length depends on how
    many distinct statuses are in play - up to five - rather than on how many
    tasks were filed. On a phone, a busy conversation spread across every
-   status does not fit next to "Filed from here" on one line, so the count
+   status does not fit next to "Linked tasks" on one line, so the count
    is let wrap onto more than one line rather than clipped on the first -
    an ellipsis mid-breakdown would hide exactly the states an operator opened
    the row to check. What must not happen is the *panel* growing with it: the
@@ -1386,56 +1386,272 @@ li[data-tone="wait"] > .card-tail { border-left-color: var(--gold-line); border-
 }
 
 .queue-dependencies { align-self: start; font-size: var(--t2); }
-main:has(> #view-dependencies:not([hidden])) { max-width: none; }
-#dependencies-status { color: var(--ink-2); font-size: var(--t3); }
-#dependencies-retry { margin-left: var(--s2); }
-.dep-graph-wrap {
-  overflow: auto;
-  overscroll-behavior: contain;
-  max-height: max(14rem, calc(100dvh - 17rem));
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
+main:has(> #view-dependencies:not([hidden])) { max-width: 1240px; }
+
+/* ---- dependencies explorer ----------------------------------------------
+ * Vertical-first root-blocker triage and bidirectional chain inspector.
+ * Designed to read cleanly at 320-390px without horizontal scrolling, panning,
+ * zooming or clamped single-line labels, then expand to overview + inspector
+ * columns on desktop viewports. */
+#view-dependencies { min-width: 0; }
+.dep-status {
+  display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2);
+  color: var(--ink-2); font-size: var(--t3); overflow-wrap: anywhere;
+}
+.dep-status[data-error="1"] {
+  padding: var(--s3); border: 1px solid var(--rust); border-radius: var(--radius-sm);
+  background: var(--tint-rust); color: var(--on-rust);
+}
+.dep-partial {
+  margin: 0; padding: var(--s2) var(--s3);
+  border: 1px solid var(--gold-line); border-radius: var(--radius-sm);
+  background: var(--tint-gold); color: var(--on-gold);
+  font-size: var(--t2); line-height: 1.45; overflow-wrap: anywhere;
+}
+.dep-explorer { display: flex; flex-direction: column; gap: var(--s3); min-width: 0; }
+.dep-toolbar { display: flex; flex-direction: column; gap: var(--s2); min-width: 0; }
+.dep-groups { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s2); }
+.dep-groups .state-chip { min-height: var(--tap); padding: var(--s1) var(--s3); font-size: var(--t2); white-space: normal; text-align: left; }
+.dep-controls-row { display: flex; flex-direction: column; gap: var(--s2); min-width: 0; }
+.dep-search { min-width: 0; width: 100%; }
+.dep-search input { min-width: 0; width: 100%; }
+.dep-selects { display: flex; flex-wrap: wrap; gap: var(--s2); min-width: 0; }
+.dep-selects select {
+  flex: 1 1 152px; min-width: 0; max-width: 100%;
+  min-height: var(--tap); margin-top: 0;
+}
+.dep-filter-note {
+  margin: 0; font-size: var(--t2); color: var(--ink-2); overflow-wrap: anywhere;
+}
+
+.dep-layout { display: flex; flex-direction: column; gap: var(--s4); min-width: 0; }
+.dep-overview { display: flex; flex-direction: column; gap: var(--s5); min-width: 0; }
+.dep-inspector { display: flex; flex-direction: column; gap: var(--s3); min-width: 0; }
+
+/* On narrow screens (< 1080px), focusing an item switches to the inspector
+   cleanly (with a prominent "All blockers" control) so the operator reads the
+   focused chain immediately without scrolling past the toolbar or list. */
+@media (max-width: 1079px) {
+  .dep-explorer[data-focused="1"] > .dep-toolbar { display: none; }
+  .dep-layout[data-focused="1"] > .dep-overview { display: none; }
+}
+@media (min-width: 720px) {
+  .dep-controls-row { flex-direction: row; flex-wrap: wrap; align-items: stretch; }
+  .dep-search { flex: 2 1 260px; }
+  .dep-selects { flex: 1 1 220px; }
+}
+@media (min-width: 1080px) {
+  .dep-layout {
+    display: grid;
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+    align-items: start;
+    gap: var(--s5);
+  }
+  .dep-inspector {
+    position: sticky; top: 4.5rem;
+    max-height: calc(100dvh - 5.5rem);
+    overflow-y: auto; overflow-x: hidden;
+    padding-right: var(--s1);
+  }
+}
+
+.dep-bucket { display: flex; flex-direction: column; gap: var(--s3); min-width: 0; }
+.dep-bucket-head { display: flex; flex-direction: column; gap: var(--s1); min-width: 0; }
+.dep-bucket-title {
+  margin: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s2);
+  font-size: var(--t5); font-weight: 700; color: var(--ink);
+}
+.dep-bucket-sub { margin: 0; font-size: var(--t2); color: var(--ink-2); line-height: 1.45; }
+.dep-card-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--s3); min-width: 0; }
+
+.dep-card {
+  display: flex; flex-direction: column; gap: var(--s2);
+  padding: var(--s3) var(--s4);
   background: var(--surface);
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--line-2);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  min-width: 0; overflow-wrap: anywhere;
 }
-.dep-graph { display: block; max-width: none; }
-.dep-graph foreignObject { pointer-events: none; }
-.dep-node-title {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 3;
-  overflow: hidden;
+.dep-card[data-bucket="action"] { border-left-color: var(--rust); }
+.dep-card[data-bucket="progressing"] { border-left-color: var(--blue); }
+.dep-card[data-bucket="settling"] { border-left-color: var(--teal); }
+.dep-card[data-kind="question"] { border-left-color: var(--gold-line); border-style: dashed; border-left-style: solid; }
+.dep-card[data-kind="cycle"] { border-left-color: var(--verdict-failed); }
+.dep-card[data-kind="missing"], .dep-card[data-kind="unavailable"] {
+  border-style: dashed; border-left-style: solid; border-left-color: var(--rust);
+}
+.dep-card[aria-current="true"] {
+  border-color: var(--focus);
+  box-shadow: 0 0 0 1px var(--focus), var(--shadow);
+}
+
+.dep-meta {
+  display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1) var(--s2);
+  font-size: var(--t2); color: var(--ink-2); min-width: 0;
+}
+.dep-kind {
+  font-size: var(--t1); font-weight: 700; text-transform: uppercase; letter-spacing: .04em;
+  color: var(--ink-2);
+}
+.dep-id {
+  font-family: var(--mono); font-size: var(--t1);
+  padding: 1px 6px; border-radius: 5px;
+  background: var(--sunk); color: var(--ink);
+  word-break: break-all;
+}
+.dep-badge {
+  display: inline-flex; align-items: center;
+  padding: 2px 8px; border-radius: 999px;
+  font-size: var(--t1); font-weight: 600; line-height: 1.3;
+  background: var(--tint-ink); color: var(--on-ink);
+  max-width: 100%; overflow-wrap: anywhere;
+}
+.dep-badge[data-tone="rust"] { background: var(--tint-rust); color: var(--on-rust); }
+.dep-badge[data-tone="gold"] { background: var(--tint-gold); color: var(--on-gold); }
+.dep-badge[data-tone="blue"] { background: var(--tint-blue); color: var(--on-blue); }
+.dep-badge[data-tone="teal"] { background: var(--tint-teal); color: var(--on-teal); }
+
+.dep-title {
+  margin: 0; font-size: var(--t5); font-weight: 650; line-height: 1.4;
+  color: var(--ink); overflow-wrap: anywhere;
+}
+.dep-reason, .dep-next, .dep-impact {
+  margin: 0; font-size: var(--t3); line-height: 1.5; overflow-wrap: anywhere;
+}
+.dep-reason { color: var(--ink); padding: var(--s2) var(--s3); background: var(--sunk); border-radius: var(--radius-sm); }
+.dep-reason-label { font-weight: 650; color: var(--ink-2); }
+.dep-next { color: var(--ink-2); }
+.dep-impact { font-weight: 600; color: var(--ink); font-size: var(--t2); }
+
+.dep-recovery-list {
+  display: flex; flex-direction: column; gap: var(--s2);
+  padding: var(--s2) var(--s3); border-radius: var(--radius-sm);
+  border: 1px dashed var(--gold-line); background: var(--tint-gold); color: var(--on-gold);
+  font-size: var(--t2); line-height: 1.45; overflow-wrap: anywhere;
+}
+.dep-recovery-item { display: flex; flex-direction: column; gap: var(--s1); }
+.dep-recovery-item a { color: inherit; font-weight: 650; text-decoration: underline; align-self: start; }
+
+.dep-cycle-peers {
+  display: flex; flex-direction: column; gap: var(--s2);
+  padding: var(--s2) var(--s3); border-radius: var(--radius-sm);
+  background: var(--sunk); font-size: var(--t2); min-width: 0;
+}
+.dep-cycle-peers-title { margin: 0; font-weight: 650; color: var(--ink-2); }
+.dep-peer-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--s2); }
+
+.dep-actions {
+  display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2);
+  margin-top: var(--s1);
+}
+.dep-actions > :is(a, button) {
+  min-height: var(--tap); white-space: normal; text-align: center; line-height: 1.3;
+}
+
+.dep-chain-wrap {
+  margin-top: var(--s2); padding-top: var(--s2);
+  border-top: 1px solid var(--line);
+  display: flex; flex-direction: column; gap: var(--s2); min-width: 0;
+}
+.dep-chain-list {
+  list-style: none; margin: 0; padding: 0;
+  display: flex; flex-direction: column; gap: var(--s2); min-width: 0;
+}
+.dep-chain-item {
+  --dep-indent: 0;
+  margin-left: calc(var(--dep-indent) * 12px);
+  padding: var(--s2) var(--s3);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--line-2);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  display: flex; flex-direction: column; gap: var(--s1);
+  min-width: 0; overflow-wrap: anywhere;
+}
+.dep-chain-item[data-dir="up"] { border-left-color: var(--gold-line); }
+.dep-chain-item[data-dir="down"] { border-left-color: var(--blue); }
+.dep-chain-item[data-cycle="1"] { border-left-color: var(--verdict-failed); }
+.dep-chain-item[data-repeat="1"] { border-style: dashed; background: var(--sunk); }
+.dep-chain-hop {
+  font-size: var(--t1); font-weight: 600; color: var(--ink-3);
+  display: flex; flex-wrap: wrap; gap: var(--s1) var(--s2);
+}
+.dep-chain-title {
+  margin: 0; font-size: var(--t3); font-weight: 600; line-height: 1.4;
+  color: var(--ink); overflow-wrap: anywhere;
+}
+.dep-chain-reason {
+  margin: 0; font-size: var(--t2); color: var(--ink-2); line-height: 1.4;
   overflow-wrap: anywhere;
-  text-align: center;
-  font: 650 13px/16px var(--sans);
-  color: var(--ink);
 }
-.dep-node-meta {
-  font: 400 var(--t1) var(--sans);
-  fill: var(--ink-3);
-  pointer-events: none;
+.dep-chain-actions { display: flex; flex-wrap: wrap; gap: var(--s2); margin-top: var(--s1); }
+.dep-chain-actions > :is(a, button) {
+  min-height: 36px; padding: var(--s1) var(--s2); font-size: var(--t2);
+  white-space: normal; text-align: center;
 }
-.dep-edge { fill: none; stroke: var(--line-2); stroke-width: 1.75; }
-.dep-node rect { fill: var(--tint-ink); stroke: var(--line-2); stroke-width: 1.5; }
-.dep-node[data-tone="blue"] rect { fill: var(--tint-blue); stroke: var(--blue); }
-.dep-node[data-tone="gold"] rect { fill: var(--tint-gold); stroke: var(--gold-line); }
-.dep-node[data-tone="rust"] rect { fill: var(--tint-rust); stroke: var(--rust); }
-.dep-node[data-tone="teal"] rect { fill: var(--tint-teal); stroke: var(--teal); }
-/* An unanswered question waited on by a task - dashed the same way a
-   waiting run's card border is dashed elsewhere, so a leaf that is a
-   question reads as a different kind of node from a task at rank 0, not
-   just a different color. */
-.dep-node[data-tone="wait"] rect { fill: var(--tint-gold); stroke: var(--gold-line); stroke-dasharray: 4 3; }
-.dep-node { cursor: pointer; }
-@media (hover: hover) and (pointer: fine) {
-  .dep-node:hover rect { stroke-width: 2.5; }
+@media (max-width: 719px) {
+  .dep-chain-actions > :is(a, button) { min-height: var(--tap); padding: var(--s2) var(--s3); }
 }
-.dep-node:focus-visible rect { stroke: var(--focus); stroke-width: 2.5; }
+
+.dep-inspector-card {
+  display: flex; flex-direction: column; gap: var(--s3);
+  padding: var(--s4);
+  background: var(--surface);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  min-width: 0; overflow-wrap: anywhere;
+}
+.dep-inspector-bar {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: var(--s2);
+}
+.dep-trail {
+  display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1);
+  font-size: var(--t2); color: var(--ink-2);
+}
+.dep-trail-btn {
+  border: 1px solid var(--line-2); background: var(--sunk); color: var(--ink);
+  border-radius: 6px; padding: 2px 8px; font: 500 var(--t1) var(--mono);
+  cursor: pointer; min-height: 32px;
+}
+.dep-section {
+  display: flex; flex-direction: column; gap: var(--s2);
+  padding-top: var(--s3); border-top: 1px solid var(--line); min-width: 0;
+}
+.dep-section:first-of-type { border-top: 0; padding-top: 0; }
+.dep-section-head {
+  margin: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s2);
+  font-size: var(--t3); font-weight: 700; text-transform: uppercase; letter-spacing: .04em;
+  color: var(--ink-2);
+}
+.dep-section-empty { margin: 0; font-size: var(--t2); color: var(--ink-3); line-height: 1.45; }
+.dep-focus-center {
+  padding: var(--s3); border-radius: var(--radius-sm);
+  border: 2px solid var(--focus); background: var(--bg);
+  display: flex; flex-direction: column; gap: var(--s2); min-width: 0;
+}
+.dep-inspector-placeholder {
+  padding: var(--s4); border: 1px dashed var(--line-2); border-radius: var(--radius);
+  background: var(--surface); color: var(--ink-2); font-size: var(--t3); line-height: 1.5;
+  display: flex; flex-direction: column; gap: var(--s3);
+}
+.dep-comp-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--s2); }
+.dep-comp-btn {
+  width: 100%; text-align: left; justify-content: space-between;
+  display: flex; flex-wrap: wrap; gap: var(--s2); min-height: var(--tap);
+}
+#view-dependencies :is(a, button, input, select):focus-visible {
+  outline: 2px solid var(--focus); outline-offset: 2px;
+}
 
 /* ---- stats dashboard ----------------------------------------------------
  * No charting library: every shape below is a plain <div> sized with CSS,
- * consistent with .dep-graph and .phases elsewhere in this file, which draw
- * the same way for the same reason - no build step, no dependency, nothing
- * to keep in sync with a bundler. */
+ * consistent with .phases elsewhere in this file, which draws the same way
+ * for the same reason - no build step, no dependency, nothing to keep in
+ * sync with a bundler. */
 /* #stats-body wraps the run-derived section (KPIs, verdicts, agents,
    reviewers - hidden together when there are no runs) and the queue panel,
    which stays visible on its own regardless - see stats-body's own comment
@@ -2120,6 +2336,21 @@ details.panel > summary + * { margin-top: var(--s2); }
   flex: none; font-family: var(--mono); font-size: var(--t2);
   font-variant-numeric: tabular-nums; color: var(--ink-3);
 }
+.waiting-stop { flex: none; }
+/* The reply as it streams: the agent's own words, plain text, beside the tool
+   it is running. Not a turn yet, so it is styled as a draft. */
+.talk-live {
+  align-self: stretch;
+  display: flex; flex-direction: column; gap: var(--s2);
+  padding: var(--s3) var(--s4);
+  border-left: 2px solid var(--line-2);
+  font-size: var(--t3); color: var(--ink-2);
+}
+.talk-live-activity {
+  margin: 0; font-family: var(--mono); font-size: var(--t2); color: var(--ink-3);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.talk-live-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 @keyframes breathe {
   0%, 100% { opacity: .25; transform: translateY(0); }
   50%      { opacity: 1;   transform: translateY(-2px); }
@@ -2578,22 +2809,23 @@ details.panel > summary + * { margin-top: var(--s2); }
 /* ---- Runs page: toolbar, tabs, timeline, deliberation strip ---------------- *
  * Scoped to #view-runs / #view-run so Queue and Chat keep the shared rules. */
 #view-runs .runs-main { gap: var(--s3); }
-#view-runs .runs-toolbar {
+:is(#view-runs, #view-queue) .runs-toolbar {
   display: flex; flex-direction: column; gap: var(--s2);
   padding: var(--s2);
   background: var(--sunk); border: 1px solid var(--line); border-radius: var(--radius);
 }
-#view-runs .runs-toolbar-row { display: flex; flex-wrap: wrap; gap: var(--s2); align-items: center; }
-#view-runs .runs-toolbar .queue-search { flex: 1 1 14rem; margin: 0; min-width: 0; }
-#view-runs .runs-scope { flex: 1 1 10rem; min-width: 0; }
-#view-runs .runs-scope select {
+#view-queue .runs-toolbar { margin-bottom: var(--s3); }
+:is(#view-runs, #view-queue) .runs-toolbar-row { display: flex; flex-wrap: wrap; gap: var(--s2); align-items: center; }
+:is(#view-runs, #view-queue) .runs-toolbar .queue-search { flex: 1 1 14rem; margin: 0; min-width: 0; }
+:is(#view-runs, #view-queue) .runs-scope { flex: 1 1 10rem; min-width: 0; }
+:is(#view-runs, #view-queue) .runs-scope select {
   width: 100%; min-height: var(--tap); margin: 0; padding: 0 var(--s3);
   font: 600 var(--t3)/1.3 var(--sans); color: var(--ink-2);
   background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-sm);
   text-overflow: ellipsis;
 }
-#view-runs .runs-scope select[data-active] { color: var(--ink); border-color: var(--edge); }
-#view-runs .runs-toolbar .state-chips { background: transparent; }
+:is(#view-runs, #view-queue) .runs-scope select[data-active] { color: var(--ink); border-color: var(--edge); }
+:is(#view-runs, #view-queue) .runs-toolbar .state-chips { background: transparent; }
 #view-runs .runs-toolbar .runs-filter { border: 0; }
 
 /* Tabs: an underlined row, one tab per hash route. */

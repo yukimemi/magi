@@ -149,9 +149,25 @@ use crate::id_reserve::{IdSource, path_exists};
 /// 25: append-only completion/reopen audit and occurrence-bound completion notices.
 ///
 /// 26: typed conclusive `head_e2e` machine hold cause.
-pub const SCHEMA: u32 = 26;
+/// 27: issue provenance independent of filing attribution.
+/// 28: distinguish a recorded reopen hold from an ambiguous legacy snapshot.
+///
+/// 29: explicit investigation tasks (`investigation`), monotonic instruction
+/// generations (`instruction_rev`), generation-bound investigation results
+/// (`completion_result`), cached landing audit notes (`landing`), and typed
+/// `awaiting_landing` machine holds. Old records default to change tasks at
+/// generation 0 with no landing note.
+///
+/// 30: completion reports also go to the task's linked chat for tasks not filed
+/// by a chat. [`CompletionEvent::schema`] records the build that closed the
+/// task, so only completions made by this build are reported and an upgrade
+/// does not replay history. [`Task::chat_reservation`] records whether the
+/// canonical task chat was reserved and then actually established.
+pub const SCHEMA: u32 = 30;
 
 const RECOVERY_HOLD_SCHEMA: u32 = 24;
+const REOPEN_HOLD_SCHEMA: u32 = 28;
+const COMPLETION_REPORT_SCHEMA: u32 = 30;
 
 /// Candidate order only: all claims, lanes and eligibility gates still apply.
 /// Upgrade-parked runs retain their pass-start order ahead of ordinary work,
@@ -189,6 +205,27 @@ pub enum MachineHoldCause {
         /// Stable stop identity and failure facts.
         stop: crate::head_e2e_stop::Stop,
     },
+    /// A change run finished `Ready` without confirmed landing on its base.
+    AwaitingLanding {
+        /// Retained run whose work sits on its branch awaiting landing.
+        run: String,
+        /// Why landing was not confirmed when the run settled.
+        reason: String,
+    },
+}
+
+/// Non-empty investigation findings bound to the instruction generation they
+/// answered, so editing an investigation invalidates older results even if the
+/// text is later reverted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvestigationResult {
+    /// Recorded findings text.
+    pub text: String,
+    /// [`Task::instruction_rev`] active when these findings were recorded.
+    #[serde(default)]
+    pub instruction_rev: u64,
+    /// When the findings were recorded.
+    pub recorded_at: Timestamp,
 }
 
 /// Who placed the current hold.
@@ -233,6 +270,15 @@ pub enum Source {
         /// `owner/repo`, as `gh` reports it.
         repo: String,
     },
+}
+
+/// GitHub issue imported as the task instruction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueRef {
+    /// Issue number in the originating repository.
+    pub number: u64,
+    /// GitHub `owner/repo`.
+    pub repo: String,
 }
 
 /// The `node` a [`Source::Agent`] carries when the asker is a chat
@@ -382,6 +428,16 @@ pub enum CompletionAction {
     Reopen,
 }
 
+/// The manual hold created by one reopen occurrence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ReopenHold {
+    occurrence: String,
+    held_at: Timestamp,
+    decision: Option<Timestamp>,
+    #[serde(default)]
+    legacy: bool,
+}
+
 /// Run and publication evidence observed when a task decision was made.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompletionRunSnapshot {
@@ -514,6 +570,9 @@ pub struct CompletionEvent {
     pub prior_error: Option<String>,
     /// Decision time.
     pub at: Timestamp,
+    /// [`SCHEMA`] of the build that recorded the decision; 0 for older records.
+    #[serde(default)]
+    pub schema: u32,
     /// Run/PR evidence at that time.
     pub run: Option<CompletionRunSnapshot>,
     /// Unknown historical outcomes retained when the owner explicitly discarded.
@@ -533,6 +592,19 @@ pub struct Task {
     pub title: String,
     /// The task itself, handed to the graph verbatim.
     pub instruction: String,
+    /// Monotonic generation bumped on every instruction change (never on title-only edits).
+    #[serde(default)]
+    pub instruction_rev: u64,
+    /// Explicit task kind: produces findings rather than a repository change to land.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub investigation: bool,
+    /// Structured findings required to complete an investigation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_result: Option<InvestigationResult>,
+    /// Cached outcome of the landing audit ([`crate::landing`]). Advisory only
+    /// for completed tasks; never bumps `updated_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landing: Option<crate::landing::LandingNote>,
     /// Explicit, SHA-pinned implementation imports; separate from instruction text.
     #[serde(default, skip_serializing_if = "crate::refs::Sources::is_empty")]
     pub sources: crate::refs::Sources,
@@ -543,6 +615,9 @@ pub struct Task {
     pub reassignments: Vec<Reassignment>,
     /// Who asked.
     pub source: Source,
+    /// Issue reference, independent of the filing actor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<IssueRef>,
     /// Durable destination for task decision messages (including tasks filed outside chat).
     #[serde(default)]
     pub chat: Option<String>,
@@ -602,6 +677,10 @@ pub struct Task {
     pub hold_source: Option<HoldSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     recovery_budget_hold: Option<RecoveryBudgetHold>,
+    /// Identity of the manual hold a reopen produced; stale once any later hold or
+    /// owner decision changes `held_at` or `operator_decided_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reopen_hold: Option<ReopenHold>,
     /// Disk resource wait recorded by the admission gate; never owner consent.
     #[serde(default)]
     pub machine_hold_cause: Option<MachineHoldCause>,
@@ -701,6 +780,9 @@ pub struct Task {
     /// Durable land-sync-recovery request keys saved atomically with the exact-run pin.
     #[serde(default)]
     pub land_sync_recovery_requests: Vec<String>,
+    /// Durable instruction-revision request keys saved atomically with the exact-run pin.
+    #[serde(default)]
+    pub instruction_revision_requests: Vec<String>,
     /// The operator's "resume" answer to a triage question, kept until the
     /// task actually runs (or is done) so `crate::conduct` cannot silently
     /// undo it and `crate::triage` can tell that a hold it sees now came
@@ -859,6 +941,10 @@ pub struct Task {
     /// [`Task::chat_notice_due`]. Never cleared by a release or requeue.
     #[serde(default)]
     pub chat_notice: Option<ChatNotice>,
+    /// Progress of the shared task chat reservation. Only ever advances
+    /// (never rewound by a stale writer).
+    #[serde(default, skip_serializing_if = "ChatReservation::is_none")]
+    pub chat_reservation: ChatReservation,
     /// Delivery ledger, unioned under the task lock even on stale writes.
     #[serde(default)]
     pub chat_notices: Vec<String>,
@@ -1038,6 +1124,27 @@ pub struct TaskPass {
     /// Why the pass parked, when it did.
     #[serde(default)]
     pub parked: Option<crate::run::ParkCause>,
+}
+
+/// How far the shared task chat reservation got. Ordered: a record only
+/// moves forward, so a stale snapshot cannot undo an established chat.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatReservation {
+    /// No tracked reservation (including links predating this field).
+    #[default]
+    None,
+    /// The destination was recorded but the chat is not known to exist yet; an
+    /// interrupted creation is retried and the report is never acknowledged.
+    Pending,
+    /// The chat was created or found through `task_chat::destination`.
+    Established,
+}
+
+impl ChatReservation {
+    fn is_none(&self) -> bool {
+        *self == Self::None
+    }
 }
 
 /// What became of a completion notice. See [`Task::chat_notice`].
@@ -1251,10 +1358,15 @@ impl Task {
             id: new_id(),
             title,
             instruction,
+            instruction_rev: 0,
+            investigation: false,
+            completion_result: None,
+            landing: None,
             sources: crate::refs::Sources::default(),
             repo,
             reassignments: Vec::new(),
             source,
+            issue: None,
             chat: None,
             priority: 0,
             solo: false,
@@ -1268,6 +1380,7 @@ impl Task {
             hold_reason: None,
             hold_source: None,
             recovery_budget_hold: None,
+            reopen_hold: None,
             machine_hold_cause: None,
             disk_resume_run: None,
             disk_checked_at: None,
@@ -1284,6 +1397,7 @@ impl Task {
             dispatched_resumes: Default::default(),
             base_recovery_requests: Vec::new(),
             land_sync_recovery_requests: Vec::new(),
+            instruction_revision_requests: Vec::new(),
             resume_override: None,
             sync_only: None,
             repair_grants: Vec::new(),
@@ -1308,6 +1422,7 @@ impl Task {
             held_at: None,
             park_reason: None,
             chat_notice: None,
+            chat_reservation: ChatReservation::None,
             chat_notices: Vec::new(),
             hold_notice_cause: None,
             passes: Vec::new(),
@@ -1358,6 +1473,17 @@ impl Task {
         self.runs.get(boundary..).unwrap_or_default()
     }
 
+    /// Attention for a completed task whose current Ready run owns a stale open PR.
+    pub fn stale_pr_attention(&self, home: &Path) -> Option<String> {
+        if self.status != TaskStatus::Done {
+            return None;
+        }
+        let run = crate::run::RunState::load_under(self.execution_runs().last()?, home).ok()?;
+        self.assignment_accepts(&run)
+            .then(|| run.stale_pr_cause())
+            .flatten()
+    }
+
     /// Whether a historical run still belongs to this execution assignment.
     pub fn execution_run(&self, run: &str) -> bool {
         self.execution_runs().iter().any(|id| id == run)
@@ -1404,6 +1530,35 @@ impl Task {
         match &self.source {
             Source::Agent { run, node } if node == CHAT_NODE => Some(run),
             _ => None,
+        }
+    }
+
+    /// A prepared reservation gets its canonical id only after the queue
+    /// has selected the final task id.
+    fn assign_chat_destination(&mut self) {
+        if self.chat_reservation == ChatReservation::Pending && self.chat.is_none() {
+            self.chat = Some(format!("task-{}", self.id));
+        }
+    }
+
+    /// Issue provenance, including legacy records that stored it as the actor.
+    pub fn issue_ref(&self) -> Option<IssueRef> {
+        self.issue.clone().or_else(|| match &self.source {
+            Source::Issue { number, repo } => Some(IssueRef {
+                number: *number,
+                repo: repo.clone(),
+            }),
+            _ => None,
+        })
+    }
+
+    /// Filing actor and imported issue, when both are known.
+    pub fn source_label(&self) -> String {
+        let actor = self.source.label();
+        match &self.issue {
+            Some(issue) if self.source == Source::Human => format!("issue #{}", issue.number),
+            Some(issue) => format!("{actor} · issue #{}", issue.number),
+            None => actor,
         }
     }
 
@@ -1578,9 +1733,14 @@ impl Task {
     }
 
     /// A chat-filed task owes each material final outcome at most one notice.
+    ///
+    /// A task not filed by a chat (human, issue) owes only its completion, and
+    /// only when this build recorded it ([`CompletionEvent::schema`]).
     pub fn chat_notice_due(&self) -> Option<String> {
-        self.filed_by_chat()?;
         if self.schema < 13 {
+            return None;
+        }
+        if self.filed_by_chat().is_none() && !self.completed_by_current_build() {
             return None;
         }
         let key = self.chat_notice_key()?;
@@ -1597,6 +1757,19 @@ impl Task {
             }
             _ => Some(key),
         }
+    }
+
+    /// A done task of any source whose latest completion was recorded by a
+    /// build that reports human-filed completions.
+    fn completed_by_current_build(&self) -> bool {
+        self.status == TaskStatus::Done
+            && !matches!(self.source, Source::Agent { .. })
+            && self
+                .completion_history
+                .iter()
+                .rev()
+                .find(|event| event.action == CompletionAction::Complete)
+                .is_some_and(|event| event.schema >= COMPLETION_REPORT_SCHEMA)
     }
 
     /// Short form used in reports, matching a run's short id.
@@ -1700,6 +1873,7 @@ impl Task {
         self.record_completion(CompletionAction::Complete, context);
         self.stamp_schema();
         self.status = TaskStatus::Done;
+        self.landing = None;
         if let Some(pin) = self.resume_override.take()
             && !pin.question_id.is_empty()
             && let Some(run) = pin.pinned_run
@@ -1753,6 +1927,7 @@ impl Task {
             discard: context.discard,
             prior_status: self.status,
             at: Timestamp::now(),
+            schema: SCHEMA,
             prior_hold_reason: self.hold_reason.clone(),
             prior_block_reason: self.block_reason.clone(),
             prior_error: self.last_error.clone(),
@@ -1780,6 +1955,15 @@ impl Task {
         self.record_completion(CompletionAction::Reopen, context);
         self.hold_manual(reason);
         self.resume_override = None;
+        self.reopen_hold =
+            self.held_at
+                .zip(self.completion_history.last())
+                .map(|(held_at, event)| ReopenHold {
+                    occurrence: event.occurrence.clone(),
+                    held_at,
+                    decision: self.operator_decided_at,
+                    legacy: false,
+                });
         self.fresh_start = false;
         self.last_error = None;
         self.diagnostic = None;
@@ -1865,6 +2049,7 @@ impl Task {
         if self.schema < RECOVERY_HOLD_SCHEMA && self.recovery_budget_hold.is_none() {
             self.recovery_budget_hold = self.legacy_recovery_budget_hold();
         }
+        self.snapshot_legacy_reopen_hold();
         self.schema = self.schema.max(SCHEMA);
     }
 
@@ -1873,6 +2058,7 @@ impl Task {
     fn note_held(&mut self) {
         self.stamp_schema();
         self.recovery_budget_hold = None;
+        self.reopen_hold = None;
         let continuing = self.status == TaskStatus::Held
             || (self.status == TaskStatus::Blocked
                 && (self.blocked_from == Some(TaskStatus::Held)
@@ -2164,6 +2350,101 @@ impl Task {
             self.machine_hold_cause,
             Some(MachineHoldCause::HeadE2e { .. })
         )
+    }
+
+    /// Hold a change task whose `Ready` run finished without confirmed landing.
+    /// Attempts and retained branches stay intact; no automatic re-competition starts.
+    pub(crate) fn hold_awaiting_landing(&mut self, run: String, reason: String) {
+        self.hold_machine(Some(reason.clone()));
+        self.last_error = Some(reason.clone());
+        self.machine_hold_cause = Some(MachineHoldCause::AwaitingLanding { run, reason });
+        self.stamp_schema();
+    }
+
+    /// Whether this task is held specifically because its `Ready` run has not landed.
+    pub fn has_awaiting_landing_cause(&self) -> bool {
+        self.status == TaskStatus::Held
+            && matches!(
+                self.machine_hold_cause,
+                Some(MachineHoldCause::AwaitingLanding { .. })
+            )
+    }
+
+    /// The run ID bound to an active `AwaitingLanding` hold, if any.
+    pub fn awaiting_landing_run(&self) -> Option<&str> {
+        if self.status != TaskStatus::Held {
+            return None;
+        }
+        match &self.machine_hold_cause {
+            Some(MachineHoldCause::AwaitingLanding { run, .. }) => Some(run.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Whether this completed task was explicitly closed via `--discard`.
+    pub fn completed_by_discard(&self) -> bool {
+        self.status == TaskStatus::Done
+            && self
+                .completion_history
+                .last()
+                .is_some_and(|event| event.action == CompletionAction::Complete && event.discard)
+    }
+
+    /// Non-empty investigation findings recorded for the current instruction generation.
+    pub fn current_investigation_result(&self) -> Option<&str> {
+        self.completion_result
+            .as_ref()
+            .filter(|res| {
+                res.instruction_rev == self.instruction_rev && !res.text.trim().is_empty()
+            })
+            .map(|res| res.text.as_str())
+    }
+
+    /// Validate that an investigation has non-blank findings for the current
+    /// instruction generation, either supplied now (`result`) or already recorded.
+    pub fn validate_investigation_result<'a>(
+        &'a self,
+        result: Option<&'a str>,
+    ) -> Result<Option<&'a str>> {
+        if !self.investigation {
+            return Ok(None);
+        }
+        if let Some(raw) = result {
+            let trimmed = raw.trim();
+            anyhow::ensure!(
+                !trimmed.is_empty(),
+                "an investigation requires a nonblank --result"
+            );
+            return Ok(Some(trimmed));
+        }
+        self.current_investigation_result()
+            .map(Some)
+            .context("an investigation requires a nonblank --result")
+    }
+
+    /// Persist validated investigation findings bound to [`Task::instruction_rev`].
+    pub fn record_investigation_result(&mut self, result: Option<&str>) -> Result<()> {
+        if !self.investigation {
+            return Ok(());
+        }
+        let text = self
+            .validate_investigation_result(result)?
+            .expect("investigation validated nonblank")
+            .to_owned();
+        if result.is_some()
+            || self
+                .completion_result
+                .as_ref()
+                .is_none_or(|existing| existing.instruction_rev != self.instruction_rev)
+        {
+            self.completion_result = Some(InvestigationResult {
+                text,
+                instruction_rev: self.instruction_rev,
+                recorded_at: Timestamp::now(),
+            });
+            self.stamp_schema();
+        }
+        Ok(())
     }
 
     /// Stable stop identifier when this task is held on a conclusive `head_e2e` failure.
@@ -2545,15 +2826,24 @@ impl Task {
         if self.review_branch.is_some() && self.review_instruction.is_none() {
             self.review_instruction = Some(self.instruction.clone());
         }
-        if self.instruction != instruction {
-            // A run selected for earlier criteria is no longer authorized by
-            // this revised instruction. Title-only edits preserve the pin.
+        let instruction_changed = self.instruction != instruction;
+        if instruction_changed {
+            // A run or investigation result recorded for earlier criteria is no
+            // longer authorized by this revised instruction. Title-only edits
+            // preserve both.
+            self.instruction_rev = self.instruction_rev.saturating_add(1);
+            self.completion_result = None;
+            self.landing = None;
             self.resume_override = None;
+            self.stamp_schema();
         }
-        if self.status == TaskStatus::Held && self.machine_hold_cause.is_some() {
-            self.hold_manual(self.hold_reason.clone());
+        let keep_awaiting_landing = !instruction_changed && self.has_awaiting_landing_cause();
+        if !keep_awaiting_landing {
+            if self.status == TaskStatus::Held && self.machine_hold_cause.is_some() {
+                self.hold_manual(self.hold_reason.clone());
+            }
+            self.machine_hold_cause = None;
         }
-        self.machine_hold_cause = None;
         self.disk_resume_run = None;
         self.disk_checked_at = None;
         self.title = title;
@@ -2796,6 +3086,7 @@ impl Task {
         self.hold_reason = None;
         self.held_at = None;
         self.recovery_budget_hold = None;
+        self.reopen_hold = None;
         self.resume_override = Some(OperatorResume {
             question_id: String::new(),
             at: receipt.at,
@@ -2803,6 +3094,72 @@ impl Task {
             forced: true,
             pinned_run: Some(receipt.request.run.clone()),
         });
+    }
+
+    /// A legacy record can identify the current hold, but cannot prove that
+    /// it was never replaced. Preserve that distinction across schema upgrades.
+    fn snapshot_legacy_reopen_hold(&mut self) {
+        if self.schema >= REOPEN_HOLD_SCHEMA || self.reopen_hold.is_some() {
+            return;
+        }
+        let Some(event) = self.completion_history.last() else {
+            return;
+        };
+        if event.action == CompletionAction::Reopen
+            && self.status == TaskStatus::Held
+            && self.hold_source == Some(HoldSource::Manual)
+            && event.reason.is_some()
+            && self.hold_reason == event.reason
+            && let (Some(held_at), Some(decision)) = (self.held_at, self.operator_decided_at)
+            && held_at >= event.at
+            && decision >= event.at
+        {
+            self.reopen_hold = Some(ReopenHold {
+                occurrence: event.occurrence.clone(),
+                held_at,
+                decision: Some(decision),
+                legacy: true,
+            });
+        }
+    }
+
+    /// A legacy snapshot additionally requires explicit approval of the
+    /// current hold timestamps, not an inference from temporal proximity.
+    pub(crate) fn held_by_reopen(
+        &self,
+        occurrence: &str,
+        run: &str,
+        legacy_confirmation: Option<&str>,
+    ) -> bool {
+        let Some(event) = self.completion_history.last() else {
+            return false;
+        };
+        if self.status != TaskStatus::Held
+            || self.hold_source != Some(HoldSource::Manual)
+            || !self.blocked_by.is_empty()
+            || self.resume_override.is_some()
+            || self.fresh_start
+            || event.action != CompletionAction::Reopen
+            || event.occurrence != occurrence
+            || event.run.as_ref().map(|r| r.id.as_str()) != Some(run)
+            || event.reason.is_none()
+            || self.hold_reason != event.reason
+        {
+            return false;
+        }
+        let (Some(held_at), Some(decided), Some(hold)) =
+            (self.held_at, self.operator_decided_at, &self.reopen_hold)
+        else {
+            return false;
+        };
+        hold.occurrence == occurrence
+            && hold.held_at == held_at
+            && hold.decision == Some(decided)
+            && if hold.legacy {
+                legacy_confirmation == Some(format!("{held_at}/{decided}").as_str())
+            } else {
+                legacy_confirmation.is_none()
+            }
     }
 
     /// Put a held or finished task back in line, with its attempt count reset
@@ -3151,6 +3508,7 @@ impl Queue {
                     return Ok(false);
                 }
                 if store {
+                    task.assign_chat_destination();
                     if let Err(e) = self.write_record(task) {
                         undo(task);
                         return Err(e);
@@ -3167,7 +3525,7 @@ impl Queue {
     /// reservation or an interrupted filing? Only a definite "not found" is
     /// free; any other answer is an error, never "free".
     fn id_in_use(&self, id: &str, check_attachments: bool) -> Result<bool> {
-        if path_exists(&self.lock_path(id))? {
+        if path_exists(&self.lock_path(id))? || path_exists(&self.filing_reservation_path(id))? {
             return Ok(true);
         }
         Ok(check_attachments && path_exists(&self.attachments_dir(id))?)
@@ -3376,10 +3734,107 @@ impl Queue {
     /// started running or finished.
     pub fn create_new(&self, task: &mut Task) -> Result<bool> {
         let _lock = self.lock_task(&task.id)?;
+        if path_exists(&self.path_of(&task.id))?
+            || path_exists(&self.filing_reservation_path(&task.id))?
+        {
+            return Ok(false);
+        }
+        task.assign_chat_destination();
+        self.write_record(task)?;
+        task.unfiled = false;
+        Ok(true)
+    }
+
+    fn filing_reservation_path(&self, id: &str) -> PathBuf {
+        self.root.join(format!("{id}.filing-reservation"))
+    }
+
+    /// Durably reserve a fresh id before a two-phase receipt is saved. The
+    /// marker survives crashes and task deletion, so neither a prepared nor
+    /// an applied receipt can ever refer to an unrelated later filing.
+    /// A crash before receipt publication may leave an unused reserved id.
+    pub(crate) fn reserve_unused_id(&self) -> Result<String> {
+        let mut chosen = String::new();
+        self.ids.reserve(None, "task", |id| {
+            let _lock = self.lock_task(id)?;
+            if path_exists(&self.path_of(id))?
+                || path_exists(&self.tombstone_path(id))?
+                || self.id_in_use(id, true)?
+            {
+                return Ok(false);
+            }
+            std::fs::File::create_new(self.filing_reservation_path(id))?.sync_all()?;
+            chosen = id.to_owned();
+            Ok(true)
+        })?;
+        Ok(chosen)
+    }
+
+    /// File `task` under its exact pre-allocated `task.id` (with optional
+    /// attachments) without redrawing an id or replacing an existing record.
+    ///
+    /// Returns `Ok(false)` when a record for `task.id` already exists on disk.
+    /// When `allow_clean_unfiled_attachments` is true (Phase 1 receipt recovery
+    /// with no `<id>.json` yet), an incomplete `<id>.attachments/` directory
+    /// from an interrupted copy is removed before re-copying validated sources.
+    /// `verify_attachments` checks the copied files under the reservation
+    /// before publishing the task record; failure rolls back the copies.
+    pub(crate) fn file_with_exact_id(
+        &self,
+        task: &mut Task,
+        sources: &[PathBuf],
+        allow_clean_unfiled_attachments: bool,
+        verify_attachments: impl FnOnce(&Task) -> Result<()>,
+    ) -> Result<bool> {
+        let wanted = validate_attachments(sources)?;
+        let _lock = self.lock_task(&task.id)?;
+        anyhow::ensure!(
+            path_exists(&self.filing_reservation_path(&task.id))?,
+            "task id {} has no durable filing reservation",
+            task.id
+        );
         if path_exists(&self.path_of(&task.id))? {
             return Ok(false);
         }
-        self.write_record(task)?;
+        // Removal publishes its tombstone before deleting the record.
+        anyhow::ensure!(
+            !path_exists(&self.tombstone_path(&task.id))?,
+            "reserved task {} was deleted; refusing to file it again",
+            task.id
+        );
+        if path_exists(&self.lock_path(&task.id))? {
+            bail!(
+                "reserved task id {} is claimed; cannot finish filing",
+                task.id
+            );
+        }
+        let dir = self.attachments_dir(&task.id);
+        if path_exists(&dir)? {
+            if allow_clean_unfiled_attachments {
+                std::fs::remove_dir_all(&dir)
+                    .with_context(|| format!("clean partial attachments {}", dir.display()))?;
+            } else {
+                bail!(
+                    "reserved task id {} already has an attachment directory",
+                    task.id
+                );
+            }
+        }
+        if !wanted.is_empty() {
+            let before = task.attachments.len();
+            let names = self.copy_attachments(task, &wanted)?;
+            if let Err(e) = verify_attachments(task).and_then(|()| self.write_record(task)) {
+                for name in &names {
+                    let _ = std::fs::remove_file(dir.join(name));
+                }
+                let _ = std::fs::remove_dir(&dir);
+                task.attachments.truncate(before);
+                return Err(e);
+            }
+        } else {
+            verify_attachments(task)?;
+            self.write_record(task)?;
+        }
         task.unfiled = false;
         Ok(true)
     }
@@ -3425,6 +3880,20 @@ impl Queue {
         anyhow::ensure!(
             serde_json::to_value(self.get(&task.id)?)? == *expected,
             "task changed during landing base-sync recovery; inspect the pending authorization"
+        );
+        self.put_unlocked(task)
+    }
+
+    /// Save an exact-run instruction-revision pin only if its admitted owner snapshot is current.
+    pub(crate) fn commit_instruction_revision(
+        &self,
+        task: &mut Task,
+        expected: &serde_json::Value,
+    ) -> Result<()> {
+        let _lock = self.lock_task(&task.id)?;
+        anyhow::ensure!(
+            serde_json::to_value(self.get(&task.id)?)? == *expected,
+            "task changed during instruction revision; inspect the pending receipt"
         );
         self.put_unlocked(task)
     }
@@ -3535,6 +4004,10 @@ impl Queue {
                     &mut task.land_sync_recovery_requests,
                     stale.land_sync_recovery_requests,
                 );
+                append_missing(
+                    &mut task.instruction_revision_requests,
+                    stale.instruction_revision_requests,
+                );
                 // The tail is the current grant. Older receipts must not replace
                 // it or bring back their queued status or exact-run pins.
                 prepend_missing_by(&mut task.repair_grants, stale.repair_grants, |a, b| {
@@ -3589,6 +4062,7 @@ impl Queue {
             if task.updated_at < stored.updated_at
                 && (task.sync_only != stored.sync_only
                     || stored.sync_only.is_some()
+                    || (task.reopen_hold.is_some() && task.reopen_hold != stored.reopen_hold)
                     || stored
                         .recovery_budget_hold
                         .as_ref()
@@ -3625,6 +4099,10 @@ impl Queue {
             append_missing(
                 &mut task.land_sync_recovery_requests,
                 stored.land_sync_recovery_requests,
+            );
+            append_missing(
+                &mut task.instruction_revision_requests,
+                stored.instruction_revision_requests,
             );
             append_missing(&mut task.actions_applied, stored.actions_applied);
             append_missing(&mut task.triage_applied, stored.triage_applied);
@@ -3679,7 +4157,11 @@ impl Queue {
             if task.chat.is_none() {
                 task.chat = stored.chat.clone();
             }
+            if task.issue.is_none() {
+                task.issue = stored.issue.clone();
+            }
             append_missing(&mut task.chat_notices, stored.chat_notices);
+            task.chat_reservation = task.chat_reservation.max(stored.chat_reservation);
             for failure in stored.startup_failures {
                 task.record_startup_failure(failure);
             }
@@ -3700,7 +4182,46 @@ impl Queue {
             {
                 task.chat_notice = Some(n);
             }
+            // Preserve a cached landing audit note written without bumping `updated_at`.
+            if task.landing.is_none()
+                && let Some(note) = stored.landing
+                && task.status == stored.status
+                && task.instruction_rev == stored.instruction_rev
+                && task.investigation == stored.investigation
+                && task.execution_runs().last() == Some(&note.run)
+            {
+                task.landing = Some(note);
+            }
         }
+    }
+
+    /// Audit-only cache update: save a landing verdict only while the observed
+    /// snapshot is unchanged, without bumping `updated_at` or raising notices.
+    pub(crate) fn cache_landing(
+        &self,
+        observed: &Task,
+        note: crate::landing::LandingNote,
+    ) -> Result<()> {
+        let Ok(_claim) = self.claim(&observed.id) else {
+            return Ok(());
+        };
+        let _lock = self.lock_task(&observed.id)?;
+        let mut task = self.get(&observed.id)?;
+        if task.updated_at == observed.updated_at
+            && task.status == observed.status
+            && task.investigation == observed.investigation
+            && task.instruction_rev == observed.instruction_rev
+            && task.landing == observed.landing
+            && task.repo == observed.repo
+            && task.reassignments == observed.reassignments
+            && (crate::landing::audited_run(&task) == Some(note.run.as_str())
+                || crate::landing::awaiting_landing_run(&task) == Some(note.run.as_str()))
+        {
+            task.stamp_schema();
+            task.landing = Some(note);
+            self.write_startup_history(&task)?;
+        }
+        Ok(())
     }
 
     /// Audit-only update; caller holds the task write lock and claim. Preserve
@@ -3719,6 +4240,13 @@ impl Queue {
     }
 
     fn write_record_inner(&self, task: &mut Task, notify: bool) -> Result<()> {
+        if task.investigation
+            || task.completion_result.is_some()
+            || task.instruction_rev > 0
+            || task.landing.is_some()
+        {
+            task.stamp_schema();
+        }
         task.import_chat_notice();
         if task.status != TaskStatus::Held && task.sync_only.is_none() {
             task.recovery_budget_hold = None;
@@ -4281,6 +4809,27 @@ impl Queue {
     /// a human running `magi run` - cannot drive one task into two competing
     /// runs. The returned guard releases on drop, including on panic.
     pub fn claim(&self, id: &str) -> Result<Claim> {
+        let claim = self.claim_for_instruction_revision(id)?;
+        // Check after acquiring the claim: adoption saves the run before
+        // committing its queue marker, while holding this same claim.
+        if let Some(home) = self.root.parent()
+            && let Ok(task) = self.get(id)
+            && let Some(run) = task.execution_runs().last()
+            && let Ok(state) = crate::run::RunState::load_under(run, home)
+            && let Some(revision) = state.instruction_revisions.last()
+        {
+            anyhow::ensure!(
+                task.instruction_revision_requests
+                    .contains(&revision.request),
+                InstructionAdoptionPending
+            );
+        }
+        Ok(claim)
+    }
+
+    /// Adoption alone can reconcile the run/queue publication gap under the
+    /// ordinary exclusive claim.
+    pub(crate) fn claim_for_instruction_revision(&self, id: &str) -> Result<Claim> {
         std::fs::create_dir_all(&self.root)
             .with_context(|| format!("create {}", self.root.display()))?;
         let path = self.lock_path(id);
@@ -4397,6 +4946,10 @@ pub struct Removal {
     pub still_blocked: Vec<String>,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("interrupted instruction adoption; replay the owner request before claiming the task")]
+pub(crate) struct InstructionAdoptionPending;
+
 /// Exclusive ownership of a task, released on drop.
 #[derive(Debug)]
 pub struct Claim {
@@ -4462,6 +5015,7 @@ fn read_path(path: &Path) -> Result<Task> {
         );
     }
     task.preserve_legacy_build_cache();
+    task.snapshot_legacy_reopen_hold();
     if task.schema < 22
         && task.status == TaskStatus::Held
         && task.hold_source == Some(HoldSource::Machine)
@@ -5229,6 +5783,50 @@ mod tests {
             PathBuf::from("."),
             Source::Human,
         )
+    }
+
+    #[test]
+    fn issue_provenance_survives_queue_round_trip_without_inventing_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let q = Queue::at(dir.path().to_path_buf());
+        let issue = IssueRef {
+            number: 42,
+            repo: "owner/repo".into(),
+        };
+        for source in [
+            Source::Human,
+            Source::Agent {
+                run: "20260101-010101-abcd".into(),
+                node: CHAT_NODE.into(),
+            },
+        ] {
+            let mut t = task("issue");
+            t.source = source;
+            t.issue = Some(issue.clone());
+            q.put(&mut t).unwrap();
+            let saved = q.get(&t.id).unwrap();
+            assert_eq!(saved.issue_ref(), Some(issue.clone()));
+            assert_eq!(saved.source, t.source);
+            assert_eq!(saved.filed_by_chat(), t.filed_by_chat());
+            assert_eq!(saved.chat_talk(), t.filed_by_chat());
+            if saved.source == Source::Human {
+                assert_eq!(saved.source_label(), "issue #42");
+            } else {
+                assert!(saved.source_label().contains("issue #42"));
+            }
+            let mut stale = saved;
+            stale.issue = None;
+            q.put(&mut stale).unwrap();
+            assert_eq!(q.get(&t.id).unwrap().issue_ref(), Some(issue.clone()));
+        }
+        let mut old = serde_json::to_value(task("legacy")).unwrap();
+        old["schema"] = serde_json::json!(26);
+        old["source"] = serde_json::json!({"kind":"issue","number":42,"repo":"owner/repo"});
+        let legacy: Task = serde_json::from_value(old).unwrap();
+        assert_eq!(legacy.issue_ref(), Some(issue));
+        assert_eq!(legacy.filed_by_chat(), None);
+        assert_eq!(legacy.chat_talk(), None);
+        assert_eq!(legacy.source_label(), "issue #42");
     }
 
     #[test]
@@ -7591,16 +8189,43 @@ mod tests {
         assert_eq!(t.chat_notice_due(), None, "no progress, same cause");
     }
 
+    fn human_key(t: &Task) -> Option<String> {
+        t.chat_notice_key().filter(|k| k.starts_with("done:"))
+    }
+
     #[test]
     fn a_chat_notice_needs_a_chat_source_and_a_current_schema() {
         let mut human = task("h");
         human.succeed(completion(&human));
-        assert_eq!(human.chat_notice_due(), None);
+        assert!(
+            human
+                .chat_notice_due()
+                .is_some_and(|k| k.starts_with("done:")),
+            "a completion this build recorded reaches the linked task chat"
+        );
+        human.completion_history[0].schema = COMPLETION_REPORT_SCHEMA - 1;
+        assert_eq!(
+            human.chat_notice_due(),
+            None,
+            "an older completion stays quiet"
+        );
+        let mut held_human = task("hh");
+        held_human.hold_manual(None);
+        assert_eq!(
+            held_human.chat_notice_due(),
+            None,
+            "only completion is reported"
+        );
         // A follow-up only inherits the chat; it did not file the task.
         let mut inherited = task("i");
         inherited.origin_chat = Some("20260902-000000-beef".to_owned());
         inherited.succeed(completion(&inherited));
-        assert_eq!(inherited.chat_notice_due(), None);
+        assert_eq!(
+            inherited.chat_notice_due(),
+            human_key(&inherited),
+            "reported as a human-filed completion, not as a chat's own task"
+        );
+        assert_eq!(inherited.filed_by_chat(), None);
         let mut old = chat_task();
         old.schema = 12;
         old.status = TaskStatus::Done;

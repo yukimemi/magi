@@ -58,6 +58,13 @@ pub(crate) struct OwnerLock {
     _file: std::fs::File,
 }
 
+impl OwnerLock {
+    pub(crate) fn acquire(file: std::fs::File) -> std::io::Result<Self> {
+        try_lock_file(&file)?;
+        Ok(Self { _file: file })
+    }
+}
+
 #[cfg(unix)]
 impl Drop for OwnerLock {
     fn drop(&mut self) {
@@ -100,6 +107,22 @@ pub(crate) fn try_lock_file(file: &std::fs::File) -> std::io::Result<()> {
         Ok(())
     } else {
         Err(std::io::Error::last_os_error())
+    }
+}
+
+pub(crate) fn lock_contended(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::WouldBlock || error.raw_os_error() == Some(33)
+}
+
+pub(crate) fn lock_file(file: &std::fs::File) -> std::io::Result<()> {
+    loop {
+        match try_lock_file(file) {
+            Err(error) if lock_contended(&error) => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
     }
 }
 
@@ -411,6 +434,7 @@ pub(crate) async fn publish(
     }
     state.pr_head = Some(head.clone());
     state.pr_pushed_head = Some(tip.clone());
+    state.land_sync_checkpoint = None;
     // Durable before metadata calls: an interrupted publication can retry its own lease.
     state.save()?;
     let url = match found {

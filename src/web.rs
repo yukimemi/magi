@@ -75,6 +75,7 @@
 //! Stop ends scheduling; explicit park additionally asks task workers to stop
 //! at their next node boundary. Updating never requests a park.
 
+mod dependencies;
 #[cfg(test)]
 pub(crate) mod request_cost;
 
@@ -1516,21 +1517,24 @@ impl Ui {
         lock_or_recover(&self.looping)
     }
 
-    /// In-flight admission, detached startup, or a cross-process turn lease.
+    /// In-flight admission, detached startup, or a cross-process turn lease -
+    /// unless the lease belongs to an idle resident omp session.
     fn is_thinking(&self, id: &str) -> bool {
-        self.talk_turns
+        (self
+            .talk_turns
             .lock()
             .is_ok_and(|turns| turns.live.contains(id))
             // Another process (the CLI) can hold the turn through the
             // on-disk lease.
             || self.talks.turn_held(id)
-            || crate::chat_worker::turn_worker_active(&self.talks, id)
+            || crate::chat_worker::turn_worker_active(&self.talks, id))
+            && !talk::resident_idle(&self.talks, id)
     }
 
     /// 表示専用の観測。ローカルの受付処理やワーカーストアの書き込みを待たない。
     /// 送信などの判断には [`Ui::is_thinking`] を使う。
     fn is_thinking_observed(&self, id: &str) -> bool {
-        self.talk_turns.try_lock().map_or_else(
+        (self.talk_turns.try_lock().map_or_else(
             // Admission may itself be waiting on the worker store. Display a
             // conservative busy state rather than waiting behind that writer.
             |error| matches!(error, std::sync::TryLockError::WouldBlock),
@@ -1539,7 +1543,29 @@ impl Ui {
             // Another process (the CLI) can hold the turn through the
             // on-disk lease.
             || self.talks.turn_held(id)
-            || crate::consult::turn_worker_observed(&self.talks, id)
+            || crate::consult::turn_worker_observed(&self.talks, id))
+            && !talk::resident_idle(&self.talks, id)
+    }
+
+    /// Settings that need the turn lease first ask an idle resident omp
+    /// session to leave, and wait briefly for it to let go.
+    async fn leave_resident(&self, id: &str) {
+        if !talk::resident_idle(&self.talks, id) {
+            return;
+        }
+        let (live, stop) = (
+            talk::live_path(&self.talks, id),
+            talk::live_stop_path(&self.talks, id),
+        );
+        if !crate::omp_rpc::request_leave(&live, &stop).unwrap_or(false) {
+            return;
+        }
+        for _ in 0..60 {
+            if !self.talks.turn_held(id) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
     }
 
     /// Claim the right to run one turn in a talk, or report that it is busy.
@@ -1715,6 +1741,7 @@ impl Ui {
             .route("/api/runs/{id}/resume", post(run_resume))
             .route("/api/queue", get(queue_list))
             .route("/api/queue/page", get(queue_page))
+            .route("/api/dependencies", get(dependencies::dependencies_get))
             .route("/api/search", get(search_get))
             .route("/api/queue/{id}", get(task_detail).delete(queue_delete))
             .route("/api/queue/{id}/core", get(task_core))
@@ -1766,6 +1793,8 @@ impl Ui {
             .route("/api/talks/{id}/core", get(talk_core))
             .route("/api/talks/{id}/sections", get(talk_sections))
             .route("/api/talks/{id}/say", post(talk_say))
+            .route("/api/talks/{id}/live", get(talk_live))
+            .route("/api/talks/{id}/stop", post(talk_stop))
             .route("/api/talks/{id}/pending/resume", post(talk_pending_resume))
             .route("/api/talks/{id}/pending/clear", post(talk_pending_clear))
             .route("/api/talks/{id}/pending/edit", post(talk_pending_edit))
@@ -1857,20 +1886,21 @@ impl TalkTurnGuard {
     }
 
     #[cfg(test)]
-    /// `talk::respond` while renewing the on-disk lease, so a turn longer
+    /// `talk::respond_at` while renewing the on-disk lease, so a turn longer
     /// than the lease's TTL still reads as held to other processes.
-    async fn respond(
+    async fn respond_at(
         &self,
         talk: &mut Talk,
         talks: &Talks,
         cfg: &Config,
         text: &str,
+        submitted_input: Option<usize>,
     ) -> anyhow::Result<()> {
         let lease = self
             .lease
             .as_ref()
             .context("the turn guard no longer holds its lease")?;
-        talk::respond(lease, talk, talks, cfg, text).await
+        talk::respond_at(lease, talk, talks, cfg, text, submitted_input).await
     }
 
     /// Release while the caller already holds the claim mutex, closing the
@@ -4439,7 +4469,7 @@ fn task_outcome(
         short: task.short().to_owned(),
         title: task.title.clone(),
         id: task.id.clone(),
-        source_label: task.source.label(),
+        source_label: task.source_label(),
         source_link: source_link(&task.source),
         status: task.status.as_str(),
         attempts: task.attempts,
@@ -5154,7 +5184,7 @@ struct TaskView {
 impl From<Task> for TaskView {
     fn from(task: Task) -> Self {
         Self {
-            source_label: task.source.label(),
+            source_label: task.source_label(),
             reassignment_notes: Vec::new(),
             source_link: source_link(&task.source),
             status_str: task.status.as_str(),
@@ -5184,7 +5214,8 @@ impl TaskView {
 
     fn with_recovery_decisions(mut self, questions: &ask::Questions) -> Self {
         if matches!(self.task.status, TaskStatus::Held | TaskStatus::Blocked) {
-            let pending = crate::blockers::Inventory::recovery_views(&self.task, questions);
+            let recovery = crate::triage::RecoveryIndex::load(questions);
+            let pending = crate::blockers::Inventory::recovery_views(&self.task, &recovery);
             if !pending.is_empty() {
                 self.recovery = Some(format!(
                     "Recovery decisions are pending. Resolve or apply them through the existing controls below before triage can reconsider recovery. Disk recovery alone will not resume this task. {}",
@@ -5829,8 +5860,11 @@ fn talk_rows(ui: &Ui, ids: Vec<String>, headers: &header::HeaderMap) -> Vec<Talk
                 created_at: row.created_at,
                 updated_at: row.updated_at,
             };
-            let turn_held = ui.talks.turn_held(&id);
-            row.thinking = turn_held || inventory.busy(&id);
+            // An idle resident omp session holds the lease and its worker job
+            // stays active, yet nothing is being worked on.
+            let resident_idle = talk::resident_idle(&ui.talks, &id);
+            let turn_held = ui.talks.turn_held(&id) && !resident_idle;
+            row.thinking = turn_held || (inventory.busy(&id) && !resident_idle);
             row.chat_status = inventory.status_of(&id, row.status.open(), row.goals, turn_held);
             Some(row)
         })
@@ -6302,7 +6336,7 @@ async fn search_get(
                 // `source` serialises as a tagged object; the label is what
                 // the operator reads ("human", "chat@a1b2").
                 if let Some(o) = v.as_object_mut() {
-                    o.insert("filed_by".to_owned(), t.source.label().into());
+                    o.insert("filed_by".to_owned(), t.source_label().into());
                 }
                 Some((t.id, v))
             });
@@ -6883,11 +6917,7 @@ struct FlowView {
 /// Turn a task and its described runs into the flowchart's boxes and arrows.
 /// Pure: the page only draws what this returns.
 ///
-/// A follow-up opens with its parent (or the merged run) unless the task's
-/// *source* is itself a chat, in which case the chat stays first and the
-/// follow-up node comes second. An inherited `Task::origin_chat` alone never
-/// adds a chat node: `crate::followup` files with `node: "followup"`, so the
-/// two normally do not coincide and the nearer origin wins.
+/// Preserve filing provenance while also linking the task's companion chat.
 fn task_flow(
     task: &Task,
     history: &[TaskRunView],
@@ -6913,19 +6943,33 @@ fn task_flow(
     };
     let mut nodes = Vec::new();
     let mut edges: Vec<FlowEdge> = Vec::new();
-    // A task queued from a chat opens the flow with that conversation.
-    if let Some(link) = source_link(&task.source).filter(|l| l.kind == "chat") {
+    let filed = task.filed_by_chat();
+    let companion = task
+        .chat
+        .as_deref()
+        .filter(|_| task.chat_reservation != crate::queue::ChatReservation::Pending);
+    if let Some(id) = filed.or(companion) {
+        let label = if filed.is_some() {
+            "Chat"
+        } else {
+            "Companion chat"
+        };
         let mut n = node(
             "chat",
             "chat",
-            format!("Chat {}", crate::queue::short(&link.id)),
+            format!("{label} {}", crate::queue::short(id)),
         );
-        n.href = Some(link.href);
+        n.href = Some(id_links::page_href("chat", id));
         nodes.push(n);
         edges.push(FlowEdge {
             from: "chat".to_owned(),
             to: if origin.is_some() { "origin" } else { "start" }.to_owned(),
-            label: "queued from chat".to_owned(),
+            label: if filed.is_some() {
+                "queued from chat"
+            } else {
+                "linked chat"
+            }
+            .to_owned(),
             attempt: AttemptCost::None,
         });
     }
@@ -7958,6 +8002,7 @@ async fn queue_edit(
 #[serde(default, deny_unknown_fields)]
 struct CompleteBody {
     reason: Option<String>,
+    result: Option<String>,
     discard: bool,
 }
 
@@ -7980,6 +8025,7 @@ async fn queue_done(
         claimed,
         crate::queue::CompletionActor::Web,
         body.reason,
+        body.result,
         body.discard,
     )
     .await
@@ -8985,7 +9031,7 @@ async fn question_consult(
                 // must leave no consult record or draft behind, or a retry would
                 // see `fresh == false` and never start the turn.
                 let cfg = if q.consult.is_none() {
-                    Some(Config::discover(&talk.repo, None)?.0)
+                    Some(talk.config()?)
                 } else {
                     None
                 };
@@ -9006,7 +9052,7 @@ async fn question_consult(
                             let talk = ui.talks.get(&talk.id)?;
                             let cfg = match cfg {
                                 Some(cfg) => cfg,
-                                None => Config::discover(&talk.repo, None)?.0,
+                                None => talk.config()?,
                             };
                             Some((talk, cfg, turn_guard))
                         }
@@ -9266,7 +9312,7 @@ impl TalkView {
     /// Reads the talk's repository config itself; a config that cannot be
     /// read leaves the window unknown but never fails the conversation.
     fn new(talk: Talk, thinking: bool, ui: &Ui) -> Self {
-        let cfg = Config::discover(&talk.repo, None).ok().map(|(cfg, _)| cfg);
+        let cfg = talk.config().ok();
         Self::with_config(talk, thinking, cfg.as_ref(), &ui.home, &ui.references)
     }
 
@@ -9774,7 +9820,7 @@ async fn talk_sections(
                 })
             })
             .collect();
-        let cfg = Config::discover(&talk.repo, None).ok().map(|(cfg, _)| cfg);
+        let cfg = talk.config().ok();
         let roster: Vec<_> = cfg
             .as_ref()
             .map(|cfg| {
@@ -9832,7 +9878,7 @@ async fn talk_detail(
         let goal_link = talk_goal_link(&talk, &ui.queue, &ui.runs);
         let goal_link_for = talk.updated_at;
         let tasks = tasks.into_iter().map(TaskView::from).collect();
-        let cfg = Config::discover(&talk.repo, None).ok().map(|(cfg, _)| cfg);
+        let cfg = talk.config().ok();
         let roster = cfg
             .as_ref()
             .map(|cfg| {
@@ -10070,7 +10116,7 @@ async fn talk_say(
                             // it.
                             let claim = match ui.begin_queued_talk_turn(&id)? {
                                 Some(turn_guard) => {
-                                    let (cfg, _) = Config::discover(&talk.repo, None)?;
+                                    let cfg = talk.config()?;
                                     Some((talk.clone(), cfg, turn_guard))
                                 }
                                 None => None,
@@ -10129,7 +10175,7 @@ async fn talk_say(
         let id = id.clone();
         blocking(move || {
             let talk = ui.talks.get(&id)?;
-            let (cfg, _) = Config::discover(&talk.repo, None)?;
+            let cfg = talk.config()?;
             Ok((talk, cfg))
         })
         .await?
@@ -10224,7 +10270,11 @@ async fn talk_say(
             // exactly as it would have for a caller that stayed connected.
             let _ = tx.send(Ok((queued, thinking)));
 
-            if let Err(e) = turn_guard.respond(&mut talk, &talks, &cfg, &text).await {
+            let turn_index = talk.turns.len() - 1;
+            if let Err(e) = turn_guard
+                .respond_at(&mut talk, &talks, &cfg, &text, Some(turn_index))
+                .await
+            {
                 // `respond` records the failure in the transcript itself,
                 // which is what the phone reads; this line is for the
                 // operator's terminal.
@@ -10286,7 +10336,7 @@ async fn talk_pending_resume(
                 if talk.pending.is_empty() && talk.pending_attachments.is_empty() {
                     return Err(ApiError::conflict("there is no queued draft to resume"));
                 }
-                let (cfg, _) = Config::discover(&talk.repo, None)?;
+                let cfg = talk.config()?;
                 Ok((talk, cfg))
             })
             .await?
@@ -10425,7 +10475,7 @@ async fn drain_loop_started(
         let drained = blocking({
             let talks = talks.clone();
             move || {
-                let result = talk::drain(&mut talk, &talks);
+                let result = talk::drain_indexed(&mut talk, &talks);
                 Ok((talk, result))
             }
         })
@@ -10446,7 +10496,7 @@ async fn drain_loop_started(
             }
         };
         talk = next_talk;
-        let drained = match result {
+        let (drained, drained_index) = match result {
             Ok(Some(drained)) => drained,
             Ok(None) => {
                 let mut live = live_set.lock().unwrap_or_else(PoisonError::into_inner);
@@ -10471,7 +10521,10 @@ async fn drain_loop_started(
             let _ = started.send(true);
         }
         let responded = match turn.as_ref() {
-            Some(turn) => turn.respond(&mut talk, &talks, &cfg, &drained).await,
+            Some(turn) => {
+                turn.respond_at(&mut talk, &talks, &cfg, &drained, Some(drained_index))
+                    .await
+            }
             None => Err(anyhow::anyhow!("the turn guard was released")),
         };
         if let Err(e) = responded {
@@ -10560,7 +10613,7 @@ async fn talk_pending_edit(
                 }
                 let claim = match ui.begin_queued_talk_turn(&id)? {
                     Some(turn_guard) => {
-                        let (cfg, _) = Config::discover(&talk.repo, None)?;
+                        let cfg = talk.config()?;
                         Some((talk.clone(), cfg, id.clone(), turn_guard))
                     }
                     None => None,
@@ -10618,12 +10671,11 @@ async fn talk_agent(
         let _publication = crate::chat_worker::publication_guard(&ui.talks, &id)
             .await
             .map_err(ApiError::from)?;
-        let repo = {
+        let cfg = {
             let ui = Arc::clone(&ui);
             let id = id.clone();
-            blocking(move || Ok(ui.talks.get(&id)?.repo)).await?
+            blocking(move || Ok(ui.talks.get(&id)?.config()?)).await?
         };
-        let cfg = config_for(&repo).await?;
         // Refuse before taking the claim; see `talk_implementers`.
         {
             let ui = Arc::clone(&ui);
@@ -10637,6 +10689,7 @@ async fn talk_agent(
             })
             .await?;
         }
+        ui.leave_resident(&id).await;
         let Some(turn_guard) = ui.begin_talk_turn(&id)? else {
             return Err(ApiError::conflict(
                 "a talk turn is running; change the agent once it has answered",
@@ -10707,12 +10760,11 @@ async fn talk_persona(
         let _publication = crate::chat_worker::publication_guard(&ui.talks, &id)
             .await
             .map_err(ApiError::from)?;
-        let repo = {
+        let cfg = {
             let ui = Arc::clone(&ui);
             let id = id.clone();
-            blocking(move || Ok(ui.talks.get(&id)?.repo)).await?
+            blocking(move || Ok(ui.talks.get(&id)?.config()?)).await?
         };
-        let cfg = config_for(&repo).await?;
         // Refuse before taking the claim; see `talk_implementers`.
         {
             let ui = Arc::clone(&ui);
@@ -10727,6 +10779,7 @@ async fn talk_persona(
             })
             .await?;
         }
+        ui.leave_resident(&id).await;
         let Some(turn_guard) = ui.begin_talk_turn(&id)? else {
             return Err(ApiError::conflict(
                 "a talk turn is running; change the persona once it has answered",
@@ -10798,12 +10851,11 @@ async fn talk_implementers(
         let _publication = crate::chat_worker::publication_guard(&ui.talks, &id)
             .await
             .map_err(ApiError::from)?;
-        let repo = {
+        let cfg = {
             let ui = Arc::clone(&ui);
             let id = id.clone();
-            blocking(move || Ok(ui.talks.get(&id)?.repo)).await?
+            blocking(move || Ok(ui.talks.get(&id)?.config()?)).await?
         };
-        let cfg = config_for(&repo).await?;
         // Refuse a request that cannot succeed before taking the claim: a claim
         // taken for it is handed to `drain_loop`, which holds the talk busy for a
         // moment, so a refusal would make the next request see "busy" instead of
@@ -10819,6 +10871,7 @@ async fn talk_implementers(
             })
             .await?;
         }
+        ui.leave_resident(&id).await;
         let Some(turn_guard) = ui.begin_talk_turn(&id)? else {
             return Err(ApiError::conflict(
                 "a talk turn is running; change the implementers once it has answered",
@@ -10895,6 +10948,42 @@ async fn talk_reopen(
         talk::reopen(&mut talk, &ui.talks)?;
         let thinking = ui.is_thinking(&talk.id);
         Ok(Json(TalkView::new(talk, thinking, &ui)))
+    })
+    .await
+}
+
+/// `GET /api/talks/{id}/live` - the in-progress reply of a running omp turn
+/// ([`crate::omp_rpc::Live`]), or 204 when no turn is streaming.
+async fn talk_live(State(ui): State<Arc<Ui>>, Path(id): Path<String>) -> ApiResult<Response> {
+    blocking(move || {
+        let id = resolve_talk(&ui.talks, &id)?;
+        Ok(
+            match crate::omp_rpc::read_live(&crate::talk::live_path(&ui.talks, &id)) {
+                Some(live) => Json(live).into_response(),
+                None => StatusCode::NO_CONTENT.into_response(),
+            },
+        )
+    })
+    .await
+}
+
+/// `POST /api/talks/{id}/stop` - ask the running turn to stop. Only an omp
+/// RPC turn still taking commands honours it (its live snapshot exists for
+/// exactly that long), so anything else is a 409, never a silent no-op.
+async fn talk_stop(State(ui): State<Arc<Ui>>, Path(id): Path<String>) -> ApiResult<StatusCode> {
+    blocking(move || {
+        let id = resolve_talk(&ui.talks, &id)?;
+        if !ui.is_thinking(&id)
+            || !crate::omp_rpc::request_stop(
+                &crate::talk::live_path(&ui.talks, &id),
+                &crate::talk::live_stop_path(&ui.talks, &id),
+            )?
+        {
+            return Err(ApiError::conflict(
+                "no stoppable turn is running in this conversation",
+            ));
+        }
+        Ok(StatusCode::ACCEPTED)
     })
     .await
 }
@@ -11383,8 +11472,8 @@ async fn talk_avatar(
             .filter(|p| !p.is_empty())
             .unwrap_or(&talk.persona)
             .to_owned();
-        let specs = match Config::discover(&talk.repo, None) {
-            Ok((cfg, _)) => cfg.talk.personas,
+        let specs = match talk.config() {
+            Ok(cfg) => cfg.talk.personas,
             Err(e) => {
                 tracing::warn!("avatar: cannot read the config for talk {id}: {e:#}");
                 Vec::new()
@@ -15470,32 +15559,26 @@ mod tests {
         let mut conversation = ui.talks.get(&id).unwrap();
         let (body, display) = crate::prompt::chat_watch_report("watch-123", "failed", "output");
         talk::record(&mut conversation, &ui.talks, &body, vec![]).unwrap();
-        talk::queue_notice(
-            &mut conversation,
-            &ui.talks,
-            &body,
-            "watch:123",
-            &|_| false,
-            crate::chat_control::standing::Event::Watch {
-                id: "watch-123".into(),
-            },
-            display.clone(),
-        )
-        .unwrap();
-        assert!(
-            !talk::queue_notice(
-                &mut conversation,
+        let queue = |conversation: &mut talk::Talk| {
+            talk::queue_semantic_notice(
+                conversation,
                 &ui.talks,
                 &body,
                 "watch:123",
                 &|_| false,
-                crate::chat_control::standing::Event::Watch {
-                    id: "watch-123".into()
-                },
-                display.clone()
+                (
+                    None,
+                    None,
+                    Some(crate::chat_control::standing::Event::Watch {
+                        id: "watch-123".into(),
+                    }),
+                ),
+                display.clone(),
             )
             .unwrap()
-        );
+        };
+        queue(&mut conversation);
+        assert!(!queue(&mut conversation));
         let saved = ui.talks.get(&id).unwrap();
         assert_eq!(saved.pending_messages[0].display, Some(display.clone()));
         let view = TalkView::with_config(saved, false, None, &ui.home, &ui.references);
@@ -17690,6 +17773,20 @@ mod tests {
     }
 
     #[test]
+    fn flow_links_companion_chat_without_claiming_chat_filing() {
+        let mut t = flow_task(&[]);
+        t.chat = Some("task-a b".into());
+        t.chat_reservation = crate::queue::ChatReservation::Established;
+        let f = flow_for(&t, &[]);
+        assert_eq!(f.nodes[0].kind, "chat");
+        assert!(f.nodes[0].label.starts_with("Companion chat "));
+        assert_eq!(f.nodes[0].href.as_deref(), Some("#/chat/task-a%20b"));
+        assert_eq!(f.edges[0].label, "linked chat");
+        t.chat_reservation = crate::queue::ChatReservation::Pending;
+        assert!(flow_for(&t, &[]).nodes.iter().all(|n| n.kind != "chat"));
+    }
+
+    #[test]
     fn followup_origin_encodes_ids_and_survives_a_self_reference() {
         let mut p = parent_task();
         p.id = "a b/c".to_owned();
@@ -17704,6 +17801,13 @@ mod tests {
             run: "a b/c".to_owned(),
             node: crate::queue::CHAT_NODE.to_owned(),
         };
+        t.issue = Some(crate::queue::IssueRef {
+            number: 3,
+            repo: "o/r".into(),
+        });
+        let view = TaskView::from(t.clone());
+        assert!(view.source_label.contains("issue #3"));
+        assert_eq!(view.source_link.unwrap().href, "#/chat/a%20b%2Fc");
         let f = flow_for(&t, &[]);
         assert_eq!(f.nodes[0].key, "chat");
         assert_eq!(f.nodes[0].kind, "chat");
@@ -19390,7 +19494,7 @@ mod tests {
         // `queue_done` is the phone's way to close a task the loop never
         // settled itself - after confirming a manual GitHub merge, say - and
         // that is just as much "this task's story is over" as the loop's own
-        // `Merged`/`Ready` path, so it must trigger the same cleanup.
+        // `Merged` path, so it must trigger the same cleanup.
         let f = Fixture::start().await;
         let queue = f.queue();
         let runs = f.runs();
@@ -19408,6 +19512,16 @@ mod tests {
         );
         task.runs.push("20260101-000000-doa1".to_owned());
         task.runs.push("20260101-000000-doa2".to_owned());
+        let mut landed = read_run(&runs, "20260101-000000-doa2").unwrap();
+        landed.task_instruction = Some(task.instruction.clone());
+        landed.task_instruction_rev = Some(task.instruction_rev);
+        landed.merge = Some(crate::run::MergeOutcome {
+            mode: crate::config::MergeMode::Pr,
+            ok: true,
+            detail: "confirmed merge".into(),
+            empty: false,
+        });
+        write_state(&runs, &landed);
         queue.put(&mut task).expect("file the task");
 
         let done = f.post(&format!("/api/queue/{}/done", task.id), None).await;
@@ -22076,10 +22190,13 @@ mod tests {
         );
         assert!(land.contains("append(box, ["));
         // Tabs are hash routes; the run id alone decides a reload.
-        assert!(body("function parseRoute").contains("RUN_TABS.includes(parts[2])"));
+        let parse_route = APP_JS.split_once("function parseRoute").unwrap().1;
+        let parse_route = parse_route.split_once("/* ---- two-pane layout").unwrap().0;
+        assert!(parse_route.contains("RUN_TABS.includes(parts[2])"));
         assert!(
-            body("function applyRoute")
-                .contains("route.name !== state.route.name || route.id !== state.route.id")
+            body("function applyRoute").contains("const prevRoute = state.route;")
+                && body("function applyRoute")
+                    .contains("route.name !== prevRoute.name || route.id !== prevRoute.id")
         );
         // The decorative diagram is gone, the strip and its guards stay.
         assert!(!APP_JS.contains("adviseConvergeDiagram"));
@@ -22492,11 +22609,11 @@ mod tests {
         // on a task a hold or a dead daemon just moved off `blocked`.
         assert!(APP_JS.contains("if (status === \"blocked\") {"));
 
-        // A question a task is blocked on gets its own node in the same
-        // dependency graph, not just a task-shaped node with nothing known
-        // about it. The web_render browser test checks the actual destination.
-        assert!(APP_JS.contains("function depNode(id, byId, questionNodes)"));
-        assert!(APP_JS.contains("questionNodes.set(dep, questionsById.get(dep));"));
+        // The dedicated Dependencies view uses the server-projected
+        // `/api/dependencies` explorer rather than the obsolete client SVG.
+        assert!(APP_JS.contains("dependencies: \"/api/dependencies\""));
+        assert!(!APP_JS.contains("function depNode("));
+        assert!(!APP_JS.contains("function dependencyRanks("));
 
         // `Task::answers` - decisions already made - are shown as a record on
         // the card, the same disclosure style as the full instruction.
@@ -22707,11 +22824,9 @@ mod tests {
         // stale search still active. state.queueFocus must only be cleared
         // right before jumpToTask() actually runs.
         assert!(
-            APP_JS.contains(
-                "  }\n  if (state.queueSearch.trim() !== \"\") {\n    state.queueSearch = \"\";"
-            ),
-            "the search-clearing branch must run before state.queueFocus is cleared, or the \
-             recursive renderQueue() call has nothing left to jump to"
+            APP_JS.contains("  if (revealQueueTask(id)) {\n    renderQueue();\n    return;\n  }\n  if (jumpToTask(id)) state.queueFocus = null;"),
+            "the reveal branch must recurse into renderQueue() before state.queueFocus is \
+             cleared, or the recursive pass has nothing left to jump to"
         );
         assert!(
             APP_JS.contains("if (jumpToTask(id)) state.queueFocus = null;"),
@@ -22885,9 +23000,9 @@ mod tests {
         );
         assert!(
             APP_JS.contains(
-                "  const key = state.queueSectionFocus;\n  if (!key || state.queue === null) return;\n  if (state.queueSearch.trim() !== \"\") {"
+                "  if (revealQueueSectionFilters(key)) {\n    renderQueue();\n    return;\n  }"
             ),
-            "the search-clearing branch must run before state.queueSectionFocus is cleared, or \
+            "the filter-revealing branch must run before state.queueSectionFocus is cleared, or \
              the recursive renderQueue() call has nothing left to reveal"
         );
         assert!(

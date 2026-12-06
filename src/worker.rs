@@ -1129,8 +1129,7 @@ fn detached_command(home: &Path, job: &Job, generation: &Generation) -> Result<C
         use std::os::windows::process::CommandExt;
         detached_standard_handles().context("exclude caller pipes from detached worker")?;
         command.creation_flags(
-            crate::chat_watch::windows::detached_flags()
-                .context("prepare independent Windows worker")?,
+            crate::win_job::detached_flags().context("prepare independent Windows worker")?,
         );
     }
     Ok(command)

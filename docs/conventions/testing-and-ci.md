@@ -40,6 +40,26 @@ node-timeout flakes. Each shard recompiles the integration binaries (~100 s), so
 more shards give diminishing returns; the three ~80 s `graph_seat_handover*`
 tests are a floor per shard.
 
+## Test CLI futures with the production stack budget
+
+Windows debug builds can exhaust the default test thread stack while parsing
+the clap command tree or constructing and polling a large CLI future. Every bin
+test in `src/main.rs` that parses with `Cli::try_parse_from`, builds
+`Cli::command()`, or runs a CLI entry point (`task_cmd_on`, `*_cmd`) keeps its
+name as a plain `#[test]` that calls `on_cli_stack(<name>_case)`, with the body
+in `async fn <name>_case()`. `on_cli_stack` constructs and polls the future in
+a current-thread runtime on a thread sized with the same `STACK_SIZE` as the
+CLI, and propagates assertion failures to the test harness. Do not use
+`#[tokio::test]` for these, enlarge the test harness stack globally, or skip
+tests.
+The two deliberate exceptions retain their small-stack contracts:
+`subcommand_words_do_not_depend_on_the_callers_stack` invokes the uncached
+command-tree builder on a 256 KiB caller stack regardless of test order.
+`task_command_future_fits_the_default_thread_stack` constructs and measures
+command futures on the default test thread without polling them.
+For subprocess tests, keep the parent on the default thread if it only
+launches the child and checks its exit status; wrap the CLI work in the child.
+
 ## Integration tests that mint runs must take `home_lock`
 
 `run::set_home` is a process-global `OnceLock`, so every test in one
