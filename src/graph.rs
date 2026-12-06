@@ -2413,7 +2413,7 @@ impl Runner {
                 crate::run::MergeRepairPhase::Requested
                     | crate::run::MergeRepairPhase::Fixing
                     | crate::run::MergeRepairPhase::Reviewing
-            ) || (r.phase == crate::run::MergeRepairPhase::Failed && retained_dirty)
+            ) || r.phase == crate::run::MergeRepairPhase::Failed
         }) {
             if self.repair_merge_review().await? {
                 self.run_land().await?;
@@ -10633,10 +10633,34 @@ impl Runner {
         // Uncommitted work in the winner is reconciled before anything else
         // can sync, gate or publish over it: saved when provably the repair's
         // own, otherwise held untouched with one next step.
-        if self.retained_dirty().await
-            && self.recover_dirty_repair().await? == crate::repair_checkpoint::Reconciled::Held
-        {
-            return Ok(());
+        if self.retained_dirty().await {
+            match self.recover_dirty_repair().await? {
+                crate::repair_checkpoint::Reconciled::Held => return Ok(()),
+                crate::repair_checkpoint::Reconciled::Clean => {}
+                crate::repair_checkpoint::Reconciled::Saved { .. } => {
+                    let index = self.state.merge_repairs.len();
+                    self.state.merge_repairs.push(crate::run::MergeRepair {
+                        question: format!("retained-repair-{index}"),
+                        head: self
+                            .state
+                            .pr_pushed_head
+                            .clone()
+                            .context("missing public head lease")?,
+                        pr: url.clone(),
+                        reviews: self.state.reviews.clone(),
+                        gate: self.state.gate.clone(),
+                        gate_head: self.state.gate_head.clone(),
+                        gate_fixes: self.state.gate_fixes.clone(),
+                        pre_gate: self.state.pre_gate.clone(),
+                        phase: crate::run::MergeRepairPhase::Reviewing,
+                        failure: None,
+                    });
+                    self.begin_merge_repair_review(index)?;
+                    if !self.repair_merge_review().await? {
+                        return Ok(());
+                    }
+                }
+            }
         }
         // A land failure is not a lost run: the work is on a branch and the
         // pull request is open, which is exactly where a human takes over.
@@ -10960,6 +10984,9 @@ impl Runner {
         self.state.land_reruns = None;
         self.state.land_approval = None;
         self.state.merge_repairs[index].phase = crate::run::MergeRepairPhase::Reviewing;
+        // A recovered save remains pending until this durable transition.
+        self.state.dirty_repair.checkpoint = None;
+        self.state.dirty_repair.saving = None;
         self.state.status = RunStatus::Reviewing;
         self.state.save()
     }

@@ -471,6 +471,11 @@ async fn merge_repair_sealed_interruption_is_saved_and_freshly_reviewed() {
     magi::repair_checkpoint::seal(&mut runner.state, &wt).await.unwrap();
     let tree = runner.state.dirty_repair.checkpoint.as_ref().unwrap().sealed.as_ref().unwrap().tree.clone();
     runner.state.save().unwrap();
+    // Crash after the save itself is durable but before the graph enters
+    // Reviewing. Reloading must not roll back the saved commit.
+    let magi::repair_checkpoint::Reconciled::Saved { head: saved } =
+        magi::repair_checkpoint::reconcile(&mut runner.state).await.unwrap()
+    else { panic!("repair not saved"); };
     let mut resumed = Runner::resume(&runner.state.id).unwrap();
     resumed.execute().await.unwrap();
     let state = &resumed.state;
@@ -481,12 +486,37 @@ async fn merge_repair_sealed_interruption_is_saved_and_freshly_reviewed() {
     // reviewed, gated, published with the lease and put to a fresh decision.
     let log = magi::git::git(&wt, &["log", "--format=%H %T", &format!("{head}..HEAD")]).await.unwrap();
     assert!(log.lines().any(|l| l.ends_with(&tree)), "{log}");
+    assert!(log.lines().any(|l| l.starts_with(&saved)), "{log}");
     assert!(state.events.iter().any(|e| e.node == "repair-checkpoint" && e.message.contains("saved the retained repair changes")));
     assert!(!fx.tmp.path().join("forge/fixes").exists(), "the fixer is not run again");
     let published = magi::git::remote_head(&wt, "origin", &state.winner().unwrap().branch).await.unwrap();
     assert_eq!(published.as_deref(), state.gate_head.as_deref());
     assert!(state.parked);
     assert!(state.land_approval.as_ref().is_some_and(|a| Some(&a.head) == state.gate_head.as_ref()));
+}
+}
+
+common::e2e! {
+async fn ordinary_retained_landing_repair_gets_fresh_review_before_publication() {
+    let (_fx, mut runner, question) = held_pr(false, false).await;
+    let wt = runner.state.winner().unwrap().worktree.clone();
+    let previous_head = runner.state.pr_pushed_head.clone().unwrap();
+    magi::repair_checkpoint::begin(
+        &mut runner.state, &wt,
+        magi::repair_checkpoint::Provenance::Land { round: 1 }, "fix",
+    ).await.unwrap();
+    std::fs::write(wt.join("repaired.txt"), "retained ordinary repair").unwrap();
+    magi::repair_checkpoint::seal(&mut runner.state, &wt).await.unwrap();
+    let mut resumed = Runner::resume(&runner.state.id).unwrap();
+    resumed.execute().await.unwrap();
+    let state = &resumed.state;
+    assert_eq!(state.merge_repairs[0].phase, MergeRepairPhase::Complete, "{:?}", state.events);
+    let published = state.pr_pushed_head.as_ref().unwrap();
+    assert_ne!(published, &previous_head);
+    assert_eq!(state.reviews.last().unwrap().head, *published);
+    assert_eq!(state.gate_head.as_ref(), Some(published));
+    assert!(state.parked);
+    assert_ne!(state.land_approval.as_ref().unwrap().question, question);
 }
 }
 

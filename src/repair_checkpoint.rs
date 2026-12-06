@@ -137,6 +137,9 @@ pub struct Saving {
     pub commit: String,
     /// What authorized the save.
     pub source: Source,
+    /// Index tree before changing the ref (absent in older save records).
+    #[serde(default)]
+    pub index_tree: Option<String>,
 }
 
 /// Authority for one save.
@@ -486,6 +489,7 @@ pub async fn save_sealed(state: &mut RunState, wt: &Path, message: &str) -> Resu
                 &sealed,
                 Source::Checkpoint { provenance },
                 message,
+                false,
             )
             .await
         }
@@ -499,6 +503,7 @@ async fn save(
     snapshot: &Snapshot,
     source: Source,
     message: &str,
+    recovering: bool,
 ) -> Result<Saved> {
     state.dirty_repair.saves += 1;
     state.save()?;
@@ -533,15 +538,16 @@ async fn save(
         tree: snapshot.tree.clone(),
         commit: out.stdout.trim().to_owned(),
         source,
+        index_tree: Some(git::git(wt, &["write-tree"]).await?),
     });
     state.save()?;
-    finish(state, wt).await
+    finish(state, wt, recovering).await
 }
 
 /// Complete the recorded save: move `HEAD` only from its expected parent and
 /// only while the tree is still the recorded one, then align the index and
 /// confirm the worktree is clean before anything is cleared.
-async fn finish(state: &mut RunState, wt: &Path) -> Result<Saved> {
+async fn finish(state: &mut RunState, wt: &Path, recovering: bool) -> Result<Saved> {
     let saving = state
         .dirty_repair
         .saving
@@ -549,6 +555,22 @@ async fn finish(state: &mut RunState, wt: &Path) -> Result<Saved> {
         .context("no save in progress")?;
     let head = git::rev_parse(wt, "HEAD").await?;
     if head == saving.parent {
+        let authorized = match &saving.source {
+            Source::Checkpoint { provenance } => authority(state, provenance).is_ok(),
+            Source::Owner { request } => {
+                state.dirty_repair.pending_authorization().is_some_and(|a| {
+                    &a.request == request
+                        && a.head == saving.parent
+                        && a.tree == saving.tree
+                        && state.pr_pushed_head.as_deref() == Some(a.pr_head.as_str())
+                })
+            }
+        };
+        if !authorized {
+            state.dirty_repair.saving = None;
+            state.save()?;
+            return Ok(Saved::NotSaveable);
+        }
         match observe(wt).await? {
             Observed::Dirty(live) if live.tree == saving.tree => {}
             _ => {
@@ -556,6 +578,12 @@ async fn finish(state: &mut RunState, wt: &Path) -> Result<Saved> {
                 state.save()?;
                 return Ok(Saved::NotSaveable);
             }
+        }
+        if saving.index_tree.as_deref() != Some(git::git(wt, &["write-tree"]).await?.as_str()) {
+            return Ok(Saved::Failed(
+                "the staged changes differ from the recorded save; inspect the retained index"
+                    .into(),
+            ));
         }
         let moved = git::git_raw(
             wt,
@@ -576,9 +604,19 @@ async fn finish(state: &mut RunState, wt: &Path) -> Result<Saved> {
             )));
         }
     } else if head != saving.commit {
-        state.dirty_repair.saving = None;
-        state.save()?;
-        return Ok(Saved::NotSaveable);
+        return Ok(Saved::Failed(
+            "HEAD changed during the recorded save; inspect the retained branch".into(),
+        ));
+    }
+    // A ref update does not update the index. Only align the exact index
+    // we recorded, or one already aligned by an earlier attempt.
+    let index = git::git(wt, &["write-tree"]).await?;
+    if (index != saving.tree && saving.index_tree.as_deref() != Some(index.as_str()))
+        || snapshot_tree(wt).await? != saving.tree
+    {
+        return Ok(Saved::Failed(
+            "the index or files changed during the save; inspect the retained worktree".into(),
+        ));
     }
     let reset = git::git_raw(wt, &["reset", "-q"]).await?;
     if !reset.ok() {
@@ -604,8 +642,10 @@ async fn finish(state: &mut RunState, wt: &Path) -> Result<Saved> {
     {
         auth.consumed_at.get_or_insert_with(Timestamp::now);
     }
-    dirty.checkpoint = None;
-    dirty.saving = None;
+    if !recovering {
+        dirty.checkpoint = None;
+        dirty.saving = None;
+    }
     dirty.saves = 0;
     dirty.hold = None;
     state.save()?;
@@ -613,18 +653,22 @@ async fn finish(state: &mut RunState, wt: &Path) -> Result<Saved> {
 }
 
 /// A resumed save replaced the head every earlier verification and approval
-/// describe; publication has to start over from gate and E2E.
+/// describe; the graph must durably enter a fresh review before clearing it.
 fn recovered(state: &mut RunState, head: String) -> Result<Reconciled> {
     state.land_approval = None;
     state.land_armed_head = None;
     state.land_sync_pending = true;
-    state.event(
-        NODE,
-        format!(
-            "saved the retained repair changes as {}; fresh review, E2E, gate and merge approval are required before publication",
-            short(&head)
-        ),
+    let message = format!(
+        "saved the retained repair changes as {}; fresh review, E2E, gate and merge approval are required before publication",
+        short(&head)
     );
+    if !state
+        .events
+        .iter()
+        .any(|e| e.node == NODE && e.message == message)
+    {
+        state.event(NODE, message);
+    }
     state.save()?;
     Ok(Reconciled::Saved { head })
 }
@@ -638,7 +682,7 @@ pub async fn reconcile(state: &mut RunState) -> Result<Reconciled> {
         .worktree
         .clone();
     if state.dirty_repair.saving.is_some() {
-        match finish(state, &wt).await? {
+        match finish(state, &wt, true).await? {
             Saved::Committed(head) => return recovered(state, head),
             Saved::Failed(why) => return failed(state, &wt, why).await,
             Saved::NotSaveable => {}
@@ -711,6 +755,7 @@ pub async fn reconcile(state: &mut RunState) -> Result<Reconciled> {
                 request: auth.request.clone(),
             },
             &message,
+            true,
         )
         .await?;
         return settle(state, &wt, &live, outcome).await;
@@ -792,6 +837,7 @@ pub async fn reconcile(state: &mut RunState) -> Result<Reconciled> {
             provenance: checkpoint.provenance,
         },
         &message,
+        true,
     )
     .await?;
     settle(state, &wt, &live, outcome).await
@@ -1150,7 +1196,7 @@ mod tests {
         assert_eq!(g(&wt, &["show", "HEAD:secret.txt"]).await, "force-added");
         assert_eq!(g(&wt, &["show", "HEAD:untracked.txt"]).await, "new");
         assert!(git::is_clean(&wt).await.unwrap());
-        assert!(state.dirty_repair.is_empty());
+        assert!(state.dirty_repair.saving.is_some());
         assert!(state.land_approval.is_none() && state.land_sync_pending);
         assert_eq!(
             g(&wt, &["log", "-1", "--format=%an <%ae>"]).await,
@@ -1168,6 +1214,7 @@ mod tests {
             source: Source::Checkpoint {
                 provenance: Provenance::Land { round: 1 },
             },
+            index_tree: Some(sealed.tree.clone()),
         });
         assert_eq!(
             reconcile(&mut state).await.unwrap(),
@@ -1189,6 +1236,7 @@ mod tests {
             source: Source::Checkpoint {
                 provenance: Provenance::Land { round: 1 },
             },
+            index_tree: Some(g(&wt, &["write-tree"]).await),
         });
         assert_eq!(
             reconcile(&mut state).await.unwrap(),
@@ -1198,6 +1246,58 @@ mod tests {
         );
         assert_eq!(git::rev_parse(&wt, "HEAD").await.unwrap(), commit);
         assert!(git::is_clean(&wt).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn pending_save_rechecks_owner_authority_before_ref_update() {
+        let (_tmp, mut state, head) = sealed_land_repair().await;
+        let wt = wt(&state);
+        let tree = state
+            .dirty_repair
+            .checkpoint
+            .take()
+            .unwrap()
+            .sealed
+            .unwrap()
+            .tree;
+        state.dirty_repair.authorizations.push(Authorization {
+            request: "cli/save".into(),
+            task: "task".into(),
+            head: head.clone(),
+            tree: tree.clone(),
+            pr_head: head.clone(),
+            at: Timestamp::now(),
+            consumed_at: None,
+            invalidated: None,
+        });
+        let lock = wt.join(".git/refs/heads/winner.lock");
+        std::fs::write(&lock, "").unwrap();
+        assert_eq!(reconcile(&mut state).await.unwrap(), Reconciled::Held);
+        assert!(state.dirty_repair.saving.is_some());
+        invalidate(&mut state.dirty_repair, "authorization withdrawn");
+        std::fs::remove_file(lock).unwrap();
+        assert_eq!(reconcile(&mut state).await.unwrap(), Reconciled::Held);
+        assert_eq!(g(&wt, &["rev-parse", "HEAD"]).await, head);
+        assert!(!git::is_clean(&wt).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn restart_after_ref_update_preserves_later_staged_content() {
+        let (_tmp, mut state, _) = sealed_land_repair().await;
+        let wt = wt(&state);
+        let lock = wt.join(".git/refs/heads/winner.lock");
+        std::fs::write(&lock, "").unwrap();
+        assert_eq!(reconcile(&mut state).await.unwrap(), Reconciled::Held);
+        std::fs::remove_file(lock).unwrap();
+        let saving = state.dirty_repair.saving.clone().unwrap();
+        g(&wt, &["update-ref", "HEAD", &saving.commit, &saving.parent]).await;
+        std::fs::write(wt.join("change"), "foreign staged").unwrap();
+        g(&wt, &["add", "change"]).await;
+        std::fs::write(wt.join("change"), "repaired").unwrap();
+        assert_eq!(reconcile(&mut state).await.unwrap(), Reconciled::Held);
+        assert_eq!(g(&wt, &["show", ":change"]).await, "foreign staged");
+        assert_eq!(g(&wt, &["rev-parse", "HEAD"]).await, saving.commit);
+        assert!(state.dirty_repair.saving.is_some());
     }
 
     #[tokio::test]
@@ -1323,7 +1423,12 @@ mod tests {
         assert_eq!(git::rev_parse(&wt, "HEAD^{tree}").await.unwrap(), tree);
         assert!(state.dirty_repair.authorizations[1].consumed_at.is_some());
         assert!(state.dirty_repair.pending_authorization().is_none());
-        assert_eq!(reconcile(&mut state).await.unwrap(), Reconciled::Clean);
+        assert_eq!(
+            reconcile(&mut state).await.unwrap(),
+            Reconciled::Saved {
+                head: saved.clone()
+            }
+        );
         assert_eq!(git::rev_parse(&wt, "HEAD").await.unwrap(), saved);
     }
 
