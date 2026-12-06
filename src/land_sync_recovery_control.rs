@@ -143,7 +143,7 @@ pub async fn recover_with<O: PrObserver>(
             .open(dir.join(format!("{}.lock", request.request)))
             .map_err(Into::into),
     )?;
-    before_write(crate::pr_head::try_lock_file(&lock).map_err(Into::into))?;
+    let _lock = before_write(crate::pr_head::OwnerLock::acquire(lock).map_err(Into::into))?;
 
     let path = dir.join(format!("{}.json", request.request));
     let key = format!("{}/{}", request.actor, request.request);
