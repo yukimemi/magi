@@ -150,7 +150,9 @@ write only its stores: it keeps `--sandbox workspace-write` with explicit
 
 **Codex repository editing seats do get the bypass** — implementer, fixer,
 grafter, gate fixer, land and rebase resolvers, and a chat turn authorized
-by the operator's `/apply <action>` when `[talk] allow_write` permits it
+by the operator's `/apply <action>` (or a single explicit operator message when
+machine-layer `[talk] write_confirmation = "operator"` is set) when
+`[talk] allow_write` permits it
 (`agent::repository_writer`). A chat confirmation applies only to that turn,
 including when it resumes a session. A failed confirmed turn does not fall
 back to another seat: the first seat may already have performed the action.
