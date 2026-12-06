@@ -279,10 +279,14 @@ Windows machine).
   (including macOS `/var` versus `/private/var`). Unix slots are private
   (`0700`): Linux checks open descriptors and mapped files via `/proc` for
   processes with the test user's filesystem UID (not merely its real UID),
-  and macOS checks that user's open paths via `lsof`. A failed inspection
-  of a still-live process or a failed `lsof` invocation defers cleanup.
-  Privileged processes and races between inspection and deletion remain
-  outside this protection.
+  and macOS checks that user's open paths via `lsof`. Linux associates
+  inspection failures with process creation times: a process predating the
+  run cannot be its descendant, so an inspection failure for it alone does
+  not block reclamation. Unknown or newer inaccessible processes still defer
+  cleanup, as does a failed `lsof` invocation. This assumes fixtures are
+  used by the run and its children, not passed to unrelated pre-existing
+  processes. Privileged processes and races between inspection and deletion
+  remain outside this protection.
   Windows also relies on the filesystem refusing deletion of files held open
   without delete sharing. A namespace-wide OS lock serializes sweep and
   monitor cleanup. Only the namespace is examined for removal.

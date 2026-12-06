@@ -29,6 +29,7 @@ fn git(repo: &Path, args: &[&str]) {
 
 #[tokio::test]
 async fn relative_worktree_migration_does_not_lock_checkout_hooks() {
+    magi::test_root::note_if_ambient("isolated build cache");
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     fs::create_dir(&repo).unwrap();

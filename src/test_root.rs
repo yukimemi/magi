@@ -418,7 +418,7 @@ fn sweep_with(namespace: &Path, inspect: impl Fn() -> ProcessPaths) -> Report {
                 .push((path.clone(), "monitor has not confirmed cleanup".into()));
         }
         let table = inside.get_or_insert_with(&inspect);
-        if let Some(why) = table.occupant(&path) {
+        if let Some(why) = table.occupant(&path, &owner) {
             report.kept.push((path, why));
             continue;
         }
@@ -486,9 +486,10 @@ fn remove_root_with(
     inspect: impl Fn() -> ProcessPaths,
 ) -> io::Result<()> {
     let root = slot.join(ROOT_DIR);
+    let owner = read_owner(slot).map_err(io::Error::other)?;
     let deadline = Instant::now() + patience;
     loop {
-        let occupied = inspect().occupant(&root);
+        let occupied = inspect().occupant(&root, &owner);
         let attempt = match occupied {
             Some(why) => Err(io::Error::other(why)),
             None => remove_tree(&root),
@@ -554,6 +555,8 @@ struct ProcessPaths {
     paths: Vec<PathBuf>,
     references: Vec<String>,
     inspection_error: Option<String>,
+    #[cfg(target_os = "linux")]
+    inaccessible: Vec<(Option<u64>, String)>,
 }
 
 fn process_paths() -> ProcessPaths {
@@ -575,7 +578,9 @@ fn process_paths_with(pids: Option<&[u32]>) -> ProcessPaths {
     let mut paths = Vec::new();
     let mut references = Vec::new();
     #[cfg(target_os = "linux")]
-    let inspection_error = linux_open_paths(&mut paths, pids)
+    let mut inaccessible = Vec::new();
+    #[cfg(target_os = "linux")]
+    let inspection_error = linux_open_paths(&mut paths, pids, &mut inaccessible)
         .err()
         .map(|e| e.to_string());
     #[cfg(target_os = "macos")]
@@ -604,14 +609,19 @@ fn process_paths_with(pids: Option<&[u32]>) -> ProcessPaths {
         paths,
         references,
         inspection_error,
+        #[cfg(target_os = "linux")]
+        inaccessible,
     }
 }
 
 #[cfg(target_os = "linux")]
-fn linux_open_paths(paths: &mut Vec<PathBuf>, pids: Option<&[u32]>) -> io::Result<()> {
+fn linux_open_paths(
+    paths: &mut Vec<PathBuf>,
+    pids: Option<&[u32]>,
+    inaccessible: &mut Vec<(Option<u64>, String)>,
+) -> io::Result<()> {
     // SAFETY: geteuid has no arguments or memory requirements.
     let uid = unsafe { libc::geteuid() };
-    let mut first_error = None;
     for entry in fs::read_dir("/proc")? {
         let entry = entry?;
         let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
@@ -657,12 +667,17 @@ fn linux_open_paths(paths: &mut Vec<PathBuf>, pids: Option<&[u32]>) -> io::Resul
         if let Err(e) = inspect()
             && crate::proc::pid_status(pid) != Some(false)
         {
-            first_error.get_or_insert_with(|| {
-                io::Error::other(format!("cannot inspect open files of pid {pid}: {e}"))
-            });
+            let started = process_start(pid)
+                .ok()
+                .flatten()
+                .and_then(|s| s.strip_prefix("ticks:")?.parse().ok());
+            inaccessible.push((
+                started,
+                format!("cannot inspect open files of pid {pid}: {e}"),
+            ));
         }
     }
-    first_error.map_or(Ok(()), Err)
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -689,7 +704,7 @@ fn macos_open_paths(paths: &mut Vec<PathBuf>) -> io::Result<()> {
 }
 
 impl ProcessPaths {
-    fn occupant(&self, dir: &Path) -> Option<String> {
+    fn occupant(&self, dir: &Path, _owner: &Owner) -> Option<String> {
         match fs::symlink_metadata(dir) {
             Ok(md) if is_link(&md) => return Some("cleanup path is a link".into()),
             Ok(_) => {}
@@ -710,6 +725,21 @@ impl ProcessPaths {
                 || s.contains(resolved.to_string_lossy().as_ref())
         }) {
             return Some("a live process is inside it".to_owned());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // Only processes born during or after the run can be its
+            // descendants. Keep unknown identities and newer inaccessible
+            // processes; older unrelated host services cannot be fixtures.
+            let owner_started = _owner
+                .started
+                .strip_prefix("ticks:")
+                .and_then(|s| s.parse::<u64>().ok());
+            if let Some((_, why)) = self.inaccessible.iter().find(
+                |(started, _)| !matches!((*started, owner_started), (Some(p), Some(o)) if p < o),
+            ) {
+                return Some(format!("open-file inspection incomplete: {why}"));
+            }
         }
         self.inspection_error
             .as_ref()
@@ -1101,12 +1131,38 @@ mod tests {
             paths: Vec::new(),
             references: Vec::new(),
             inspection_error: Some("permission denied".into()),
+            #[cfg(target_os = "linux")]
+            inaccessible: Vec::new(),
         };
         let report = sweep_with(ns.path(), inspect);
         assert_eq!(report.kept.len(), 1);
         assert!(report.kept[0].1.contains("permission denied"));
         assert!(remove_root_with(&run.slot, Duration::ZERO, inspect).is_err());
         assert!(run.root.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inaccessible_processes_only_block_runs_they_could_belong_to() {
+        let ns = tempfile::tempdir().unwrap();
+        let owner = dead_owner();
+        let started: u64 = owner
+            .started
+            .strip_prefix("ticks:")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let run = create_run(ns.path(), &owner).unwrap();
+        let table = |started| ProcessPaths {
+            paths: Vec::new(),
+            references: Vec::new(),
+            inspection_error: None,
+            inaccessible: vec![(started, "permission denied".into())],
+        };
+        assert!(table(Some(started)).occupant(&run.root, &owner).is_some());
+        assert!(table(None).occupant(&run.root, &owner).is_some());
+        let report = sweep_with(ns.path(), || table(Some(started - 1)));
+        assert_eq!(report.reclaimed, vec![run.slot]);
     }
 
     #[test]
