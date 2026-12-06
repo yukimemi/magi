@@ -245,6 +245,10 @@ own turn machinery runs it. No new seat, no new waiter, never a fresh agent.
   outside the task lock. All shared task destinations persist
   `Task::chat_reservation` (`Pending`, then `Established`) so an interrupted
   decision or attention chat creation is also retried before acknowledging completion.
+  Tasks inheriting scheduler options reserve their destination at filing but
+  establish it only on a scheduler sweep, using that scheduler's configuration.
+  Tasks with their own execution options can establish at filing; an inherited
+  pending destination is established only under its owner's policy.
   `[talk] completion_chat = false` skips these reports even with an existing link.
   A missing chat file is a deletion (skipped, never recreated); any other load
   error is retried. The

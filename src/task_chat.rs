@@ -11,6 +11,16 @@ use crate::{
     talk::{self, Talks},
 };
 
+pub(crate) fn effective_config<'a>(
+    task: &'a Task,
+    scheduler: Option<&'a Path>,
+) -> Option<&'a Path> {
+    match &task.overrides {
+        Some(o) if !o.inherit_daemon_options => o.config.as_deref(),
+        _ => scheduler,
+    }
+}
+
 /// Prepare a new filing before its first durable queue write. The final id is
 /// selected by Queue, so an unlinked Pending reservation is intentional here.
 pub fn prepare_filing(queue: &Queue, task: &mut Task) -> Option<Config> {
@@ -58,7 +68,17 @@ pub fn prepare_filing_with_config(
         task.chat = Some(id);
         return None;
     }
-    let explicit = task.overrides.as_ref().and_then(|o| o.config.as_deref());
+    // Only tasks with their own execution options have a known policy at filing.
+    if task
+        .overrides
+        .as_ref()
+        .is_none_or(|o| o.inherit_daemon_options)
+    {
+        task.chat_reservation = ChatReservation::Pending;
+        return None;
+    }
+    let explicit = effective_config(task, None);
+    let cfg = if explicit.is_some() { None } else { cfg };
     match cfg.map_or_else(
         || Config::discover(&task.repo, explicit).map(|(cfg, _)| cfg),
         Ok,
@@ -78,7 +98,7 @@ pub fn prepare_filing_with_config(
 
 /// Finish only after filing succeeded, without holding the queue write lock.
 pub fn finish_filing(queue: &Queue, task: &mut Task, cfg: Option<&Config>) {
-    if task.chat_reservation != crate::queue::ChatReservation::Pending {
+    if task.chat_reservation != crate::queue::ChatReservation::Pending || cfg.is_none() {
         return;
     }
     let talks = Talks::at(queue.root().with_file_name("talks"));
@@ -127,11 +147,7 @@ pub(crate) fn establish_pending(
             }
         }
     }
-    let explicit = task
-        .overrides
-        .as_ref()
-        .and_then(|o| o.config.as_deref())
-        .or(explicit);
+    let explicit = effective_config(task, explicit);
     let discovered;
     let cfg = match cfg {
         Some(cfg) => cfg,
@@ -259,6 +275,8 @@ pub(crate) fn completion_destination(
     task_id: &str,
     explicit_config: Option<&Path>,
 ) -> Result<(Task, talk::Talk)> {
+    let task = queue.get(task_id)?;
+    let explicit_config = effective_config(&task, explicit_config);
     destination_with_policy(
         queue,
         talks,
