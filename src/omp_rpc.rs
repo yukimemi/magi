@@ -493,6 +493,7 @@ where
             match resident {
                 Some(resident) => {
                     idle && (leaving
+                        || ended.error.is_some()
                         || idle_since.is_some_and(|since| since.elapsed() >= resident.idle_exit)
                         || started.elapsed() >= resident.max_age)
                 }
@@ -653,13 +654,12 @@ where
                 if let Some(hooks) = hooks
                     && !ended.stopped
                     && !leaving
+                    && ended.error.is_none()
+                    && resident.is_none_or(|resident| started.elapsed() < resident.max_age)
                     && admission.is_none()
                 {
-                    // An old resident session finishes what it has but
-                    // starts nothing new; the next message opens a fresh one.
-                    let fresh = resident.is_none_or(|resident| started.elapsed() < resident.max_age);
                     match (hooks.input)(idle) {
-                        Ok(Poll::Input(input)) if fresh || !idle => {
+                        Ok(Poll::Input(input)) => {
                             sent += 1;
                             let id = format!("p{sent}");
                             let mut frame = json!({"id": id, "type": "prompt", "message": input.text});
@@ -685,6 +685,11 @@ where
                 }
             }
         }
+    }
+    // Earlier answers are already in the transcript. Hand over any new
+    // completed assistant text from an aborted prompt before the stop note.
+    if ended.stopped && driver.published > 0 {
+        deliver(&mut driver, hooks, resident, false);
     }
     drop(guard);
     push_answer(&mut ended.answers, &driver.last);
@@ -1047,6 +1052,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn expired_resident_does_not_poll_busy_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let polled = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&polled);
+        let hooks = Arc::new(
+            Hooks::new(
+                dir.path().join("live.json"),
+                dir.path().join("stop"),
+                Box::new(move |_| {
+                    observed.store(true, Ordering::SeqCst);
+                    Ok(Poll::Input(Input {
+                        text: "next".into(),
+                        steer: true,
+                        accepted: None,
+                    }))
+                }),
+            )
+            .resident(Resident {
+                publish: Box::new(|_| {}),
+                idle_exit: Duration::from_secs(3600),
+                max_age: Duration::ZERO,
+            }),
+        );
+        let (mut server, w, r) = pair();
+        let driven = tokio::spawn(drive(w, r, "x".into(), Some(hooks), Arc::default()));
+        server.handshake().await;
+        server.command().await;
+        tokio::time::sleep(TICK * 2).await;
+        assert!(!polled.load(Ordering::SeqCst));
+        server.emit(json!({"type": "prompt_result", "id": "p0", "status": "completed", "sessionSettled": true})).await;
+        server.finish(None).await;
+        driven.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn resident_stop_keeps_only_the_new_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let queued = Arc::new(Mutex::new(Vec::new()));
+        let published = Arc::new(Mutex::new(Vec::new()));
+        let hooks = resident_hooks(
+            dir.path(),
+            Arc::clone(&queued),
+            Arc::clone(&published),
+            Duration::from_secs(3600),
+        );
+        let (mut server, w, r) = pair();
+        let driven = tokio::spawn(drive(
+            w,
+            r,
+            "x".into(),
+            Some(Arc::clone(&hooks)),
+            Arc::default(),
+        ));
+        server.handshake().await;
+        server.command().await;
+        server.answer("first answer").await;
+        server.emit(json!({"type": "prompt_result", "id": "p0", "status": "completed", "sessionSettled": true})).await;
+        until(|| published.lock().unwrap().len() == 1).await;
+        queued.lock().unwrap().push(Poll::Input(Input {
+            text: "second".into(),
+            steer: true,
+            accepted: None,
+        }));
+        assert_eq!(server.command().await["id"], "p1");
+        server.answer("second answer").await;
+        assert!(request_stop(&hooks.live, &hooks.stop).unwrap());
+        assert_eq!(server.command().await["type"], "abort");
+        server.emit(json!({"type": "prompt_result", "id": "p1", "status": "aborted", "sessionSettled": false})).await;
+        server.finish(None).await;
+        assert!(driven.await.unwrap().unwrap().stopped);
+        assert_eq!(
+            *published.lock().unwrap(),
+            ["first answer", "second answer"]
+        );
+    }
+
+    #[tokio::test]
     async fn a_stop_request_aborts_and_ends_without_waiting_for_background_work() {
         let dir = tempfile::tempdir().unwrap();
         let hooks = hooks(dir.path(), Arc::default());
@@ -1075,12 +1157,21 @@ mod tests {
     #[tokio::test]
     async fn reports_prompt_errors_and_early_exit() {
         let (mut server, w, r) = pair();
-        let driven = tokio::spawn(drive(w, r, "x".into(), None, Arc::default()));
+        let dir = tempfile::tempdir().unwrap();
+        let hooks = resident_hooks(
+            dir.path(),
+            Arc::default(),
+            Arc::default(),
+            Duration::from_secs(3600),
+        );
+        let driven = tokio::spawn(drive(w, r, "x".into(), Some(hooks), Arc::default()));
         server.handshake().await;
         server.command().await;
         server.emit(json!({"type": "prompt_result", "id": "p0", "status": "error", "sessionSettled": true,
             "error": {"message": "rate limited", "httpStatus": 429, "retryable": true}})).await;
-        server.finish(None).await;
+        tokio::time::timeout(Duration::from_secs(5), server.finish(None))
+            .await
+            .expect("a failed resident session exits promptly");
         let ended = driven.await.unwrap().unwrap();
         let error = ended.error.unwrap();
         assert_eq!(

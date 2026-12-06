@@ -3487,7 +3487,7 @@ async fn turn(
             .unwrap_or_default();
         if saved == 0 || failure.is_some() {
             Some(reply)
-        } else if stopped {
+        } else if stopped && unsaved.is_empty() {
             Some(note("stopped by the operator".to_owned()))
         } else if unsaved.is_empty() {
             None
@@ -3498,7 +3498,11 @@ async fn turn(
                 messages: Vec::new(),
                 posted_by: None,
                 who: Who::Agent,
-                body: unsaved.join("\n\n"),
+                body: if stopped {
+                    format!("{}\n\n_(stopped by the operator)_", unsaved.join("\n\n"))
+                } else {
+                    unsaved.join("\n\n")
+                },
                 at: Timestamp::now(),
                 attachments: Vec::new(),
                 usage: None,
