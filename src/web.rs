@@ -3267,6 +3267,7 @@ async fn health(State(ui): State<Arc<Ui>>) -> ApiResult<Json<HealthView>> {
         let loop_rev = ui.lock_loop().rev;
         let (runs_unreadable, questions_open, questions_needs_owner) =
             health_counts(&ui, revisions.2);
+        let decisions_rev = decisions_revision(&ui).map_err(anyhow::Error::from)?;
         let ((cfg, config_observed, sizes, measured), update) = {
             let cache = ui
                 .monitor
@@ -3334,7 +3335,7 @@ async fn health(State(ui): State<Arc<Ui>>) -> ApiResult<Json<HealthView>> {
             runs_rev: revisions.1,
             questions_rev: revisions.2,
             talks_rev: revisions.3,
-            decisions_rev: revisions.4,
+            decisions_rev,
             loop_rev,
             runs_unreadable,
             questions_open,
@@ -27642,6 +27643,31 @@ mod tests {
         assert_eq!(stats_queue(State(ui.clone())).await.unwrap().0.held, 1);
         std::fs::remove_file(ui.queue.path_of(&task.id)).unwrap();
         assert_eq!(stats_queue(State(ui)).await.unwrap().0.held, 0);
+    }
+
+    #[tokio::test]
+    async fn health_decisions_revision_is_fresh_between_monitor_ticks() {
+        let home = TempDir::new().unwrap();
+        let ui = delta_test_ui(home.path());
+        let snapshot = monitor_scan(&ui, None);
+        let monitored = snapshot.0;
+        *ui.monitor.latest.lock().unwrap() = Some(snapshot);
+        ui.monitor
+            .worker_started
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let before = health(State(ui.clone())).await.unwrap().0;
+        assert_eq!(before.decisions_rev, monitored.4);
+        let task = Task::new("work".into(), "work".into(), ui.repo.clone(), Source::Human);
+        crate::task_inquiry::Outbox::at(home.path())
+            .file(&task, None, "test".into(), "Choose a backend", "Which one?")
+            .unwrap();
+        let after = health(State(ui.clone())).await.unwrap().0;
+        assert_ne!(before.decisions_rev, after.decisions_rev);
+        assert_eq!(after.decisions_rev, decisions_revision(&ui).unwrap());
+        assert_eq!(
+            ui.monitor.latest.lock().unwrap().as_ref().unwrap().0,
+            monitored
+        );
     }
 
     #[test]

@@ -11974,7 +11974,7 @@ function loadQuestions() {
 }
 
 /* ---- durable pending decisions ------------------------------------------ */
-const decisionState = { items: [], unreadable: 0, migrationErrors: [], loaded: false, loading: false, error: null, focus: null };
+const decisionState = { items: [], unreadable: 0, migrationErrors: [], loaded: false, loading: false, dirty: false, error: null, focus: null };
 const decisionLabels = {
   awaiting_owner: "Awaiting owner", queued: "Queued", in_progress: "In progress",
   retry_needed: "Needs retry or result check", resolved: "Resolved",
@@ -12117,8 +12117,9 @@ function renderDecisions() {
   show($("decisions-history"), resolved.length > 0);
 }
 async function loadDecisions() {
-  if (decisionState.loading) return;
+  if (decisionState.loading) { decisionState.dirty = true; return; }
   decisionState.loading = true;
+  decisionState.dirty = false;
   const revision = state.rev.decisions;
   try {
     const result = await getJson(API.decisions);
@@ -12129,14 +12130,14 @@ async function loadDecisions() {
     decisionState.error = null;
   } catch (error) {
     decisionState.error = error.message;
-    if (revision === state.rev.decisions) {
+    if (!decisionState.dirty && revision === state.rev.decisions) {
       // Retry on the next snapshot even if nothing changed while disconnected.
       state.rev.decisions = null;
       return;
     }
   } finally { decisionState.loading = false; renderDecisions(); }
   // A newer snapshot may have arrived while this request was in flight.
-  if (revision !== state.rev.decisions) await loadDecisions();
+  if (decisionState.dirty || revision !== state.rev.decisions) await loadDecisions();
 }
 async function loadInquiry(chat, id) {
   const key = `${chat}/${id || ""}`;

@@ -108,6 +108,23 @@ test('partial loads and failed refreshes cannot claim complete current counts', 
   assert.match(fresh.get('talk-inquiry').textContent, /Retry loading/);
 });
 
+test('requests during a decision read coalesce into a fresh read even at the same revision', async () => {
+  let release;
+  const first = new Promise(resolve => { release = resolve; });
+  let reads = 0;
+  const f = fixture(async () => {
+    if (++reads === 1) return first;
+    return { items: [item('awaiting_owner')], unreadable: 0 };
+  });
+  const loading = f.loadDecisions();
+  await f.loadDecisions();
+  await f.loadDecisions();
+  release({ items: [], unreadable: 0 });
+  await loading;
+  assert.equal(reads, 2);
+  assert.equal(f.get('decision-badge-rail').textContent, '1');
+});
+
 test('a decision-only reconnect during the boot read updates the owner badge without opening Decisions', async () => {
   let release;
   const first = new Promise(resolve => { release = resolve; });
