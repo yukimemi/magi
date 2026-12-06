@@ -3178,19 +3178,27 @@ async fn turn(
     let stop_path = live_stop_path(store, &talk.id);
     let _ = std::fs::remove_file(&stop_path);
     let _ = std::fs::remove_file(live_path(store, &talk.id));
-    let hooks = Arc::new(
-        crate::omp_rpc::Hooks::new(
-            live_path(store, &talk.id),
-            stop_path,
-            steer_input(
-                store.clone(),
-                talk.id.clone(),
-                Arc::clone(&steered),
-                live_source.clone(),
-                cfg.talk.standing_authorization,
-            ),
-        )
-        .resident(crate::omp_rpc::Resident {
+    let hooks = crate::omp_rpc::Hooks::new(
+        live_path(store, &talk.id),
+        stop_path,
+        steer_input(
+            store.clone(),
+            talk.id.clone(),
+            Arc::clone(&steered),
+            live_source.clone(),
+            cfg.talk.standing_authorization,
+        ),
+    );
+    // A CLI submission has a durable request/reply receipt. Complete that
+    // turn before releasing the lease rather than delaying its receipt.
+    let correlated = talk
+        .external_requests
+        .iter()
+        .any(|request| Some(request.input_turn) == submitted_input && request.status == "started");
+    let hooks = Arc::new(if correlated {
+        hooks
+    } else {
+        hooks.resident(crate::omp_rpc::Resident {
             publish: publish_answer(
                 store.clone(),
                 talk.id.clone(),
@@ -3201,8 +3209,8 @@ async fn turn(
             idle_exit: RESIDENT_IDLE,
             // Leave idle before the invocation's own timeout would kill it.
             max_age: turn_timeout(cfg).mul_f64(0.9),
-        }),
-    );
+        })
+    });
     let mut outcome = None;
     let mut fell_back_from: Option<String> = None;
     // What the conversation looked like after the first agent's failed try,
@@ -3350,7 +3358,11 @@ async fn turn(
         // Input steered into this session, and a stop, belong to this agent:
         // a fallback agent's fresh seat would never see the steered messages.
         let steered_any = steered.lock().map_or(true, |s| !s.is_empty());
-        let advance = !hooks.stopped() && !steered_any && agent::chain_advances(&result);
+        let answered = published
+            .lock()
+            .map_or(true, |p| p.saved > 0 || !p.unsaved.is_empty());
+        let advance =
+            !hooks.stopped() && !steered_any && !answered && agent::chain_advances(&result);
         if n == 0 || !advance {
             outcome = Some(result);
         } else {
@@ -3363,6 +3375,9 @@ async fn turn(
     }
     if !hooks.stopped()
         && steered.lock().is_ok_and(|s| s.is_empty())
+        && published
+            .lock()
+            .is_ok_and(|p| p.saved == 0 && p.unsaved.is_empty())
         && outcome.as_ref().is_some_and(agent::chain_advances)
     {
         // Exhausted: back to the agent the conversation had, so the note
@@ -3480,12 +3495,17 @@ async fn turn(
     };
     // A resident session wrote its answers as the agent gave them. Only a
     // failure, a stop, or answers the store refused still need a turn here.
-    let reply = {
+    let (reply, unsaved_on_failure) = {
         let (saved, unsaved) = published
             .lock()
             .map(|p| (p.saved, p.unsaved.clone()))
             .unwrap_or_default();
-        if saved == 0 || failure.is_some() {
+        let unsaved_on_failure = if failure.is_some() && !unsaved.is_empty() {
+            Some(unsaved.join("\n\n"))
+        } else {
+            None
+        };
+        let reply = if saved == 0 || failure.is_some() {
             Some(reply)
         } else if stopped && unsaved.is_empty() {
             Some(note("stopped by the operator".to_owned()))
@@ -3507,7 +3527,8 @@ async fn turn(
                 attachments: Vec::new(),
                 usage: None,
             })
-        }
+        };
+        (reply, unsaved_on_failure)
     };
     // A close landed on disk while this turn was in flight is read back here
     // rather than trusted from the snapshot this call started with. `store`
@@ -3578,6 +3599,20 @@ async fn turn(
             talk.implementers_dirty = false;
             talk.posts_read_through = Some(prompt_turns);
         }
+        let reply_start = talk.turns.len();
+        if let Some(body) = unsaved_on_failure {
+            talk.turns.push(Turn {
+                sender: Some(Sender::Persona),
+                breaks: None,
+                messages: Vec::new(),
+                posted_by: None,
+                who: Who::Agent,
+                body,
+                at: Timestamp::now(),
+                attachments: Vec::new(),
+                usage: None,
+            });
+        }
         if let Some(request) = talk.external_requests.iter_mut().find(|request| {
             Some(request.input_turn) == submitted_input && request.status == "started"
         }) {
@@ -3590,7 +3625,7 @@ async fn turn(
             request.reply_turn = Some(talk.turns.len());
             request.error = failure.clone();
         }
-        let pushed = reply.is_some();
+        let pushed = reply.is_some() || talk.turns.len() > reply_start;
         if let Some(reply) = reply {
             talk.turns.push(reply);
         }
@@ -3606,7 +3641,16 @@ async fn turn(
             // replace it with a note the operator can actually see, the same
             // mechanism the failure branches above already use for a quota or a
             // timeout.
-            let lost = talk.turns.pop().expect("just pushed above");
+            let mut lost = talk.turns.pop().expect("just pushed above");
+            if talk.turns.len() > reply_start {
+                let mut bodies: Vec<_> = talk
+                    .turns
+                    .drain(reply_start..)
+                    .map(|turn| turn.body)
+                    .collect();
+                bodies.push(lost.body);
+                lost.body = bodies.join("\n\n");
+            }
             let stash = stash_lost_turn(store, &talk.id, &stem, &lost);
             let why = match &stash {
                 Ok(path) => format!(
@@ -3631,6 +3675,7 @@ async fn turn(
             {
                 request.status = "failed".to_owned();
                 request.error = Some(why.clone());
+                request.reply_turn = Some(reply_start);
             }
             talk.turns.push(note(why.clone()));
             // Writing the note also carries the seat this call already advanced -
@@ -6422,6 +6467,45 @@ mod tests {
         assert_eq!(note.who, Who::Agent);
         assert!(note.body.starts_with(MAGI_NOTE), "{}", note.body);
         assert!(note.body.contains("your message is saved"));
+    }
+
+    #[tokio::test]
+    async fn a_resident_quota_failure_recovers_an_unsaved_answer() {
+        let (tmp, talks) = store();
+        let mut spec = mock_agent(
+            tmp.path(),
+            r#"#!/bin/sh
+printf '%s\n' '{"type":"ready"}'
+IFS= read -r filter
+IFS= read -r state
+printf '%s\n' '{"type":"response","id":"state","success":true,"data":{"sessionId":"s-1"}}'
+IFS= read -r prompt
+printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"answer before quota"}]}}'
+printf '%s\n' '{"type":"prompt_result","id":"p0","status":"error","sessionSettled":true,"error":{"message":"rate limited","httpStatus":429}}'
+cat >/dev/null
+"#,
+            BTreeMap::new(),
+        );
+        spec.kind = AgentKind::Omp;
+        let cfg = config(spec);
+        let mut talk = begin(&talks, &cfg, tmp.path().to_owned(), None).unwrap();
+        let text = record(&mut talk, &talks, "check the tests", Vec::new()).unwrap();
+        failpoint::force_put_failures(PUT_RETRIES);
+        let error = respond(
+            &talks.claim_turn(&talk.id).unwrap().unwrap(),
+            &mut talk,
+            &talks,
+            &cfg,
+            &text,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("out of quota"), "{error}");
+        let saved = talks.get(&talk.id).unwrap();
+        assert_eq!(saved.turns.len(), 3);
+        assert_eq!(saved.turns[1].body, "answer before quota");
+        assert_eq!(saved.turns[1].sender, Some(Sender::Persona));
+        assert!(saved.turns[2].body.contains("out of quota"));
     }
 
     /// The failure this stands in for: a reader elsewhere briefly has the

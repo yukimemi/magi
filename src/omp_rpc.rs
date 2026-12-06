@@ -187,6 +187,20 @@ pub fn request_stop(live: &Path, stop: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// Ask the identified idle session to relinquish its lease without aborting
+/// work that might start before it sees the request.
+pub(crate) fn request_leave(live: &Path, stop: &Path) -> Result<bool> {
+    let Some(snapshot) = read_live(live).filter(|live| live.resident && !live.busy) else {
+        return Ok(false);
+    };
+    let _lock = stop_lock(stop)?;
+    if !read_live(live).is_some_and(|current| current.turn == snapshot.turn) {
+        return Ok(false);
+    }
+    std::fs::write(stop.with_extension("leave"), snapshot.turn.as_bytes())?;
+    Ok(true)
+}
+
 struct LiveGuard<'a> {
     hooks: &'a Hooks,
     turn: String,
@@ -203,12 +217,29 @@ impl LiveGuard<'_> {
         Ok(requested)
     }
 
+    fn take_leave(&self) -> Result<bool> {
+        let path = self.hooks.stop.with_extension("leave");
+        if !path.exists() {
+            return Ok(false);
+        }
+        let _lock = stop_lock(&self.hooks.stop)?;
+        let requested = std::fs::read_to_string(&path).is_ok_and(|id| id == self.turn);
+        if requested {
+            let _ = std::fs::remove_file(path);
+        }
+        Ok(requested)
+    }
+
     /// Withdraw the snapshot under the stop fence, so no stop is accepted
     /// once the driver stopped taking commands.
     fn retire(&self) {
         let lock = stop_lock(&self.hooks.stop);
         if std::fs::read_to_string(&self.hooks.stop).is_ok_and(|id| id == self.turn) {
             let _ = std::fs::remove_file(&self.hooks.stop);
+        }
+        let leave = self.hooks.stop.with_extension("leave");
+        if std::fs::read_to_string(&leave).is_ok_and(|id| id == self.turn) {
+            let _ = std::fs::remove_file(leave);
         }
         let _ = std::fs::remove_file(&self.hooks.live);
         drop(lock);
@@ -485,6 +516,12 @@ where
             idle_since = None;
         }
         driver.set_busy(!idle);
+        if !leaving
+            && let Some(guard) = &guard
+            && guard.take_leave()?
+        {
+            leaving = true;
+        }
         // A stopped turn ends as soon as its prompts answered: closing stdin
         // disposes the session, which cancels whatever was still running.
         let done = if ended.stopped {
@@ -1049,6 +1086,39 @@ mod tests {
         server.emit(json!({"type": "prompt_result", "id": "p0", "status": "completed", "sessionSettled": true})).await;
         server.finish(None).await;
         driven.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn resident_leave_releases_the_session_without_a_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let published = Arc::new(Mutex::new(Vec::new()));
+        let hooks = resident_hooks(
+            dir.path(),
+            Arc::default(),
+            Arc::clone(&published),
+            Duration::from_secs(3600),
+        );
+        let (mut server, w, r) = pair();
+        let driven = tokio::spawn(drive(
+            w,
+            r,
+            "x".into(),
+            Some(Arc::clone(&hooks)),
+            Arc::default(),
+        ));
+        server.handshake().await;
+        server.command().await;
+        assert!(!request_leave(&hooks.live, &hooks.stop).unwrap());
+        server.answer("done").await;
+        server.emit(json!({"type": "prompt_result", "id": "p0", "status": "completed", "sessionSettled": true})).await;
+        until(|| published.lock().unwrap().len() == 1).await;
+        assert!(request_leave(&hooks.live, &hooks.stop).unwrap());
+        tokio::time::timeout(Duration::from_secs(5), server.finish(None))
+            .await
+            .unwrap();
+        assert!(!driven.await.unwrap().unwrap().stopped);
+        assert!(!hooks.live.exists());
+        assert!(!hooks.stop.with_extension("leave").exists());
     }
 
     #[tokio::test]

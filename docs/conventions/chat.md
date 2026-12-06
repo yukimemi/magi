@@ -356,7 +356,8 @@ existing transition (`resume::pin_queued`, extracted from the daemon's
 `kind = "omp"` runs `omp --mode rpc` instead of one `omp -p` call
 (`agent::omp_rpc_turn`), and that process stays with the conversation after
 the turn: it is a resident session (`omp_rpc::Resident`). Other kinds,
-external chat and title generation keep print mode.
+external chat and title generation keep print mode. Correlated CLI owner
+submissions use non-resident RPC so their reply receipt completes with the turn.
 
 - **One worker, one lease, one process.** The chat worker that started the
   turn keeps its turn lease while the session stays. A message sent meanwhile
@@ -375,6 +376,9 @@ external chat and title generation keep print mode.
   (`Poll::Exit`). The next message then starts a new process that resumes the
   same omp session. Agent, persona and implementer changes first ask an idle
   session to leave (`Ui::leave_resident`) so they can take the lease.
+  CLI submissions likewise ask an idle session to leave without aborting any
+  work that wakes meanwhile, then wait for its lease and worker to finish
+  before admitting the correlated request.
 - **Thinking means working.** `live.json` carries `busy` and `resident`.
   `talk::resident_idle` (resident and not busy) makes `Ui::is_thinking`, the
   list row and `chat_status` treat the conversation as idle although the
