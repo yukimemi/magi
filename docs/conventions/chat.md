@@ -402,9 +402,10 @@ title generation keep print mode.
   carries no follow-through rules, watch protocol or promise checks; durable
   goals reach the prompt only when the conversation has any.
 
-`magi talk watch` was removed with this change: a background command now
-finishes inside the settled turn. Goals saved earlier may still list watch
-ids; new `--watch` links are refused.
+`magi talk watch` is gone, including delivery of watches registered before
+it was removed: a background command now finishes inside the settled turn.
+Goals saved earlier may still list watch ids; new `--watch` links are refused.
+Old transcripts still render their watch reports (`prompt::chat_watch_report`).
 
 ## Handing a question to the chat it came from
 
