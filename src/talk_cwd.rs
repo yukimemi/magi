@@ -695,6 +695,18 @@ pub(crate) fn resolve_task_repo_for_config(home: &Path, task: &Task) -> Result<P
             task.repo.display()
         ),
         Err(_) => {
+            if let Some(id) = &task.chat {
+                let talks = crate::talk::Talks::at(home.join("talks"));
+                if !talks.missing(id) {
+                    let chat = talks.get(id)?;
+                    if chat.id == *id
+                        && paths_match(&chat.repo, &task.repo)
+                        && chat.repo_identity.is_some()
+                    {
+                        return chat.execution_cwd(Some(home));
+                    }
+                }
+            }
             let id = task
                 .chat
                 .clone()
@@ -830,6 +842,8 @@ struct LegacyRunOrigin {
 struct LegacyForeignCheckout {
     path: PathBuf,
     git_dir: PathBuf,
+    #[serde(default)]
+    synced_head: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -841,10 +855,7 @@ struct LegacyCandidate {
 
 fn retained_candidate_common_dir(cand: &LegacyCandidate, base_commit: &str) -> Option<PathBuf> {
     // A pathname alone is not evidence: it may have been reused since the run.
-    if cand.branch.is_empty()
-        || !matches!(base_commit.len(), 40 | 64)
-        || !base_commit.bytes().all(|b| b.is_ascii_hexdigit())
-    {
+    if cand.branch.is_empty() || !valid_commit_id(base_commit) {
         return None;
     }
     let info = inspect_rev_parse(&cand.worktree).ok()??;
@@ -860,8 +871,26 @@ fn retained_candidate_common_dir(cand: &LegacyCandidate, base_commit: &str) -> O
     {
         return None;
     }
-    let base = git_ro(Some(&cand.worktree), &["cat-file", "-t", base_commit]).ok()?;
-    (base.status.success() && base.stdout.trim_ascii() == b"commit").then_some(info.git_common_dir)
+    repository_has_commit(&info.git_common_dir, base_commit).then_some(info.git_common_dir)
+}
+
+fn valid_commit_id(commit: &str) -> bool {
+    matches!(commit.len(), 40 | 64) && commit.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn repository_has_commit(common: &Path, commit: &str) -> bool {
+    valid_commit_id(commit)
+        && git_ro(
+            None,
+            &[
+                "--git-dir",
+                &crate::git::path_arg(common),
+                "cat-file",
+                "-t",
+                commit,
+            ],
+        )
+        .is_ok_and(|out| out.status.success() && out.stdout.trim_ascii() == b"commit")
 }
 
 fn read_legacy_run(home: &Path, run_id: &str) -> Option<LegacyRunEvidence> {
@@ -1136,25 +1165,30 @@ fn recover_from_legacy_metadata(
             .filter(|fc| paths_match(&fc.path, &talk.repo));
         if let Some(fc) = fc_match {
             let mut found_fc_common = false;
-            if let Some(common) = common_dir_from_worktree_git_dir(&fc.git_dir) {
+            if let Some(common) = common_dir_from_worktree_git_dir(&fc.git_dir)
+                && repository_has_commit(&common, &fc.synced_head)
+            {
                 run_common_dirs.insert(common);
                 found_fc_common = true;
             }
             if ev.repo.is_dir()
                 && let Ok(Some(info)) = inspect_rev_parse(&ev.repo)
                 && (found_fc_common || unpruned_worktrees_match(&info.git_common_dir, &talk.repo))
+                && repository_has_commit(&info.git_common_dir, &fc.synced_head)
             {
                 run_common_dirs.insert(info.git_common_dir);
             }
             for cand in &ev.candidates {
-                if let Some(common) = retained_candidate_common_dir(cand, &ev.base_commit) {
+                if let Some(common) = retained_candidate_common_dir(cand, &ev.base_commit)
+                    && repository_has_commit(&common, &fc.synced_head)
+                {
                     run_common_dirs.insert(common);
                 }
             }
         }
 
         // Evidence B: exact `run.repo` match with `talk.repo` + retained candidate worktree.
-        if paths_match(&ev.repo, &talk.repo) {
+        if fc_match.is_none() && paths_match(&ev.repo, &talk.repo) {
             for cand in &ev.candidates {
                 if let Some(common) = retained_candidate_common_dir(cand, &ev.base_commit) {
                     run_common_dirs.insert(common);
@@ -1877,6 +1911,62 @@ done
     }
 
     #[test]
+    fn completion_chat_uses_saved_identity_after_all_worktrees_are_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, _) = init_repo_with_origin(
+            tmp.path(),
+            "repo",
+            "[[agents]]\nid = \"w\"\nkind = \"command\"\ncommand = [\"w\"]\n[roles]\nchatter = [\"w\"]\n",
+        );
+        let wt = add_worktree(&repo, &tmp.path().join("wt/task"), "task-branch");
+        let review = add_worktree(&repo, &tmp.path().join("wt/review"), "review-branch");
+        let home = tmp.path().join("home");
+        let queue = Queue::at(home.join("queue"));
+        let talks = Talks::at(home.join("talks"));
+        let mut task = Task::new("t".into(), "work".into(), wt.clone(), Source::Human);
+        let id = format!("task-{}", task.id);
+        task.chat = Some(id.clone());
+        task.chat_reservation = crate::queue::ChatReservation::Established;
+        task.start("run-1".into());
+        let chat = crate::task_chat::destination_in(&talks, &wt, &id).unwrap();
+        assert!(chat.repo_identity.is_some());
+        let ctx = crate::queue::CompletionContext::new(
+            crate::queue::CompletionActor::DaemonSettle,
+            None,
+            &home,
+            &task,
+        );
+        task.succeed(ctx);
+        queue.put(&mut task).unwrap();
+        let run_dir = home.join("runs/run-1");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::write(
+            run_dir.join("run.json"),
+            serde_json::json!({
+                "id": "run-1",
+                "origin": {"task": task.id},
+                "repo": wt,
+                "base_commit": git_ok(&repo, &["rev-parse", "HEAD"]),
+                "candidates": [{"worktree": review, "branch": "review-branch"}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        remove_worktree(&repo, &wt, true);
+        remove_worktree(&repo, &review, true);
+        assert!(resolve(&talk::probe_talk(&id, wt.clone()), Some(&home), false).is_err());
+        assert_eq!(
+            crate::chat_notify::sweep(&queue, &talks, &home, None),
+            vec![id.clone()]
+        );
+        assert_eq!(talks.get(&id).unwrap().pending_messages.len(), 1);
+        assert!(queue.get(&task.id).unwrap().chat_notice_due().is_none());
+        assert!(crate::chat_notify::sweep(&queue, &talks, &home, None).is_empty());
+        task.repo = tmp.path().join("other-missing");
+        assert!(resolve_task_repo_for_config(&home, &task).is_err());
+    }
+
+    #[test]
     fn legacy_chat_recovers_from_foreign_checkout_and_unpruned_git_admin() {
         let tmp = tempfile::tempdir().unwrap();
         let (canonical, _) =
@@ -1913,7 +2003,7 @@ done
                     "branch": "fc-branch",
                     "path": wt_fc,
                     "git_dir": fc_git_dir,
-                    "synced_head": "0000000000000000000000000000000000000000"
+                    "synced_head": git_ok(&wt_fc, &["rev-parse", "HEAD"])
                 },
                 "candidates": []
             }))
@@ -1959,6 +2049,19 @@ done
         let res_unpruned = resolve(&chat_unpruned, Some(&home), false)
             .expect("recover via unpruned .git/worktrees/*/gitdir exact path");
         assert!(paths_match(&res_unpruned.cwd, &canonical));
+
+        // Even a canonical checkout at the recorded administration path
+        // is not evidence after replacement by an unrelated repository.
+        std::fs::remove_dir_all(&canonical).unwrap();
+        std::fs::create_dir_all(&canonical).unwrap();
+        git_ok(&canonical, &["init", "-b", "main"]);
+        git_ok(&canonical, &["config", "user.name", "Other"]);
+        git_ok(
+            &canonical,
+            &["config", "user.email", "other@example.invalid"],
+        );
+        git_ok(&canonical, &["commit", "--allow-empty", "-m", "unrelated"]);
+        assert!(resolve(&chat_fc, Some(&home), false).is_err());
     }
 
     #[test]
