@@ -453,8 +453,8 @@ fallback; a language-withheld field becomes neutral.
   (`github-text-<fingerprint>.md`, ORIGINAL, FALLBACK and optional REWRITE,
   full text) stays in the run directory. The retry question after a rejected
   replacement title compares the same original and names only the replacement's categories. Only the
-  summary line follows `[graph] language`. Nothing of this reaches a remote
-  surface: `ask::notify` / notices send the summary only, and the event log
+  summary line follows `[graph] language`. There is no external paging command,
+  and the event log
   never records the text (only field names, e.g. `posting the original text
   for: title, description`). The detail is readable by the Generic deputy (an
   agent CLI); accepted, because the agent wrote the text in the first place.

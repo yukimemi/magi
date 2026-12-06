@@ -89,13 +89,6 @@ first agent already knows.
   when its `schema` is *greater* than this build's - a strict equality check
   would turn this bump into an upgrade that stops reading yesterday's
   questions.
-- **The quiet window is a judgement call, not a setting.** An agent's reply
-  pages the operator only when it has been more than five minutes since their
-  own last word (`REPLY_QUIET_WINDOW` in `src/ask.rs`) - still reading the
-  card, no second buzz; walked away, they still hear about it. It is a
-  constant, not a `magi.toml` key: the operator cannot express "am I still
-  looking at the phone" as a per-repository setting, and neither can this
-  build.
 - **`magi ask --thread` replaces `--choice` wholesale, same as everywhere
   else this codebase replaces rather than merges.** Asking back is normally
   exactly the moment the right choices change; a caller that wants the old set
@@ -246,9 +239,9 @@ spent. `src/ask.rs` computes exhaustion only for open questions with no live
 lease, shared by `QuestionView::deputy_exhausted` in `src/web.rs` and the health
 response's owner count; the last start can still be running.
 `assets/ui/app.js` keeps exhausted questions in the owner's pending list and
-unlocks their choices even with an unread owner message. `src/notices.rs` hides
-legacy `deputy:` warnings from the list and bell and prunes them first;
-`deputy-turn:` failures and other notifications remain independent.
+unlocks their choices even with an unread owner message. The outbox does not
+deliver legacy `deputy:` exhaustion warnings; `deputy-turn:` failures remain
+independent.
 
 ## Question text admission shares delivery recovery
 

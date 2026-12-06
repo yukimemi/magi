@@ -1325,9 +1325,9 @@ async fn an_invalid_embedded_worker_executable_stops_the_scheduler_without_retry
     assert_eq!(active.len(), 1);
     assert_eq!(active[0].key, format!("task:{}", task.id));
     assert_eq!(active[0].status, magi::worker::Status::Starting);
-    let notices = magi::notices::Notices::open().list();
-    notices.iter().find(|n| n.key == "loop:worker-startup")
-        .expect("startup must leave a phone-visible notification after the scheduler stops");
+    magi::notices::Notices::open()
+        .get(&magi::notices::id_of("loop:worker-startup"))
+        .expect("startup failure must leave a durable report for the operations chat");
     let worker_log = home.join("workers/jobs").join(&active[0].id).join("worker.log");
     assert!(std::fs::read_to_string(worker_log).unwrap()
         .contains("worker executable rejected hidden arguments"));

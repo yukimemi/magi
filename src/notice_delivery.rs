@@ -264,8 +264,7 @@ fn acknowledge(store: &Notices, snapshot: &Notice, covered: Option<String>) -> R
             && current.first_at == snapshot.first_at
             && current.generation == snapshot.generation
         {
-            current.delivered = snapshot.generation;
-            current.mark_read(jiff::Timestamp::now());
+            current.acknowledge();
             if covered.is_some() {
                 current.covered_by = covered;
             }
@@ -278,7 +277,7 @@ fn acknowledge(store: &Notices, snapshot: &Notice, covered: Option<String>) -> R
 /// Unread legacy records enter this same reconciliation; read history never replays.
 pub fn sweep(queue: &Queue, talks: &Talks, home: &Path, repo: &Path) {
     for n in Notices::at(home.join("notifications")).all() {
-        if !n.unread() || n.delivered >= n.generation {
+        if !n.pending() {
             continue;
         }
         if let Err(e) = reconcile(&n, queue, talks, home, repo) {
@@ -298,6 +297,79 @@ mod tests {
         let mut chat = talk::seeded_for_test(id, repo.to_path_buf());
         talks.put(&mut chat).unwrap();
         talks.get(id).unwrap()
+    }
+
+    #[test]
+    fn legacy_outbox_retries_only_pending_reports_and_reuses_chat_receipts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let queue = Queue::at(home.join("queue"));
+        let talks = Talks::at(home.join("talks"));
+        let store = Notices::at(home.join("notifications"));
+        std::fs::create_dir_all(store.root()).unwrap();
+        let chat_id = "notice-run-current";
+        seed_chat(&talks, home, chat_id);
+        let stamp = "2020-01-01T00:00:00Z";
+        let path = |key| {
+            store
+                .root()
+                .join(format!("{}.json", crate::notices::id_of(key)))
+        };
+        // These records predate generation, delivery_id and delivered.
+        for (key, read, dismissed) in [
+            ("seen", Some(stamp), None),
+            ("dismissed", None, Some(stamp)),
+            ("pending", None, None),
+            ("resolved", None, None),
+        ] {
+            let legacy = serde_json::json!({
+                "id": crate::notices::id_of(key), "key": key, "severity": "warn",
+                "message": format!("report: {key}"), "link": {"kind": "run", "id": "current"},
+                "read_at": read, "dismissed_at": dismissed, "first_at": stamp, "last_at": stamp
+            });
+            std::fs::write(path(key), serde_json::to_vec(&legacy).unwrap()).unwrap();
+        }
+        // A newer producer can attach a stable cause to history that had no
+        // such field. That baseline alone is not a new failure.
+        store
+            .raise(Notice::warn("dismissed", "same issue").cause("phase-a"))
+            .unwrap();
+        store.retire(&crate::notices::id_of("resolved")).unwrap();
+        let snapshot = std::fs::read(path("pending")).unwrap();
+        let id = crate::notices::id_of("pending");
+        sweep(&queue, &talks, home, home);
+        assert!(talks.get(chat_id).unwrap().pending_messages.is_empty());
+        assert!(
+            store.get(&id).unwrap().pending(),
+            "missing run defers delivery"
+        );
+
+        let run = home.join("runs/current");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(
+            run.join("run.json"),
+            serde_json::json!({"repo": home}).to_string(),
+        )
+        .unwrap();
+        sweep(&queue, &talks, home, home);
+        let chat = talks.get(chat_id).unwrap();
+        assert_eq!(chat.pending_messages.len(), 1);
+        assert!(chat.pending.contains("report: pending"));
+        assert_eq!(chat.notified, [format!("notice:{id}:1")]);
+
+        // Crash after the draft and its receipt are durable, before outbox ack.
+        std::fs::write(path("pending"), snapshot).unwrap();
+        sweep(&queue, &talks, home, home);
+        let retried = talks.get(chat_id).unwrap();
+        assert_eq!(retried.pending, chat.pending);
+        assert_eq!(retried.notified, chat.notified);
+        assert_eq!(store.get(&id).unwrap().delivered, 1);
+        assert!(
+            store
+                .raise(Notice::warn("dismissed", "new issue").cause("phase-b"))
+                .unwrap()
+                .pending()
+        );
     }
 
     #[test]
@@ -345,7 +417,7 @@ mod tests {
                     home.path(),
                 );
                 let saved = notices.get(&notice.id).unwrap();
-                assert!(!saved.unread());
+                assert!(!saved.pending());
                 assert_eq!(saved.delivered, saved.generation);
                 assert_eq!(saved.message, notice.message);
                 assert!(saved.covered_by.is_none());
@@ -467,7 +539,7 @@ mod tests {
             reconcile(&notice, &queue, &talks, home.path(), home.path()).unwrap();
             let saved = notices.get(&notice.id).unwrap();
             assert_eq!(saved.delivered, saved.generation);
-            assert!(!saved.unread());
+            assert!(!saved.pending());
         }
         assert!(talks.list().is_empty());
         assert!(queue.list().is_empty());

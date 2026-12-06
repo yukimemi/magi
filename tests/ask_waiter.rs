@@ -160,13 +160,14 @@ async fn a_seat_with_no_session_is_never_replaced_by_a_fresh_agent() {
     assert_eq!(q.status, QuestionStatus::Open, "the record is kept");
     assert_eq!(q.thread.len(), 1, "and nothing was invented for the agent");
     assert_eq!(q.delivered_turns, 0);
-    let notices = Notices::at(s.home.join("notifications")).list();
-    assert_eq!(notices.len(), 1, "the owner is told why: {notices:?}");
-    assert!(notices[0].message.contains("no session to resume"), "{}", notices[0].message);
+    let notices = Notices::at(s.home.join("notifications"));
+    let id = magi::notices::id_of(&format!("question:{}", q.id));
+    let notice = notices.get(&id).expect("the owner is told why");
+    assert!(notice.message.contains("no session to resume"), "{}", notice.message);
 
     // The same input is not retried every tick, nor does it re-notify.
     tick(&mut s).await;
-    assert_eq!(Notices::at(s.home.join("notifications")).list()[0].count, 1);
+    assert_eq!(notices.get(&id).unwrap().count, 1);
 }
 }
 

@@ -467,7 +467,7 @@ async fn graft_health_question_counts_use_live_stamps_ttl_and_fallback() {
     // An unavailable stamp source keeps the last known revision and counts.
     std::fs::rename(ui.questions.root(), home.path().join("saved-questions")).unwrap();
     std::fs::write(ui.questions.root(), "unavailable").unwrap();
-    assert_eq!(health_counts(&ui, revision).unwrap().1, 1);
+    assert_eq!(health_counts(&ui, revision).1, 1);
     // Even a cold count with an unreadable store must not fail all of health.
     ui.monitor.health_index.lock().unwrap().questions = None;
     assert!(health(State(ui.clone())).await.is_ok());

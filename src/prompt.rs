@@ -64,7 +64,7 @@ fn lang(language: &str) -> String {
 
 /// The sentence that makes the text an agent writes into a task's hold reason
 /// or recovery note follow `[graph] language`. Those strings are shown to the
-/// operator verbatim in the notification list, next to the daemon's own fixed
+/// operator verbatim in chat reports, next to the daemon's own fixed
 /// wording (see `daemon::Phrases`), and `lang()` alone leaves it ambiguous
 /// whether JSON *values* are prose. Stated for English too, so a task or
 /// earlier answer written in another language cannot pull the reason along.

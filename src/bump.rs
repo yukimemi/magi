@@ -1334,7 +1334,7 @@ struct Skip {
     action: Option<String>,
 }
 
-/// Record a skip on the run, and page the owner when it needs them.
+/// Record a skip on the run and report it in chat when it needs attention.
 fn record_skip(state: &mut RunState, store: Option<&Notices>, skip: &Skip) {
     let record = state.release_bump.get_or_insert_with(Default::default);
     record.skipped = Some(skip.reason.clone());
@@ -1353,7 +1353,7 @@ fn record_skip(state: &mut RunState, store: Option<&Notices>, skip: &Skip) {
         id: state.id.clone(),
     });
     let store = store.cloned().unwrap_or_else(Notices::open);
-    if let Err(e) = store.raise_with(notice, &state.config.notify) {
+    if let Err(e) = store.raise(notice) {
         state.event("bump", format!("could not raise a notice: {e:#}"));
     }
     state.event("bump", format!("needs attention: {action}"));
@@ -2063,7 +2063,7 @@ fn automerge_failure_comment(reason: &str) -> String {
 ///
 /// Split from [`report_problem`] so the state, the notice and the wording
 /// can be asserted without a `gh`. The notice is keyed on the run, so a retry
-/// of the same failed bump folds into one entry instead of flooding the bell.
+/// of the same failed bump folds into one outbox record.
 #[cfg(test)]
 fn surface_problem(
     state: &mut RunState,
@@ -2145,11 +2145,10 @@ fn surface_problem_in(
         }),
     };
     let notice = store
-        .raise_with(
+        .raise(
             notice
                 .about([state.id.clone()])
                 .for_run(Some(state.id.clone())),
-            &state.config.notify,
         )
         .context("raise the release-bump notification")?;
     state.event("bump", format!("needs attention: {action}"));
@@ -2160,9 +2159,8 @@ fn surface_problem_in(
 }
 
 /// Make a post-merge problem visible: record it, comment on the release pull
-/// request, raise a notification and run the configured notifier. Every step
-/// is best-effort - a failed comment or webhook is an event, never a reason to
-/// lose the record or the run.
+/// request and raise an attention report. Reporting is best-effort and never
+/// loses the record or the run.
 pub async fn report_problem(
     state: &mut RunState,
     pr_url: Option<&str>,
@@ -3016,7 +3014,7 @@ mod tests {
                 );
                 assert!(state.bump_decision_attempts.is_empty());
                 assert!(read_marker(&marker_path(home.path(), &repo)).is_none());
-                assert!(store.list().is_empty());
+                assert!(store.all().is_empty());
             }
         }
     }
@@ -3150,7 +3148,7 @@ mod tests {
         .await
         .unwrap_err();
         assert!(state.bump_decision_attempts.is_empty());
-        assert_eq!(store.list().len(), 1);
+        assert_eq!(store.all().len(), 1);
         assert!(
             state
                 .release_bump
@@ -3502,7 +3500,7 @@ mod tests {
         let mut state = winner_state(&repo, "main");
         state.status = RunStatus::Merged;
         report_problem_in(&mut state, &store, None, version.as_deref(), &reason, false).await;
-        let notices = store.list();
+        let notices = store.all();
         assert_eq!(notices.len(), 1);
         let notice = &notices[0];
         assert!(notice.message.contains("fatal:"), "{}", notice.message);
@@ -3647,13 +3645,13 @@ mod tests {
         after_merge_at(&mut state, url, Some(home.path()), Some(&store))
             .await
             .expect_err("an unresolvable base is a failure");
-        let listed = store.list();
+        let listed = store.all();
         assert_eq!(listed.len(), 1, "{listed:?}");
         assert!(state.events.iter().any(|e| e.node == "bump"));
         after_merge_at(&mut state, url, Some(home.path()), Some(&store))
             .await
             .expect_err("still failing");
-        let listed = store.list();
+        let listed = store.all();
         assert_eq!(listed.len(), 1, "{listed:?}");
         assert_eq!(listed[0].count, 2);
     }
@@ -3681,7 +3679,7 @@ mod tests {
         after_merge_at(&mut state, url, Some(home.path()), Some(&store))
             .await
             .unwrap();
-        assert!(store.list().is_empty(), "{:?}", store.list());
+        assert!(store.all().is_empty(), "{:?}", store.all());
     }
 
     #[test]
@@ -4105,12 +4103,12 @@ mod tests {
                 url: url.to_owned()
             })
         );
-        assert_eq!(store.list().len(), 1);
+        assert_eq!(store.all().len(), 1);
         assert!(questions.open_for(&state.id).is_empty());
 
         // A retry of the same failure folds into the same entry.
         surface_problem(&mut state, &store, Some(url), Some("0.8.0"), NO_RULES).unwrap();
-        let listed = store.list();
+        let listed = store.all();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].count, 2);
     }
@@ -4983,12 +4981,12 @@ version = \"0.45.18\"\n";
                 .is_some_and(|a| a.contains("version_files"))
         );
         assert!(rec.pr_url.is_none() && !rec.automerge_enabled);
-        assert_eq!(store.list().len(), 1);
+        assert_eq!(store.all().len(), 1);
         assert!(crate::report::run(&state).contains("SKIPPED"));
     }
 
     #[tokio::test]
-    async fn a_non_rust_repo_without_auto_tag_records_a_skip_without_paging() {
+    async fn a_non_rust_repo_without_auto_tag_records_a_skip_without_an_attention_report() {
         let (_d, repo) = origin_with(&[("README.md", "hi\n")]).await;
         let home = tempfile::tempdir().unwrap();
         let store = Notices::at(home.path().join("notifications"));
@@ -5004,7 +5002,7 @@ version = \"0.45.18\"\n";
         let rec = state.release_bump.clone().unwrap();
         assert!(rec.skipped.is_some());
         assert!(rec.action_required.is_none());
-        assert!(store.list().is_empty());
+        assert!(store.all().is_empty());
     }
 
     #[tokio::test]
@@ -5025,7 +5023,7 @@ version = \"0.45.18\"\n";
         let rec = state.release_bump.clone().unwrap();
         assert!(rec.skipped.is_some_and(|s| s.contains("disagree")));
         assert!(rec.action_required.is_some());
-        assert_eq!(store.list().len(), 1);
+        assert_eq!(store.all().len(), 1);
         assert!(rec.pr_url.is_none());
     }
 
@@ -5061,7 +5059,7 @@ version = \"0.45.18\"\n";
                 .is_some_and(|s| s.contains("already") || s.contains("raised"))
         );
         assert!(rec.pr_url.is_none() && rec.action_required.is_none());
-        assert!(store.list().is_empty());
+        assert!(store.all().is_empty());
     }
 
     #[tokio::test]

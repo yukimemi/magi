@@ -2864,7 +2864,7 @@ impl Task {
     /// A pull request nobody merged is a request for a person, not a failure.
     ///
     /// Records `why` into [`Task::hold_reason`] as well as
-    /// [`Task::last_error`], so the notification centre and `magi task show`
+    /// [`Task::last_error`], so the task chat and `magi task show`
     /// say why the task is held rather than "no reason recorded". This is
     /// also the path a verified no-op with an outstanding `magi ask` question
     /// settles through - see `daemon::settle` and `daemon::settle_and_diagnose`,
@@ -4259,10 +4259,7 @@ impl Queue {
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, &body).with_context(|| format!("write {}", tmp.display()))?;
         std::fs::rename(&tmp, &path).with_context(|| format!("replace {}", path.display()))?;
-        // A machine hold is news for the notification centre, filed beside
-        // this queue (`<home>/queue` -> `<home>/notifications`) rather than
-        // through a process-global, so a queue in a temp directory notifies
-        // into that directory.
+        // File a machine hold in this queue's chat outbox, not a process-global.
         if let (Some(notice), Some(home)) = (
             notify.then(|| crate::notices::task_held(task)).flatten(),
             self.root.parent().filter(|p| !p.as_os_str().is_empty()),
@@ -5757,13 +5754,13 @@ mod tests {
         q.put(&mut t).unwrap();
         assert_eq!(
             crate::notices::Notices::at(dir.path().join("notifications"))
-                .list()
+                .all()
                 .len(),
             0
         );
         t.hold_machine(Some("out of attempts".to_owned()));
         q.put(&mut t).unwrap();
-        let listed = crate::notices::Notices::at(dir.path().join("notifications")).list();
+        let listed = crate::notices::Notices::at(dir.path().join("notifications")).all();
         assert_eq!(listed.len(), 1);
         assert!(listed[0].message.contains("out of attempts"));
     }
@@ -7144,7 +7141,7 @@ mod tests {
     }
 
     fn notices_of(dir: &Path) -> Vec<crate::notices::Notice> {
-        crate::notices::Notices::at(dir.join("notifications")).list()
+        crate::notices::Notices::at(dir.join("notifications")).all()
     }
 
     #[test]

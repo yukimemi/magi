@@ -5322,7 +5322,7 @@ fn task_worker_spawn_error(home: &Path, request: &TaskWorker, error: anyhow::Err
         Notice::error(
             "loop:worker-startup",
             // Startup diagnostics may contain private child-process details;
-            // keep them in the local error/log rather than the chat or notifier.
+            // keep them in the local error/log rather than the task chat.
             format!("Task {} worker could not be started or acknowledged. Scheduler dispatch stopped; already reserved workers may still complete. Inspect the local execution log and reservation worker.log for startup details.", request.task),
         ).link(Link::Task { id: request.task.clone() }),
     );
@@ -6512,7 +6512,7 @@ async fn attempt(
         }
         // A branch an earlier attempt still holds and magi will not release
         // by itself is the operator's call, not a failed attempt: hold the
-        // task with the reason, spend nothing, and say so on the bell.
+        // task with the reason, spend nothing, and report it in chat.
         Err(e) if task.pr_recovery.is_some() => {
             task.startup_notice_cause("startup-public-head");
             task.attempts += 1;
@@ -6537,9 +6537,8 @@ async fn attempt(
                 Starter::Review(branch) => Some(branch.clone()),
                 _ => None,
             };
-            // The hold's own `task:<id>` notice (raised by `Queue::put`) is the
-            // one page; the guidance rides in the reason, fixed per state so a
-            // re-put never changes the wording and relights it.
+            // Queue::put reports the hold in chat; include the guidance in its
+            // reason rather than raising a second report.
             task.hold_for_handover(branch, format!("{reason}{}", p.handover_hint));
             record(queue, task);
             tracing::warn!(
@@ -8462,7 +8461,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        let notices = notices::Notices::at(home.path().join("notifications")).list();
+        let notices = notices::Notices::at(home.path().join("notifications")).all();
         assert_eq!(notices.len(), 1);
         assert_eq!(notices[0].key, "loop:worker-startup");
         assert!(!notices[0].message.contains("private-error-detail"));
@@ -8506,7 +8505,7 @@ mod tests {
         assert_eq!(active[0].payload, job.payload);
         assert!(
             notices::Notices::at(home.path().join("notifications"))
-                .list()
+                .all()
                 .is_empty()
         );
     }
@@ -9223,7 +9222,7 @@ mod tests {
         let mut t = interrupt_task("rec-fail-1");
         record(&queue, &mut t);
 
-        let found = crate::notices::Notices::at(dir.path().join("notifications")).list();
+        let found = crate::notices::Notices::at(dir.path().join("notifications")).all();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].key, "loop:record");
         assert_eq!(

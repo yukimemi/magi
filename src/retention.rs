@@ -2675,9 +2675,7 @@ mod tests {
         assert!(report.protected_or_unproven_bytes >= 4096);
         let message = || {
             crate::notices::Notices::at(f.home.join("notifications"))
-                .list()
-                .into_iter()
-                .find(|n| n.key == "disk:retention")
+                .get(&crate::notices::id_of("disk:retention"))
                 .unwrap()
                 .message
         };

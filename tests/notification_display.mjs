@@ -10,9 +10,10 @@ const links = source.slice(source.indexOf('const URL_RE ='), source.indexOf('fun
 const node = (tag, attrs = {}, ...children) => ({ tag, ...attrs, children: children.flat(Infinity),
   append(...kids) { this.children.push(...kids.flat(Infinity)); },
 });
+const document = { addEventListener() {}, createTextNode: text => node('#text', { text }) };
 const markdown = source.slice(source.indexOf('function buildMd('), source.indexOf('/* Keep the legacy path'));
 const display = runInNewContext(`${links}\n${markdown}\n${render}\nrenderNoticeDisplay`, {
-  el: node, clear: n => { n.children = []; }, append: (n, kids) => n.append(...kids), URL, document: { createTextNode: text => node('#text', { text }) },
+  el: node, clear: n => { n.children = []; }, append: (n, kids) => n.append(...kids), URL, document,
   setTimeout() {},
 });
 
@@ -63,7 +64,7 @@ test('notification facts share Markdown DOM rendering while output stays literal
 const rows = source.slice(source.indexOf('function updateTurnRow('), source.indexOf('/* Full size,'));
 const updateRow = runInNewContext(`${links}\n${markdown}\n${render}\n${rows}\nupdateTurnRow`, {
   el: node, clear: n => { n.children = []; }, append: (n, kids) => n.append(...kids),
-  document: { createTextNode: text => node('#text', { text }) },
+  document,
   URL, setTimeout() {},
   turnWho: turn => turn.sender === 'magi' ? 'system' : 'operator',
   setAttr: () => {}, setAvatar: () => {}, setText: () => {},
@@ -91,7 +92,7 @@ test('queued notices use the same facts AST and keep operator sends literal', ()
   const box = node('div');
   const renderPending = runInNewContext(`${links}\n${markdown}\n${render}\n${pending}\nrenderTalkPending`, {
     el: node, clear: n => { n.children = []; }, append: (n, kids) => n.append(...kids),
-    document: { createTextNode: text => node('#text', { text }) },
+    document,
     URL, setTimeout() {},
     $: () => box, show: () => {}, state: { talkWaits: new Map() },
     avatarImg: () => node('img'), setAvatar: () => {}, magiIconState: {},

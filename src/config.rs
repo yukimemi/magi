@@ -1383,8 +1383,10 @@ pub struct Config {
     pub update: Update,
     /// Project-specific text appended to the node prompts.
     pub prompts: Prompts,
-    /// How the operator is told a run is waiting on them.
-    pub notify: Notify,
+    /// Old run snapshots include this key. Discard its contents on read and
+    /// never write it back or interpret it as a command.
+    #[serde(rename = "notify", skip_serializing)]
+    pub retired_notify: Option<serde::de::IgnoredAny>,
     /// Local repositories the plan surface can start or derive a conversation
     /// against.
     pub repos: Repos,
@@ -1633,20 +1635,6 @@ impl Prompts {
     }
 }
 
-/// How the operator is told that a run is waiting on them.
-///
-/// A command rather than a built-in integration: magi is one binary with no
-/// network dependencies, and every operator's notification path is different -
-/// ntfy, a Slack webhook, a Windows toast, an SSH to a machine that beeps.
-/// Shelling out keeps all of them possible and none of them magi's problem.
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
-#[serde(deny_unknown_fields, default)]
-pub struct Notify {
-    /// Command and arguments. `{summary}`, `{run}` and `{url}` are replaced.
-    /// Empty means no notification - the web UI is then the only surface.
-    pub command: Vec<String>,
-}
-
 /// Policy for [`crate::talk`], the standing conversation.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
@@ -1661,7 +1649,7 @@ pub struct Talk {
     /// Report a finished task that no chat filed (human, issue) to its linked
     /// task chat, creating the canonical `task-<id>` chat when it has none.
     /// On by default; off reserves no chat and starts no chat worker for such
-    /// tasks. Independent of goals, watches and `[notify]`.
+    /// tasks. Independent of goals and watches.
     pub completion_chat: bool,
     /// Extra chat personas, `[[talk.personas]]`. They add to the built-ins in
     /// [`crate::persona`]; an entry with a built-in's id replaces it. Like every
@@ -1817,8 +1805,6 @@ enum ArrayMerge {
 ///   list of *seats*, not a set. A machine's two implementers plus a
 ///   repository's one is three seats nobody asked for and nobody is paying
 ///   for on purpose.
-/// - `notify.command` — an argv. Concatenating two argvs does not produce a
-///   program that runs; it produces `["ntfy", "publish", "curl", "-X"]`.
 /// - `blind.strip_lines` — technically safe to concatenate (each entry is
 ///   matched as an independent substring, so a longer list only strips
 ///   *more*), but left on the refuse side anyway: the same list also drives
@@ -1960,6 +1946,9 @@ impl Config {
             .context("deserializing magi config")
             .context(ConfigFailure::layers("config-deserialize", paths))?;
         cfg.talk.standing_authorization = standing;
+        if cfg.retired_notify.is_some() {
+            tracing::warn!("[notify] is retired and ignored; remove it from your configuration");
+        }
         if !cfg.graph.question_routing {
             tracing::warn!(
                 "[graph] question_routing is retired and ignored; task inquiries always use their chat"
@@ -2043,10 +2032,9 @@ impl Config {
     /// [`array_merge_policy`] says that key is meant to accumulate.
     ///
     /// teravars **appends** arrays when it merges layers, and that is wrong for
-    /// most arrays magi has: `implementers` is an ordered list of seats,
-    /// `notify.command` is an argv. Concatenating two of them yields something
-    /// nobody wrote - three implementers out of a machine's two and a
-    /// repository's one, or an argv of `["ntfy", "publish", "curl", "-X"]`.
+    /// most arrays magi has: `implementers` is an ordered list of seats.
+    /// Concatenating two such lists yields something nobody wrote - three
+    /// implementers out of a machine's two and a repository's one.
     ///
     /// Replacing instead would be the right merge rule for those keys, but the
     /// rule lives in teravars, which several other projects depend on;
@@ -2069,12 +2057,14 @@ impl Config {
     ) -> Result<()> {
         let mut seen: std::collections::BTreeMap<String, PathBuf> = Default::default();
         for path in paths {
-            let one = teravars::load_merged([path], engine, ctx)
+            let mut one = teravars::load_merged([path], engine, ctx)
                 .map_err(|error| {
                     let cause = ConfigFailure::render(&error, std::slice::from_ref(path));
                     anyhow::Error::new(error).context(cause)
                 })
                 .with_context(|| format!("rendering {}", path.display()))?;
+            // A retired command in two old layers is not an active array conflict.
+            one.config.remove("notify");
             for key in array_keys(&one.config, "") {
                 if array_merge_policy(&key) == ArrayMerge::Append {
                     continue;
@@ -5429,24 +5419,21 @@ lock_file = "{{ vars.bad }}"
     }
 
     #[test]
-    fn notify_command_is_still_refused_across_two_layers() {
-        // An argv, not a set: concatenating two of them is not a program.
+    fn retired_notify_in_both_layers_is_ignored_before_array_conflict_checks() {
         let dir = tempfile::tempdir().unwrap();
         let machine = dir.path().join("machine.toml");
         let repo = dir.path().join("magi.toml");
         std::fs::write(&machine, "[notify]\ncommand = [\"ntfy\", \"publish\"]\n").unwrap();
-        std::fs::write(&repo, "[notify]\ncommand = [\"curl\", \"-X\"]\n").unwrap();
+        std::fs::write(
+            &repo,
+            "[notify]\ncommand = [\"curl\", \"-X\"]\n[update]\nmode = \"notify\"\n",
+        )
+        .unwrap();
 
-        let err = Config::load_layers(&[machine.clone(), repo.clone()])
-            .expect_err("an argv split across layers must not concatenate");
-        assert_eq!(
-            err.downcast_ref::<ConfigFailure>().unwrap().stage,
-            "config-merge"
-        );
-        let err = err.to_string();
-        assert!(err.contains("notify.command"), "{err}");
-        assert!(err.contains("machine.toml"), "{err}");
-        assert!(err.contains("magi.toml"), "{err}");
+        let cfg = Config::load_layers(&[machine, repo]).unwrap();
+        assert_eq!(cfg.update.mode, UpdateMode::Notify);
+        let saved = toml::Value::try_from(&cfg).unwrap();
+        assert!(saved.get("notify").is_none());
     }
 
     #[test]

@@ -10174,12 +10174,6 @@ impl Runner {
                 store
                     .put_executable(&mut q)
                     .context("file the posting-gate question")?;
-                if let Err(e) = ask::notify(&self.state.config.notify, &q).await {
-                    tracing::warn!(
-                        "could not notify about posting-gate question {}: {e:#}",
-                        q.short()
-                    );
-                }
                 self.park_on_github_text(&g)?;
                 return Ok(None);
             }

@@ -1,9 +1,9 @@
 //! Durable attention-report outbox, reconciled into task/run chats by
 //! [`crate::notice_delivery`]. Reports are facts to investigate, never decisions
-//! or owner authority. The compatibility list remains for deferred delivery.
+//! or owner authority.
 //!
 //! Keys name kind + subject, never prose. Repeats update evidence without
-//! another page; only a newer cause or severity escalation advances delivery.
+//! another draft; only a newer cause or severity escalation advances delivery.
 //! Chat drafts persist their receipt key atomically before outbox acknowledgement.
 //! Read/dismissed legacy history is never replayed, and pending unread records
 //! are never evicted by the history cap.
@@ -75,22 +75,20 @@ pub struct Notice {
     /// How many times this key was raised.
     #[serde(default = "one")]
     pub count: u32,
-    /// When it was marked read.
+    /// Suppression timestamp (`read_at` in historical records).
     #[serde(default)]
     pub read_at: Option<Timestamp>,
-    /// When it was dismissed; the tombstone.
+    /// Retirement timestamp, including legacy dismissals.
     #[serde(default)]
     pub dismissed_at: Option<Timestamp>,
     /// The task and run ids this notice is about. A question whose `run`
-    /// names one of them already pages the operator for the same cause.
+    /// names one of them can already carry the same cause.
     #[serde(default)]
     pub subjects: Vec<String>,
     /// Run association when the display link points elsewhere (for example a PR).
     #[serde(default)]
     pub related_run: Option<String>,
-    /// The question that carries this notice as context, when it was filed
-    /// already read for that reason. Never a tombstone: a recurrence with a
-    /// newer cause or higher severity is unread again.
+    /// Question that carries this cause instead of a separate attention report.
     #[serde(default)]
     pub covered_by: Option<String>,
     /// When the cause this notice reports began (a task's `held_at`). A
@@ -108,7 +106,7 @@ pub struct Notice {
     /// Legacy records keep their original receipt key.
     #[serde(default)]
     pub delivery_id: Option<String>,
-    /// Delivery generation, advanced only by the shared page decision.
+    /// Delivery generation, advanced only for a new cause or escalation.
     #[serde(default = "one")]
     pub generation: u32,
     /// Last generation durably accepted by a chat.
@@ -200,18 +198,15 @@ impl Notice {
         self
     }
 
-    /// Neither read nor dismissed.
-    pub fn unread(&self) -> bool {
-        self.read_at.is_none() && self.dismissed_at.is_none()
+    /// Whether this generation still needs reconciliation. Legacy read and
+    /// dismissed timestamps suppress replay even without a delivery receipt.
+    pub fn pending(&self) -> bool {
+        self.delivered < self.generation && self.read_at.is_none() && self.dismissed_at.is_none()
     }
 
     /// Fold a repeat into this notice. Wording updates evidence; a newer cause
-    /// or higher severity makes it unread and advances delivery.
-    ///
-    /// Returns whether this raise should page the operator: it relit the
-    /// notice (higher severity or newer cause) and no open question
-    /// already carries it. This is the only place that decides.
-    pub fn raise_again(&mut self, again: &Notice, now: Timestamp) -> bool {
+    /// or higher severity starts a new delivery generation.
+    fn raise_again(&mut self, again: &Notice, now: Timestamp) {
         self.count = self.count.saturating_add(1);
         let previous_last_at = self.last_at;
         self.last_at = now;
@@ -237,10 +232,12 @@ impl Notice {
         };
         self.since = self.since.max(again.since);
         // Wording is evidence, never a reason to spend another agent turn.
-        let changed_cause = again
-            .cause
-            .as_ref()
-            .is_some_and(|cause| self.cause.as_ref() != Some(cause));
+        let changed_cause = again.cause.as_ref().is_some_and(|cause| {
+            // A suppressed pre-receipt record may predate explicit cause IDs.
+            // Learning its first ID does not prove the underlying cause changed.
+            (self.cause.is_some() || self.delivery_id.is_some() || self.pending())
+                && self.cause.as_ref() != Some(cause)
+        });
         if again.cause.is_some() {
             self.cause = again.cause.clone();
         }
@@ -253,31 +250,22 @@ impl Notice {
             self.dismissed_at = None;
             self.covered_by = None;
         }
-        // A question already pages for this cause: keep the record, skip the
-        // second page. A higher severity is news the question did not carry.
+        // An open question already carries this cause. An escalation, however,
+        // is news the question did not carry.
         if let Some(q) = &again.covered_by
             && !escalated
-            && self.unread()
+            && self.pending()
         {
             self.read_at = Some(now);
             self.covered_by = Some(q.clone());
         }
-        relit && self.covered_by.is_none()
     }
 
-    /// Mark read, keeping the first read time.
-    pub fn mark_read(&mut self, now: Timestamp) {
-        if self.read_at.is_none() {
-            self.read_at = Some(now);
-        }
-    }
-
-    /// Tombstone: read and hidden from the list.
-    pub fn dismiss(&mut self, now: Timestamp) {
-        self.mark_read(now);
-        if self.dismissed_at.is_none() {
-            self.dismissed_at = Some(now);
-        }
+    /// Chat accepted (or positively cleared) this generation. Keep the
+    /// timestamp for stores that predate generation receipts.
+    pub(crate) fn acknowledge(&mut self) {
+        self.delivered = self.generation;
+        self.read_at.get_or_insert_with(Timestamp::now);
     }
 
     /// Legacy exhausted-deputy warnings belong on the question card now.
@@ -286,18 +274,13 @@ impl Notice {
         self.key.starts_with("deputy:")
     }
 
-    /// Whether this notice belongs in the notification centre and bell.
-    fn visible(&self) -> bool {
-        !self.obsolete() && self.dismissed_at.is_none()
-    }
-
     /// Pruning order: obsolete, dismissed, read, then unread.
     fn keep_rank(&self) -> u8 {
         if self.obsolete() {
             0
         } else if self.dismissed_at.is_some() {
             1
-        } else if self.read_at.is_some() {
+        } else if !self.pending() {
             2
         } else {
             3
@@ -354,7 +337,7 @@ pub struct Notices {
 }
 
 impl Notices {
-    /// The operator's notices, `<home>/notifications`.
+    /// The chat outbox in its historical location, `<home>/notifications`.
     pub fn open() -> Self {
         Self::at(crate::run::home().join("notifications"))
     }
@@ -410,6 +393,9 @@ impl Notices {
     /// after [`LOCK_STALE`], and a caller that cannot get it in
     /// [`LOCK_WAIT`] proceeds anyway rather than lose the notice.
     fn locked<T>(&self, id: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        if !valid_id(id) {
+            bail!("`{id}` is not an outbox record id");
+        }
         std::fs::create_dir_all(&self.root)
             .with_context(|| format!("create {}", self.root.display()))?;
         let lock = self.root.join(format!("{id}.lock"));
@@ -444,76 +430,46 @@ impl Notices {
     }
 
     /// File a notice, folding it into an existing one with the same key.
-    pub fn raise(&self, incoming: Notice) -> Result<Notice> {
-        self.raise_paged(incoming).map(|(n, _)| n)
-    }
-
-    /// File through the common page decision, including explicit-store producers.
-    pub fn raise_with(
-        &self,
-        mut incoming: Notice,
-        notify: &crate::config::Notify,
-    ) -> Result<Notice> {
+    pub fn raise(&self, mut incoming: Notice) -> Result<Notice> {
         if let Some(home) = self.root.parent()
             && let Some(q) = covering_question(home, &incoming)
         {
             incoming.covered_by = Some(q);
         }
-        let (notice, page) = self.raise_paged(incoming)?;
-        if page {
-            send_page(
-                Page {
-                    run: notice
-                        .related_run
-                        .clone()
-                        .or_else(|| match &notice.link {
-                            Some(Link::Run { id }) => Some(id.clone()),
-                            _ => None,
-                        })
-                        .unwrap_or_default(),
-                    summary: notice.message.clone(),
-                },
-                Some(notify.clone()),
-            );
-        }
-        Ok(notice)
-    }
-
-    /// [`Notices::raise`], also saying whether the raise should page.
-    pub fn raise_paged(&self, incoming: Notice) -> Result<(Notice, bool)> {
         let out = self.locked(&incoming.id.clone(), || {
             let now = Timestamp::now();
-            let (stored, page) = match read_path(&self.path_of(&incoming.id)) {
+            let stored = match read_path(&self.path_of(&incoming.id)) {
                 Ok(mut existing) => {
-                    let page = existing.raise_again(&incoming, now);
-                    (existing, page)
+                    existing.raise_again(&incoming, now);
+                    existing
                 }
-                Err(_) => {
-                    let mut fresh = incoming;
-                    if fresh.covered_by.is_some() {
-                        fresh.read_at = Some(now);
+                Err(e)
+                    if e.downcast_ref::<std::io::Error>()
+                        .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    if incoming.covered_by.is_some() {
+                        incoming.read_at = Some(now);
                     }
-                    let page = fresh.covered_by.is_none();
-                    (fresh, page)
+                    incoming
                 }
+                Err(e) => return Err(e),
             };
             self.put(&stored)?;
-            Ok((stored, page))
+            Ok(stored)
         })?;
         self.prune();
         Ok(out)
     }
 
-    /// Mark every unread notice about `subject` read, recording `question` as
-    /// the card that carries it. Best-effort per notice.
-    pub fn cover(&self, question: &crate::ask::Question) {
+    /// Suppress pending duplicate reports covered by this question.
+    fn cover(&self, question: &crate::ask::Question) {
         for n in self.all() {
-            if n.unread() && covers(question, &n) {
+            if n.pending() && covers(question, &n) {
                 let _ = self.update(&n.id, |n| {
                     // Re-checked under the lock: a newer cause may have
                     // landed since `all()` read it.
-                    if n.unread() && covers(question, n) {
-                        n.mark_read(Timestamp::now());
+                    if n.pending() && covers(question, n) {
+                        n.read_at = Some(Timestamp::now());
                         n.covered_by = Some(question.id.clone());
                     }
                 });
@@ -523,9 +479,6 @@ impl Notices {
 
     /// Load, change and save one notice under its lock.
     pub(crate) fn update(&self, id: &str, change: impl FnOnce(&mut Notice)) -> Result<Notice> {
-        if !valid_id(id) {
-            bail!("`{id}` is not a notification id");
-        }
         self.locked(id, || {
             let mut n = read_path(&self.path_of(id))?;
             change(&mut n);
@@ -548,44 +501,17 @@ impl Notices {
         all
     }
 
-    /// What the bell lists: visible, current notices, newest first.
-    pub fn list(&self) -> Vec<Notice> {
-        self.all().into_iter().filter(Notice::visible).collect()
+    /// Stop retrying a cause that its producer has cleared. Keep the tombstone
+    /// so a repeat cannot revive it; a genuinely new cause still can.
+    pub(crate) fn retire(&self, id: &str) -> Result<Notice> {
+        self.update(id, |n| {
+            let now = Timestamp::now();
+            n.read_at.get_or_insert(now);
+            n.dismissed_at.get_or_insert(now);
+        })
     }
 
-    /// How many notices are unread.
-    pub fn count_unread(&self) -> usize {
-        self.list().iter().filter(|n| n.unread()).count()
-    }
-
-    /// Mark read, keeping the first read time.
-    pub fn mark_read(&self, id: &str) -> Result<Notice> {
-        let now = Timestamp::now();
-        self.update(id, |n| n.mark_read(now))
-    }
-
-    /// Mark every unread notice read; returns how many changed.
-    pub fn mark_all_read(&self) -> Result<usize> {
-        let now = Timestamp::now();
-        let mut changed = 0;
-        for n in self.list().into_iter().filter(Notice::unread) {
-            // Re-read under the lock: a raise since the scan may have made it
-            // a different, still-unread notice, which stays as it is.
-            let done = self.update(&n.id, |n| n.mark_read(now));
-            if done.is_ok() {
-                changed += 1;
-            }
-        }
-        Ok(changed)
-    }
-
-    /// Tombstone: read and hidden from the list.
-    pub fn dismiss(&self, id: &str) -> Result<Notice> {
-        let now = Timestamp::now();
-        self.update(id, |n| n.dismiss(now))
-    }
-
-    /// Keep at most [`CAP`] files. Best-effort.
+    /// Bound retained history without evicting pending deliveries.
     fn prune(&self) {
         let mut all = self.all();
         if all.len() <= CAP {
@@ -598,41 +524,20 @@ impl Notices {
                 .then_with(|| b.last_at.cmp(&a.last_at))
         });
         for n in all
-            .split_off(CAP)
             .into_iter()
-            .filter(|n| n.obsolete() || !n.unread() || n.delivered >= n.generation)
+            .skip(CAP)
+            .filter(|n| n.obsolete() || !n.pending())
         {
-            let _ = std::fs::remove_file(self.path_of(&n.id));
+            // A producer can reopen a cause between the directory scan and
+            // eviction. Only remove it if it is still history under its lock.
+            let _ = self.locked(&n.id, || {
+                let current = self.get(&n.id)?;
+                if current.obsolete() || !current.pending() {
+                    std::fs::remove_file(self.path_of(&n.id))?;
+                }
+                Ok(())
+            });
         }
-    }
-
-    /// Change token for the stream. Hashes every file's name and mtime, so a
-    /// prune or delete moves it as surely as a write does (a max-mtime would
-    /// not move when the newest file is not the one removed).
-    pub fn revision(&self) -> u64 {
-        use std::hash::{Hash as _, Hasher as _};
-        let mut entries: Vec<(std::ffi::OsString, u128)> = std::fs::read_dir(&self.root)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-            .map(|e| {
-                let at = e
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_nanos());
-                (e.file_name(), at)
-            })
-            .collect();
-        if entries.is_empty() {
-            return 0;
-        }
-        entries.sort();
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        entries.hash(&mut h);
-        h.finish()
     }
 }
 
@@ -665,30 +570,6 @@ pub(crate) fn turn_status(code: Option<i32>, timed_out: bool, quota_exhausted: b
         parts.push("quota exhausted".to_owned());
     }
     parts.join("; ")
-}
-
-/// A currently open registered question associated with this notice, if any.
-/// `covered_by` records historical deduplication, not current answerability.
-pub(crate) fn answerable_question(n: &Notice, questions: &crate::ask::Questions) -> Option<String> {
-    let direct = n.covered_by.as_deref().or_else(|| {
-        ["question:", "deputy-turn:", "repair-owner:", "action:"]
-            .iter()
-            .find_map(|prefix| n.key.strip_prefix(prefix))
-    });
-    let release = if direct.is_none() && n.key.starts_with("release-pr:") {
-        questions
-            .root()
-            .parent()
-            .and_then(|home| crate::release_watch::question_for_notice(home, &n.key))
-    } else {
-        None
-    };
-    let id = direct.or(release.as_deref())?;
-    questions
-        .get(id)
-        .ok()
-        .filter(|q| q.status.open())
-        .map(|q| q.id)
 }
 
 /// The notice for a run that ended Blocked, Stalled or Failed, if it did.
@@ -737,9 +618,7 @@ pub fn run_ended(state: &crate::run::RunState) -> Option<Notice> {
 
 /// The notice for a pull request that merged while checks were red.
 ///
-/// Keyed on the run. `summary` names the repository, pull request and failing
-/// checks: with no notify command configured this is the only place the
-/// operator learns them. A run merges once, so the wording cannot churn.
+/// Keyed on the run. `summary` names the repository, pull request and failing checks.
 pub fn merged_red(run_id: &str, summary: &str) -> Notice {
     Notice::warn(&format!("merged-red:{run_id}"), summary).link(Link::Run {
         id: run_id.to_owned(),
@@ -959,72 +838,6 @@ fn run_cause(state: &crate::run::RunState) -> String {
         .to_owned()
 }
 
-/// One page for the operator's `[notify]` command.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Page {
-    /// The run id when the notice links to a run, else empty.
-    pub run: String,
-    /// The notice message.
-    pub summary: String,
-}
-
-/// Set once by `main`: until then no notice fires the command, so a unit or
-/// integration test that pins a home never reaches the operator's real config.
-static PAGER: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-
-/// Let notices fire the `[notify]` command in this process.
-pub fn install_pager() {
-    let _ = PAGER.set(());
-}
-
-/// The production sender. Fire and forget on its own thread with its own
-/// runtime, so it works with or without an ambient one and never blocks the
-/// producer; `ask::notify_text` bounds the command by `NOTIFY_TIMEOUT`.
-/// `notify` is the producer's own config, else the machine layer's.
-fn send_page(page: Page, notify: Option<crate::config::Notify>) {
-    if PAGER.get().is_none() {
-        return;
-    }
-    let spawned = std::thread::Builder::new()
-        .name("notice-pager".into())
-        .spawn(move || {
-            let notify = notify.unwrap_or_else(machine_notify);
-            if notify.command.is_empty() {
-                return;
-            }
-            let rt = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(rt) => rt,
-                Err(e) => return tracing::warn!("could not page about a notification: {e:#}"),
-            };
-            if let Err(e) = rt.block_on(crate::ask::notify_text(&notify, &page.run, &page.summary))
-            {
-                tracing::warn!("could not page about a notification: {e:#}");
-            }
-        });
-    if let Err(e) = spawned {
-        tracing::warn!("could not page about a notification: {e:#}");
-    }
-}
-
-/// `[notify]` from the machine layer alone; a producer with no repo config
-/// cannot name a better one. Unreadable is no command, with a warning.
-fn machine_notify() -> crate::config::Notify {
-    let layers: Vec<PathBuf> = crate::config::Config::machine_layer()
-        .into_iter()
-        .filter(|p| p.is_file())
-        .collect();
-    match crate::config::Config::load_layers(&layers) {
-        Ok(c) => c.notify,
-        Err(e) => {
-            tracing::warn!("could not read [notify] for a notification: {e:#}");
-            Default::default()
-        }
-    }
-}
-
 /// The one function producers call. Best-effort by construction: a notice that
 /// cannot be filed is a `tracing::warn`, never a reason to fail the run, the
 /// loop or the request that wanted to mention it.
@@ -1034,14 +847,7 @@ pub fn raise(notice: Notice) {
     }
 }
 
-/// [`raise`] for a producer that already holds the repo's `[notify]`.
-pub fn raise_with(notice: Notice, notify: &crate::config::Notify) {
-    if let Some(home) = crate::run::try_home() {
-        raise_in_with(&home, notice, &|page| send_page(page, Some(notify.clone())));
-    }
-}
-
-/// Does open question `q` already page the operator for what `n` reports?
+/// Does question `q` already carry what `n` reports?
 ///
 /// The cause is decided by what each side is about, not by when it happened:
 /// a conductor / triage question exists *because* its task is held, so it
@@ -1055,8 +861,8 @@ pub fn raise_with(notice: Notice, notify: &crate::config::Notify) {
 /// A notice with a `since` (a task hold's start) is covered only by a question
 /// filed at or after it: one filed earlier is about an older cause, and
 /// letting it silence a new hold would hide a fresh failure behind a stale
-/// card. Missing a duplicate costs one extra page; hiding a failure costs the
-/// failure. A notice without `since` keeps the broad rule.
+/// card. Prefer a duplicate report to hiding a failure. A notice without
+/// `since` keeps the broad rule.
 pub fn covers(q: &crate::ask::Question, n: &Notice) -> bool {
     // Delivery alone proves no relationship to a later failure in the same
     // run pass. Retired questions only retain coverage already recorded while
@@ -1097,29 +903,8 @@ pub fn quiet_for(home: &Path, question: &crate::ask::Question) {
 /// [`raise`] into an explicit magi home, for callers that already carry one
 /// (the janitor) and so must not reach for the process-global.
 pub fn raise_in(home: &Path, notice: Notice) {
-    raise_in_with(home, notice, &|page| send_page(page, None));
-}
-
-/// [`raise_in`] with the pager injected. `send` is called only when the raise
-/// should page (see [`Notice::raise_again`]); it must not block.
-pub fn raise_in_with(home: &Path, mut notice: Notice, send: &dyn Fn(Page)) {
-    if let Some(q) = covering_question(home, &notice) {
-        notice.covered_by = Some(q);
-    }
-    match Notices::at(home.join("notifications")).raise_paged(notice) {
-        Ok((n, true)) => send(Page {
-            run: n
-                .related_run
-                .clone()
-                .or_else(|| match &n.link {
-                    Some(Link::Run { id }) => Some(id.clone()),
-                    _ => None,
-                })
-                .unwrap_or_default(),
-            summary: n.message.clone(),
-        }),
-        Ok(_) => {}
-        Err(e) => tracing::warn!("could not file a notification: {e:#}"),
+    if let Err(e) = Notices::at(home.join("notifications")).raise(notice) {
+        tracing::warn!("could not file an attention report: {e:#}");
     }
 }
 
@@ -1150,8 +935,7 @@ mod tests {
     }
 
     #[test]
-    fn resumption_notice_and_external_page_are_informational() {
-        let dir = tempfile::tempdir().unwrap();
+    fn resumption_notice_is_informational() {
         let n = conductor_resumption(
             "t1",
             "t1",
@@ -1169,9 +953,6 @@ mod tests {
         );
         assert!(n.message.contains("No reply to this notice is needed"));
         assert_eq!(n.link, Some(Link::Task { id: "t1".into() }));
-        let sent = pages(dir.path(), n.clone());
-        assert_eq!(sent[0].summary, n.message);
-        assert!(pages(dir.path(), n).is_empty(), "repeat remains silent");
         let empty = conductor_resumption("t2", "t2", Some(" "), &[], &[], false);
         for absent in [
             "Concern:",
@@ -1188,63 +969,6 @@ mod tests {
     }
 
     #[test]
-    fn only_currently_open_registered_questions_have_response_links() {
-        let dir = tempfile::tempdir().unwrap();
-        let q = ask(dir.path(), "t1", "conduct");
-        let questions = crate::ask::Questions::at(dir.path().join("questions"));
-        let mut n = Notice::warn("task:t1", "held");
-        n.covered_by = Some(q.id.clone());
-        assert_eq!(answerable_question(&n, &questions), Some(q.id.clone()));
-        questions
-            .update(&q.id, |q| {
-                q.answer(crate::ask::Answer::Text("continue".into()))
-            })
-            .unwrap();
-        assert_eq!(answerable_question(&n, &questions), None);
-        let abandoned = ask(dir.path(), "t2", "conduct");
-        let failure = Notice::warn(&format!("question:{}", abandoned.id), "delivery failed");
-        assert_eq!(
-            answerable_question(&failure, &questions),
-            Some(abandoned.id.clone())
-        );
-        questions
-            .update(&abandoned.id, |q| {
-                q.abandon("run gone");
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(answerable_question(&failure, &questions), None);
-        n.covered_by = Some("missing".into());
-        assert_eq!(answerable_question(&n, &questions), None);
-        assert_eq!(
-            answerable_question(
-                &conductor_resumption("t1", "t1", None, &[], &[], false),
-                &questions
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn legacy_deputy_warnings_are_hidden_without_hiding_other_namespaces() {
-        let (_dir, s) = store();
-        // No question lookup: these may belong to deleted or settled questions.
-        for key in ["deputy:open", "deputy:answered", "deputy:deleted"] {
-            s.raise(Notice::warn(key, "old exhausted warning")).unwrap();
-        }
-        let keys = ["deputy-turn:open", "deputyish:open", "deputy", "task:open"];
-        for key in keys {
-            s.raise(Notice::warn(key, "still relevant")).unwrap();
-        }
-        assert_eq!(s.list().len(), keys.len());
-        assert_eq!(s.count_unread(), keys.len());
-        assert!(s.list().iter().all(|n| keys.contains(&n.key.as_str())));
-        assert_eq!(s.mark_all_read().unwrap(), keys.len());
-        assert_eq!(s.count_unread(), 0);
-        assert!(s.get(&id_of("deputy:open")).unwrap().unread());
-    }
-
-    #[test]
     fn obsolete_deputy_warnings_are_pruned_before_current_notices() {
         let (_dir, s) = store();
         for i in 0..CAP {
@@ -1252,7 +976,7 @@ mod tests {
                 .raise(Notice::info(&format!("current:{i}"), "keep"))
                 .unwrap()
                 .id;
-            s.dismiss(&id).unwrap();
+            s.retire(&id).unwrap();
         }
         // Even a newer unread legacy warning cannot evict a current tombstone.
         s.raise(Notice::warn("deputy:old", "obsolete")).unwrap();
@@ -1294,45 +1018,42 @@ mod tests {
             "Merged a/b PR #1 with red checks: x (u)",
         ))
         .unwrap();
-        assert_eq!(s.list().len(), 1);
+        assert_eq!(s.all().len(), 1);
     }
 
     #[test]
-    fn producer_cause_transitions_page_once_without_using_message_prose() {
+    fn producer_cause_transitions_start_new_generations_without_using_message_prose() {
         let (dir, store) = store();
-        let sent = std::cell::RefCell::new(Vec::new());
         let raise = |cause: &str, message: &str| {
-            raise_in_with(
+            raise_in(
                 dir.path(),
                 Notice::warn("release-pr:pr", message).cause(cause),
-                &|p| sent.borrow_mut().push(p),
             )
         };
         raise("approval:h1", "approval is needed");
         let id = id_of("release-pr:pr");
-        store.mark_read(&id).unwrap();
+        store.retire(&id).unwrap();
         raise("approval:h1", "approval wording updated");
-        assert!(!store.get(&id).unwrap().unread());
+        assert!(!store.get(&id).unwrap().pending());
         raise("merge-failed:h1", "merge refused");
-        assert!(store.get(&id).unwrap().unread());
-        assert_eq!(sent.borrow().len(), 2);
+        assert!(store.get(&id).unwrap().pending());
         assert_eq!(store.get(&id).unwrap().generation, 2);
-        store.mark_read(&id).unwrap();
+        store.retire(&id).unwrap();
         raise("merge-failed:h1", "merge refusal wording updated");
-        assert_eq!(sent.borrow().len(), 2);
-        assert!(!store.get(&id).unwrap().unread());
+        assert_eq!(store.get(&id).unwrap().generation, 2);
+        assert!(!store.get(&id).unwrap().pending());
     }
 
     #[test]
     fn a_repeat_updates_evidence_without_relighting_it() {
         let now = Timestamp::now();
         let mut n = Notice::warn("task:1", "held");
-        n.mark_read(now);
+        n.acknowledge();
         n.raise_again(&Notice::warn("task:1", "held"), now);
         assert_eq!(n.count, 2);
         assert!(n.read_at.is_some(), "identical repeat stays read");
         n.raise_again(&Notice::warn("task:1", "held differently"), now);
-        assert!(!n.unread());
+        assert!(!n.pending());
         assert_eq!(n.message, "held differently");
     }
 
@@ -1340,11 +1061,11 @@ mod tests {
     fn a_rise_in_severity_resurrects_a_dismissed_notice_but_a_repeat_does_not() {
         let now = Timestamp::now();
         let mut n = Notice::warn("task:x", "m");
-        n.dismiss(now);
+        n.dismissed_at = Some(now);
         n.raise_again(&Notice::warn("task:x", "m"), now);
         assert!(n.dismissed_at.is_some(), "tombstone holds");
         n.raise_again(&Notice::error("k", "m"), now);
-        assert!(n.unread());
+        assert!(n.pending());
         assert_eq!(n.severity, Severity::Error);
         // Severity never falls on a repeat.
         n.raise_again(&Notice::info("k", "other"), now);
@@ -1356,21 +1077,21 @@ mod tests {
         let now = Timestamp::now();
         // 1. Read notice
         let mut read_notice = Notice::warn("task:1", "held");
-        read_notice.mark_read(now);
+        read_notice.read_at = Some(now);
         let link_to_add = Link::Task { id: "1".to_owned() };
         let again = Notice::warn("task:1", "held").link(link_to_add.clone());
-        let relit = read_notice.raise_again(&again, now);
-        assert!(!relit, "link-only update must not page/relight");
+        read_notice.raise_again(&again, now);
+        assert_eq!(read_notice.generation, 1);
         assert!(read_notice.read_at.is_some(), "read notice stays read");
         assert_eq!(read_notice.link, Some(link_to_add.clone()));
 
         // 2. Dismissed notice
         let mut dismissed_notice = Notice::warn("task:2", "held");
-        dismissed_notice.dismiss(now);
+        dismissed_notice.dismissed_at = Some(now);
         let link_to_add_2 = Link::Task { id: "2".to_owned() };
         let again_2 = Notice::warn("task:2", "held").link(link_to_add_2.clone());
-        let relit_2 = dismissed_notice.raise_again(&again_2, now);
-        assert!(!relit_2, "link-only update must not page/relight");
+        dismissed_notice.raise_again(&again_2, now);
+        assert_eq!(dismissed_notice.generation, 1);
         assert!(dismissed_notice.dismissed_at.is_some(), "tombstone holds");
         assert_eq!(dismissed_notice.link, Some(link_to_add_2));
     }
@@ -1381,43 +1102,10 @@ mod tests {
         for _ in 0..5 {
             s.raise(Notice::error("run:abc", "blocked")).unwrap();
         }
-        let all = s.list();
+        let all = s.all();
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].count, 5);
-        assert_eq!(s.count_unread(), 1);
-    }
-
-    #[test]
-    fn transitions_persist_and_dismissed_leave_the_list() {
-        let (_d, s) = store();
-        let a = s.raise(Notice::info("a", "one")).unwrap();
-        let b = s.raise(Notice::warn("b", "two")).unwrap();
-        assert_eq!(s.count_unread(), 2);
-        s.mark_read(&a.id).unwrap();
-        assert_eq!(s.count_unread(), 1);
-        s.dismiss(&b.id).unwrap();
-        assert_eq!(s.count_unread(), 0);
-        assert_eq!(s.list().len(), 1);
-        s.raise(Notice::warn("b", "two")).unwrap();
-        assert_eq!(
-            s.list().len(),
-            1,
-            "a tombstone survives a same-message raise"
-        );
-        s.raise(Notice::info("c", "three")).unwrap();
-        assert_eq!(s.mark_all_read().unwrap(), 1);
-        assert_eq!(s.count_unread(), 0);
-    }
-
-    #[test]
-    fn the_list_is_newest_first() {
-        let (_d, s) = store();
-        let mut old = Notice::info("old", "old");
-        old.last_at = "2020-01-01T00:00:00Z".parse().unwrap();
-        s.put(&old).unwrap();
-        s.raise(Notice::info("new", "new")).unwrap();
-        let keys: Vec<_> = s.list().into_iter().map(|n| n.key).collect();
-        assert_eq!(keys, ["new", "old"]);
+        assert!(all[0].pending());
     }
 
     #[test]
@@ -1425,7 +1113,7 @@ mod tests {
         let (_d, s) = store();
         let keep = s.raise(Notice::error("keep", "unread")).unwrap();
         let gone = s.raise(Notice::info("gone", "dismissed")).unwrap();
-        s.dismiss(&gone.id).unwrap();
+        s.retire(&gone.id).unwrap();
         for i in 0..CAP - 1 {
             s.raise(Notice::info(&format!("k{i}"), "x")).unwrap();
         }
@@ -1436,20 +1124,6 @@ mod tests {
             "an unread notice outlives a dismissed one"
         );
         assert!(s.get(&gone.id).is_err(), "the dismissed one went first");
-    }
-
-    #[test]
-    fn revision_moves_on_write_and_on_removal() {
-        let (_d, s) = store();
-        assert_eq!(s.revision(), 0);
-        let a = s.raise(Notice::info("a", "m")).unwrap();
-        let r1 = s.revision();
-        assert_ne!(r1, 0);
-        s.raise(Notice::info("b", "m")).unwrap();
-        let r2 = s.revision();
-        assert_ne!(r1, r2);
-        std::fs::remove_file(s.path_of(&a.id)).unwrap();
-        assert_ne!(s.revision(), r2);
     }
 
     #[test]
@@ -1470,6 +1144,7 @@ mod tests {
         n.schema = SCHEMA + 1;
         s.put(&n).unwrap();
         assert!(s.get(&n.id).is_err());
+        assert!(s.raise(Notice::info("k", "repeat")).is_err());
         let old = r#"{"id":"x-1","key":"x","severity":"warn","message":"m",
             "first_at":"2020-01-01T00:00:00Z","last_at":"2020-01-01T00:00:00Z"}"#;
         std::fs::write(s.path_of("x-1"), old).unwrap();
@@ -1519,7 +1194,7 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
-        assert_eq!(s.list().len(), 1);
+        assert_eq!(s.get(&id_of("same")).unwrap().count, 160);
         let stray = std::fs::read_dir(s.root())
             .unwrap()
             .flatten()
@@ -1541,7 +1216,7 @@ mod tests {
             .unwrap()
             .set_modified(old)
             .unwrap();
-        s.mark_read(&n.id).unwrap();
+        s.retire(&n.id).unwrap();
         assert!(!lock.exists());
         assert!(s.get(&n.id).unwrap().read_at.is_some());
     }
@@ -1589,12 +1264,16 @@ mod tests {
         q
     }
 
-    fn unread(home: &Path) -> usize {
-        Notices::at(home.join("notifications")).count_unread()
+    fn pending(home: &Path) -> usize {
+        Notices::at(home.join("notifications"))
+            .all()
+            .iter()
+            .filter(|n| n.pending())
+            .count()
     }
 
     #[test]
-    fn a_hold_with_an_open_question_for_the_task_pages_once() {
+    fn a_hold_with_an_open_question_is_only_delivered_by_the_question() {
         let dir = tempfile::tempdir().unwrap();
         let mut t = held_task();
         let q = ask(dir.path(), &t.id, "conduct");
@@ -1602,14 +1281,14 @@ mod tests {
             .put(&mut t)
             .unwrap();
         let s = Notices::at(dir.path().join("notifications"));
-        assert_eq!(s.count_unread(), 0);
-        let n = s.list().pop().expect("the record is kept");
+        let n = s.get(&id_of(&format!("task:{}", t.id))).unwrap();
+        assert!(!n.pending());
         assert_eq!(n.covered_by.as_deref(), Some(q.id.as_str()));
         assert!(n.message.contains("checked out"));
     }
 
     #[test]
-    fn a_refused_handover_without_a_question_pages_once() {
+    fn a_refused_handover_without_a_question_is_pending_once() {
         let dir = tempfile::tempdir().unwrap();
         let q = crate::queue::Queue::at(dir.path().join("queue"));
         let mut t = held_task();
@@ -1617,9 +1296,9 @@ mod tests {
         q.put(&mut t).unwrap();
         q.put(&mut t).unwrap();
         let s = Notices::at(dir.path().join("notifications"));
-        assert_eq!(s.list().len(), 1);
-        assert_eq!(s.list()[0].key, format!("task:{}", t.id));
-        assert_eq!(s.count_unread(), 1);
+        let n = s.get(&id_of(&format!("task:{}", t.id))).unwrap();
+        assert!(n.pending());
+        assert_eq!(n.generation, 1);
     }
 
     #[test]
@@ -1639,24 +1318,24 @@ mod tests {
                 .put(&mut t)
                 .unwrap();
             let s = Notices::at(dir.path().join("notifications"));
-            let n = s.list().pop().unwrap();
+            let n = s.get(&id_of(&format!("task:{}", t.id))).unwrap();
             assert_eq!(n.covered_by, None, "{node} question {}", old.id);
-            assert_eq!(s.count_unread(), 1);
+            assert!(n.pending());
         }
     }
 
     #[test]
-    fn a_legacy_covered_notice_pages_for_a_new_uncovered_hold() {
+    fn a_legacy_covered_notice_is_pending_for_a_new_uncovered_hold() {
         let (_d, s) = store();
         let mut legacy = Notice::warn("task:x", "held");
         legacy.covered_by = Some("q1".to_owned());
         let id = legacy.id.clone();
         s.raise(legacy).unwrap();
-        assert!(!s.get(&id).unwrap().unread());
+        assert!(!s.get(&id).unwrap().pending());
         s.raise(Notice::warn("task:x", "held").since(Some(Timestamp::now())))
             .unwrap();
         let n = s.get(&id).unwrap();
-        assert!(n.unread());
+        assert!(n.pending());
         assert_eq!(n.covered_by, None);
     }
 
@@ -1667,14 +1346,14 @@ mod tests {
         let first = Notice::warn("task:x", "held").since(Some(t0));
         let id = first.id.clone();
         s.raise(first).unwrap();
-        s.dismiss(&id).unwrap();
+        s.retire(&id).unwrap();
         s.raise(Notice::warn("task:x", "held").since(Some(t0)))
             .unwrap();
-        assert!(!s.get(&id).unwrap().unread(), "same cause stays dismissed");
+        assert!(!s.get(&id).unwrap().pending(), "same cause stays retired");
         let later = t0 + std::time::Duration::from_secs(1);
         s.raise(Notice::warn("task:x", "held").since(Some(later)))
             .unwrap();
-        assert!(s.get(&id).unwrap().unread());
+        assert!(s.get(&id).unwrap().pending());
     }
 
     #[test]
@@ -1684,7 +1363,7 @@ mod tests {
         crate::queue::Queue::at(dir.path().join("queue"))
             .put(&mut t)
             .unwrap();
-        assert_eq!(unread(dir.path()), 1);
+        assert_eq!(pending(dir.path()), 1);
     }
 
     #[test]
@@ -1695,7 +1374,7 @@ mod tests {
         crate::queue::Queue::at(dir.path().join("queue"))
             .put(&mut t)
             .unwrap();
-        assert_eq!(unread(dir.path()), 1);
+        assert_eq!(pending(dir.path()), 1);
     }
 
     #[test]
@@ -1705,12 +1384,12 @@ mod tests {
         crate::queue::Queue::at(dir.path().join("queue"))
             .put(&mut t)
             .unwrap();
-        assert_eq!(unread(dir.path()), 1);
+        assert_eq!(pending(dir.path()), 1);
         let q = ask(dir.path(), &t.id, "conduct");
-        assert_eq!(unread(dir.path()), 0);
+        assert_eq!(pending(dir.path()), 0);
         // A later update of the same question does not run the hook again.
         let s = Notices::at(dir.path().join("notifications"));
-        let id = s.list()[0].id.clone();
+        let id = id_of(&format!("task:{}", t.id));
         s.update(&id, |n| n.read_at = None).unwrap();
         let mut again = crate::ask::Questions::at(dir.path().join("questions"))
             .get(&q.id)
@@ -1718,7 +1397,7 @@ mod tests {
         crate::ask::Questions::at(dir.path().join("questions"))
             .put(&mut again)
             .unwrap();
-        assert_eq!(unread(dir.path()), 1);
+        assert_eq!(pending(dir.path()), 1);
     }
 
     #[test]
@@ -1729,12 +1408,12 @@ mod tests {
             dir.path(),
             Notice::error("run:run-1", "Run r ended blocked.").about(["run-1"]),
         );
-        assert_eq!(unread(dir.path()), 0);
+        assert_eq!(pending(dir.path()), 0);
         raise_in(
             dir.path(),
             Notice::error("run:run-2", "Run r ended blocked.").about(["run-2"]),
         );
-        assert_eq!(unread(dir.path()), 1);
+        assert_eq!(pending(dir.path()), 1);
     }
 
     #[test]
@@ -1742,9 +1421,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         ask(dir.path(), "t1", "conduct");
         raise_in(dir.path(), Notice::warn("task:t1", "held").about(["t1"]));
-        assert_eq!(unread(dir.path()), 0);
+        assert_eq!(pending(dir.path()), 0);
         raise_in(dir.path(), Notice::error("task:t1", "held").about(["t1"]));
-        assert_eq!(unread(dir.path()), 1);
+        assert_eq!(pending(dir.path()), 1);
     }
 
     #[test]
@@ -1764,10 +1443,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         ask(dir.path(), "t1", "implement");
         raise_in(dir.path(), Notice::warn("task:t1", "held").about(["t1"]));
-        assert_eq!(unread(dir.path()), 1);
+        assert_eq!(pending(dir.path()), 1);
         ask(dir.path(), "r1", "conduct");
         raise_in(dir.path(), Notice::error("run:r1", "ended").about(["r1"]));
-        assert_eq!(unread(dir.path()), 2);
+        assert_eq!(pending(dir.path()), 2);
     }
 
     #[test]
@@ -1786,98 +1465,7 @@ mod tests {
             .put(&mut q)
             .unwrap();
         raise_in(dir.path(), Notice::warn("task:t1", "held").about(["t1"]));
-        assert_eq!(unread(dir.path()), 0);
-    }
-
-    fn pages(home: &Path, n: Notice) -> Vec<Page> {
-        let sent = std::cell::RefCell::new(Vec::new());
-        raise_in_with(home, n, &|p| sent.borrow_mut().push(p));
-        sent.into_inner()
-    }
-
-    #[test]
-    fn a_page_fires_on_new_causes_and_escalation_only() {
-        let dir = tempfile::tempdir().unwrap();
-        let h = dir.path();
-        let n = || Notice::warn("run:p1", "stopped").link(Link::Run { id: "p1".into() });
-        let first = pages(h, n());
-        assert_eq!(
-            first,
-            vec![Page {
-                run: "p1".into(),
-                summary: "stopped".into()
-            }]
-        );
-        assert!(pages(h, n()).is_empty(), "identical re-raise is silent");
-        assert!(pages(h, Notice::warn("run:p1", "stopped again")).is_empty());
-        assert_eq!(pages(h, Notice::error("run:p1", "stopped again")).len(), 1);
-        assert!(pages(h, Notice::error("run:p1", "stopped again")).is_empty());
-    }
-
-    #[test]
-    fn a_non_run_link_leaves_run_empty() {
-        let dir = tempfile::tempdir().unwrap();
-        let n = Notice::warn("task:t1", "held").link(Link::Task { id: "t1".into() });
-        assert_eq!(pages(dir.path(), n)[0].run, "");
-    }
-
-    #[test]
-    fn a_dismissed_tombstone_ignores_wording_changes() {
-        let dir = tempfile::tempdir().unwrap();
-        let h = dir.path();
-        pages(h, Notice::warn("disk:r", "low"));
-        Notices::at(h.join("notifications"))
-            .dismiss(&id_of("disk:r"))
-            .unwrap();
-        assert!(pages(h, Notice::warn("disk:r", "low")).is_empty());
-        assert!(pages(h, Notice::warn("disk:r", "lower")).is_empty());
-    }
-
-    #[test]
-    fn a_newer_cause_pages_again() {
-        let dir = tempfile::tempdir().unwrap();
-        let h = dir.path();
-        let at = |s: i64| Some(Timestamp::from_second(s).unwrap());
-        let n = |s| Notice::warn("task:t2", "held").since(at(s));
-        assert_eq!(pages(h, n(100)).len(), 1);
-        assert!(pages(h, n(100)).is_empty());
-        assert_eq!(pages(h, n(200)).len(), 1);
-    }
-
-    #[test]
-    fn a_covered_notice_does_not_page() {
-        let dir = tempfile::tempdir().unwrap();
-        let h = dir.path();
-        let q = ask(h, "r9", "implement");
-        let n = || Notice::error("run:r9", "ended").about(["r9".to_owned()]);
-        assert!(pages(h, n()).is_empty());
-        let stored = Notices::at(h.join("notifications"))
-            .get(&id_of("run:r9"))
-            .unwrap();
-        assert_eq!(stored.covered_by.as_deref(), Some(q.id.as_str()));
-        assert!(pages(h, n()).is_empty());
-    }
-
-    #[test]
-    fn a_failing_sender_path_never_propagates() {
-        // A pager that cannot run its command only warns.
-        let notify = crate::config::Notify {
-            command: vec!["magi-no-such-program-xyz".into()],
-        };
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let r = rt.block_on(crate::ask::notify_text(&notify, "", "x"));
-        assert!(r.is_err());
-        // `send_page` without an installed pager is a no-op and cannot panic.
-        send_page(
-            Page {
-                run: String::new(),
-                summary: "x".into(),
-            },
-            Some(notify),
-        );
+        assert_eq!(pending(dir.path()), 0);
     }
 
     #[test]

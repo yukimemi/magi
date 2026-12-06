@@ -461,11 +461,16 @@ async fn regression_seventeen_shapes_empty_missing_branch_multi_retry_wrong_base
     );
 
     // Aggregated per-repo notice names only confirmed NotLanded tasks, never Unknown.
-    let notices = Notices::at(home.join("notifications")).list();
-    assert_eq!(notices.len(), 1);
-    assert!(notices[0].message.contains(&empty_task.id));
-    assert!(notices[0].message.contains(&retry_task.id));
-    assert!(!notices[0].message.contains(&missing_task.id));
+    let key = format!(
+        "landing:{}",
+        empty_task.repo.to_string_lossy().replace('\\', "/")
+    );
+    let notice = Notices::at(home.join("notifications"))
+        .get(&magi::notices::id_of(&key))
+        .unwrap();
+    assert!(notice.message.contains(&empty_task.id));
+    assert!(notice.message.contains(&retry_task.id));
+    assert!(!notice.message.contains(&missing_task.id));
 }
 
 #[tokio::test]
