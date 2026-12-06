@@ -256,6 +256,12 @@ impl SourceHandle {
             *previous = turn;
         }
     }
+
+    /// An idle resident chat session starts a new run for each input; that
+    /// run carries the input's own provenance, not the previous run's.
+    pub(crate) fn replace(&self, source: Source) {
+        *self.0.lock().expect("source lock") = source;
+    }
 }
 
 tokio::task_local! { static TURN_SOURCE: SourceHandle; }

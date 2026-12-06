@@ -1,8 +1,8 @@
-//! Chat turns over `omp --mode rpc`.
+//! Chat over `omp --mode rpc`.
 //!
-//! A chat turn whose agent is `kind = "omp"` keeps one RPC process for the
-//! whole turn instead of a single `omp -p` call. That gives the web Chat what
-//! the operator gets in their own terminal:
+//! A chat turn whose agent is `kind = "omp"` keeps one RPC process instead of
+//! a single `omp -p` call. That gives the web Chat what the operator gets in
+//! their own terminal:
 //!
 //! - the reply streams: the driver publishes the in-progress text and the tool
 //!   it is running to [`Hooks::live`], which `GET /api/talks/{id}/live` serves;
@@ -11,9 +11,11 @@
 //!   next turn;
 //! - the operator can stop the agent: the stop file makes the driver send
 //!   `abort`;
-//! - the turn ends only when the session is settled - no run, no queued input,
-//!   no background job left - so work the agent started in the background
-//!   finishes inside the turn.
+//! - with [`Resident`] hooks the process outlives the turn: every answer is
+//!   published as the agent yields, the next message is prompted into the same
+//!   process, and an answer the agent gives on its own (a background job
+//!   finished) reaches the chat too. The driver leaves after an idle period.
+//!   Without them, the turn ends once the session is settled.
 //!
 //! The wire is omp's JSONL RPC protocol (`omp://rpc.md`), protocol version 1.
 //! Every frame the answer extraction in `agent` reads (`message_end`,
@@ -25,7 +27,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use jiff::Timestamp;
@@ -44,25 +46,53 @@ const ACTIVITY_CHARS: usize = 160;
 /// Commit the durable draft after RPC prompt admission.
 pub type AdmissionCallback = Box<dyn FnOnce() -> Result<()> + Send>;
 
-/// Input that arrived while a turn was running.
+/// Input that arrived while the session was open.
 pub struct Input {
     /// The prompt text for the agent.
     pub text: String,
     /// Steer the running agent (operator input) rather than queue it after the
-    /// current run (automatic notices).
+    /// current run (automatic notices). Ignored while the session is idle.
     pub steer: bool,
     /// Commit the durable draft only after omp admits the prompt.
     pub accepted: Option<AdmissionCallback>,
 }
 
-/// Turn-scoped connection between a chat turn and its RPC driver.
+/// What a poll for queued input found.
+pub enum Poll {
+    /// Nothing to deliver now.
+    Nothing,
+    /// Deliver this input.
+    Input(Input),
+    /// The conversation changed under the session (closed, deleted, another
+    /// agent or persona): leave as soon as it is idle.
+    Exit,
+}
+
+/// Receives each finished answer of a resident session, in order, as the
+/// agent yields, with the context size the last model call reported.
+pub type Publish = Box<dyn Fn(&str, Option<u64>, &crate::agent::SeatState) + Send + Sync>;
+
+/// Keep the session open after it settles.
+pub struct Resident {
+    /// See [`Publish`].
+    pub publish: Publish,
+    /// Leave after the session has been idle this long.
+    pub idle_exit: Duration,
+    /// Take no new work once the session is this old; leave when idle.
+    pub max_age: Duration,
+}
+
+/// Connection between a chat and its RPC driver.
 pub struct Hooks {
     /// Where the in-progress reply is published.
     pub live: PathBuf,
     /// A file whose appearance asks the driver to abort the agent.
     pub stop: PathBuf,
-    /// Takes input queued since the last call; called on every tick.
-    pub input: Box<dyn Fn() -> Result<Option<Input>> + Send + Sync>,
+    /// Takes input queued since the last call; called on every tick with
+    /// whether the session is idle (no prompt owed and settled).
+    pub input: Box<dyn Fn(bool) -> Result<Poll> + Send + Sync>,
+    /// Outlive the turn; `None` ends it once the session is settled.
+    pub resident: Option<Resident>,
     stopped: AtomicBool,
 }
 
@@ -71,17 +101,24 @@ impl Hooks {
     pub fn new(
         live: PathBuf,
         stop: PathBuf,
-        input: Box<dyn Fn() -> Result<Option<Input>> + Send + Sync>,
+        input: Box<dyn Fn(bool) -> Result<Poll> + Send + Sync>,
     ) -> Self {
         Self {
             live,
             stop,
             input,
+            resident: None,
             stopped: AtomicBool::new(false),
         }
     }
 
-    /// Did the operator stop this turn?
+    /// Keep the session after it settles.
+    pub fn resident(mut self, resident: Resident) -> Self {
+        self.resident = Some(resident);
+        self
+    }
+
+    /// Did the operator stop running work?
     pub fn stopped(&self) -> bool {
         self.stopped.load(Ordering::SeqCst)
     }
@@ -115,6 +152,12 @@ pub struct Live {
     pub stopping: bool,
     /// Messages delivered into the running session.
     pub steered: u32,
+    /// The agent is working: a prompt is owed or the session is not settled.
+    #[serde(default)]
+    pub busy: bool,
+    /// The process stays after the turn ([`Resident`]).
+    #[serde(default)]
+    pub resident: bool,
     /// When this snapshot was written.
     pub at: Option<Timestamp>,
 }
@@ -148,29 +191,68 @@ pub fn request_stop(live: &Path, stop: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// Ask the identified idle session to relinquish its lease without aborting
+/// work that might start before it sees the request.
+pub(crate) fn request_leave(live: &Path, stop: &Path) -> Result<bool> {
+    let Some(snapshot) = read_live(live).filter(|live| live.resident && !live.busy) else {
+        return Ok(false);
+    };
+    let _lock = stop_lock(stop)?;
+    if !read_live(live).is_some_and(|current| current.turn == snapshot.turn) {
+        return Ok(false);
+    }
+    std::fs::write(stop.with_extension("leave"), snapshot.turn.as_bytes())?;
+    Ok(true)
+}
+
 struct LiveGuard<'a> {
     hooks: &'a Hooks,
     turn: String,
 }
 
 impl LiveGuard<'_> {
-    fn check_stop(&self, settled: bool) -> Result<bool> {
+    /// Consume a stop request addressed to this driver.
+    fn take_stop(&self) -> Result<bool> {
         let _lock = stop_lock(&self.hooks.stop)?;
         let requested = std::fs::read_to_string(&self.hooks.stop).is_ok_and(|id| id == self.turn);
         if requested {
-            self.hooks.stopped.store(true, Ordering::SeqCst);
             let _ = std::fs::remove_file(&self.hooks.stop);
         }
-        if settled || requested {
-            let _ = std::fs::remove_file(&self.hooks.live);
+        Ok(requested)
+    }
+
+    fn take_leave(&self) -> Result<bool> {
+        let path = self.hooks.stop.with_extension("leave");
+        if !path.exists() {
+            return Ok(false);
+        }
+        let _lock = stop_lock(&self.hooks.stop)?;
+        let requested = std::fs::read_to_string(&path).is_ok_and(|id| id == self.turn);
+        if requested {
+            let _ = std::fs::remove_file(path);
         }
         Ok(requested)
+    }
+
+    /// Withdraw the snapshot under the stop fence, so no stop is accepted
+    /// once the driver stopped taking commands.
+    fn retire(&self) {
+        let lock = stop_lock(&self.hooks.stop);
+        if std::fs::read_to_string(&self.hooks.stop).is_ok_and(|id| id == self.turn) {
+            let _ = std::fs::remove_file(&self.hooks.stop);
+        }
+        let leave = self.hooks.stop.with_extension("leave");
+        if std::fs::read_to_string(&leave).is_ok_and(|id| id == self.turn) {
+            let _ = std::fs::remove_file(leave);
+        }
+        let _ = std::fs::remove_file(&self.hooks.live);
+        drop(lock);
     }
 }
 
 impl Drop for LiveGuard<'_> {
     fn drop(&mut self) {
-        let _ = self.check_stop(true);
+        self.retire();
     }
 }
 
@@ -260,6 +342,13 @@ struct Driver<W> {
     current: String,
     /// Text of the last assistant message that had any.
     last: String,
+    /// Assistant messages with text seen so far, and how many of them were
+    /// already handed to [`Resident::publish`].
+    seen: u64,
+    published: u64,
+    /// Input-side context the last assistant message reported.
+    context: Option<u64>,
+    session: Option<String>,
     dirty: bool,
 }
 
@@ -303,24 +392,75 @@ impl<W: AsyncWrite + Unpin> Driver<W> {
         }
         self.dirty = false;
     }
+
+    /// Mark the session working or idle. Idle clears the streamed text: it
+    /// is in the transcript by then.
+    fn set_busy(&mut self, busy: bool) {
+        if self.live.busy != busy {
+            self.live.busy = busy;
+            if !busy {
+                self.live.text.clear();
+                self.live.activity = None;
+            }
+            self.dirty = true;
+        }
+    }
+
+    /// The last answer and the context the session had reached, once, if
+    /// the agent gave a new answer since the last call.
+    fn take_answer(&mut self) -> Option<(String, Option<u64>)> {
+        let text = self.last.trim();
+        (self.seen > self.published && !text.is_empty()).then(|| {
+            self.published = self.seen;
+            (text.to_owned(), self.context)
+        })
+    }
 }
 
-/// Drive one chat turn: send `prompt`, deliver input the hooks hand over,
+/// The agent yielded (a prompt answered, or the session settled on its own):
+/// hand a resident chat the new answer. The idle snapshot goes out first, so
+/// a reader that sees the reply in the transcript never sees a busy session.
+fn deliver<W: AsyncWrite + Unpin>(
+    driver: &mut Driver<W>,
+    hooks: Option<&Hooks>,
+    resident: Option<&Resident>,
+    idle: bool,
+    checkpoint: &impl Fn(Option<String>) -> Result<crate::agent::SeatState>,
+) -> Result<()> {
+    let Some(resident) = resident else {
+        return Ok(());
+    };
+    let Some((text, context)) = driver.take_answer() else {
+        return Ok(());
+    };
+    if idle {
+        driver.set_busy(false);
+        driver.publish(hooks);
+    }
+    let seat = checkpoint(driver.session.clone())?;
+    (resident.publish)(&text, context, &seat);
+    Ok(())
+}
+
+/// Drive a chat session: send `prompt`, deliver input the hooks hand over,
 /// honour a stop request, and return once every prompt has finished and the
-/// session is settled. Dropping `writer` on return closes omp's stdin, which
-/// ends the process.
+/// session is settled - or, for a [`Resident`] session, once it has been idle
+/// long enough or was asked to leave. Dropping `writer` on return closes omp's
+/// stdin, which ends the process.
 pub(crate) async fn drive<W, R>(
     writer: W,
     reader: R,
     prompt: String,
     hooks: Option<Arc<Hooks>>,
     log: Captured,
+    checkpoint: impl Fn(Option<String>) -> Result<crate::agent::SeatState>,
 ) -> Result<Ended>
 where
     W: AsyncWrite + Unpin,
     R: AsyncRead + Unpin,
 {
     let hooks = hooks.as_deref();
+    let resident = hooks.and_then(|hooks| hooks.resident.as_ref());
     let mut lines = BufReader::new(reader).lines();
     loop {
         let line = lines
@@ -338,9 +478,17 @@ where
     let mut driver = Driver {
         writer,
         log,
-        live: Live::default(),
+        live: Live {
+            busy: true,
+            resident: resident.is_some(),
+            ..Live::default()
+        },
         current: String::new(),
         last: String::new(),
+        seen: 0,
+        published: 0,
+        context: None,
+        session: None,
         // Publish at once: the snapshot's presence tells the web a stop can
         // still be honoured.
         dirty: true,
@@ -364,6 +512,9 @@ where
         driver.live.turn.clone_from(&guard.turn);
         driver.publish(hooks);
     }
+    let started = Instant::now();
+    let mut idle_since: Option<Instant> = None;
+    let mut leaving = false;
     let mut admission: Option<(String, Option<AdmissionCallback>)> = None;
     let mut outstanding = vec!["p0".to_owned()];
     let mut settled = false;
@@ -372,20 +523,53 @@ where
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
+        let idle = outstanding.is_empty() && settled;
+        if idle {
+            idle_since.get_or_insert_with(Instant::now);
+        } else {
+            idle_since = None;
+        }
+        driver.set_busy(!idle);
+        if !leaving
+            && let Some(guard) = &guard
+            && guard.take_leave()?
+        {
+            leaving = true;
+        }
         // A stopped turn ends as soon as its prompts answered: closing stdin
         // disposes the session, which cancels whatever was still running.
-        let finishing = outstanding.is_empty() && (settled || ended.stopped);
+        let done = if ended.stopped {
+            outstanding.is_empty()
+        } else {
+            match resident {
+                Some(resident) => {
+                    idle && (leaving
+                        || ended.error.is_some()
+                        || idle_since.is_some_and(|since| since.elapsed() >= resident.idle_exit)
+                        || started.elapsed() >= resident.max_age)
+                }
+                None => idle,
+            }
+        };
+        if done {
+            break;
+        }
         if let Some(guard) = &guard
             && !ended.stopped
-            && (finishing || guard.hooks.stop.exists())
-            && guard.check_stop(finishing)?
+            && guard.hooks.stop.exists()
+            && guard.take_stop()?
         {
-            ended.stopped = true;
-            driver.live.stopping = true;
-            driver.send(json!({"id": "abort", "type": "abort"})).await?;
-        }
-        if finishing {
-            break;
+            if idle {
+                // Nothing is running: a stop only ends the residency.
+                leaving = true;
+            } else {
+                guard.hooks.stopped.store(true, Ordering::SeqCst);
+                ended.stopped = true;
+                driver.live.stopping = true;
+                driver.dirty = true;
+                driver.send(json!({"id": "abort", "type": "abort"})).await?;
+            }
+            continue;
         }
         tokio::select! {
             line = lines.next_line() => {
@@ -411,6 +595,7 @@ where
                                 .and_then(Value::as_str)
                             {
                                 driver.record(&json!({"type": "session", "id": session}).to_string());
+                                driver.session = Some(session.to_owned());
                             }
                         } else if !ok && outstanding.iter().any(|p| p == id) {
                             // Refused before admission: no prompt_result follows.
@@ -429,7 +614,8 @@ where
                             }
                         }
                         outstanding.retain(|p| p != id);
-                        if frame.get("status").and_then(Value::as_str) == Some("error") {
+                        let status = frame.get("status").and_then(Value::as_str);
+                        if status == Some("error") {
                             ended.error = Some(prompt_error(
                                 frame.get("error").unwrap_or(&Value::Null),
                             ));
@@ -441,11 +627,25 @@ where
                         // Each prompt the agent answered: a steered turn
                         // replies to every message, not only the last one.
                         push_answer(&mut ended.answers, &driver.last);
+                        if status != Some("aborted") && !ended.stopped {
+                            let idle = outstanding.is_empty() && settled;
+                            deliver(&mut driver, hooks, resident, idle, &checkpoint)?;
+                        }
                     }
-                    "session_settled" => settled = true,
+                    "session_settled" => {
+                        settled = true;
+                        if !ended.stopped {
+                            // An answer the agent gave on its own, after a
+                            // background job woke it, settles here.
+                            push_answer(&mut ended.answers, &driver.last);
+                            let idle = outstanding.is_empty();
+                            deliver(&mut driver, hooks, resident, idle, &checkpoint)?;
+                        }
+                    }
                     "message_start" => {
                         if frame.pointer("/message/role").and_then(Value::as_str) == Some("assistant") {
                             driver.current.clear();
+                            driver.set_busy(true);
                         }
                     }
                     "message_update" => {
@@ -456,6 +656,11 @@ where
                             driver.current.push_str(delta);
                             driver.refresh();
                         }
+                    }
+                    "agent_start" => {
+                        // The agent woke without a prompt (a background job
+                        // delivered its result): the session is busy again.
+                        settled = false;
                     }
                     "message_end" | "turn_end" | "agent_end" => {
                         if frame.get("type").and_then(Value::as_str) == Some("message_end")
@@ -469,8 +674,14 @@ where
                                 .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
                                 .filter_map(|part| part.get("text").and_then(Value::as_str))
                                 .collect();
+                            if let Some(context) =
+                                frame.get("message").and_then(crate::agent::omp_message_context)
+                            {
+                                driver.context = Some(context);
+                            }
                             if !text.trim().is_empty() {
                                 driver.last = text;
+                                driver.seen += 1;
                             }
                             driver.current.clear();
                             driver.refresh();
@@ -497,28 +708,33 @@ where
                 }
             }
             _ = tick.tick() => {
-                if let Some(hooks) = hooks {
-                    if !ended.stopped && admission.is_none() {
-                        match (hooks.input)() {
-                            Ok(Some(input)) => {
-                                sent += 1;
-                                let id = format!("p{sent}");
-                                let behavior = if input.steer { "steer" } else { "followUp" };
-                                driver
-                                    .send(json!({
-                                        "id": id, "type": "prompt", "message": input.text,
-                                        "streamingBehavior": behavior,
-                                    }))
-                                    .await?;
-                                admission = Some((id.clone(), input.accepted));
-                                outstanding.push(id);
-                                settled = false;
-                                driver.live.steered = sent;
-                                driver.dirty = true;
+                if let Some(hooks) = hooks
+                    && !ended.stopped
+                    && !leaving
+                    && ended.error.is_none()
+                    && resident.is_none_or(|resident| started.elapsed() < resident.max_age)
+                    && admission.is_none()
+                {
+                    match (hooks.input)(idle) {
+                        Ok(Poll::Input(input)) => {
+                            sent += 1;
+                            let id = format!("p{sent}");
+                            let mut frame = json!({"id": id, "type": "prompt", "message": input.text});
+                            if !idle {
+                                frame["streamingBehavior"] =
+                                    json!(if input.steer { "steer" } else { "followUp" });
                             }
-                            Ok(None) => {}
-                            Err(error) => tracing::warn!("chat input for the running turn: {error:#}"),
+                            driver.send(frame).await?;
+                            admission = Some((id.clone(), input.accepted));
+                            outstanding.push(id);
+                            settled = false;
+                            driver.set_busy(true);
+                            driver.live.steered = sent;
+                            driver.dirty = true;
                         }
+                        Ok(Poll::Exit) => leaving = true,
+                        Ok(_) => {}
+                        Err(error) => tracing::warn!("chat input for the running session: {error:#}"),
                     }
                 }
                 if !ended.stopped {
@@ -526,6 +742,11 @@ where
                 }
             }
         }
+    }
+    // Earlier answers are already in the transcript. Hand over any new
+    // completed assistant text from an aborted prompt before the stop note.
+    if ended.stopped && driver.published > 0 {
+        deliver(&mut driver, hooks, resident, false, &checkpoint)?;
     }
     drop(guard);
     push_answer(&mut ended.answers, &driver.last);
@@ -567,6 +788,22 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, duplex};
+
+    async fn drive(
+        writer: DuplexStream,
+        reader: DuplexStream,
+        prompt: String,
+        hooks: Option<Arc<Hooks>>,
+        log: Captured,
+    ) -> Result<Ended> {
+        super::drive(writer, reader, prompt, hooks, log, |session| {
+            let mut seat = crate::agent::SeatState::new("chat", "test", 0);
+            seat.captured_session = session;
+            seat.turns = 1;
+            Ok(seat)
+        })
+        .await
+    }
 
     /// The test plays omp: reads the driver's commands, answers with frames.
     /// One pipe per direction, like a child's stdin and stdout, so the driver
@@ -640,7 +877,13 @@ mod tests {
         Arc::new(Hooks::new(
             dir.join("live.json"),
             dir.join("stop"),
-            Box::new(move || Ok(queued.lock().unwrap().pop())),
+            Box::new(move |_idle| {
+                Ok(queued
+                    .lock()
+                    .unwrap()
+                    .pop()
+                    .map_or(Poll::Nothing, Poll::Input))
+            }),
         ))
     }
 
@@ -748,9 +991,311 @@ mod tests {
             },
         );
         assert!(request_stop(&hooks.live, &hooks.stop).unwrap());
-        assert!(guard.check_stop(true).unwrap());
-        assert!(hooks.stopped());
-        assert!(!request_stop(&hooks.live, &hooks.stop).unwrap());
+        assert!(guard.take_stop().unwrap());
+        guard.retire();
+        assert!(
+            !request_stop(&hooks.live, &hooks.stop).unwrap(),
+            "a retired driver accepts no stop"
+        );
+    }
+
+    fn resident_hooks(
+        dir: &Path,
+        queued: Arc<Mutex<Vec<Poll>>>,
+        published: Arc<Mutex<Vec<String>>>,
+        idle_exit: Duration,
+    ) -> Arc<Hooks> {
+        Arc::new(
+            Hooks::new(
+                dir.join("live.json"),
+                dir.join("stop"),
+                Box::new(move |_idle| Ok(queued.lock().unwrap().pop().unwrap_or(Poll::Nothing))),
+            )
+            .resident(Resident {
+                publish: Box::new(move |text, _, seat| {
+                    assert_eq!(seat.captured_session.as_deref(), Some("s-1"));
+                    published.lock().unwrap().push(text.to_owned());
+                }),
+                idle_exit,
+                max_age: Duration::from_secs(3600),
+            }),
+        )
+    }
+
+    async fn until(mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "condition never held");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_resident_session_answers_each_message_and_its_own_wakeups() {
+        let dir = tempfile::tempdir().unwrap();
+        let queued = Arc::new(Mutex::new(Vec::new()));
+        let published = Arc::new(Mutex::new(Vec::new()));
+        let hooks = resident_hooks(
+            dir.path(),
+            Arc::clone(&queued),
+            Arc::clone(&published),
+            Duration::from_secs(3600),
+        );
+        let (mut server, w, r) = pair();
+        let driven = tokio::spawn(drive(
+            w,
+            r,
+            "first".into(),
+            Some(Arc::clone(&hooks)),
+            Arc::default(),
+        ));
+        server.handshake().await;
+        server.command().await;
+        server.answer("first answer").await;
+        server.emit(json!({"type": "prompt_result", "id": "p0", "status": "completed", "sessionSettled": true})).await;
+        until(|| published.lock().unwrap().len() == 1).await;
+        let live = read_live(&hooks.live).expect("a resident session keeps its snapshot");
+        assert!(live.resident && !live.busy && live.text.is_empty());
+        assert!(!driven.is_finished(), "a settled resident session stays");
+
+        // The next message is a fresh prompt into the same process.
+        queued.lock().unwrap().push(Poll::Input(Input {
+            text: "second".into(),
+            steer: true,
+            accepted: None,
+        }));
+        let next = server.command().await;
+        assert_eq!(next["message"], "second");
+        assert!(
+            next.get("streamingBehavior").is_none(),
+            "idle input starts a run"
+        );
+        server.answer("second answer").await;
+        server.emit(json!({"type": "prompt_result", "id": "p1", "status": "completed", "sessionSettled": true})).await;
+
+        // A background job wakes the agent without any prompt.
+        server.emit(json!({"type": "agent_start"})).await;
+        server.answer("the build finished").await;
+        server.emit(json!({"type": "session_settled"})).await;
+        until(|| published.lock().unwrap().len() == 3).await;
+        assert_eq!(
+            *published.lock().unwrap(),
+            ["first answer", "second answer", "the build finished"]
+        );
+
+        // A stop while nothing runs only ends the residency.
+        assert!(request_stop(&hooks.live, &hooks.stop).unwrap());
+        server.finish(None).await;
+        let ended = driven.await.unwrap().unwrap();
+        assert!(!ended.stopped && !hooks.stopped());
+        assert!(!hooks.live.exists());
+    }
+
+    #[tokio::test]
+    async fn a_resident_session_leaves_when_idle_or_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let published = Arc::new(Mutex::new(Vec::new()));
+        let hooks = resident_hooks(
+            dir.path(),
+            Arc::default(),
+            Arc::clone(&published),
+            Duration::from_millis(200),
+        );
+        let (mut server, w, r) = pair();
+        let driven = tokio::spawn(drive(w, r, "x".into(), Some(hooks), Arc::default()));
+        server.handshake().await;
+        server.command().await;
+        server.answer("done").await;
+        server.emit(json!({"type": "prompt_result", "id": "p0", "status": "completed", "sessionSettled": true})).await;
+        server.finish(None).await;
+        driven.await.unwrap().unwrap();
+        assert_eq!(*published.lock().unwrap(), ["done"]);
+
+        let queued = Arc::new(Mutex::new(vec![Poll::Exit]));
+        let hooks = resident_hooks(
+            dir.path(),
+            queued,
+            Arc::default(),
+            Duration::from_secs(3600),
+        );
+        let (mut server, w, r) = pair();
+        let driven = tokio::spawn(drive(w, r, "x".into(), Some(hooks), Arc::default()));
+        server.handshake().await;
+        server.command().await;
+        server.emit(json!({"type": "prompt_result", "id": "p0", "status": "completed", "sessionSettled": true})).await;
+        server.finish(None).await;
+        driven.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn resident_leave_releases_the_session_without_a_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let published = Arc::new(Mutex::new(Vec::new()));
+        let hooks = resident_hooks(
+            dir.path(),
+            Arc::default(),
+            Arc::clone(&published),
+            Duration::from_secs(3600),
+        );
+        let (mut server, w, r) = pair();
+        let driven = tokio::spawn(drive(
+            w,
+            r,
+            "x".into(),
+            Some(Arc::clone(&hooks)),
+            Arc::default(),
+        ));
+        server.handshake().await;
+        server.command().await;
+        assert!(!request_leave(&hooks.live, &hooks.stop).unwrap());
+        server.answer("done").await;
+        server.emit(json!({"type": "prompt_result", "id": "p0", "status": "completed", "sessionSettled": true})).await;
+        until(|| published.lock().unwrap().len() == 1).await;
+        assert!(request_leave(&hooks.live, &hooks.stop).unwrap());
+        tokio::time::timeout(Duration::from_secs(5), server.finish(None))
+            .await
+            .unwrap();
+        assert!(!driven.await.unwrap().unwrap().stopped);
+        assert!(!hooks.live.exists());
+        assert!(!hooks.stop.with_extension("leave").exists());
+    }
+
+    #[tokio::test]
+    async fn expired_resident_does_not_poll_busy_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let polled = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&polled);
+        let hooks = Arc::new(
+            Hooks::new(
+                dir.path().join("live.json"),
+                dir.path().join("stop"),
+                Box::new(move |_| {
+                    observed.store(true, Ordering::SeqCst);
+                    Ok(Poll::Input(Input {
+                        text: "next".into(),
+                        steer: true,
+                        accepted: None,
+                    }))
+                }),
+            )
+            .resident(Resident {
+                publish: Box::new(|_, _, _| {}),
+                idle_exit: Duration::from_secs(3600),
+                max_age: Duration::ZERO,
+            }),
+        );
+        let (mut server, w, r) = pair();
+        let driven = tokio::spawn(drive(w, r, "x".into(), Some(hooks), Arc::default()));
+        server.handshake().await;
+        server.command().await;
+        tokio::time::sleep(TICK * 2).await;
+        assert!(!polled.load(Ordering::SeqCst));
+        server.emit(json!({"type": "prompt_result", "id": "p0", "status": "completed", "sessionSettled": true})).await;
+        server.finish(None).await;
+        driven.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_resident_answer_carries_the_context_it_reached() {
+        let dir = tempfile::tempdir().unwrap();
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&got);
+        let hooks = Arc::new(
+            Hooks::new(
+                dir.path().join("live.json"),
+                dir.path().join("stop"),
+                Box::new(|_| Ok(Poll::Nothing)),
+            )
+            .resident(Resident {
+                publish: Box::new(move |text, context, _| {
+                    sink.lock().unwrap().push((text.to_owned(), context));
+                }),
+                idle_exit: Duration::ZERO,
+                max_age: Duration::from_secs(3600),
+            }),
+        );
+        let (mut server, w, r) = pair();
+        let driven = tokio::spawn(drive(w, r, "x".into(), Some(hooks), Arc::default()));
+        server.handshake().await;
+        server.command().await;
+        server.emit(json!({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "answer"}], "usage": {"input": 1200, "cacheRead": 800}}})).await;
+        server.emit(json!({"type": "prompt_result", "id": "p0", "status": "completed", "sessionSettled": true})).await;
+        server.finish(None).await;
+        driven.await.unwrap().unwrap();
+        assert_eq!(*got.lock().unwrap(), [("answer".to_owned(), Some(2000))]);
+    }
+
+    #[tokio::test]
+    async fn resident_stop_keeps_only_the_new_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let queued = Arc::new(Mutex::new(Vec::new()));
+        let published = Arc::new(Mutex::new(Vec::new()));
+        let hooks = resident_hooks(
+            dir.path(),
+            Arc::clone(&queued),
+            Arc::clone(&published),
+            Duration::from_secs(3600),
+        );
+        let (mut server, w, r) = pair();
+        let driven = tokio::spawn(drive(
+            w,
+            r,
+            "x".into(),
+            Some(Arc::clone(&hooks)),
+            Arc::default(),
+        ));
+        server.handshake().await;
+        server.command().await;
+        server.answer("first answer").await;
+        server.emit(json!({"type": "prompt_result", "id": "p0", "status": "completed", "sessionSettled": true})).await;
+        until(|| published.lock().unwrap().len() == 1).await;
+        queued.lock().unwrap().push(Poll::Input(Input {
+            text: "second".into(),
+            steer: true,
+            accepted: None,
+        }));
+        assert_eq!(server.command().await["id"], "p1");
+        server.answer("second answer").await;
+        assert!(request_stop(&hooks.live, &hooks.stop).unwrap());
+        assert_eq!(server.command().await["type"], "abort");
+        server.emit(json!({"type": "prompt_result", "id": "p1", "status": "aborted", "sessionSettled": false})).await;
+        server.finish(None).await;
+        assert!(driven.await.unwrap().unwrap().stopped);
+        assert_eq!(
+            *published.lock().unwrap(),
+            ["first answer", "second answer"]
+        );
+    }
+
+    #[tokio::test]
+    async fn resident_error_after_an_answer_preserves_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let queued = Arc::new(Mutex::new(Vec::new()));
+        let published = Arc::new(Mutex::new(Vec::new()));
+        let hooks = resident_hooks(
+            dir.path(),
+            Arc::clone(&queued),
+            Arc::clone(&published),
+            Duration::from_secs(3600),
+        );
+        let (mut server, w, r) = pair();
+        let driven = tokio::spawn(drive(w, r, "x".into(), Some(hooks), Arc::default()));
+        server.handshake().await;
+        server.command().await;
+        server.answer("first answer").await;
+        server.emit(json!({"type": "prompt_result", "id": "p0", "status": "completed", "sessionSettled": true})).await;
+        until(|| published.lock().unwrap().len() == 1).await;
+        queued.lock().unwrap().push(Poll::Input(Input {
+            text: "second".into(),
+            steer: true,
+            accepted: None,
+        }));
+        assert_eq!(server.command().await["id"], "p1");
+        server.emit(json!({"type": "prompt_result", "id": "p1", "status": "error", "sessionSettled": true, "error": "second failed"})).await;
+        server.finish(None).await;
+        let ended = driven.await.unwrap().unwrap();
+        assert_eq!(ended.error.unwrap().message, "second failed");
+        assert_eq!(*published.lock().unwrap(), ["first answer"]);
     }
 
     #[tokio::test]
@@ -782,12 +1327,21 @@ mod tests {
     #[tokio::test]
     async fn reports_prompt_errors_and_early_exit() {
         let (mut server, w, r) = pair();
-        let driven = tokio::spawn(drive(w, r, "x".into(), None, Arc::default()));
+        let dir = tempfile::tempdir().unwrap();
+        let hooks = resident_hooks(
+            dir.path(),
+            Arc::default(),
+            Arc::default(),
+            Duration::from_secs(3600),
+        );
+        let driven = tokio::spawn(drive(w, r, "x".into(), Some(hooks), Arc::default()));
         server.handshake().await;
         server.command().await;
         server.emit(json!({"type": "prompt_result", "id": "p0", "status": "error", "sessionSettled": true,
             "error": {"message": "rate limited", "httpStatus": 429, "retryable": true}})).await;
-        server.finish(None).await;
+        tokio::time::timeout(Duration::from_secs(5), server.finish(None))
+            .await
+            .expect("a failed resident session exits promptly");
         let ended = driven.await.unwrap().unwrap();
         let error = ended.error.unwrap();
         assert_eq!(

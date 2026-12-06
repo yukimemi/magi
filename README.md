@@ -2246,11 +2246,14 @@ a dedicated built-in avatar. Operator sends and conversation persona replies
 keep their own names and icons. Older operator records retain their original
 attribution; message text alone is not evidence that MAGI wrote them.
 
-A chat turn on an `omp` agent runs as one `omp --mode rpc` session: the reply
-streams into the Chat while the agent works, a message sent meanwhile is
-steered into the running session, **Stop** aborts it, and the turn ends only
-once the session is settled, so background work the agent started finishes
-inside the turn.
+A chat on an `omp` agent keeps one `omp --mode rpc` session alive, like omp in
+your own terminal: the reply streams into the Chat while the agent works, each
+answer lands as soon as the agent gives it, a message sent meanwhile is steered
+into the running session, and the next message goes to the same process. When
+background work the agent started finishes, its report reaches the Chat on its
+own. **Stop** aborts the running work. The session leaves after 30 minutes
+idle, when the conversation is closed, or when its agent, persona or
+implementers change; the next message resumes it.
 
 In the web **Settings** page, use **MAGI sender icon** to choose an image from
 your phone's image picker. Review the preview and tap **Save MAGI icon**, or

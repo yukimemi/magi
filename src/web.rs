@@ -1517,21 +1517,24 @@ impl Ui {
         lock_or_recover(&self.looping)
     }
 
-    /// In-flight admission, detached startup, or a cross-process turn lease.
+    /// In-flight admission, detached startup, or a cross-process turn lease -
+    /// unless the lease belongs to an idle resident omp session.
     fn is_thinking(&self, id: &str) -> bool {
-        self.talk_turns
+        (self
+            .talk_turns
             .lock()
             .is_ok_and(|turns| turns.live.contains(id))
             // Another process (the CLI) can hold the turn through the
             // on-disk lease.
             || self.talks.turn_held(id)
-            || crate::chat_worker::turn_worker_active(&self.talks, id)
+            || crate::chat_worker::turn_worker_active(&self.talks, id))
+            && !talk::resident_idle(&self.talks, id)
     }
 
     /// 表示専用の観測。ローカルの受付処理やワーカーストアの書き込みを待たない。
     /// 送信などの判断には [`Ui::is_thinking`] を使う。
     fn is_thinking_observed(&self, id: &str) -> bool {
-        self.talk_turns.try_lock().map_or_else(
+        (self.talk_turns.try_lock().map_or_else(
             // Admission may itself be waiting on the worker store. Display a
             // conservative busy state rather than waiting behind that writer.
             |error| matches!(error, std::sync::TryLockError::WouldBlock),
@@ -1540,7 +1543,29 @@ impl Ui {
             // Another process (the CLI) can hold the turn through the
             // on-disk lease.
             || self.talks.turn_held(id)
-            || crate::consult::turn_worker_observed(&self.talks, id)
+            || crate::consult::turn_worker_observed(&self.talks, id))
+            && !talk::resident_idle(&self.talks, id)
+    }
+
+    /// Settings that need the turn lease first ask an idle resident omp
+    /// session to leave, and wait briefly for it to let go.
+    async fn leave_resident(&self, id: &str) {
+        if !talk::resident_idle(&self.talks, id) {
+            return;
+        }
+        let (live, stop) = (
+            talk::live_path(&self.talks, id),
+            talk::live_stop_path(&self.talks, id),
+        );
+        if !crate::omp_rpc::request_leave(&live, &stop).unwrap_or(false) {
+            return;
+        }
+        for _ in 0..60 {
+            if !self.talks.turn_held(id) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
     }
 
     /// Claim the right to run one turn in a talk, or report that it is busy.
@@ -5835,8 +5860,11 @@ fn talk_rows(ui: &Ui, ids: Vec<String>, headers: &header::HeaderMap) -> Vec<Talk
                 created_at: row.created_at,
                 updated_at: row.updated_at,
             };
-            let turn_held = ui.talks.turn_held(&id);
-            row.thinking = turn_held || inventory.busy(&id);
+            // An idle resident omp session holds the lease and its worker job
+            // stays active, yet nothing is being worked on.
+            let resident_idle = talk::resident_idle(&ui.talks, &id);
+            let turn_held = ui.talks.turn_held(&id) && !resident_idle;
+            row.thinking = turn_held || (inventory.busy(&id) && !resident_idle);
             row.chat_status = inventory.status_of(&id, row.status.open(), row.goals, turn_held);
             Some(row)
         })
@@ -10661,6 +10689,7 @@ async fn talk_agent(
             })
             .await?;
         }
+        ui.leave_resident(&id).await;
         let Some(turn_guard) = ui.begin_talk_turn(&id)? else {
             return Err(ApiError::conflict(
                 "a talk turn is running; change the agent once it has answered",
@@ -10750,6 +10779,7 @@ async fn talk_persona(
             })
             .await?;
         }
+        ui.leave_resident(&id).await;
         let Some(turn_guard) = ui.begin_talk_turn(&id)? else {
             return Err(ApiError::conflict(
                 "a talk turn is running; change the persona once it has answered",
@@ -10841,6 +10871,7 @@ async fn talk_implementers(
             })
             .await?;
         }
+        ui.leave_resident(&id).await;
         let Some(turn_guard) = ui.begin_talk_turn(&id)? else {
             return Err(ApiError::conflict(
                 "a talk turn is running; change the implementers once it has answered",

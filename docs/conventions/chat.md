@@ -350,18 +350,40 @@ existing transition (`resume::pin_queued`, extracted from the daemon's
   interrupted request fails closed; request ids are not shared with filing.
 - The Question system is untouched and keeps working in parallel.
 
-## An omp chat turn is an RPC session
+## An omp chat is a resident RPC session
 
 `src/omp_rpc.rs`. A chat turn (`queue::CHAT_NODE`) whose agent is
-`kind = "omp"` runs `omp --mode rpc` for the whole turn instead of one
-`omp -p` call (`agent::omp_rpc_turn`). Other kinds, external chat and
-title generation keep print mode.
+`kind = "omp"` runs `omp --mode rpc` instead of one `omp -p` call
+(`agent::omp_rpc_turn`), and that process stays with the conversation after
+the turn: it is a resident session (`omp_rpc::Resident`). Other kinds,
+external chat and title generation keep print mode. Correlated CLI owner
+submissions use non-resident RPC so their reply receipt completes with the turn.
 
-- **The turn ends when the session is settled.** Every prompt of the turn
-  must have its `prompt_result` and omp must report the session settled (no
-  run, queued input or background job left), so work the agent started in
-  the background finishes inside the turn. The `[graph] timeout_talk` budget
-  still bounds it.
+- **One worker, one lease, one process.** The chat worker that started the
+  turn keeps its turn lease while the session stays. A message sent meanwhile
+  takes the existing busy path (queued draft plus a reserved worker); the
+  session promotes the draft within a tick and the reserved worker finds
+  nothing pending and exits.
+- **Answers land as the agent gives them.** Every `prompt_result` and every
+  `session_settled` with a new answer calls `Resident::publish`
+  (`talk::publish_answer`), which appends a persona turn and refreshes the
+  title. An answer the agent gives on its own, after a background job woke it,
+  reaches the chat the same way. The final write-back adds a reply only for a
+  failure, a stop, or answers the store refused.
+- **When it leaves.** Idle for `talk::RESIDENT_IDLE` (30 minutes), past 90 %
+  of `[graph] timeout_talk` (it takes no new work then and leaves when idle),
+  on a Stop while idle, or once the conversation is closed or deleted
+  (`Poll::Exit`). The next message then starts a new process that resumes the
+  same omp session. Agent, persona and implementer changes first ask an idle
+  session to leave (`Ui::leave_resident`) so they can take the lease.
+  CLI submissions likewise ask an idle session to leave without aborting any
+  work that wakes meanwhile, then wait for its lease and worker to finish
+  before admitting the correlated request.
+- **Thinking means working.** `live.json` carries `busy` and `resident`.
+  `talk::resident_idle` (resident and not busy) makes `Ui::is_thinking`, the
+  list row and `chat_status` treat the conversation as idle although the
+  lease and the worker job remain. The idle snapshot is written before the
+  answer, so a reader that sees the reply never sees a busy session.
 - **Same seat, same extraction.** Session isolation and `--resume` are
   unchanged. The driver appends the frames `agent::extract` reads
   (`message_end`, `turn_end`, `agent_end`, `tool_execution_start`) to the
@@ -370,40 +392,44 @@ title generation keep print mode.
   without an answer it makes the turn unusable, and a 429 / usage-limit /
   credential error becomes a `Quota` so the chatter chain falls back.
 - **Live reply.** The driver writes `<talk>.artifacts/live.json`
-  (`omp_rpc::Live`: text so far, the running tool, steered count) at once and
-  then at most every 500 ms, and deletes it the moment it stops taking
-  commands; `GET /api/talks/{id}/live` serves it (204 when absent) and the web
-  Chat polls it once a second while a turn runs. A failed live poll never
-  counts toward the unreachable banner. The driver is a future of
+  (`omp_rpc::Live`: text so far, the running tool, steered count, busy) at
+  once and then at most every 500 ms, and deletes it the moment it stops
+  taking commands; `GET /api/talks/{id}/live` serves it (204 when absent) and
+  the web Chat polls it once a second while a turn runs. A failed live poll
+  never counts toward the unreachable banner. The driver is a future of
   `agent::invoke`, never a spawned task, so a timeout or a cancelled caller
   drops it with omp's pipes.
-- **Steering.** Every tick, `talk::steer_input` checks the talk record (only
-  when its mtime moved), and under the publication fence snapshots pending
-  input for a `prompt` with `streamingBehavior` `steer` (owner input) or
-  `followUp` (notice-only). A separate delivery fence refuses draft edits
-  and clears until RPC admission or transport failure; appends remain allowed.
+- **Input and provenance.** Every tick, `talk::steer_input` checks the talk
+  record (only when its mtime moved), and under the publication fence
+  snapshots pending input. A separate delivery fence refuses draft edits and
+  clears until RPC admission or transport failure; appends remain allowed.
   Only acknowledged input is promoted, consuming exactly the delivered prefix.
-  Owner input joins only an owner-sourced turn; on admission the launcher
-  advances the control source to its persisted transcript index. Authenticated
-  requests snapshot that source individually; automatic and external input
-  never advance it. The promoted index is kept in the reply's write-back.
-  The reply joins the final text of every answer the agent gave in the turn
-  (`omp_rpc::Ended::answers`). Once anything was steered, or the turn was
+  While the agent works, input is a `prompt` with `streamingBehavior` `steer`
+  (owner input) or `followUp` (notice-only), owner input joins only a run
+  whose control source is an owner input, and its admission advances that
+  source to its transcript index. An idle session starts a new run for any
+  input, and the run takes the input's own provenance, as a fresh turn would:
+  owner input becomes `Source::Input`, a notice `Source::Automatic` captured
+  by `standing::capture`, with the standing briefing appended when standing
+  authorization is on. Authenticated requests snapshot the source
+  individually. Once anything was steered or published, or the turn was
   stopped, a failure does not fall back to the next chatter.
 - **Stop.** `POST /api/talks/{id}/stop` writes `<talk>.artifacts/stop` only
-  while `live.json` exists (409 otherwise, so an acknowledged stop is always
-  honoured); the driver consumes it and sends `abort`, then ends as soon as its
-  prompts answered without waiting for background work. The reply keeps what
-  the agent said, marked as stopped; a stop is not a failure. `talk::turn`
-  removes a stale stop file before it starts. The Stop button shows only while
-  a snapshot exists.
+  while `live.json` exists and the chat is thinking (409 otherwise). While the
+  agent works the driver sends `abort` and ends as soon as its prompts
+  answered, without waiting for background work; the reply notes the stop,
+  which is not a failure. A stop that reaches an idle resident session only
+  ends the residency. `talk::turn` removes a stale stop file before it starts.
+  The Stop button shows only while the snapshot says `busy`.
 - **The briefing is short on purpose.** `talk::briefing_for` tells the agent
   to work as it would in the operator's terminal and names the magi CLI. It
   carries no follow-through rules, watch protocol or promise checks; durable
-  goals reach the prompt only when the conversation has any.
+  goals reach the prompt only when the conversation has any. Inputs a
+  resident session takes later carry no completion-notice evidence refresh:
+  the agent reads task and run state itself.
 
 `magi talk watch` is gone, including delivery of watches registered before
-it was removed: a background command now finishes inside the settled turn.
+it was removed: background work finishes inside the resident session.
 Goals saved earlier may still list watch ids; new `--watch` links are refused.
 Old transcripts still render their watch reports (`prompt::chat_watch_report`).
 
@@ -559,9 +585,11 @@ merge head binding and sandbox grants; goals are not another effect executor.
 
 `chat_goal_runtime` observes task/run/watch and bounded PR evidence, reserving
 finite `chat_worker` jobs only for changed evidence. Its independent reserved
-input never drains unsent/recovered drafts. Waiting holds neither a CLI nor the
-turn lease. Persist started generations before invoking; an interrupted uncertain
-turn pauses rather than replaying an effect. A separately reserved finite
+input never drains unsent/recovered drafts. Waiting goals can be observed while
+an ordinary resident chat is idle; a runnable wake requests non-aborting
+handoff and waits for the worker and lease to leave. Goal wakes themselves
+are finite RPC turns. Persist started generations before invoking; an
+interrupted uncertain turn pauses rather than replaying an effect. A separately reserved finite
 `daemon-service` (`chat-goals`) performs external observations off the scheduler's
 admission loop. Reconciliation checks at most eight oldest goals per service
 pass, at least sixty seconds apart per goal, with thirty-two automatic turns

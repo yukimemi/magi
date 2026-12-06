@@ -178,6 +178,49 @@ impl Drop for Fixture {
 }
 
 #[tokio::test]
+async fn external_cli_takes_over_an_idle_resident_lease() {
+    let _guard = common::home_lock().await;
+    let f = Fixture::new();
+    let live = talk::live_path(&f.talks, &f.id);
+    let leave = talk::live_stop_path(&f.talks, &f.id).with_extension("leave");
+    let lease = f.talks.claim_turn(&f.id).unwrap().unwrap();
+    std::fs::create_dir_all(live.parent().unwrap()).unwrap();
+    std::fs::write(
+        &live,
+        serde_json::to_vec(&magi::omp_rpc::Live {
+            turn: "resident".into(),
+            resident: true,
+            busy: false,
+            ..Default::default()
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let sent = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !leave.exists() {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(std::fs::read_to_string(&leave).unwrap(), "resident");
+            std::fs::remove_file(leave).unwrap();
+            std::fs::remove_file(live).unwrap();
+            drop(lease);
+        });
+        f.send("after-resident", "check status")
+    });
+    assert!(
+        matches!(sent["status"].as_str(), Some("accepted" | "started")),
+        "{sent}"
+    );
+    std::fs::write(f.repo().join("release"), "").unwrap();
+    let reply = f.query("after-resident", "30");
+    assert_eq!(reply["status"], "replied", "{reply}");
+    assert_eq!(reply["reply"], "correlated reply");
+}
+
+#[tokio::test]
 async fn external_cli_round_trip_is_correlated_idempotent_and_web_visible() {
     let _guard = common::home_lock().await;
     let f = Fixture::new();

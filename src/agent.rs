@@ -870,12 +870,20 @@ async fn invoke_on_heap(
             .stdout
             .take()
             .context("omp rpc has no stdout")?;
+        let session = omp_session.clone().expect("omp rpc session");
+        let initial = seat.clone();
         let driver = Box::pin(crate::omp_rpc::drive(
             writer,
             reader,
             inv.prompt.to_owned(),
             crate::omp_rpc::current(),
             Arc::clone(&log),
+            move |reported| {
+                let mut checkpoint = initial.clone();
+                session.clone().record(&mut checkpoint, reported, true)?;
+                checkpoint.turns += 1;
+                Ok(checkpoint)
+            },
         ));
         (log, None, Some(driver))
     } else {
@@ -1008,7 +1016,10 @@ async fn invoke_on_heap(
     }
     // An error after a real answer still delivers that answer; without one,
     // the stderr explanation must not read as the agent's reply.
-    let code = if rpc_failed && extracted.text.trim().is_empty() {
+    let resident_failed = rpc_failed
+        && plan.rpc
+        && crate::omp_rpc::current().is_some_and(|hooks| hooks.resident.is_some());
+    let code = if resident_failed || (rpc_failed && extracted.text.trim().is_empty()) {
         Some(1)
     } else {
         code
@@ -1048,7 +1059,9 @@ async fn invoke_on_heap(
     {
         tracing::warn!(seat = %seat.key, status = %status, "agent reported a non-success status");
     }
-    let text = if extracted.text.trim().is_empty() {
+    let text = if resident_failed {
+        stderr.trim().to_owned()
+    } else if extracted.text.trim().is_empty() {
         // A CLI that printed only to stderr still told us something. An RPC
         // turn's stdout is the protocol log, never something to show.
         if plan.rpc || stdout.trim().is_empty() {
@@ -1086,6 +1099,7 @@ fn file_name(p: &Path) -> String {
         .into_owned()
 }
 
+#[derive(Clone)]
 enum OmpSession {
     Fresh(PathBuf),
     Resume,
@@ -1767,21 +1781,25 @@ fn context_tokens(kind: AgentKind, stdout: &str) -> Option<u64> {
                 }
             })
             .filter(|m| m.get("role").and_then(|r| r.as_str()) == Some("assistant"))
-            .filter_map(|m| {
-                input_side(
-                    m.get("usage")?,
-                    &["input", "input_tokens"],
-                    &[
-                        "cacheRead",
-                        "cacheWrite",
-                        "cache_read_tokens",
-                        "cache_write_tokens",
-                    ],
-                )
-            })
+            .filter_map(|m| omp_message_context(&m))
             .next_back(),
         AgentKind::Command => None,
     }
+}
+
+/// The input-side context one omp assistant message reports: the unit of
+/// [`context_tokens`]' omp walk, read on its own by a resident chat session.
+pub(crate) fn omp_message_context(message: &serde_json::Value) -> Option<u64> {
+    input_side(
+        message.get("usage")?,
+        &["input", "input_tokens"],
+        &[
+            "cacheRead",
+            "cacheWrite",
+            "cache_read_tokens",
+            "cache_write_tokens",
+        ],
+    )
 }
 
 /// The answer text of a stored `<stem>.out`, through the same per-CLI

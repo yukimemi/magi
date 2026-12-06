@@ -405,6 +405,21 @@ async fn submit(
             None => Ok(binding_status(&binding)),
         };
     }
+    // CLI requests need their own correlated turn and worker. Let an idle
+    // resident finish and release ownership, without holding the publication
+    // fence while waiting (its successor may need that fence to finish).
+    if crate::omp_rpc::request_leave(
+        &live_path(store, &talk.id),
+        &live_stop_path(store, &talk.id),
+    )? {
+        let deadline = std::time::Instant::now() + Duration::from_secs(35);
+        while store.turn_held(&talk.id) || crate::chat_worker::turn_worker_active(store, &talk.id) {
+            if std::time::Instant::now() >= deadline {
+                return Ok(json!({"talk":talk.id,"request":request,"status":"busy"}));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
     let Some(_publication) = crate::chat_worker::try_publication_guard(store, &talk.id)? else {
         return Ok(json!({"talk":talk.id,"request":request,"status":"busy"}));
     };
