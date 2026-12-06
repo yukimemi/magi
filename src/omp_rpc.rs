@@ -68,10 +68,14 @@ pub enum Poll {
     Exit,
 }
 
+/// Receives each finished answer of a resident session, in order, as the
+/// agent yields, with the context size the last model call reported.
+pub type Publish = Box<dyn Fn(&str, Option<u64>) + Send + Sync>;
+
 /// Keep the session open after it settles.
 pub struct Resident {
-    /// Receives each finished answer, in order, as the agent yields.
-    pub publish: Box<dyn Fn(&str) + Send + Sync>,
+    /// See [`Publish`].
+    pub publish: Publish,
     /// Leave after the session has been idle this long.
     pub idle_exit: Duration,
     /// Take no new work once the session is this old; leave when idle.
@@ -342,6 +346,8 @@ struct Driver<W> {
     /// already handed to [`Resident::publish`].
     seen: u64,
     published: u64,
+    /// Input-side context the last assistant message reported.
+    context: Option<u64>,
     dirty: bool,
 }
 
@@ -399,12 +405,13 @@ impl<W: AsyncWrite + Unpin> Driver<W> {
         }
     }
 
-    /// The last answer, once, if the agent gave a new one since the last call.
-    fn take_answer(&mut self) -> Option<String> {
+    /// The last answer and the context the session had reached, once, if
+    /// the agent gave a new answer since the last call.
+    fn take_answer(&mut self) -> Option<(String, Option<u64>)> {
         let text = self.last.trim();
         (self.seen > self.published && !text.is_empty()).then(|| {
             self.published = self.seen;
-            text.to_owned()
+            (text.to_owned(), self.context)
         })
     }
 }
@@ -421,14 +428,14 @@ fn deliver<W: AsyncWrite + Unpin>(
     let Some(resident) = resident else {
         return;
     };
-    let Some(text) = driver.take_answer() else {
+    let Some((text, context)) = driver.take_answer() else {
         return;
     };
     if idle {
         driver.set_busy(false);
         driver.publish(hooks);
     }
-    (resident.publish)(&text);
+    (resident.publish)(&text, context);
 }
 
 /// Drive a chat session: send `prompt`, deliver input the hooks hand over,
@@ -475,6 +482,7 @@ where
         last: String::new(),
         seen: 0,
         published: 0,
+        context: None,
         // Publish at once: the snapshot's presence tells the web a stop can
         // still be honoured.
         dirty: true,
@@ -659,6 +667,11 @@ where
                                 .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
                                 .filter_map(|part| part.get("text").and_then(Value::as_str))
                                 .collect();
+                            if let Some(context) =
+                                frame.get("message").and_then(crate::agent::omp_message_context)
+                            {
+                                driver.context = Some(context);
+                            }
                             if !text.trim().is_empty() {
                                 driver.last = text;
                                 driver.seen += 1;
@@ -976,7 +989,7 @@ mod tests {
                 Box::new(move |_idle| Ok(queued.lock().unwrap().pop().unwrap_or(Poll::Nothing))),
             )
             .resident(Resident {
-                publish: Box::new(move |text| published.lock().unwrap().push(text.to_owned())),
+                publish: Box::new(move |text, _| published.lock().unwrap().push(text.to_owned())),
                 idle_exit,
                 max_age: Duration::from_secs(3600),
             }),
@@ -1140,7 +1153,7 @@ mod tests {
                 }),
             )
             .resident(Resident {
-                publish: Box::new(|_| {}),
+                publish: Box::new(|_, _| {}),
                 idle_exit: Duration::from_secs(3600),
                 max_age: Duration::ZERO,
             }),
@@ -1154,6 +1167,36 @@ mod tests {
         server.emit(json!({"type": "prompt_result", "id": "p0", "status": "completed", "sessionSettled": true})).await;
         server.finish(None).await;
         driven.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_resident_answer_carries_the_context_it_reached() {
+        let dir = tempfile::tempdir().unwrap();
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&got);
+        let hooks = Arc::new(
+            Hooks::new(
+                dir.path().join("live.json"),
+                dir.path().join("stop"),
+                Box::new(|_| Ok(Poll::Nothing)),
+            )
+            .resident(Resident {
+                publish: Box::new(move |text, context| {
+                    sink.lock().unwrap().push((text.to_owned(), context));
+                }),
+                idle_exit: Duration::ZERO,
+                max_age: Duration::from_secs(3600),
+            }),
+        );
+        let (mut server, w, r) = pair();
+        let driven = tokio::spawn(drive(w, r, "x".into(), Some(hooks), Arc::default()));
+        server.handshake().await;
+        server.command().await;
+        server.emit(json!({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "answer"}], "usage": {"input": 1200, "cacheRead": 800}}})).await;
+        server.emit(json!({"type": "prompt_result", "id": "p0", "status": "completed", "sessionSettled": true})).await;
+        server.finish(None).await;
+        driven.await.unwrap().unwrap();
+        assert_eq!(*got.lock().unwrap(), [("answer".to_owned(), Some(2000))]);
     }
 
     #[tokio::test]

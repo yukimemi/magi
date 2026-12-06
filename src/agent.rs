@@ -1767,21 +1767,25 @@ fn context_tokens(kind: AgentKind, stdout: &str) -> Option<u64> {
                 }
             })
             .filter(|m| m.get("role").and_then(|r| r.as_str()) == Some("assistant"))
-            .filter_map(|m| {
-                input_side(
-                    m.get("usage")?,
-                    &["input", "input_tokens"],
-                    &[
-                        "cacheRead",
-                        "cacheWrite",
-                        "cache_read_tokens",
-                        "cache_write_tokens",
-                    ],
-                )
-            })
+            .filter_map(|m| omp_message_context(&m))
             .next_back(),
         AgentKind::Command => None,
     }
+}
+
+/// The input-side context one omp assistant message reports: the unit of
+/// [`context_tokens`]' omp walk, read on its own by a resident chat session.
+pub(crate) fn omp_message_context(message: &serde_json::Value) -> Option<u64> {
+    input_side(
+        message.get("usage")?,
+        &["input", "input_tokens"],
+        &[
+            "cacheRead",
+            "cacheWrite",
+            "cache_read_tokens",
+            "cache_write_tokens",
+        ],
+    )
 }
 
 /// The answer text of a stored `<stem>.out`, through the same per-CLI

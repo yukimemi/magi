@@ -2894,25 +2894,40 @@ fn publish_answer(
     store: Talks,
     talk_id: String,
     cfg: Config,
+    answering: Arc<Mutex<String>>,
     kept: Arc<Mutex<Vec<usize>>>,
     published: Arc<Mutex<Published>>,
-) -> Box<dyn Fn(&str) + Send + Sync> {
-    Box::new(move |text| {
+) -> crate::omp_rpc::Publish {
+    Box::new(move |text, context| {
+        let usage = context.map(|context_tokens| {
+            let agent = answering.lock().map(|a| a.clone()).unwrap_or_default();
+            let model = cfg
+                .agents
+                .iter()
+                .find(|a| a.id == agent)
+                .and_then(|a| a.model.clone());
+            TurnUsage {
+                context_tokens,
+                agent,
+                model,
+            }
+        });
+        let answer = Turn {
+            sender: Some(Sender::Persona),
+            breaks: None,
+            messages: Vec::new(),
+            posted_by: None,
+            who: Who::Agent,
+            body: text.to_owned(),
+            at: Timestamp::now(),
+            attachments: Vec::new(),
+            usage,
+        };
         let saved = (|| -> Result<usize> {
             let _guard = store.guard()?;
             let mut fresh = store.get(&talk_id)?;
             let index = fresh.turns.len();
-            fresh.turns.push(Turn {
-                sender: Some(Sender::Persona),
-                breaks: None,
-                messages: Vec::new(),
-                posted_by: None,
-                who: Who::Agent,
-                body: text.to_owned(),
-                at: Timestamp::now(),
-                attachments: Vec::new(),
-                usage: None,
-            });
+            fresh.turns.push(answer.clone());
             // The session has the persona and filing policy by now.
             fresh.persona_dirty = false;
             fresh.implementers_dirty = false;
@@ -2928,16 +2943,18 @@ fn publish_answer(
                 if let Ok(mut kept) = kept.lock() {
                     kept.push(index);
                 }
-                let (store, talk_id, cfg) = (store.clone(), talk_id.clone(), cfg.clone());
-                tokio::spawn(async move {
-                    if let Ok(mut talk) = store.get(&talk_id) {
-                        title::refresh(&mut talk, &store, &cfg).await;
-                    }
-                });
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    let (store, talk_id, cfg) = (store.clone(), talk_id.clone(), cfg.clone());
+                    runtime.spawn(async move {
+                        if let Ok(mut talk) = store.get(&talk_id) {
+                            title::refresh(&mut talk, &store, &cfg).await;
+                        }
+                    });
+                }
             }
             Err(error) => {
                 tracing::warn!("chat answer could not be saved yet: {error:#}");
-                published.unsaved.push(text.to_owned());
+                published.unsaved.push(answer);
             }
         }
     })
@@ -2949,7 +2966,7 @@ struct Published {
     /// Answers written to the transcript.
     saved: usize,
     /// Answers the store refused; the final write-back retries them.
-    unsaved: Vec<String>,
+    unsaved: Vec<Turn>,
 }
 
 impl Published {
@@ -2966,10 +2983,19 @@ impl Published {
             messages: Vec::new(),
             posted_by: None,
             who: Who::Agent,
-            body: self.unsaved.join("\n\n"),
+            body: self
+                .unsaved
+                .iter()
+                .map(|turn| turn.body.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n"),
             at: Timestamp::now(),
             attachments: Vec::new(),
-            usage: None,
+            usage: self
+                .unsaved
+                .iter()
+                .rev()
+                .find_map(|turn| turn.usage.clone()),
         };
         if failed {
             let mut replies = Vec::new();
@@ -3218,6 +3244,8 @@ async fn turn(
     // Other CLIs ignore the hooks.
     let steered: Arc<Mutex<Vec<usize>>> = Arc::default();
     let published: Arc<Mutex<Published>> = Arc::default();
+    // Whose answers a resident session publishes: the chain's current agent.
+    let answering = Arc::new(Mutex::new(talk.agent.clone()));
     let live_source = crate::chat_goal::SourceHandle::from(source.clone());
     let stop_path = live_stop_path(store, &talk.id);
     let _ = std::fs::remove_file(&stop_path);
@@ -3247,6 +3275,7 @@ async fn turn(
                 store.clone(),
                 talk.id.clone(),
                 cfg.clone(),
+                Arc::clone(&answering),
                 Arc::clone(&steered),
                 Arc::clone(&published),
             ),
@@ -3391,6 +3420,9 @@ async fn turn(
             Duration::from_secs(cfg.graph.timeout_resource_wait),
             || false,
         );
+        if let Ok(mut answering) = answering.lock() {
+            answering.clone_from(&spec.id);
+        }
         let result = crate::chat_goal::with_source_handle(
             live_source.clone(),
             crate::omp_rpc::with_hooks(
@@ -6468,8 +6500,8 @@ mod tests {
         assert!(note.body.contains("your message is saved"));
     }
 
-    #[test]
-    fn a_resident_failure_recovers_an_unsaved_answer() {
+    #[tokio::test]
+    async fn a_resident_failure_recovers_an_unsaved_answer() {
         let (tmp, talks) = store();
         let mut talk = seeded_for_test("resident", tmp.path().to_owned());
         talks.put(&mut talk).unwrap();
@@ -6478,11 +6510,12 @@ mod tests {
             talks.clone(),
             talk.id.clone(),
             Config::default(),
+            Arc::new(Mutex::new("resident-agent".to_owned())),
             Arc::default(),
             Arc::clone(&published),
         );
         failpoint::force_put_failures(PUT_RETRIES);
-        publish("answer before failure");
+        publish("answer before failure", Some(1234));
         let note = |body: String| Turn {
             sender: Some(Sender::Magi),
             breaks: None,
@@ -6504,9 +6537,25 @@ mod tests {
             assert_eq!(replies.len(), 2);
             assert_eq!(replies[0].body, "answer before failure");
             assert_eq!(replies[0].sender, Some(Sender::Persona));
+            assert_eq!(
+                replies[0].usage.as_ref().map(|u| u.context_tokens),
+                Some(1234),
+                "a recovered answer keeps its measured context"
+            );
             assert_eq!(replies[1].body, failure);
             assert_eq!(replies[1].sender, Some(Sender::Magi));
         }
+
+        publish("saved answer", Some(4321));
+        let saved = talks.get(&talk.id).unwrap();
+        let turn = saved.turns.last().unwrap();
+        assert_eq!(turn.body, "saved answer");
+        let usage = turn
+            .usage
+            .as_ref()
+            .expect("a published answer keeps its usage");
+        assert_eq!(usage.context_tokens, 4321);
+        assert_eq!(usage.agent, "resident-agent");
     }
 
     /// The failure this stands in for: a reader elsewhere briefly has the
