@@ -293,7 +293,7 @@ pub(super) mod tests {
             }))
             .is_err()
         );
-        let mut system = System::new();
+        let mut system = System::new().unwrap();
         loop {
             let pids = [Pid::from_u32(root), Pid::from_u32(leaf)];
             system.refresh_processes_specifics(

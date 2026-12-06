@@ -221,7 +221,13 @@ pub const OS_SAMPLE_COUNT: usize = 2;
 /// Two OS snapshots on a blocking worker; no shell, PowerShell or extra process.
 pub fn os_samples(root: u32, emit: &mut dyn FnMut(Value)) {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
-    let mut system = System::new();
+    let mut system = match System::new() {
+        Ok(system) => system,
+        Err(err) => {
+            emit(json!({"at_ms": now(), "error": err.to_string()}));
+            return;
+        }
+    };
     for sample in 0..OS_SAMPLE_COUNT {
         if sample != 0 {
             std::thread::sleep(Duration::from_secs(1));
@@ -251,7 +257,9 @@ pub fn os_samples(root: u32, emit: &mut dyn FnMut(Value)) {
                 "type": p.cmd().iter().find_map(|arg| arg.to_str().filter(|s| s.starts_with("--type="))),
                 "status": format!("{:?}", p.status()), "cpu_ms": p.accumulated_cpu_time(),
                 "cpu_percent": p.cpu_usage(), "memory_bytes": p.memory()})).collect();
-        let load = System::load_average();
+        let load = System::load_average()
+            .ok()
+            .map(|load| [load.one, load.five, load.fifteen]);
         // MSYS mock agents spawn ~10 sh/bash per second; a large count here
         // points at a process-spawn storm rather than at Chrome.
         let shells = system
@@ -266,7 +274,7 @@ pub fn os_samples(root: u32, emit: &mut dyn FnMut(Value)) {
             "process_count": system.processes().len(),
             "shell_processes": shells,
             "cpu_percent": system.global_cpu_usage(), "available_memory": system.available_memory(),
-            "total_memory": system.total_memory(), "load_average": [load.one, load.five, load.fifteen],
+            "total_memory": system.total_memory(), "load_average": load,
             "processes": processes}));
     }
 }

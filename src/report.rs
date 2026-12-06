@@ -308,7 +308,7 @@ fn jobs_section(state: &RunState) -> String {
                     .map_or(String::new(), |c| format!(" (exit {c})")),
                 j.round.map_or(String::new(), |r| format!("  round {r}")),
                 j.checked_at
-                    .to_zoned(jiff::tz::TimeZone::system())
+                    .to_zoned_datetime(jiff::tz::TimeZone::system())
                     .strftime("%Y-%m-%d %H:%M:%S")
             );
             let desc = first_line(&j.description);
@@ -828,7 +828,7 @@ pub fn run_with_liveness(state: &RunState, liveness: Option<&LivenessAssessment>
                         short(head),
                         r.verified_at.map_or(String::new(), |t| format!(
                             " on {}",
-                            t.to_zoned(jiff::tz::TimeZone::system())
+                            t.to_zoned_datetime(jiff::tz::TimeZone::system())
                                 .strftime("%Y-%m-%d %H:%M:%S")
                         ))
                     )
@@ -1015,7 +1015,7 @@ pub fn run_with_liveness(state: &RunState, liveness: Option<&LivenessAssessment>
                 i + 1,
                 req.findings.len(),
                 req.requested_at
-                    .to_zoned(jiff::tz::TimeZone::system())
+                    .to_zoned_datetime(jiff::tz::TimeZone::system())
                     .strftime("%Y-%m-%d %H:%M:%S"),
                 if req.stale {
                     yellow("  stale head, --allow-stale used")

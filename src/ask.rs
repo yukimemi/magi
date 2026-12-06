@@ -2582,7 +2582,7 @@ fn short(id: &str) -> &str {
 }
 
 fn new_id() -> String {
-    let stamp = jiff::Zoned::now().strftime("%Y%m%d-%H%M%S");
+    let stamp = jiff::ZonedDateTime::now().strftime("%Y%m%d-%H%M%S");
     new_id_at(&stamp.to_string(), crate::rng::entropy())
 }
 

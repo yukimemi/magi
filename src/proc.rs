@@ -218,11 +218,6 @@ where
 fn query_process(pid: u32) -> std::io::Result<Option<u64>> {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
-    if !sysinfo::IS_SUPPORTED_SYSTEM {
-        return Err(std::io::Error::other(
-            "process queries are unavailable on this platform",
-        ));
-    }
     // Start times are `boot_time + ticks`; when `/proc/stat` has no `btime`
     // sysinfo substitutes a moving clock, so the same live pid would get a
     // different identity on every query.
@@ -234,15 +229,9 @@ fn query_process(pid: u32) -> std::io::Result<Option<u64>> {
     }
     let pid = Pid::from_u32(pid);
     let own = Pid::from_u32(std::process::id());
-    let mut system = System::new();
+    let mut system = System::new().map_err(std::io::Error::other)?;
     system.refresh_processes_specifics(
-        // A duplicate pid in the list (querying this process itself) makes
-        // `sysinfo` drop the entry, so the target is only added when distinct.
-        ProcessesToUpdate::Some(&if pid == own {
-            vec![own]
-        } else {
-            vec![pid, own]
-        }),
+        ProcessesToUpdate::Some(&[pid, own]),
         true,
         ProcessRefreshKind::nothing(),
     );

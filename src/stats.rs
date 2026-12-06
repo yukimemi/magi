@@ -346,7 +346,7 @@ pub fn node_durations<'a>(states: impl IntoIterator<Item = &'a RunState>) -> Vec
             // `max - min` is never negative: both are the extremes of the
             // same event set, and equal timestamps yield a zero-second span
             // rather than being mistaken for an unmeasured visit.
-            let span_secs = (max - min).get_seconds();
+            let span_secs = (max - min).as_secs();
             entry.runs += 1;
             entry.total_secs += span_secs;
             if span_secs > entry.max_secs {
@@ -940,7 +940,7 @@ pub fn daily<'a>(
         })
         .collect();
     for state in states {
-        let date = state.created_at.to_zoned(tz.clone()).date();
+        let date = state.created_at.to_zoned_datetime(tz.clone()).date();
         let Some(bucket) = buckets.iter_mut().find(|b| b.date == date) else {
             continue;
         };

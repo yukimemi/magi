@@ -278,7 +278,7 @@ fn convert<'a>(node: &'a AstNode<'a>, image_base: &ImageBase) -> Option<Node> {
         NodeValue::BlockQuote => Node::BlockQuote {
             children: children_of(node, image_base),
         },
-        NodeValue::ThematicBreak => Node::ThematicBreak,
+        NodeValue::ThematicBreak(_) => Node::ThematicBreak,
         NodeValue::CodeBlock(cb) => Node::CodeBlock {
             lang: (!cb.info.is_empty()).then_some(cb.info),
             code: cb.literal,
@@ -294,13 +294,13 @@ fn convert<'a>(node: &'a AstNode<'a>, image_base: &ImageBase) -> Option<Node> {
         },
         NodeValue::SoftBreak => Node::SoftBreak,
         NodeValue::LineBreak => Node::LineBreak,
-        NodeValue::Emph => Node::Emphasis {
+        NodeValue::Emph(_) => Node::Emphasis {
             children: children_of(node, image_base),
         },
-        NodeValue::Strong => Node::Strong {
+        NodeValue::Strong(_) => Node::Strong {
             children: children_of(node, image_base),
         },
-        NodeValue::Strikethrough => Node::Strikethrough {
+        NodeValue::Strikethrough(_) => Node::Strikethrough {
             children: children_of(node, image_base),
         },
         NodeValue::Link(l) => normalize_link(&l.url, children_of(node, image_base)),
@@ -332,7 +332,7 @@ fn table_row<'a>(
     aligns: &[TableAlignment],
     image_base: &ImageBase,
 ) -> Vec<TableCell> {
-    let header = matches!(row.data.borrow().value, NodeValue::TableRow(true));
+    let header = matches!(&row.data.borrow().value, NodeValue::TableRow(row) if row.header);
     row.children()
         .enumerate()
         .map(|(i, cell)| TableCell {

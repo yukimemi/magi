@@ -4338,7 +4338,7 @@ fn short(id: &str) -> &str {
 }
 
 fn new_id() -> String {
-    let stamp = jiff::Zoned::now().strftime("%Y%m%d-%H%M%S");
+    let stamp = jiff::ZonedDateTime::now().strftime("%Y%m%d-%H%M%S");
     let seed = crate::rng::entropy();
     format!("{stamp}-{:04x}", (seed ^ (seed >> 32)) & 0xffff)
 }
