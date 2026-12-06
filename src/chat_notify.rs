@@ -1796,6 +1796,25 @@ mod tests {
         assert!(h.sweep().is_empty());
         assert!(h.talks.missing(parent.chat.as_deref().unwrap()));
 
+        child.start("child-run".into());
+        let ctx = crate::queue::CompletionContext::new(
+            crate::queue::CompletionActor::DaemonSettle,
+            None,
+            h.tmp.path(),
+            &child,
+        );
+        child.succeed(ctx);
+        h.queue.put(&mut child).unwrap();
+        assert!(h.sweep().is_empty());
+        let saved = h.queue.get(&child.id).unwrap();
+        assert_eq!(saved.status, TaskStatus::Done);
+        // Agent-filed follow-ups (unlike chat-filed tasks) owe no completion notice.
+        assert!(saved.chat_notice_due().is_none());
+        assert!(saved.chat_notice.is_none());
+        assert_eq!(saved.chat, parent.chat);
+        assert!(h.talks.missing(parent.chat.as_deref().unwrap()));
+        assert!(h.talks.missing(&format!("task-{}", child.id)));
+
         let mut own = Task::new("own".into(), "work".into(), h.repo(), Source::Human);
         own.overrides = Some(overrides);
         let cfg = crate::task_chat::prepare_filing(&h.queue, &mut own);
