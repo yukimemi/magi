@@ -872,6 +872,54 @@ async fn followup_task_links_back_to_its_parent() {
     }
 }
 
+common::e2e! {
+async fn queued_task_companion_chat_links_are_visible_and_navigable() {
+    let Some(chrome) = cdp::find_chrome() else {
+        assert!(std::env::var_os("CI").is_none(), "Chrome required in CI");
+        eprintln!("SKIP companion chat links: no Chrome");
+        return;
+    };
+    let fx = common::queue_chat_fixture(common::home_lock().await);
+    let home = fx.tmp.path().join("magi-home");
+    let queue = Queue::at(home.join("queue"));
+    let task = common::file_queue_chat_cli(&fx);
+    let chat = task.chat.as_deref().expect("queue-time chat");
+    let mut pending = Task::new("Pending chat".into(), "Wait for chat".into(), fx.repo.clone(), Source::Human);
+    pending.chat_reservation = magi::queue::ChatReservation::Pending;
+    queue.put(&mut pending).unwrap();
+    let base = serve(&home, queue, Talks::at(home.join("talks")), home.join("runs"), &fx.repo).await;
+    let mut browser = cdp::Browser::launch(&chrome).await.expect("Chrome");
+    for &(w, h, mobile) in &VIEWPORTS {
+        let page = browser.open_page(&format!("{base}#/tasks/{}", task.id), w, h, mobile).await.expect("task page");
+        browser.wait_for(&page, "!!document.querySelector('#task-flow [data-kind=start]')", Duration::from_secs(30)).await.expect("task flow");
+        let link = browser.eval(&page, r#"(() => {
+            const a = document.querySelector('#task-flow a[data-kind=chat]');
+            if (!a) return null;
+            const r = a.getBoundingClientRect();
+            return {href: a.getAttribute('href'), label: a.querySelector('strong').textContent,
+                visible: r.width > 0 && r.height > 0 && getComputedStyle(a).visibility === 'visible',
+                fits: r.left >= 0 && r.right <= innerWidth && a.scrollWidth <= a.clientWidth};
+        })()"#).await.expect("companion link");
+        assert_eq!(link["href"], format!("#/chat/{chat}"), "@{w}: {link}");
+        assert!(link["label"].as_str().unwrap().starts_with("Companion chat "));
+        assert_eq!(link["visible"], true, "@{w}: {link}");
+        assert_eq!(link["fits"], true, "@{w}: {link}");
+        browser.eval(&page, "document.querySelector('#task-flow a[data-kind=chat]').click()").await.expect("open companion");
+        browser.wait_for(&page, &format!("location.hash === '#/chat/{chat}' && !document.getElementById('talk-task-progress-open').hidden"), Duration::from_secs(30)).await.expect("linked chat");
+        browser.eval(&page, "document.getElementById('talk-task-progress-open').click()").await.expect("open related tasks");
+        let back = browser.eval(&page, "document.querySelector('#talk-tasks a').getAttribute('href')").await.expect("reverse link");
+        assert_eq!(back, format!("#/tasks/{}", task.id), "@{w}");
+        browser.close_page(&page).await;
+
+        let page = browser.open_page(&format!("{base}#/tasks/{}", pending.id), w, h, mobile).await.expect("pending task");
+        browser.wait_for(&page, "!!document.querySelector('#task-flow [data-kind=start]')", Duration::from_secs(30)).await.expect("pending flow");
+        assert_eq!(browser.eval(&page, "document.querySelector('#task-flow [data-kind=chat]') === null").await.unwrap(), true, "@{w}");
+        browser.close_page(&page).await;
+    }
+    common::assert_no_queue_chat_spawns(&fx);
+}
+}
+
 #[tokio::test]
 async fn urgent_toggle_saves_in_queue_and_detail_and_reports_claim_conflicts() {
     let Some(chrome) = cdp::find_chrome() else {

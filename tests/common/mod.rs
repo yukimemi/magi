@@ -923,6 +923,63 @@ pub fn fixture(home: HomeGuard, judges: Judges, require_fix: bool) -> Fixture {
     }
 }
 
+/// Publish a roster whose every agent records entry before doing any work.
+/// Filing must not invoke even the chatter or title agent.
+pub fn queue_chat_fixture(home: HomeGuard) -> Fixture {
+    let mut fx = fixture(home, Judges::Unanimous, false);
+    let script = fx.tmp.path().join("count-spawn.sh");
+    let log = fx.tmp.path().join("agent-spawns.log");
+    std::fs::write(&log, "").unwrap();
+    std::fs::write(
+        &script,
+        "printf '%s\\n' \"$MOCK_AGENT_ID\" >> \"$SPAWN_LOG\"\nexit 1\n",
+    )
+    .unwrap();
+    for agent in &mut fx.config.agents {
+        agent.command = vec!["sh".into(), script.to_string_lossy().into_owned()];
+        agent
+            .env
+            .insert("SPAWN_LOG".into(), log.to_string_lossy().into_owned());
+    }
+    fx.config.roles.chatter = Some("beta".into());
+    fx.config.talk.completion_chat = true;
+    std::fs::write(
+        fx.repo.join("magi.toml"),
+        toml::to_string(&fx.config).unwrap(),
+    )
+    .unwrap();
+    run_git(&fx.repo, &["add", "magi.toml"]);
+    run_git(&fx.repo, &["commit", "-m", "configure queue chat"]);
+    run_git(&fx.repo, &["push", "origin", "main"]);
+    run_git(&fx.repo, &["remote", "set-head", "origin", "main"]);
+    fx
+}
+
+pub fn assert_no_queue_chat_spawns(fx: &Fixture) {
+    let log = std::fs::read_to_string(fx.tmp.path().join("agent-spawns.log")).unwrap();
+    assert_eq!(log.lines().count(), 0, "unexpected agent calls: {log}");
+}
+
+pub fn file_queue_chat_cli(fx: &Fixture) -> magi::queue::Task {
+    let out = magi_cli(&fx.tmp.path().join("magi-home"))
+        .current_dir(&fx.repo)
+        .args([
+            "task",
+            "add",
+            "--force",
+            "--json",
+            "Create the queue chat example",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
 /// Like [`fixture`], but the given judge seats hit a simulated rate limit at
 /// their initial ranking. `Judges::Unanimous` keeps the surviving judges
 /// agreeing, so the only variable left is how many seats remain.
