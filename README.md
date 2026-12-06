@@ -817,11 +817,18 @@ execution failure, rather than resending the stored message. A launch failure
 proven to have started no execution restores the recorded send to that draft;
 an uncertain startup is never automatically replayed.
 
-The conversation runs with writes disabled by default: an agent that had
-already edited the repository mid-conversation would make a later
-competition's diffs unjudgeable. `[talk] allow_write = true` lifts that for a
-repository that is never entered into one — a dotfiles or personal config
-checkout — so a one-line fix does not have to go through the queue to land.
+Chat can inspect the repository and discuss a proposal without changing it.
+To execute directly, start a new message with `/apply` followed by the action,
+for example `/apply Rename the parser and update its callers and tests`.
+Send it as a single message. It authorizes only that action, for one turn;
+later messages, automatic notices, goals and external senders cannot reuse
+the confirmation. There is no size limit on the change and no requirement to
+file a task or run a competition first.
+
+`[talk] allow_write` defaults to `true`: it enables confirmation, not writes
+on every turn. Set it to `false` to disable direct changes even with `/apply`.
+Codex enforces read-only turns with its sandbox; other backends may rely on
+instructions rather than an OS boundary. See [adapter limits](docs/seat-write-scope.md#adapter-and-platform-limits).
 
 Unlike a one-shot interview, Chat does not end when a task is filed: the agent
 runs `magi task add --solo` from inside the conversation, tells you the task
@@ -2248,12 +2255,15 @@ attribution; message text alone is not evidence that MAGI wrote them.
 
 A chat on an `omp` agent keeps one `omp --mode rpc` session alive, like omp in
 your own terminal: the reply streams into the Chat while the agent works, each
-answer lands as soon as the agent gives it, a message sent meanwhile is steered
-into the running session, and the next message goes to the same process. When
-background work the agent started finishes, its report reaches the Chat on its
+answer lands as soon as the agent gives it, an eligible message sent meanwhile
+is steered into the running read-only session, and the next message goes to the
+same process. When background work the agent started finishes, its report reaches the Chat on its
 own. **Stop** aborts the running work. The session leaves after 30 minutes
 idle, when the conversation is closed, or when its agent, persona or
 implementers change; the next message resumes it.
+An `/apply` request ends that residency and starts a separate turn with its
+own permission check. An authorized edit cannot receive steered messages and
+its process exits once the turn settles.
 
 In the web **Settings** page, use **MAGI sender icon** to choose an image from
 your phone's image picker. Review the preview and tap **Save MAGI icon**, or

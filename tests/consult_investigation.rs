@@ -89,8 +89,6 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"T
             coordination: Some(toml::from_str("contract_file='updater.contract'\ncontract_token='test-v1'\nlock_file='updater.lock'").unwrap()),
             ..Config::default()
         };
-        // The standing conversation's own access applies to a consultation too.
-        cfg.talk.allow_write = true;
         let mut env = common::magi_cli_env(tmp.path(), "ANSWER_BIN");
         env.insert("PATH".into(), cli_path);
         env.insert("TRACE".into(), trace.to_str().unwrap().into());
@@ -267,6 +265,16 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"T
         std::fs::read_to_string(self.trace.join(format!("{turn}.{kind}"))).unwrap()
     }
 
+    fn assert_access(&self, turn: usize, write: bool) {
+        let args = self.trace(turn, "args");
+        let bypass = args.contains("\n--dangerously-bypass-approvals-and-sandbox\n");
+        let read_only = args.contains("--sandbox\nread-only\n");
+        assert_eq!(bypass, write, "turn {turn}: {args}");
+        assert_eq!(read_only, !write, "turn {turn}: {args}");
+        let expected = if write { "1" } else { "0" };
+        assert_eq!(self.trace(turn, "write").trim(), expected, "turn {turn}");
+    }
+
     /// The question is still the owner's to decide, and no execution state moved.
     fn unchanged(&self) {
         assert_eq!(
@@ -309,15 +317,49 @@ async fn consultation_is_an_ordinary_turn_with_the_standing_session_and_access()
     assert!(!prompt.contains("investigate_question"));
     // A chat turn is never scheduled behind repository work.
     assert!(!prompt.contains("launcher holds the exclusive repository lock"));
-    // The repository's `[talk] allow_write` applies unchanged.
-    assert!(f.trace(0, "args").contains("dangerously-bypass"));
-    assert_eq!(f.trace(0, "write").trim(), "1");
+    f.assert_access(0, false);
     f.say("What decision is still needed?").await;
     f.unchanged();
     assert_eq!(f.seat().turns, 2);
     assert!(f.trace(1, "args").contains("resume\nstanding-session"));
-    assert_eq!(f.trace(1, "write").trim(), "1");
+    f.assert_access(1, false);
     assert_eq!(f.talk.turns.last().unwrap().body, "Turn reply.");
+}
+}
+
+common::e2e! {
+async fn owner_apply_writes_for_one_turn_only_and_respects_repository_opt_out() {
+    let mut f = Fixture::new().await;
+    f.delivery().await;
+    let request = "/apply Rewrite the parser and run the migration.";
+    f.say(request).await;
+    f.assert_access(1, true);
+    f.say("Explain the result without making any more changes.").await;
+    f.assert_access(2, false);
+    assert!(f.trace(2, "args").contains("resume\nstanding-session"));
+
+    f.cfg.talk.allow_write = false;
+    f.say(request).await;
+    f.assert_access(3, false);
+}
+}
+
+common::e2e! {
+async fn queued_confirmation_does_not_authorize_the_following_send_or_notice() {
+    let mut f = Fixture::new().await;
+    f.delivery().await;
+    let request = "/apply Rewrite the parser.";
+    talk::queue(&mut f.talk, &f.talks, request, vec![]).unwrap();
+    talk::queue(&mut f.talk, &f.talks, "Actually, wait.", vec![]).unwrap();
+    f.delivery().await;
+    f.assert_access(1, true);
+    assert!(!f.trace(1, "prompt").contains("Actually, wait."));
+    f.delivery().await;
+    f.assert_access(2, false);
+
+    talk::queue_magi(&mut f.talk, &f.talks, request).unwrap();
+    f.delivery().await;
+    f.assert_access(3, false);
 }
 }
 
@@ -426,7 +468,7 @@ async fn ending_one_consultation_keeps_the_other_open_and_the_turns_ordinary() {
     f.unchanged();
     // With or without a pending consultation, every turn had the same access.
     for turn in 0..f.seat().turns {
-        assert_eq!(f.trace(turn, "write").trim(), "1", "turn {turn}");
+        f.assert_access(turn, false);
         assert!(!f.trace(turn, "prompt").contains("Current turn scope"));
     }
 }

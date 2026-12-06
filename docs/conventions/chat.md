@@ -3,6 +3,18 @@
 Conventions for this area of magi. `AGENTS.md` indexes these files: read this
 one before changing the code it covers.
 
+## Direct changes require confirmation for this turn
+
+`[talk] allow_write` defaults to true. It enables the operator to send a
+single message starting with `/apply <action>`; it is not itself a write
+grant. The launcher decides from the current input and explicit operator
+provenance, not rendered text, prior confirmations, automatic reports,
+external input or goals. False disables direct changes even when confirmed.
+The briefing describes the policy; a fresh seat and a resumed seat both get
+the current turn's authority. Confirmation is for the named action, with no
+size or operation allowlist and no mandatory task filing. Subsequent input
+must not expand that scope. Typed chat controls retain their own authorization.
+
 ## Chat personas are a tone, never a behaviour
 
 `src/persona.rs` holds the built-ins (`default`, `magi`, `rei`, `misato`,
@@ -327,9 +339,8 @@ existing transition (`resume::pin_queued`, extracted from the daemon's
   records it with the terminal's own `ask::record_answer` /
   `consult::reply_other`, an obsolete approval's run-record dismissal
   included. So a read-only chat answers without any write grant; an open
-  question or consultation never widens a turn's access (`talk::turn` takes
-  `allow_write` from `[talk] allow_write` alone). Terminal, deputy and other seats write
-  directly. `--say` stays direct.
+  question or consultation never widens a turn's access. Terminal, deputy
+  and other seats write directly. `--say` stays direct.
 - `Operation::AddImmediate` is separate from `Operation::Add` / `Filing`
   (ordinary `Filing` has no `immediate` flag) and is strictly bridge-only, with
   no `MAGI_ALLOW_WRITE` local fallback. `src/immediate_filing_control.rs`
@@ -355,9 +366,10 @@ existing transition (`resume::pin_queued`, extracted from the daemon's
 `src/omp_rpc.rs`. A chat turn (`queue::CHAT_NODE`) whose agent is
 `kind = "omp"` runs `omp --mode rpc` instead of one `omp -p` call
 (`agent::omp_rpc_turn`), and that process stays with the conversation after
-the turn: it is a resident session (`omp_rpc::Resident`). Other kinds,
-external chat and title generation keep print mode. Correlated CLI owner
-submissions use non-resident RPC so their reply receipt completes with the turn.
+the turn for ordinary discussion: it is a resident session (`omp_rpc::Resident`).
+Other kinds, external chat and title generation keep print mode. Correlated CLI
+owner submissions, goal wakes and authorized edits use non-resident RPC so
+their invocation ends when the turn settles.
 
 - **One worker, one lease, one process.** The chat worker that started the
   turn keeps its turn lease while the session stays. A message sent meanwhile
@@ -404,6 +416,9 @@ submissions use non-resident RPC so their reply receipt completes with the turn.
   snapshots pending input. A separate delivery fence refuses draft edits and
   clears until RPC admission or transport failure; appends remain allowed.
   Only acknowledged input is promoted, consuming exactly the delivered prefix.
+  A pending `/apply` request makes the session leave once idle, without
+  consuming the draft. An authorized edit starts a separate non-resident
+  invocation and admits no further input.
   While the agent works, input is a `prompt` with `streamingBehavior` `steer`
   (owner input) or `followUp` (notice-only), owner input joins only a run
   whose control source is an owner input, and its admission advances that
@@ -421,8 +436,8 @@ submissions use non-resident RPC so their reply receipt completes with the turn.
   which is not a failure. A stop that reaches an idle resident session only
   ends the residency. `talk::turn` removes a stale stop file before it starts.
   The Stop button shows only while the snapshot says `busy`.
-- **The briefing is short on purpose.** `talk::briefing_for` tells the agent
-  to work as it would in the operator's terminal and names the magi CLI. It
+- **The briefing is short on purpose.** `talk::briefing_for` describes the
+  confirmation policy and names the magi CLI, not the current write grant. It
   carries no follow-through rules, watch protocol or promise checks; durable
   goals reach the prompt only when the conversation has any. Inputs a
   resident session takes later carry no completion-notice evidence refresh:

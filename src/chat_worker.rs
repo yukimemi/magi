@@ -318,9 +318,10 @@ pub async fn run_turn_worker(home: &std::path::Path, payload: serde_json::Value)
                 (text, index)
             };
             drop(publication);
-            // Exactly one invocation per job. A submission accepted by the
-            // successor UI already owns a successor-generation reservation;
-            // never pull it into this old worker after the current reply.
+            // A single Resume can own a draft spanning several /apply
+            // boundaries. Only continue if this promotion left part of that
+            // draft behind, not for new submissions arriving during the call.
+            let split_draft = recorded_turn.is_none() && !fresh.pending_messages.is_empty();
             if automatic {
                 return crate::chat_goal::with_source(
                     crate::chat_goal::Source::Automatic,
@@ -328,8 +329,13 @@ pub async fn run_turn_worker(home: &std::path::Path, payload: serde_json::Value)
                 )
                 .await;
             }
-            return talk::respond_at(&lease, &mut fresh, &talks, &cfg, &text, Some(turn_index))
-                .await;
+            talk::respond_at(&lease, &mut fresh, &talks, &cfg, &text, Some(turn_index)).await?;
+            if !split_draft {
+                return Ok(());
+            }
+            // Release the turn and go through publication and generation
+            // selection again. A successor UI may now own the queued work.
+            continue;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
@@ -437,35 +443,10 @@ mod tests {
             talk::post(&talks, &talk.id, "unrelated task post", "task-seat").expect("post");
             talk::queue(&mut talk, &talks, "later owner input", Vec::new()).expect("queue");
 
-            let reserve = |id: &str, payload: serde_json::Value| {
-                let dir = talks.home().join("workers/jobs").join(id);
-                std::fs::create_dir_all(&dir).expect("reservation directory");
-                let lease = crate::worker::execution_lease_for_test(&dir.join("live.lock"));
-                let job = crate::worker::Job {
-                    id: id.to_owned(),
-                    sequence: 1,
-                    kind: "chat".to_owned(),
-                    key: id.to_owned(),
-                    payload,
-                    generation: "fixture-generation".to_owned(),
-                    version: None,
-                    status: crate::worker::Status::Running,
-                    result: None,
-                    pid: None,
-                    created_at: 0,
-                    finished_at: None,
-                };
-                std::fs::write(dir.join("job.json"), serde_json::to_vec(&job).expect("job"))
-                    .expect("persist reservation");
-                lease
-            };
-            // Keep test-host worker identity local if verification inherited it.
-            // No environment mutation or access to the operator's worker store.
-            let _current = std::env::var("MAGI_WORKER_ID")
-                .ok()
-                .map(|id| reserve(&id, serde_json::json!({"talk": talk.id})));
+            let _current = inherited_job(&talks, &talk);
             let external_id = crate::rng::SplitMix64::new(crate::rng::entropy()).uuid_v4();
             let _external = reserve(
+                &talks,
                 &external_id,
                 serde_json::json!({"talk": talk.id, "external_request": "external-first"}),
             );
@@ -621,6 +602,91 @@ mod tests {
         let fresh = talks.get(&talk.id).expect("unchanged");
         assert_eq!(fresh.turns.len(), 2);
         assert!(fresh.pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn one_resume_dispatches_the_whole_split_draft_in_order() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = home.path();
+        let talks = Talks::at(repo.join("talks"));
+        let path = repo.join("magi.toml");
+        std::fs::write(
+            &path,
+            r#"[[agents]]
+id = "mock"
+kind = "command"
+command = ["sh", "-c", "cat >/dev/null; echo answered"]
+"#,
+        )
+        .unwrap();
+        let cfg = Config::discover(repo, Some(&path)).unwrap().0;
+        let mut talk = talk::begin_with_id(
+            &talks,
+            &cfg,
+            repo.to_owned(),
+            Some("mock"),
+            &talk::Preferred::default(),
+            Some(talk::StableDestination {
+                id: "split-draft".into(),
+                respect_deleted: false,
+                explicit_config: Some(path),
+            }),
+        )
+        .unwrap();
+        let _current = inherited_job(&talks, &talk);
+        let sends = ["first", "/apply change", "last"];
+        for body in sends {
+            talk::queue(&mut talk, &talks, body, vec![]).unwrap();
+        }
+
+        run_turn_worker(talks.home(), serde_json::json!({"talk": talk.id}))
+            .await
+            .unwrap();
+        let saved = talks.get(&talk.id).unwrap();
+        let bodies: Vec<_> = saved.turns.iter().map(|turn| turn.body.as_str()).collect();
+        assert_eq!(
+            bodies,
+            [
+                "first",
+                "answered",
+                "/apply change",
+                "answered",
+                "last",
+                "answered"
+            ]
+        );
+        assert!(saved.pending_messages.is_empty());
+    }
+
+    // Verification may itself be running under a worker. Keep that identity
+    // local without mutating the environment or using the real worker store.
+    fn inherited_job(talks: &Talks, talk: &Talk) -> Option<crate::worker::Lease> {
+        std::env::var("MAGI_WORKER_ID")
+            .ok()
+            .map(|id| reserve(talks, &id, serde_json::json!({"talk": talk.id})))
+    }
+
+    fn reserve(talks: &Talks, id: &str, payload: serde_json::Value) -> crate::worker::Lease {
+        let dir = talks.home().join("workers/jobs").join(id);
+        std::fs::create_dir_all(&dir).expect("reservation directory");
+        let lease = crate::worker::execution_lease_for_test(&dir.join("live.lock"));
+        let job = crate::worker::Job {
+            id: id.to_owned(),
+            sequence: 1,
+            kind: "chat".to_owned(),
+            key: id.to_owned(),
+            payload,
+            generation: "fixture-generation".to_owned(),
+            version: None,
+            status: crate::worker::Status::Running,
+            result: None,
+            pid: None,
+            created_at: 0,
+            finished_at: None,
+        };
+        std::fs::write(dir.join("job.json"), serde_json::to_vec(&job).expect("job"))
+            .expect("persist reservation");
+        lease
     }
 
     fn talks() -> (tempfile::TempDir, Talks, Talk) {
