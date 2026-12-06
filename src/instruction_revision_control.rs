@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     git,
     land_sync_recovery::{GhPrObserver, PrObserver},
-    queue::{OperatorResume, Queue, Task, TaskStatus},
+    queue::{OperatorResume, Queue, Task},
     run::{LandApproval, Liveness, MergeRepair, MergeRepairPhase, RunState, RunStatus},
 };
 
@@ -389,11 +389,8 @@ pub async fn adopt_with<O: PrObserver>(
         verify(home, &request, &task, &state, observer, &wrap).await?;
     } else {
         // The run was adopted before the interruption; only the queue pin is left.
-        ensure!(
-            task.execution_runs().last() == Some(&state.id)
-                && !matches!(task.status, TaskStatus::Running | TaskStatus::Done),
-            "run task ownership or queue status changed"
-        );
+        crate::land_sync_recovery_control::check_latest_execution_run(&task, &state)?;
+        crate::land_sync_recovery_control::check_task_not_running_or_done(&task)?;
         let claimed = crate::daemon::is_working_on_other(home, &state.id, Timestamp::now())?;
         ensure!(
             state.liveness_under(home, claimed) == Liveness::Dead,
@@ -527,15 +524,7 @@ async fn verify<O: PrObserver>(
     wrap: &impl Fn(anyhow::Error) -> anyhow::Error,
 ) -> Result<()> {
     (|| -> Result<()> {
-        ensure!(
-            task.execution_runs().last() == Some(&state.id)
-                && task.assignment_accepts(state)
-                && !matches!(task.status, TaskStatus::Running | TaskStatus::Done)
-                && !task.fresh_start
-                && task.review_branch.is_none()
-                && task.pr_recovery.is_none(),
-            "run task ownership or queue status changed"
-        );
+        crate::land_sync_recovery_control::check_task_ownership(task, state, false)?;
         ensure!(
             state
                 .origin

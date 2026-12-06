@@ -61,7 +61,6 @@ async fn standing_turn_answers_owner_requests_through_the_cli_without_quotes() {
     cfg.graph.question_routing = false;
     std::fs::write(repo.join("magi.toml"), toml::to_string(&cfg).unwrap()).unwrap();
     assert!(!Config::discover(&repo, None).unwrap().0.graph.question_routing);
-    assert!(!cfg.talk.allow_write);
     for choice in [
         "hold",
         magi::land::REPAIR,

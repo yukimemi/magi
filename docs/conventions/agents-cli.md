@@ -149,9 +149,11 @@ write only its stores: it keeps `--sandbox workspace-write` with explicit
 `writable_roots`.
 
 **Codex repository editing seats do get the bypass** — implementer, fixer,
-grafter, gate fixer, land and rebase resolvers, and a chat turn in a
-repository that opted in with `[talk] allow_write` (`agent::repository_writer`),
-on every initial turn, resume, fallback and waiter delivery to such a seat.
+grafter, gate fixer, land and rebase resolvers, and a chat turn authorized
+by the operator's `/apply <action>` when `[talk] allow_write` permits it
+(`agent::repository_writer`). A chat confirmation applies only to that turn,
+including when it resumes a session. A failed confirmed turn does not fall
+back to another seat: the first seat may already have performed the action.
 Owner decision 2026-10-27: they run without the OS sandbox, matching claude's
 `bypassPermissions`, because codex's macOS seatbelt sandbox refuses temporary
 directories under `$TMPDIR` and aborts Chrome, so magi's own browser and

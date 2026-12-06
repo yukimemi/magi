@@ -611,7 +611,10 @@ async fn chat_turn_controls(sandbox: bool, broken_store: bool, missing_channel: 
     f.talks.put(&mut t).unwrap();
     let words = "please clean up the stopped run";
     let mut cfg = f.run.config.clone();
-    assert!(!cfg.talk.allow_write);
+    assert!(
+        cfg.talk.allow_write,
+        "confirmable, but this turn is unconfirmed"
+    );
     let bin = f.tmp.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
     let real_cli = magi::config::find_program("codex");
