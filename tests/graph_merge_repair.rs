@@ -1262,7 +1262,7 @@ async fn decision_cli_hold_release_invalidates_prior_merge_consent_on_daemon_res
 common::e2e! {
 async fn an_invalid_embedded_worker_executable_stops_the_scheduler_without_retrying() {
     let guard = common::home_lock().await;
-    let mut fx = common::fixture(guard, common::Judges::Unanimous, false);
+    let mut fx = common::queue_chat_fixture(guard);
     fx.config.disk.min_free_bytes = 0;
     fx.config.disk.auto_fold = false;
     fx.config.disk.cache_limit_bytes = 0;
@@ -1325,13 +1325,20 @@ async fn an_invalid_embedded_worker_executable_stops_the_scheduler_without_retry
     assert_eq!(active.len(), 1);
     assert_eq!(active[0].key, format!("task:{}", task.id));
     assert_eq!(active[0].status, magi::worker::Status::Starting);
-    magi::notices::Notices::open()
+    let notice = magi::notices::Notices::open()
         .get(&magi::notices::id_of("loop:worker-startup"))
-        .expect("startup failure must leave a durable report for the operations chat");
+        .expect("startup failure must leave a durable attention report");
+    assert_eq!(notice.delivered, notice.generation);
+    let saved = queue.get(&task.id).unwrap();
+    let chat = magi::talk::Talks::at(home.join("talks"))
+        .get(saved.chat.as_deref().expect("failure must reserve a task chat"))
+        .unwrap();
+    assert_eq!(chat.pending_messages.len(), 1);
+    assert!(chat.pending.contains("Scheduler dispatch stopped"));
+    assert!(!chat.pending.contains("worker executable rejected hidden arguments"));
     let worker_log = home.join("workers/jobs").join(&active[0].id).join("worker.log");
     assert!(std::fs::read_to_string(worker_log).unwrap()
         .contains("worker executable rejected hidden arguments"));
-    let saved = queue.get(&task.id).unwrap();
     assert_eq!(saved.attempts, 0);
     assert!(saved.runs.is_empty());
     assert!(queue.claim(&task.id).is_ok(), "the stopped dispatcher releases its queue claim");

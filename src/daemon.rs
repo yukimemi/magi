@@ -5326,6 +5326,15 @@ fn task_worker_spawn_error(home: &Path, request: &TaskWorker, error: anyhow::Err
             format!("Task {} worker could not be started or acknowledged. Scheduler dispatch stopped; already reserved workers may still complete. Inspect the local execution log and reservation worker.log for startup details.", request.task),
         ).link(Link::Task { id: request.task.clone() }),
     );
+    // Dispatch is about to stop. Persist the report in the chat now, without
+    // relying on another scheduler tick or starting another worker through
+    // the failing spawn path.
+    crate::notice_delivery::sweep(
+        &Queue::at(request.queue.clone()),
+        &crate::talk::Talks::at(home.join("talks")),
+        home,
+        &request.opts.repo,
+    );
     Err(error).with_context(|| {
         format!(
             "cannot start task {} worker; dispatcher stopped; any unacknowledged reservation remains occupied",
@@ -5598,8 +5607,8 @@ async fn poll(
             {
                 Ok(job) => job,
                 Err(error) => {
-                    task_worker_spawn_error(home, &request, error)?;
                     drop(claim);
+                    task_worker_spawn_error(home, &request, error)?;
                     resync = true;
                     break;
                 }
@@ -8438,10 +8447,17 @@ mod tests {
     #[test]
     fn an_unacknowledged_own_reservation_stops_dispatch_without_cancelling_the_child() {
         let home = tempfile::tempdir().unwrap();
+        let queue = Queue::at(home.path().join("queue"));
+        let talks = crate::talk::Talks::at(home.path().join("talks"));
+        let mut task = task();
+        let mut chat = crate::talk::seeded_for_test("startup-chat", task.repo.clone());
+        talks.put(&mut chat).unwrap();
+        task.chat = Some(chat.id.clone());
+        queue.put(&mut task).unwrap();
         let request = TaskWorker {
             opts: Opts::default(),
             queue: home.path().join("queue"),
-            task: "startup".into(),
+            task: task.id.clone(),
             lane: PermitKind::Ordinary,
             standalone: false,
         };
@@ -8478,6 +8494,11 @@ mod tests {
                 id: request.task.clone()
             })
         );
+        let chat = talks.get(&chat.id).unwrap();
+        assert_eq!(chat.pending_messages.len(), 1);
+        assert!(chat.pending.contains("Scheduler dispatch stopped"));
+        assert!(!chat.pending.contains("private-error-detail"));
+        assert_eq!(notices[0].delivered, notices[0].generation);
         assert!(format!("{error:#}").contains("private-error-detail"));
     }
 
