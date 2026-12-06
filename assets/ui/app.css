@@ -2809,22 +2809,23 @@ details.panel > summary + * { margin-top: var(--s2); }
 /* ---- Runs page: toolbar, tabs, timeline, deliberation strip ---------------- *
  * Scoped to #view-runs / #view-run so Queue and Chat keep the shared rules. */
 #view-runs .runs-main { gap: var(--s3); }
-#view-runs .runs-toolbar {
+:is(#view-runs, #view-queue) .runs-toolbar {
   display: flex; flex-direction: column; gap: var(--s2);
   padding: var(--s2);
   background: var(--sunk); border: 1px solid var(--line); border-radius: var(--radius);
 }
-#view-runs .runs-toolbar-row { display: flex; flex-wrap: wrap; gap: var(--s2); align-items: center; }
-#view-runs .runs-toolbar .queue-search { flex: 1 1 14rem; margin: 0; min-width: 0; }
-#view-runs .runs-scope { flex: 1 1 10rem; min-width: 0; }
-#view-runs .runs-scope select {
+#view-queue .runs-toolbar { margin-bottom: var(--s3); }
+:is(#view-runs, #view-queue) .runs-toolbar-row { display: flex; flex-wrap: wrap; gap: var(--s2); align-items: center; }
+:is(#view-runs, #view-queue) .runs-toolbar .queue-search { flex: 1 1 14rem; margin: 0; min-width: 0; }
+:is(#view-runs, #view-queue) .runs-scope { flex: 1 1 10rem; min-width: 0; }
+:is(#view-runs, #view-queue) .runs-scope select {
   width: 100%; min-height: var(--tap); margin: 0; padding: 0 var(--s3);
   font: 600 var(--t3)/1.3 var(--sans); color: var(--ink-2);
   background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-sm);
   text-overflow: ellipsis;
 }
-#view-runs .runs-scope select[data-active] { color: var(--ink); border-color: var(--edge); }
-#view-runs .runs-toolbar .state-chips { background: transparent; }
+:is(#view-runs, #view-queue) .runs-scope select[data-active] { color: var(--ink); border-color: var(--edge); }
+:is(#view-runs, #view-queue) .runs-toolbar .state-chips { background: transparent; }
 #view-runs .runs-toolbar .runs-filter { border: 0; }
 
 /* Tabs: an underlined row, one tab per hash route. */
