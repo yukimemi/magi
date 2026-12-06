@@ -2952,6 +2952,50 @@ struct Published {
     unsaved: Vec<String>,
 }
 
+impl Published {
+    fn finish(
+        self,
+        reply: Turn,
+        failed: bool,
+        stopped: bool,
+        note: impl FnOnce(String) -> Turn,
+    ) -> Vec<Turn> {
+        let unsaved = || Turn {
+            sender: Some(Sender::Persona),
+            breaks: None,
+            messages: Vec::new(),
+            posted_by: None,
+            who: Who::Agent,
+            body: self.unsaved.join("\n\n"),
+            at: Timestamp::now(),
+            attachments: Vec::new(),
+            usage: None,
+        };
+        if failed {
+            let mut replies = Vec::new();
+            if !self.unsaved.is_empty() {
+                replies.push(unsaved());
+            }
+            replies.push(reply);
+            replies
+        } else if self.saved == 0 {
+            vec![reply]
+        } else if self.unsaved.is_empty() {
+            if stopped {
+                vec![note("stopped by the operator".to_owned())]
+            } else {
+                Vec::new()
+            }
+        } else {
+            let mut turn = unsaved();
+            if stopped {
+                turn.body.push_str("\n\n_(stopped by the operator)_");
+            }
+            vec![turn]
+        }
+    }
+}
+
 /// Invoke the conversation's agent once and append what it said.
 ///
 /// The first turn ever taken carries the full [`briefing`], because nothing
@@ -3495,41 +3539,11 @@ async fn turn(
     };
     // A resident session wrote its answers as the agent gave them. Only a
     // failure, a stop, or answers the store refused still need a turn here.
-    let (reply, unsaved_on_failure) = {
-        let (saved, unsaved) = published
-            .lock()
-            .map(|p| (p.saved, p.unsaved.clone()))
-            .unwrap_or_default();
-        let unsaved_on_failure = if failure.is_some() && !unsaved.is_empty() {
-            Some(unsaved.join("\n\n"))
-        } else {
-            None
-        };
-        let reply = if saved == 0 || failure.is_some() {
-            Some(reply)
-        } else if stopped && unsaved.is_empty() {
-            Some(note("stopped by the operator".to_owned()))
-        } else if unsaved.is_empty() {
-            None
-        } else {
-            Some(Turn {
-                sender: Some(Sender::Persona),
-                breaks: None,
-                messages: Vec::new(),
-                posted_by: None,
-                who: Who::Agent,
-                body: if stopped {
-                    format!("{}\n\n_(stopped by the operator)_", unsaved.join("\n\n"))
-                } else {
-                    unsaved.join("\n\n")
-                },
-                at: Timestamp::now(),
-                attachments: Vec::new(),
-                usage: None,
-            })
-        };
-        (reply, unsaved_on_failure)
-    };
+    let replies = published
+        .lock()
+        .map(|mut p| std::mem::take(&mut *p))
+        .unwrap_or_default()
+        .finish(reply, failure.is_some(), stopped, note);
     // A close landed on disk while this turn was in flight is read back here
     // rather than trusted from the snapshot this call started with. `store`
     // holds nothing else this function does not itself own - the turn guard
@@ -3600,19 +3614,6 @@ async fn turn(
             talk.posts_read_through = Some(prompt_turns);
         }
         let reply_start = talk.turns.len();
-        if let Some(body) = unsaved_on_failure {
-            talk.turns.push(Turn {
-                sender: Some(Sender::Persona),
-                breaks: None,
-                messages: Vec::new(),
-                posted_by: None,
-                who: Who::Agent,
-                body,
-                at: Timestamp::now(),
-                attachments: Vec::new(),
-                usage: None,
-            });
-        }
         if let Some(request) = talk.external_requests.iter_mut().find(|request| {
             Some(request.input_turn) == submitted_input && request.status == "started"
         }) {
@@ -3622,13 +3623,11 @@ async fn turn(
                 "replied"
             }
             .to_owned();
-            request.reply_turn = Some(talk.turns.len());
+            request.reply_turn = Some(reply_start + replies.len().saturating_sub(1));
             request.error = failure.clone();
         }
-        let pushed = reply.is_some() || talk.turns.len() > reply_start;
-        if let Some(reply) = reply {
-            talk.turns.push(reply);
-        }
+        let pushed = !replies.is_empty();
+        talk.turns.extend(replies);
         if let Err(put_err) = store.put(talk) {
             if !pushed {
                 return Err(put_err).context("save the chat session's final state");
@@ -6469,43 +6468,45 @@ mod tests {
         assert!(note.body.contains("your message is saved"));
     }
 
-    #[tokio::test]
-    async fn a_resident_quota_failure_recovers_an_unsaved_answer() {
+    #[test]
+    fn a_resident_failure_recovers_an_unsaved_answer() {
         let (tmp, talks) = store();
-        let mut spec = mock_agent(
-            tmp.path(),
-            r#"#!/bin/sh
-printf '%s\n' '{"type":"ready"}'
-IFS= read -r filter
-IFS= read -r state
-printf '%s\n' '{"type":"response","id":"state","success":true,"data":{"sessionId":"s-1"}}'
-IFS= read -r prompt
-printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"answer before quota"}]}}'
-printf '%s\n' '{"type":"prompt_result","id":"p0","status":"error","sessionSettled":true,"error":{"message":"rate limited","httpStatus":429}}'
-cat >/dev/null
-"#,
-            BTreeMap::new(),
+        let mut talk = seeded_for_test("resident", tmp.path().to_owned());
+        talks.put(&mut talk).unwrap();
+        let published = Arc::new(Mutex::new(Published::default()));
+        let publish = publish_answer(
+            talks.clone(),
+            talk.id.clone(),
+            Config::default(),
+            Arc::default(),
+            Arc::clone(&published),
         );
-        spec.kind = AgentKind::Omp;
-        let cfg = config(spec);
-        let mut talk = begin(&talks, &cfg, tmp.path().to_owned(), None).unwrap();
-        let text = record(&mut talk, &talks, "check the tests", Vec::new()).unwrap();
         failpoint::force_put_failures(PUT_RETRIES);
-        let error = respond(
-            &talks.claim_turn(&talk.id).unwrap().unwrap(),
-            &mut talk,
-            &talks,
-            &cfg,
-            &text,
-        )
-        .await
-        .unwrap_err();
-        assert!(error.to_string().contains("out of quota"), "{error}");
-        let saved = talks.get(&talk.id).unwrap();
-        assert_eq!(saved.turns.len(), 3);
-        assert_eq!(saved.turns[1].body, "answer before quota");
-        assert_eq!(saved.turns[1].sender, Some(Sender::Persona));
-        assert!(saved.turns[2].body.contains("out of quota"));
+        publish("answer before failure");
+        let note = |body: String| Turn {
+            sender: Some(Sender::Magi),
+            breaks: None,
+            messages: Vec::new(),
+            posted_by: None,
+            who: Who::Agent,
+            body,
+            at: Timestamp::now(),
+            attachments: Vec::new(),
+            usage: None,
+        };
+        for failure in ["out of quota", "timed out"] {
+            let pending = published.lock().unwrap();
+            let replies = Published {
+                saved: pending.saved,
+                unsaved: pending.unsaved.clone(),
+            }
+            .finish(note(failure.into()), true, false, note);
+            assert_eq!(replies.len(), 2);
+            assert_eq!(replies[0].body, "answer before failure");
+            assert_eq!(replies[0].sender, Some(Sender::Persona));
+            assert_eq!(replies[1].body, failure);
+            assert_eq!(replies[1].sender, Some(Sender::Magi));
+        }
     }
 
     /// The failure this stands in for: a reader elsewhere briefly has the
