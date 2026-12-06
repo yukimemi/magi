@@ -136,7 +136,8 @@ pub(crate) fn establish_pending(
     let cfg = match cfg {
         Some(cfg) => cfg,
         None => {
-            discovered = Config::discover(&task.repo, explicit)?.0;
+            let repo = crate::talk_cwd::resolve_task_repo_for_config(talks.home(), task)?;
+            discovered = Config::discover(&repo, explicit)?.0;
             &discovered
         }
     };
@@ -354,14 +355,25 @@ fn destination_in_with_policy(
         if crate::id_reserve::path_exists(&talks.path_of(id))? {
             talks.get(id)
         } else {
+            let resolved = crate::talk_cwd::resolve_for_new_chat(talks.home(), id, repo)?;
             let discovered;
             let cfg = match cfg {
                 Some(cfg) => cfg,
                 None => {
-                    discovered = Config::discover(repo, explicit_config)?.0;
+                    discovered = Config::discover(&resolved.cwd, explicit_config)?.0;
                     &discovered
                 }
             };
+            let cwd_recovery = resolved.recovered.map(|rec| talk::CwdRecovery {
+                from_repo: repo.to_path_buf(),
+                recovered_cwd: rec.canonical_checkout,
+                git_common_dir: rec.git_common_dir,
+                source: rec.source,
+                previous_session: None,
+                migration_reason: None,
+                notice_posted: false,
+                recovered_at: jiff::Timestamp::now(),
+            });
             talk::begin_with_id(
                 talks,
                 cfg,
@@ -376,6 +388,8 @@ fn destination_in_with_policy(
                     id: id.to_owned(),
                     respect_deleted,
                     explicit_config: explicit_config.map(std::path::absolute).transpose()?,
+                    repo_identity: resolved.identity,
+                    cwd_recovery,
                 }),
             )
         }

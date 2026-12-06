@@ -514,9 +514,15 @@ async fn reconcile_with(
             Ok(None)
         };
     }
+    let observation_repo = if goal.repo.is_some() {
+        goal.effective_repo(&talk.repo).to_path_buf()
+    } else {
+        talk.execution_cwd(Some(talks.home()))
+            .unwrap_or_else(|_| talk.repo.clone())
+    };
     let observation = observe_with(
         talks.home(),
-        goal.effective_repo(&talk.repo),
+        &observation_repo,
         &goal.tasks,
         &goal.runs,
         &goal.watches,
@@ -577,7 +583,7 @@ pub(crate) async fn run_wake(
     // Conversation settings still control its seat, cwd and sandbox. Git and
     // forge observations use the goal target, and typed effects resolve against
     // their own verified task/run records, not this invocation configuration.
-    let cfg = talk.config()?;
+    let cfg = talk.config_in(Some(talks.home()))?;
     run_wake_with_config(talks, chat, id, generation, &cfg).await
 }
 

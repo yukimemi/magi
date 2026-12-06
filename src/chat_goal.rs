@@ -555,14 +555,15 @@ pub(crate) async fn apply(
                 .map(|goal| goal.rev);
             // An explicit dot means this conversation's directory. Do not
             // invoke task filing's implicit default-directory discovery.
+            let exec_cwd = talk.execution_cwd(Some(home))?;
             let path_selector = if selector == Path::new(".") {
-                talk.repo.as_path()
+                exec_cwd.as_path()
             } else {
                 selector
             };
             let selected = crate::repo_selector::resolve_repo_with_clone(
                 path_selector,
-                &talk.repo,
+                &exec_cwd,
                 None,
                 false,
             )

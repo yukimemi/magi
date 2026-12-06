@@ -834,6 +834,22 @@ Unlike a one-shot interview, Chat does not end when a task is filed: the agent
 runs `magi task add --solo` from inside the conversation, tells you the task
 id, and the conversation stays open for whatever comes up next.
 
+If a conversation was opened in a linked Git worktree that is later removed,
+Chat preserves its conversation ID, transcript, configuration rules and
+repository control scope and safely continues in the same repository's verified
+canonical non-bare checkout. New conversations persist durable Git repository
+identity at creation (and existing ones backfill it on their next live turn);
+older chats recover only when retained task, run, worktree or unpruned Git
+worktree metadata proves a single repository unambiguously, and fail with an
+explicit diagnostic otherwise (never guessing by directory name or remote URL,
+never recreating deleted worktrees, and never switching to an unrelated or
+replaced repository). When the working directory changes, magi starts a fresh
+session for the same agent with a one-time notice and passes prior turns as
+history only so earlier owner messages and approvals are never replayed; a
+resident `omp --mode rpc` session leaves cleanly if its worktree disappears so
+the next turn resumes in the recovered checkout. Task landing continues to use
+its own validated retained branch and head independently of chat cwd.
+
 ### Durable follow-through
 
 An explicit request for continuing work is saved as a goal, independently of

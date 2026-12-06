@@ -119,6 +119,7 @@ pub mod startup_reconcile;
 pub mod stats;
 mod stop_reason;
 pub mod talk;
+pub(crate) mod talk_cwd;
 pub mod task_chat;
 pub mod task_completion;
 pub mod task_decision;

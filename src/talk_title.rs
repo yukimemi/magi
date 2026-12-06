@@ -252,6 +252,9 @@ async fn generate(
     let body = prompt(talk, &identity);
     let artifacts = store.artifacts_of(&talk.id).join("title");
     let cache = cfg.cache_dir();
+    let Ok(exec_cwd) = talk.execution_cwd(Some(store.home())) else {
+        return None;
+    };
     let started = std::time::Instant::now();
     for spec in chain {
         let remaining = Duration::from_secs(30).saturating_sub(started.elapsed());
@@ -262,7 +265,7 @@ async fn generate(
         let inv = Invocation {
             coordination: cfg.coordination.as_ref(),
             fetched_base: None,
-            cwd: &talk.repo,
+            cwd: &exec_cwd,
             prompt: &body,
             timeout: remaining,
             allow_write: false,

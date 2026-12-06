@@ -297,7 +297,7 @@ pub async fn run_turn_worker(home: &std::path::Path, payload: serde_json::Value)
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 continue;
             }
-            let cfg = fresh.config()?;
+            let cfg = fresh.config_in(Some(talks.home()))?;
             let (text, turn_index) = if let Some(index) = recorded_turn {
                 let turn = fresh
                     .turns
@@ -630,6 +630,8 @@ command = ["sh", "-c", "cat >/dev/null; echo answered"]
                 id: "split-draft".into(),
                 respect_deleted: false,
                 explicit_config: Some(path),
+                repo_identity: None,
+                cwd_recovery: None,
             }),
         )
         .unwrap();

@@ -65,6 +65,11 @@ pub struct SeatState {
     /// An existing omp id without this field uses legacy lookup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub omp_session_dir: Option<PathBuf>,
+    /// Canonical working directory where this CLI session was established.
+    /// Absent on legacy records; inferred conservatively as the conversation's
+    /// stored `repo` path when checking resume compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_cwd: Option<PathBuf>,
 }
 
 impl SeatState {
@@ -78,6 +83,7 @@ impl SeatState {
             claude_session: Some(rng.uuid_v4()),
             captured_session: None,
             omp_session_dir: None,
+            session_cwd: None,
         }
     }
 }
@@ -717,9 +723,10 @@ async fn invoke_on_heap(
         .map(|(_, v)| std::ffi::OsString::from(v))
         .or_else(|| std::env::var_os("PATH"))
         .unwrap_or_default();
-    let program = crate::config::find_program_on(&plan.argv[0], &child_path).map_or_else(
+    let resolved_program = crate::config::find_program_on(&plan.argv[0], &child_path);
+    let program = resolved_program.as_ref().map_or_else(
         || plan.argv[0].clone().into(),
-        std::path::PathBuf::into_os_string,
+        |path| path.clone().into_os_string(),
     );
     let mut cmd = Command::new(program);
     cmd.args(plan.args(omp_session.as_ref().and_then(|session| session.dir(seat))))
@@ -818,8 +825,27 @@ async fn invoke_on_heap(
         crate::seat_process::Running::spawn
     };
     *spawn_attempted = true;
-    let spawned = spawn(cmd, lease, outputs)
-        .with_context(|| format!("spawn `{}` for seat {}", plan.argv[0], seat.key));
+    let cwd_state = match std::fs::metadata(inv.cwd) {
+        Ok(meta) if meta.is_dir() => "",
+        Ok(_) => " (not a directory)",
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => " (directory does not exist)",
+        Err(_) => " (directory inaccessible)",
+    };
+    let mode = if plan.rpc { " (omp rpc)" } else { "" };
+    let program_desc = match &resolved_program {
+        Some(path) if path.as_os_str() != plan.argv[0].as_str() => {
+            format!("`{}` ({})", plan.argv[0], path.display())
+        }
+        Some(_) => format!("`{}`", plan.argv[0]),
+        None => format!("`{}` (not found on PATH)", plan.argv[0]),
+    };
+    let spawned = spawn(cmd, lease, outputs).with_context(|| {
+        format!(
+            "spawn {program_desc}{mode} for seat {} in cwd `{}`{cwd_state}",
+            seat.key,
+            inv.cwd.display()
+        )
+    });
     let mut running = if isolated.is_some() {
         spawned.map_err(resource)?
     } else {
@@ -872,6 +898,10 @@ async fn invoke_on_heap(
             .context("omp rpc has no stdout")?;
         let session = omp_session.clone().expect("omp rpc session");
         let initial = seat.clone();
+        let rpc_session_cwd = inv
+            .cwd
+            .canonicalize()
+            .unwrap_or_else(|_| inv.cwd.to_path_buf());
         let driver = Box::pin(crate::omp_rpc::drive(
             writer,
             reader,
@@ -882,6 +912,7 @@ async fn invoke_on_heap(
                 let mut checkpoint = initial.clone();
                 session.clone().record(&mut checkpoint, reported, true)?;
                 checkpoint.turns += 1;
+                checkpoint.session_cwd = Some(rpc_session_cwd.clone());
                 Ok(checkpoint)
             },
         ));
@@ -1073,6 +1104,11 @@ async fn invoke_on_heap(
         extracted.text
     };
     seat.turns += 1;
+    seat.session_cwd = Some(
+        inv.cwd
+            .canonicalize()
+            .unwrap_or_else(|_| inv.cwd.to_path_buf()),
+    );
 
     Ok(AgentOutput {
         text,

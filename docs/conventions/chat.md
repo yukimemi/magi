@@ -667,3 +667,55 @@ off, such a goal's wake is refused by `admit_goal_operation`). And a goal
 establish/update is audited but neither needs nor spends the per-cause
 reservation; the chat registers the goal first, because the report stops
 matching once the recovery moves the task.
+
+## Deleted-worktree chat recovery
+
+`src/talk_cwd.rs`. `Talk::repo` remains the historical repository path and
+control scope; `Talk::repo_identity` (`RepoIdentity`: canonical
+`git_common_dir`, optional `canonical_checkout`, and optional `root_commit` to
+detect in-place repository replacement at the same path; `#[serde(default)]`,
+`talk::SCHEMA` unchanged) and `Talk::cwd_recovery` (`CwdRecovery`,
+`#[serde(default)]`) separate execution working directory resolution from
+repository affiliation.
+
+- **Capture and backfill.** `talk::begin_with_id` inspects the checkout
+  read-only (`git --no-optional-locks` with inherited `GIT_*` checkout/config
+  overrides stripped) and persists `repo_identity`. Existing legacy chats
+  backfill `repo_identity` on live turns. When `talk.repo` exists and no
+  saved identity is present, config discovery takes a zero-subprocess fast
+  path; list endpoints (`talk_rows`) never probe Git or scan legacy metadata.
+- **Single resolver (`talk_cwd::resolve`).** When `talk.repo` exists and is a
+  directory, a saved `repo_identity` still verifies the same `git_common_dir`
+  and refuses replaced checkouts. When `talk.repo` is missing (`NotFound`),
+  saved identity or unambiguous legacy metadata resolves only the repository's
+  verified main non-bare checkout (`absolute-git-dir == git-common-dir`,
+  non-bare, non-prunable, not `repo_clone::acquisition_incomplete`).
+- **Legacy recovery is strictly evidence-based.** When `repo_identity` is
+  absent, recovery collects `git_common_dir` proofs from associated tasks and
+  runs (`RunState` with exact `run.repo` match and surviving candidate/review
+  worktree, exact `ForeignCheckout.path` match, and exact unpruned
+  `<common>/worktrees/*/gitdir` path match). Reassigned runs whose assignment
+  repository differs from `talk.repo` are excluded. Name or remote URL matches
+  are never used. Zero matches, multiple conflicting repositories,
+  inaccessible directories, bare repositories, incomplete clones and replaced
+  checkouts fail closed with an explicit actionable error.
+- **Explicit session migration.** `SeatState::session_cwd` (`#[serde(default)]`)
+  records where a CLI session was established (legacy seats conservatively
+  assume `talk.repo`). Same cwd resumes the existing seat; an incompatible
+  cwd migrates to a fresh session for the same agent with a `# Session
+  continuity notice` marking prior turns as historical context only (never
+  replaying earlier owner messages, `/apply` confirmations or approvals). A
+  launch failure before any answer is saved restores the previous seat rather
+  than discarding it. Recovery metadata and a one-time transcript notice are
+  saved atomically under `Talks::guard` (including inside `publish_answer`).
+  A resident `omp --mode rpc` process exits cleanly (`Poll::Exit`) without
+  consuming queued drafts if its running cwd disappears or becomes
+  incompatible.
+- **Scope and diagnostics.** Control scope (`Talk::repo`, `git::same_checkout`,
+  explicit `--repo` goal targets) and task landing (validated retained branch
+  and head) remain independent of chat cwd recovery. Only chat execution
+  paths (agent turns, config discovery preserving `explicit_config` and
+  `<remote>/<base>`, title generation, inherited chat merge/reassign/goal
+  observation and PR evidence lookups) use the resolved cwd. Both print-mode
+  and RPC spawn failures surface executable, resolved path, seat, cwd and the
+  underlying OS error chain (`{e:#}`).

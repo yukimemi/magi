@@ -282,9 +282,12 @@ pub(crate) fn admit(home: &Path, talks: &Talks, talk: &str, action: &Request) ->
                 .find(|goal| goal.id == id)
                 .context("unknown goal")?;
             goal.admit(generation)?;
-            goal.effective_repo(&conversation.repo).to_path_buf()
+            match &goal.repo {
+                Some(explicit) => explicit.clone(),
+                None => conversation.execution_cwd(Some(home))?,
+            }
         }
-        _ => conversation.repo,
+        _ => conversation.execution_cwd(Some(home))?,
     };
     let dir = home.join("chat-controls").join(talk);
     std::fs::create_dir_all(&dir)?;

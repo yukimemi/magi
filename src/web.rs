@@ -8939,7 +8939,7 @@ async fn question_consult(
                 // must leave no consult record or draft behind, or a retry would
                 // see `fresh == false` and never start the turn.
                 let cfg = if q.consult.is_none() {
-                    Some(talk.config()?)
+                    Some(talk.config_in(Some(&ui.home))?)
                 } else {
                     None
                 };
@@ -8960,7 +8960,7 @@ async fn question_consult(
                             let talk = ui.talks.get(&talk.id)?;
                             let cfg = match cfg {
                                 Some(cfg) => cfg,
-                                None => talk.config()?,
+                                None => talk.config_in(Some(&ui.home))?,
                             };
                             Some((talk, cfg, turn_guard))
                         }
@@ -9222,7 +9222,7 @@ impl TalkView {
     /// Reads the talk's repository config itself; a config that cannot be
     /// read leaves the window unknown but never fails the conversation.
     fn new(talk: Talk, thinking: bool, ui: &Ui) -> Self {
-        let cfg = talk.config().ok();
+        let cfg = talk.config_in(Some(&ui.home)).ok();
         Self::with_config(talk, thinking, cfg.as_ref(), &ui.home, &ui.references)
     }
 
@@ -9732,7 +9732,7 @@ async fn talk_sections(
                 })
             })
             .collect();
-        let cfg = talk.config().ok();
+        let cfg = talk.config_in(Some(&ui.home)).ok();
         let roster: Vec<_> = cfg
             .as_ref()
             .map(|cfg| {
@@ -9790,7 +9790,7 @@ async fn talk_detail(
         let goal_link = talk_goal_link(&talk, &ui.queue, &ui.runs);
         let goal_link_for = talk.updated_at;
         let tasks = tasks.into_iter().map(TaskView::from).collect();
-        let cfg = talk.config().ok();
+        let cfg = talk.config_in(Some(&ui.home)).ok();
         let roster = cfg
             .as_ref()
             .map(|cfg| {
@@ -10028,7 +10028,7 @@ async fn talk_say(
                             // it.
                             let claim = match ui.begin_queued_talk_turn(&id)? {
                                 Some(turn_guard) => {
-                                    let cfg = talk.config()?;
+                                    let cfg = talk.config_in(Some(&ui.home))?;
                                     Some((talk.clone(), cfg, turn_guard))
                                 }
                                 None => None,
@@ -10087,7 +10087,7 @@ async fn talk_say(
         let id = id.clone();
         blocking(move || {
             let talk = ui.talks.get(&id)?;
-            let cfg = talk.config()?;
+            let cfg = talk.config_in(Some(&ui.home))?;
             Ok((talk, cfg))
         })
         .await?
@@ -10248,7 +10248,7 @@ async fn talk_pending_resume(
                 if talk.pending.is_empty() && talk.pending_attachments.is_empty() {
                     return Err(ApiError::conflict("there is no queued draft to resume"));
                 }
-                let cfg = talk.config()?;
+                let cfg = talk.config_in(Some(&ui.home))?;
                 Ok((talk, cfg))
             })
             .await?
@@ -10525,7 +10525,7 @@ async fn talk_pending_edit(
                 }
                 let claim = match ui.begin_queued_talk_turn(&id)? {
                     Some(turn_guard) => {
-                        let cfg = talk.config()?;
+                        let cfg = talk.config_in(Some(&ui.home))?;
                         Some((talk.clone(), cfg, id.clone(), turn_guard))
                     }
                     None => None,
@@ -10586,7 +10586,7 @@ async fn talk_agent(
         let cfg = {
             let ui = Arc::clone(&ui);
             let id = id.clone();
-            blocking(move || Ok(ui.talks.get(&id)?.config()?)).await?
+            blocking(move || Ok(ui.talks.get(&id)?.config_in(Some(&ui.home))?)).await?
         };
         // Refuse before taking the claim; see `talk_implementers`.
         {
@@ -10675,7 +10675,7 @@ async fn talk_persona(
         let cfg = {
             let ui = Arc::clone(&ui);
             let id = id.clone();
-            blocking(move || Ok(ui.talks.get(&id)?.config()?)).await?
+            blocking(move || Ok(ui.talks.get(&id)?.config_in(Some(&ui.home))?)).await?
         };
         // Refuse before taking the claim; see `talk_implementers`.
         {
@@ -10766,7 +10766,7 @@ async fn talk_implementers(
         let cfg = {
             let ui = Arc::clone(&ui);
             let id = id.clone();
-            blocking(move || Ok(ui.talks.get(&id)?.config()?)).await?
+            blocking(move || Ok(ui.talks.get(&id)?.config_in(Some(&ui.home))?)).await?
         };
         // Refuse a request that cannot succeed before taking the claim: a claim
         // taken for it is handed to `drain_loop`, which holds the talk busy for a
@@ -11384,7 +11384,7 @@ async fn talk_avatar(
             .filter(|p| !p.is_empty())
             .unwrap_or(&talk.persona)
             .to_owned();
-        let specs = match talk.config() {
+        let specs = match talk.config_in(Some(&ui.home)) {
             Ok(cfg) => cfg.talk.personas,
             Err(e) => {
                 tracing::warn!("avatar: cannot read the config for talk {id}: {e:#}");

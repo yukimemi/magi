@@ -466,10 +466,21 @@ async fn collect_outcome(
     };
     let pr = match &run {
         Evidence::Known(v) => match v.pointer("/pr/url").and_then(|v| v.as_str()) {
-            Some(url) => match lookup(&task.repo, url).await {
-                Ok(v) => Evidence::Known(v),
-                Err(e) => Evidence::Unavailable(format!("gh pr view {url}: {e:#}")),
-            },
+            Some(url) => {
+                let pr_cwd = if task.repo.is_dir() {
+                    task.repo.clone()
+                } else if crate::talk_cwd::paths_match(&task.repo, &talk.repo) {
+                    talk.execution_cwd(Some(home))
+                        .unwrap_or_else(|_| task.repo.clone())
+                } else {
+                    crate::talk_cwd::resolve_task_repo_for_config(home, &task)
+                        .unwrap_or_else(|_| task.repo.clone())
+                };
+                match lookup(&pr_cwd, url).await {
+                    Ok(v) => Evidence::Known(v),
+                    Err(e) => Evidence::Unavailable(format!("gh pr view {url}: {e:#}")),
+                }
+            }
             None => Evidence::Unavailable(
                 "run.json has no PR URL; PR creation/merge is not established".into(),
             ),
@@ -791,8 +802,9 @@ fn recipients(task: &Task, key: &str) -> Vec<String> {
 }
 
 /// Whether a task not filed by a chat may get its completion chat reserved.
-fn completion_chat_enabled(task: &Task, explicit_config: Option<&Path>) -> Result<bool> {
-    let (cfg, _) = crate::config::Config::discover(&task.repo, explicit_config)?;
+fn completion_chat_enabled(home: &Path, task: &Task, explicit_config: Option<&Path>) -> Result<bool> {
+    let repo = crate::talk_cwd::resolve_task_repo_for_config(home, task)?;
+    let (cfg, _) = crate::config::Config::discover(&repo, explicit_config)?;
     Ok(cfg.talk.completion_chat)
 }
 
@@ -859,7 +871,7 @@ pub fn sweep(
                 .filed_by_chat()
                 .and_then(|id| talks.get(id).ok())
                 .is_some_and(|talk| {
-                    talk.config()
+                    talk.config_in(Some(talks.home()))
                         .is_ok_and(|cfg| cfg.talk.standing_authorization)
                 });
         if !recurrence && task.chat_notice_due().is_none() {
@@ -868,7 +880,7 @@ pub fn sweep(
         // Unfiled-by-chat completions need a chat before anything is recorded.
         let mut disabled = false;
         if task.filed_by_chat().is_none() {
-            match completion_chat_enabled(&task, explicit_config) {
+            match completion_chat_enabled(home, &task, explicit_config) {
                 Ok(true)
                     if task.chat.is_none() || task.chat_reservation == ChatReservation::Pending =>
                 {
