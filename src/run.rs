@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
-use jiff::{Timestamp, Zoned};
+use jiff::{Timestamp, ZonedDateTime};
 use serde::{Deserialize, Serialize};
 
 use crate::agent::SeatState;
@@ -2491,7 +2491,7 @@ impl LivenessAssessment {
     #[must_use]
     pub fn observed_local(&self) -> String {
         self.observed_at
-            .to_zoned(jiff::tz::TimeZone::system())
+            .to_zoned_datetime(jiff::tz::TimeZone::system())
             .strftime("%Y-%m-%d %H:%M:%S")
             .to_string()
     }
@@ -4803,7 +4803,7 @@ impl RunState {
     /// Local-time creation stamp for reports.
     pub fn created_local(&self) -> String {
         self.created_at
-            .to_zoned(jiff::tz::TimeZone::system())
+            .to_zoned_datetime(jiff::tz::TimeZone::system())
             .strftime("%Y-%m-%d %H:%M:%S")
             .to_string()
     }
@@ -5072,7 +5072,7 @@ pub fn latest_id() -> Option<String> {
 /// collisions: production creation must use `RunState::reserve` before the id
 /// escapes, reserving both the full id and its branch/worktree suffix on disk.
 fn new_id() -> String {
-    let stamp = Zoned::now().strftime("%Y%m%d-%H%M%S");
+    let stamp = ZonedDateTime::now().strftime("%Y%m%d-%H%M%S");
     let entropy = crate::rng::entropy();
     format!("{stamp}-{:04x}", (entropy ^ (entropy >> 32)) & 0xffff)
 }

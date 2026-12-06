@@ -7749,7 +7749,7 @@ async fn stats_get(
         }
         let daily = stats::daily(
             scoped,
-            jiff::Zoned::now().date(),
+            jiff::ZonedDateTime::now().date(),
             &jiff::tz::TimeZone::system(),
             STATS_DAILY_DAYS,
         );

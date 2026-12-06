@@ -7503,7 +7503,7 @@ fn parse_reset_hint_zoned(text: &str, now: Timestamp) -> Option<Timestamp> {
     let (hour, minute) = parse_12h_clock(&text[..open])?;
     let tz = jiff::tz::TimeZone::get(zone).ok()?;
     let candidate = now
-        .to_zoned(tz)
+        .to_zoned_datetime(tz)
         .with()
         .hour(hour)
         .minute(minute)
@@ -7565,7 +7565,7 @@ fn parse_dated_window(window: &[&str], trailing: Option<&&str>) -> Option<Timest
     let date = jiff::civil::Date::new(year, month, day).ok()?;
     let candidate = date
         .at(hour, minute, 0, 0)
-        .to_zoned(jiff::tz::TimeZone::UTC)
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
         .ok()?;
     Some(candidate.timestamp())
 }

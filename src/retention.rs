@@ -3337,7 +3337,7 @@ mod tests {
                     let lease = OutputLease::borrow(&wt).unwrap().unwrap();
                     let file = lease._file.try_clone().unwrap();
                     drop(lease);
-                    file.set_modified(std::time::SystemTime::from(recent))
+                    file.set_modified(std::time::SystemTime::try_from(recent).unwrap())
                         .unwrap();
                 }
                 _ => {
@@ -3358,7 +3358,8 @@ mod tests {
                     } else {
                         recent
                     };
-                    file.set_modified(std::time::SystemTime::from(at)).unwrap();
+                    file.set_modified(std::time::SystemTime::try_from(at).unwrap())
+                        .unwrap();
                 }
             }
             let mut disk = Fx::disk();

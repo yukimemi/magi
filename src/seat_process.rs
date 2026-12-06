@@ -316,7 +316,11 @@ fn stop(child: &mut Child, group: Option<u32>, owner: Option<&std::ffi::OsStr>) 
         descendants.insert(pid, None);
         let mut groups = BTreeSet::from([pid]);
         loop {
-            let mut system = System::new();
+            let Ok(mut system) = System::new() else {
+                // Initialization failure, like an unreadable table, is unknown.
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                continue;
+            };
             system.refresh_processes_specifics(
                 ProcessesToUpdate::All,
                 true,
@@ -360,7 +364,10 @@ fn stop(child: &mut Child, group: Option<u32>, owner: Option<&std::ffi::OsStr>) 
             }
         }
         loop {
-            let mut system = System::new();
+            let Ok(mut system) = System::new() else {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                continue;
+            };
             system.refresh_processes_specifics(
                 ProcessesToUpdate::All,
                 true,
