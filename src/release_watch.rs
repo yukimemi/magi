@@ -1,10 +1,8 @@
 //! Watches every open release-bump pull request until it lands.
 //!
-//! [`crate::bump`] opens a `chore/release-vX.Y.Z` pull request with auto-merge
-//! armed and then stops looking. A required check that goes red (a flaky
-//! windows or browser job) leaves auto-merge waiting forever, and nothing
-//! pages anybody because the notices there only fire when the pull request
-//! cannot be *opened*. This module is the part that keeps looking.
+//! [`crate::bump`] opens a `chore/release-vX.Y.Z` pull request; this watcher
+//! reruns failed checks, waits for green and lands the approved head through
+//! the ordinary repository/target landing lane, without arming auto-merge.
 //!
 //! It runs inside `magi serve` as its own task, like [`crate::waiter`], and is
 //! tied to no run: a pending bump is coalesced across runs and outlives the
@@ -21,8 +19,9 @@
 //!   never reruns twice; if the call then fails, the cost is one escalation to
 //!   a human, never a rerun loop.
 //! - **Escalation is a notice plus a question** ([`crate::bump::NOTICE_NODE`],
-//!   no `cwd`, no run). Nothing is ever merged, closed or pushed: the watcher
-//!   only reruns jobs. Silence is a hold. The owner's choice is applied by the
+//!   no `cwd`, no run). When CI is expected, red or unknown checks never
+//!   authorize a merge.
+//!   Silence is a hold. The owner's choice is applied by the
 //!   watcher itself on its next lap, recorded in `WatchState::applied` so an
 //!   answer is applied once.
 //! - **`[release] mode = "local"` replaces all of the above for that
@@ -115,10 +114,10 @@ pub(crate) struct WatchState {
     pub ignored: bool,
     /// Question ids whose answer was already applied.
     pub applied: Vec<String>,
-    /// Local mode: the head the open (or last) approval question was about.
+    /// The head the open (or last) approval question was about.
     pub asked_head: Option<String>,
-    /// Local mode: the head the owner held or whose merge was refused; no new
-    /// approval question until the head moves.
+    /// The head the owner held or whose merge was definitively refused.
+    /// No new approval question until the head moves.
     pub held_head: Option<String>,
     /// Local mode: the run that opened this release PR, so a failed release can
     /// hold the task that run finished (the daemon marks it Done at the merge).
@@ -131,6 +130,14 @@ pub(crate) struct WatchState {
     /// Set when this pull request was last seen as a local-mode release, so a
     /// lap that cannot read the config does not fall back to Actions rules.
     pub local: bool,
+    /// An Actions-mode approval uses the same head fields as local mode.
+    pub actions_approval: bool,
+    /// Target branch of a possibly submitted merge. Saved before the lane
+    /// receipt, so even a restart after retargeting can find that receipt.
+    pub merge_base: Option<String>,
+    /// Asynchronous update request (old head and submission time). Kept
+    /// through final CI; a restart observes it rather than replaying it.
+    pub base_update: Option<(String, i64)>,
 }
 
 impl WatchState {
@@ -140,9 +147,8 @@ impl WatchState {
     fn is_local(&self) -> bool {
         self.local
             || self.run.is_some()
-            || self.asked_head.is_some()
-            || self.held_head.is_some()
             || self.job.is_some()
+            || (!self.actions_approval && (self.asked_head.is_some() || self.held_head.is_some()))
     }
 }
 
@@ -313,7 +319,7 @@ fn question_detail(snap: &RollupView, why: Why, st: &WatchState) -> String {
          - `{RERUN_AGAIN}`: rerun the failed jobs once more.\n\
          - `{HOLD}`: stay quiet until a check or the head changes.\n\
          - `{LEAVE_IT}`: stop watching this pull request.\n\n\
-         Nothing is merged or pushed by magi; silence is a hold.\n",
+         Red checks never authorize a merge; silence is a hold.\n",
         st.reruns.len()
     ));
     if failed_workflows(snap).is_empty() {
@@ -382,19 +388,22 @@ pub(crate) fn decide_local(
 
 /// Start watching a release pull request before the first lap sees it, so one
 /// merged within a lap of being opened still gets released. Never overwrites.
-pub(crate) fn register(home: &Path, repo: &Path, url: &str, run: &str) {
+pub(crate) fn register(home: &Path, repo: &Path, url: &str, run: &str, local: bool) {
     let Some(pr) = pr_key(url) else {
         return;
     };
     let w = Watcher::new(Box::new(GhForge), home.to_path_buf());
+    let Ok(Some(_claim)) = w.claim(&pr) else {
+        return;
+    };
     if w.state_path(&pr).exists() {
         return;
     }
     let st = WatchState {
         repo: repo.to_string_lossy().into_owned(),
         url: url.to_owned(),
-        run: Some(run.to_owned()),
-        local: true,
+        run: local.then(|| run.to_owned()),
+        local,
         ..WatchState::default()
     };
     w.save(&pr, &st);
@@ -575,8 +584,40 @@ pub(crate) trait ReleaseForge: Send + Sync {
     fn info<'a>(&'a self, _repo: &'a Path, url: &'a str) -> Fut<'a, Result<PrInfo>> {
         Box::pin(async move { bail!("no pull request info for {url}") })
     }
-    /// Merge `url` (squash, delete branch) pinned to `head`. `Ok(true)` once
-    /// the forge says it merged, `Ok(false)` when it did not.
+    fn base<'a>(&'a self, repo: &'a Path, url: &'a str) -> Fut<'a, Result<String>>;
+    /// An existing forge-side auto-merge reservation (from older magi).
+    fn armed_base<'a>(&'a self, _repo: &'a Path, _url: &'a str) -> Fut<'a, Result<Option<String>>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn disarm<'a>(&'a self, _repo: &'a Path, url: &'a str) -> Fut<'a, Result<()>> {
+        Box::pin(async move { bail!("cannot disable auto-merge of {url}") })
+    }
+    fn merge_ready<'a>(
+        &'a self,
+        _repo: &'a Path,
+        _url: &'a str,
+        _base: &'a str,
+        _head: &'a str,
+        _local: bool,
+    ) -> Fut<'a, Result<ReleaseReadiness>> {
+        Box::pin(async { Ok(ReleaseReadiness::Ready) })
+    }
+    /// Ask the forge to merge the current base into exactly `head`.
+    /// `Ok(false)` is an explicit HTTP refusal, not a lost response.
+    fn update_branch<'a>(
+        &'a self,
+        _repo: &'a Path,
+        url: &'a str,
+        _head: &'a str,
+    ) -> Fut<'a, Result<bool>> {
+        Box::pin(async move { bail!("cannot update release branch of {url}") })
+    }
+    /// Wait between reads during the coordinated base update and CI.
+    fn poll_update(&self) -> Fut<'_, ()> {
+        Box::pin(tokio::time::sleep(land::POLL))
+    }
+    /// Submit a merge pinned to `head`. `Ok(true)` means accepted, not
+    /// necessarily merged; `Ok(false)` is reserved for definitive refusal.
     fn merge<'a>(&'a self, _repo: &'a Path, url: &'a str, _head: &'a str) -> Fut<'a, Result<bool>> {
         Box::pin(async move { bail!("cannot merge {url}") })
     }
@@ -688,6 +729,94 @@ impl ReleaseForge for GhForge {
         })
     }
 
+    fn base<'a>(&'a self, repo: &'a Path, url: &'a str) -> Fut<'a, Result<String>> {
+        Box::pin(land::pr_base(repo, url))
+    }
+
+    fn armed_base<'a>(&'a self, repo: &'a Path, url: &'a str) -> Fut<'a, Result<Option<String>>> {
+        Box::pin(async move {
+            let view = release_merge_view(repo, url).await?;
+            if view["state"] != "OPEN" {
+                return Ok(None);
+            }
+            if view
+                .get("autoMergeRequest")
+                .ok_or_else(|| anyhow::anyhow!("missing auto-merge state"))?
+                .is_null()
+            {
+                return Ok(None);
+            }
+            let base = view["baseRefName"]
+                .as_str()
+                .filter(|b| !b.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("missing release PR target branch"))?;
+            Ok(Some(base.to_owned()))
+        })
+    }
+
+    fn disarm<'a>(&'a self, repo: &'a Path, url: &'a str) -> Fut<'a, Result<()>> {
+        Box::pin(async move {
+            let args = ["pr", "merge", url, "--disable-auto"].map(str::to_owned);
+            let out = land::gh(repo, &args).await?;
+            anyhow::ensure!(
+                out.ok,
+                "cannot disable release auto-merge: {}",
+                out.combined()
+            );
+            Ok(())
+        })
+    }
+
+    fn merge_ready<'a>(
+        &'a self,
+        repo: &'a Path,
+        url: &'a str,
+        base: &'a str,
+        head: &'a str,
+        local: bool,
+    ) -> Fut<'a, Result<ReleaseReadiness>> {
+        Box::pin(async move {
+            let view = release_merge_view(repo, url).await?;
+            Ok(release_readiness(&view, base, head, local))
+        })
+    }
+
+    fn update_branch<'a>(
+        &'a self,
+        repo: &'a Path,
+        url: &'a str,
+        head: &'a str,
+    ) -> Fut<'a, Result<bool>> {
+        Box::pin(async move {
+            let key = pr_key(url).ok_or_else(|| anyhow::anyhow!("invalid release PR URL"))?;
+            let (name, number) = key.rsplit_once('#').expect("PR key includes number");
+            let host = url
+                .split("://")
+                .nth(1)
+                .and_then(|rest| rest.split('/').next())
+                .ok_or_else(|| anyhow::anyhow!("missing release forge host"))?;
+            let args = [
+                "api".to_owned(),
+                "--include".to_owned(),
+                "--hostname".to_owned(),
+                host.to_owned(),
+                "--method".to_owned(),
+                "PUT".to_owned(),
+                format!("repos/{name}/pulls/{number}/update-branch"),
+                "-f".to_owned(),
+                format!("expected_head_sha={head}"),
+            ];
+            let out = land::gh(repo, &args).await?;
+            if out.ok {
+                Ok(true)
+            } else if update_refused(&out.stdout) {
+                Ok(false)
+            } else {
+                bail!("cannot update release branch: {}", out.combined())
+            }
+        })
+    }
+
     fn merge<'a>(&'a self, repo: &'a Path, url: &'a str, head: &'a str) -> Fut<'a, Result<bool>> {
         Box::pin(async move {
             let title = self
@@ -700,8 +829,8 @@ impl ReleaseForge for GhForge {
             } else {
                 title
             };
-            // Same shape as the direct merge in `bump`, pinned to the head the
-            // owner approved: a push in between is refused by the forge.
+            // Pin the exact head the owner approved: a push in between is
+            // refused by the forge.
             let mut argv = crate::bump::bump_merge_argv(url, &title);
             argv.push("--match-head-commit".to_owned());
             argv.push(head.to_owned());
@@ -710,21 +839,137 @@ impl ReleaseForge for GhForge {
                 return Ok(true);
             }
             let diag = out.combined();
-            // jj keeps HEAD detached, so `--delete-branch` exits non-zero after
-            // the merge happened: the forge decides.
-            let after = land::lifecycle(repo, url).await.ok();
-            if land::merged_after_all(&argv, &diag, after).is_some() {
-                return Ok(true);
+            if let Some(number) = pr_key(url).and_then(|key| {
+                key.rsplit_once('#')
+                    .and_then(|(_, n)| n.parse::<u64>().ok())
+            }) && land::definitive_merge_refusal(number, &diag)
+            {
+                return Ok(false);
             }
+            // A command failure may follow a successful server-side merge.
+            // The lane receipt is reconciled by a separate lifecycle read.
             bail!("gh pr merge {url}: {diag}")
         })
     }
+}
+
+async fn release_merge_view(repo: &Path, url: &str) -> Result<serde_json::Value> {
+    let args = [
+        "pr",
+        "view",
+        url,
+        "--json",
+        "state,baseRefName,headRefOid,autoMergeRequest,mergeStateStatus",
+    ]
+    .map(str::to_owned);
+    let out = land::gh(repo, &args).await?;
+    anyhow::ensure!(
+        out.ok,
+        "cannot read release merge state: {}",
+        out.combined()
+    );
+    Ok(serde_json::from_str(&out.stdout)?)
+}
+
+fn update_refused(response: &str) -> bool {
+    // `gh api --include` prints the HTTP status line. A local command failure,
+    // server error or lost response is not evidence of a rejected request.
+    let mut fields = response
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .split_whitespace();
+    fields
+        .next()
+        .is_some_and(|protocol| protocol.starts_with("HTTP/"))
+        && matches!(fields.next(), Some("403" | "404" | "422"))
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum ReleaseReadiness {
+    #[default]
+    Ready,
+    Behind,
+    Wait,
+}
+
+fn release_readiness(
+    view: &serde_json::Value,
+    base: &str,
+    head: &str,
+    local: bool,
+) -> ReleaseReadiness {
+    use ReleaseReadiness::*;
+    if view["state"] != "OPEN"
+        || view["headRefOid"] != head
+        || view["baseRefName"] != base
+        || !view
+            .get("autoMergeRequest")
+            .is_some_and(serde_json::Value::is_null)
+    {
+        return Wait;
+    }
+    match view["mergeStateStatus"].as_str() {
+        Some("CLEAN" | "UNSTABLE") => Ready,
+        Some("BEHIND") => Behind,
+        // Preserve local-mode submission: the forge itself enforces its
+        // protections. Explicit no-CI Actions mode still requires readiness.
+        Some("BLOCKED") if local => Ready,
+        _ => Wait,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MergeStatus {
+    Wait,
+    Merged,
+    Closed,
+    Refused,
+}
+
+fn checks_green(snap: &RollupView, ci: crate::config::MergeCi) -> bool {
+    ci == crate::config::MergeCi::None
+        || (!snap.checks.is_empty() && snap.checks.iter().all(|c| c.verdict == Verdict::Pass))
+}
+
+fn release_op(url: &str) -> String {
+    let repo = crate::landing_lane::canonical_repo(url).unwrap_or_else(|| url.to_owned());
+    let number = pr_key(url).and_then(|pr| pr.rsplit_once('#').map(|(_, n)| n.to_owned()));
+    format!(
+        "release-{repo}#{}",
+        number.unwrap_or_else(|| url.to_owned())
+    )
 }
 
 /// The watcher: a forge, a magi home, and nothing else.
 pub(crate) struct Watcher {
     forge: Box<dyn ReleaseForge>,
     home: PathBuf,
+}
+
+/// Drive releases when no queue scheduler is running. A finite lap can be
+/// invoked by cron; the default repeats until interrupted.
+pub async fn standalone(repo: &Path, once: bool) -> Result<()> {
+    let home = crate::run::home();
+    let watcher = Watcher::new(Box::new(GhForge), home.clone());
+    loop {
+        let (cfg, _) = crate::config::Config::discover(repo, None)?;
+        let (repos, minutes) = crate::daemon::release_watch_settings_from_config(&home, repo, &cfg);
+        let stall_secs = i64::try_from(minutes)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(60);
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => { result?; return Ok(()); }
+            () = watcher.lap(&repos, stall_secs, jiff::Timestamp::now().as_second(), &|| false) => {}
+        }
+        if once {
+            return Ok(());
+        }
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => { result?; return Ok(()); }
+            () = tokio::time::sleep(LAP) => {}
+        }
+    }
 }
 
 impl Watcher {
@@ -738,6 +983,28 @@ impl Watcher {
 
     fn state_path(&self, pr: &str) -> PathBuf {
         self.dir().join(format!("{}.json", notices::id_of(pr)))
+    }
+
+    /// One watcher per PR, including the service worker and standalone CLI.
+    /// Keep the OS lock file stable across watch retirement; unlinking a lock
+    /// while another process has it open would split ownership.
+    fn claim(&self, pr: &str) -> Result<Option<crate::pr_head::OwnerLock>> {
+        std::fs::create_dir_all(self.dir())?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.state_path(pr).with_extension("lock"))?;
+        match crate::pr_head::OwnerLock::acquire(file) {
+            Ok(claim) => Ok(Some(claim)),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock || e.raw_os_error() == Some(33) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     fn load(&self, pr: &str) -> WatchState {
@@ -876,6 +1143,14 @@ impl Watcher {
             tracing::warn!("not a pull request url: {url}");
             return;
         };
+        let _watch_claim = match self.claim(&pr) {
+            Ok(Some(claim)) => claim,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!("cannot claim release watch {pr}: {e:#}");
+                return;
+            }
+        };
         let mut st = self.load(&pr);
         let _execution = if let Some(id) = &st.question {
             match crate::task_inquiry::Outbox::at(&self.home).execution_claim(id) {
@@ -891,6 +1166,33 @@ impl Watcher {
         st.repo = repo.to_string_lossy().into_owned();
         st.url = url.to_owned();
 
+        // Reconcile before config, approval, head checks or watch retirement.
+        // Even a moved head or an unreadable forge must not replay a receipt.
+        if st.merge_base.is_some() {
+            match self.recover_merge(repo, pr.as_str(), &mut st).await {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(e) => {
+                    tracing::warn!("cannot reconcile release merge {url}: {e:#}");
+                    return;
+                }
+            }
+        }
+
+        if st.base_update.is_some() {
+            let result = async {
+                let base = self.forge.base(repo, url).await?;
+                let grant = self.release_lane(&st, &base).await?;
+                self.wait_base_update(repo, &pr, &mut st, &base, &grant, halt)
+                    .await
+            }
+            .await;
+            if let Err(e) = result {
+                tracing::warn!("cannot observe release base update {url}: {e:#}");
+            }
+            return;
+        }
+
         let snap = match self.forge.snapshot(repo, url).await {
             Ok(s) => Some(s),
             Err(e) => {
@@ -898,19 +1200,61 @@ impl Watcher {
                 None
             }
         };
+        if snap.as_ref().is_some_and(|s| s.state == PrLifecycle::Open)
+            && let Err(e) = self.disarm_existing(repo, &st).await
+        {
+            tracing::warn!("cannot disarm release auto-merge {url}: {e:#}");
+            return;
+        }
+        let mut ci_expected = true;
         match self.forge.config(repo).await {
             Ok(cfg) if cfg.release.is_local() => {
                 st.local = true;
-                self.watch_local(repo, &pr, st, snap, Some(&cfg)).await;
+                self.watch_local(repo, &pr, st, snap, Some(&cfg), halt)
+                    .await;
                 return;
             }
-            Ok(_) => st.local = false,
+            Ok(cfg) => {
+                st.local = false;
+                ci_expected = cfg.merge.ci == crate::config::MergeCi::Expected;
+                if st.actions_approval && st.asked_head.is_some() && st.question.is_some() {
+                    // An approval already requested still belongs to its
+                    // head, even if the checks have since changed.
+                    if snap.as_ref().is_some_and(|s| {
+                        s.state == PrLifecycle::Open && checks_green(s, cfg.merge.ci)
+                    }) {
+                        self.watch_local(repo, &pr, st, snap, Some(&cfg), halt)
+                            .await;
+                    } else if snap.as_ref().is_some_and(|s| s.state != PrLifecycle::Open) {
+                        self.finish(&pr, &st);
+                    }
+                    return;
+                }
+                if st.question.is_none()
+                    && !st.ignored
+                    && snap.as_ref().is_some_and(|s| {
+                        s.state == PrLifecycle::Open
+                            && checks_green(s, cfg.merge.ci)
+                            && st.held.as_deref() != Some(fingerprint(s).as_str())
+                    })
+                {
+                    st.actions_approval = true;
+                    self.watch_local(repo, &pr, st, snap, Some(&cfg), halt)
+                        .await;
+                    return;
+                }
+            }
             Err(e) if st.is_local() => {
                 tracing::warn!(
                     "could not read the config of {}: {e:#}; watching {url} as a local release without it",
                     repo.display()
                 );
-                self.watch_local(repo, &pr, st, snap, None).await;
+                st.local = true;
+                self.watch_local(repo, &pr, st, snap, None, halt).await;
+                return;
+            }
+            Err(e) if st.actions_approval && st.asked_head.is_some() && st.question.is_some() => {
+                tracing::warn!("cannot read release config for approval of {url}: {e:#}");
                 return;
             }
             Err(e) => tracing::warn!(
@@ -938,6 +1282,10 @@ impl Watcher {
             self.save(&pr, &st);
         } else {
             observe(&mut st, &snap, now);
+        }
+        if !ci_expected {
+            self.save(&pr, &st);
+            return;
         }
 
         match decide(Some(&snap), &st, now, stall_secs) {
@@ -995,7 +1343,10 @@ impl Watcher {
                     );
                 }
                 match self.questions().put_executable(&mut q) {
-                    Ok(()) => st.question = Some(q.id.clone()),
+                    Ok(()) => {
+                        st.asked_head = None;
+                        st.question = Some(q.id.clone());
+                    }
                     Err(e) => tracing::warn!("could not file the question for {pr}: {e:#}"),
                 }
             }
@@ -1011,12 +1362,14 @@ impl Watcher {
         mut st: WatchState,
         snap: Option<RollupView>,
         cfg: Option<&crate::config::Config>,
+        halt: &(dyn Fn() -> bool + Sync),
     ) {
         let Some(snap) = snap else {
             return;
         };
         match snap.state {
             PrLifecycle::Closed => self.finish(pr, &st),
+            PrLifecycle::Merged if !st.local => self.finish(pr, &st),
             PrLifecycle::Merged => match cfg {
                 Some(cfg) => self.release_merged(repo, pr, st, cfg).await,
                 // The release commands live in the config: wait, keep the record.
@@ -1092,15 +1445,22 @@ impl Watcher {
                             String::new(),
                             crate::bump::NOTICE_NODE.to_owned(),
                             "release-watch".to_owned(),
-                            format!("Release PR {pr}: merge it and release?"),
+                            format!("Release PR {pr}: merge it?"),
                             format!(
                                 "Pull request: {}\nHead: {}\n\n\
-                                 `[release] mode = \"local\"`: no CI is awaited. `{}` merges \
-                                 exactly this head, then magi tags the merge commit and runs the \
-                                 configured release commands. `{}` leaves the pull request \
+                                 {} `{}` merges exactly this head. `{}` leaves the pull request \
                                  open. Silence is a hold.\n",
                                 snap.url,
                                 snap.head,
+                                if st.local {
+                                    "Local release: no CI is awaited; magi tags and releases after the merge."
+                                } else if cfg
+                                    .is_some_and(|cfg| cfg.merge.ci == crate::config::MergeCi::None)
+                                {
+                                    "CI is not expected; the watcher rechecks forge readiness before merging."
+                                } else {
+                                    "Release checks are green; the watcher rechecks them before merging."
+                                },
                                 land::APPROVE,
                                 land::HOLD
                             ),
@@ -1117,22 +1477,38 @@ impl Watcher {
                         }
                     }
                     LocalStep::Merge(head) => {
-                        match self.forge.merge(repo, &snap.url, &head).await {
-                            Ok(true) => {
-                                // Release at once rather than a lap later.
+                        // Keep the exact approval until a terminal or
+                        // definitely refused outcome, including lane waits.
+                        st.question = consumed;
+                        let approved_exact = approved == Approved::Merge
+                            && st.asked_head.as_deref() == Some(head.as_str());
+                        match self
+                            .merge_once(repo, pr, &mut st, &head, approved_exact, halt)
+                            .await
+                        {
+                            Ok(MergeStatus::Merged) => {
+                                st.question = None;
                                 self.save(pr, &st);
-                                if let Some(cfg) = cfg {
-                                    self.release_merged(repo, pr, st, cfg).await;
+                                if st.local {
+                                    if let Some(cfg) = cfg {
+                                        self.release_merged(repo, pr, st, cfg).await;
+                                    }
+                                } else {
+                                    self.finish(pr, &st);
                                 }
                                 return;
                             }
-                            res => {
-                                match res {
-                                    Err(e) => {
-                                        tracing::warn!("could not merge {}: {e:#}", snap.url)
-                                    }
-                                    _ => tracing::warn!("{} did not merge", snap.url),
-                                }
+                            Ok(MergeStatus::Closed) => return self.finish(pr, &st),
+                            Ok(MergeStatus::Wait) => return,
+                            Err(e) => {
+                                tracing::warn!(
+                                    "could not submit release merge {}: {e:#}",
+                                    snap.url
+                                );
+                                return;
+                            }
+                            Ok(MergeStatus::Refused) => {
+                                st.question = None;
                                 st.held_head = Some(head);
                                 self.raise(
                                     pr,
@@ -1149,6 +1525,287 @@ impl Watcher {
                 self.save(pr, &st);
             }
         }
+    }
+
+    async fn release_lane(
+        &self,
+        st: &WatchState,
+        base: &str,
+    ) -> Result<crate::landing_lane::LaneGrant> {
+        let key = crate::landing_lane::LaneKey::forge(&st.url, base)
+            .ok_or_else(|| anyhow::anyhow!("cannot identify release landing lane"))?;
+        crate::landing_lane::acquire(
+            &self.home,
+            &key,
+            &release_op(&st.url),
+            &crate::landing_lane::Wait::bounded(Duration::from_secs(5)),
+        )
+        .await
+    }
+
+    async fn disarm_existing(&self, repo: &Path, st: &WatchState) -> Result<()> {
+        let Some(base) = self.forge.armed_base(repo, &st.url).await? else {
+            return Ok(());
+        };
+        let grant = self.release_lane(st, &base).await?;
+        match self.forge.armed_base(repo, &st.url).await? {
+            None => return Ok(()),
+            Some(current) if current != base => bail!("release PR was retargeted while waiting"),
+            Some(_) => {}
+        }
+        grant.assert_current()?;
+        self.forge.disarm(repo, &st.url).await?;
+        anyhow::ensure!(
+            self.forge.armed_base(repo, &st.url).await?.is_none(),
+            "release auto-merge is still armed"
+        );
+        Ok(())
+    }
+
+    async fn observe_merge(
+        &self,
+        repo: &Path,
+        pr: &str,
+        st: &mut WatchState,
+        grant: &crate::landing_lane::LaneGrant,
+        receipt: &mut crate::landing_lane::Receipt,
+    ) -> Result<MergeStatus> {
+        match self.forge.snapshot(repo, &st.url).await.map(|s| s.state) {
+            Ok(state @ (PrLifecycle::Merged | PrLifecycle::Closed)) => {
+                // Record the settled head before deleting the receipt. A crash
+                // between these writes must never turn into another submission
+                // on a temporarily stale OPEN read.
+                st.held_head = Some(receipt.head.clone());
+                anyhow::ensure!(self.save(pr, st), "could not record settled release merge");
+                grant.settle(receipt);
+                Ok(if state == PrLifecycle::Merged {
+                    MergeStatus::Merged
+                } else {
+                    MergeStatus::Closed
+                })
+            }
+            _ => {
+                if !grant.note_check(receipt)? {
+                    self.raise(
+                        pr,
+                        &st.url,
+                        format!("merge-uncertain:{}", receipt.head),
+                        format!("Release PR {pr}: the merge could not be confirmed; landing lane quarantined"),
+                    );
+                }
+                Ok(MergeStatus::Wait)
+            }
+        }
+    }
+
+    async fn recover_merge(&self, repo: &Path, pr: &str, st: &mut WatchState) -> Result<bool> {
+        let base = st.merge_base.as_deref().expect("recorded merge target");
+        let grant = self.release_lane(st, base).await?;
+        if let Some(mut receipt) = grant.receipt(&release_op(&st.url))? {
+            if self
+                .observe_merge(repo, pr, st, &grant, &mut receipt)
+                .await?
+                == MergeStatus::Wait
+            {
+                return Ok(false);
+            }
+        }
+        st.merge_base = None;
+        Ok(self.save(pr, st))
+    }
+
+    /// The merge-base update is part of final integration: hold the lane
+    /// through observation of the new head and its CI. On cancellation or a
+    /// bounded park, the saved request lets the next lap reacquire and resume
+    /// observation, never submit the same update again.
+    async fn wait_base_update(
+        &self,
+        repo: &Path,
+        pr: &str,
+        st: &mut WatchState,
+        base: &str,
+        grant: &crate::landing_lane::LaneGrant,
+        halt: &(dyn Fn() -> bool + Sync),
+    ) -> Result<()> {
+        let (old_head, requested) = st.base_update.clone().expect("recorded base update");
+        loop {
+            if halt() {
+                return Ok(());
+            }
+            grant.assert_current()?;
+            if self.forge.base(repo, &st.url).await? != base {
+                // Retargeted during the wait: the next lap takes that lane.
+                return Ok(());
+            }
+            if let Ok(current) = self.forge.snapshot(repo, &st.url).await {
+                if current.state != PrLifecycle::Open {
+                    st.base_update = None;
+                    anyhow::ensure!(self.save(pr, st), "could not record terminal release state");
+                    return Ok(());
+                }
+                if !current.head.is_empty() && current.head != old_head {
+                    // Consent to the obsolete head must not suppress repair
+                    // of a new head's failing checks or authorize its merge.
+                    if st.asked_head.as_deref() == Some(old_head.as_str()) {
+                        st.asked_head = None;
+                        st.question = None;
+                        anyhow::ensure!(self.save(pr, st), "could not discard stale approval");
+                    }
+                    if let Ok(cfg) = self.forge.config(repo).await
+                        && (cfg.release.is_local()
+                            || checks_green(&current, cfg.merge.ci)
+                            || current.checks.iter().any(|c| c.verdict == Verdict::Fail))
+                    {
+                        // Ready for the new head's approval, or for the
+                        // ordinary rerun/escalation path on red. Release the
+                        // lane at this boundary; merge_once rechecks all gates.
+                        st.base_update = None;
+                        anyhow::ensure!(self.save(pr, st), "could not record observed base update");
+                        return Ok(());
+                    }
+                }
+            }
+            let elapsed = Duration::from_secs(
+                jiff::Timestamp::now()
+                    .as_second()
+                    .saturating_sub(requested)
+                    .max(0) as u64,
+            );
+            let remaining = land::WAIT_CEILING.saturating_sub(elapsed);
+            if remaining.is_zero() {
+                self.raise(
+                    pr,
+                    &st.url,
+                    format!("base-update:{old_head}"),
+                    format!("Release PR {pr}: base update or its checks not confirmed; check the branch on the forge"),
+                );
+                return Ok(());
+            }
+            if tokio::time::timeout(remaining, self.forge.poll_update())
+                .await
+                .is_err()
+            {
+                // The next lap observes once before deciding whether the
+                // persisted deadline has passed.
+                continue;
+            }
+        }
+    }
+
+    async fn merge_once(
+        &self,
+        repo: &Path,
+        pr: &str,
+        st: &mut WatchState,
+        head: &str,
+        approved_exact: bool,
+        halt: &(dyn Fn() -> bool + Sync),
+    ) -> Result<MergeStatus> {
+        use crate::landing_lane::ReceiptState;
+        let base = self.forge.base(repo, &st.url).await?;
+        let grant = self.release_lane(st, &base).await?;
+        let op = release_op(&st.url);
+        if let Some(mut receipt) = grant.receipt(&op)? {
+            st.merge_base = Some(base);
+            anyhow::ensure!(self.save(pr, st), "could not save release receipt target");
+            return self.observe_merge(repo, pr, st, &grant, &mut receipt).await;
+        }
+        // All evidence is read again after the wait. Never rely on the
+        // pre-queue rollup, target branch or head.
+        let current = self.forge.snapshot(repo, &st.url).await?;
+        match current.state {
+            PrLifecycle::Merged => return Ok(MergeStatus::Merged),
+            PrLifecycle::Closed => return Ok(MergeStatus::Closed),
+            PrLifecycle::Open => {}
+        }
+        if head.is_empty() || current.head != head || self.forge.base(repo, &st.url).await? != base
+        {
+            return Ok(MergeStatus::Wait);
+        }
+        // Config may have changed while waiting: don't discard an expected
+        // CI gate or an approval requirement on an out-of-date reading.
+        let cfg = self.forge.config(repo).await?;
+        if cfg.release.is_local() != st.local
+            || (!st.local && !checks_green(&current, cfg.merge.ci))
+            || (!approved_exact && self.forge.land_approval(repo).await.unwrap_or(true))
+        {
+            return Ok(MergeStatus::Wait);
+        }
+        match self
+            .forge
+            .merge_ready(repo, &st.url, &base, head, st.local)
+            .await?
+        {
+            ReleaseReadiness::Wait => return Ok(MergeStatus::Wait),
+            ReleaseReadiness::Behind => {
+                // The stale head cannot land. Pin the update to the exact
+                // head and hold the lane through the new head's CI. Never
+                // replay the request, even if the command response was lost.
+                if halt() {
+                    return Ok(MergeStatus::Wait);
+                }
+                grant.assert_current()?;
+                st.base_update = Some((head.to_owned(), jiff::Timestamp::now().as_second()));
+                anyhow::ensure!(self.save(pr, st), "could not record release base update");
+                match self.forge.update_branch(repo, &st.url, head).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        // The forge explicitly refused, so there is no
+                        // asynchronous update to reconcile. Hold this head
+                        // and require a new one rather than retrying blindly.
+                        st.base_update = None;
+                        st.held_head = Some(head.to_owned());
+                        st.question = None;
+                        anyhow::ensure!(
+                            self.save(pr, st),
+                            "could not record refused release update"
+                        );
+                        self.raise(
+                            pr,
+                            &st.url,
+                            format!("base-update-refused:{head}"),
+                            format!("Release PR {pr}: base update refused; update the branch on the forge"),
+                        );
+                        return Ok(MergeStatus::Wait);
+                    }
+                    Err(e) => {
+                        self.raise(
+                            pr,
+                            &st.url,
+                            format!("base-update:{head}"),
+                            format!("Release PR {pr}: base update or its checks not confirmed; check the branch on the forge"),
+                        );
+                        tracing::warn!("release base update outcome unknown: {e:#}");
+                    }
+                }
+                self.wait_base_update(repo, pr, st, &base, &grant, halt)
+                    .await?;
+                return Ok(MergeStatus::Wait);
+            }
+            ReleaseReadiness::Ready => {}
+        }
+        st.merge_base = Some(base.clone());
+        anyhow::ensure!(self.save(pr, st), "could not save release merge target");
+        let mut receipt = grant.begin_receipt(&op, &st.url, head, &base)?;
+        match self.forge.merge(repo, &st.url, head).await {
+            Ok(true) => grant.mark(&mut receipt, ReceiptState::Accepted)?,
+            Ok(false) => {
+                grant.settle(&receipt);
+                st.merge_base = None;
+                return Ok(MergeStatus::Refused);
+            }
+            Err(e) => {
+                grant.mark(&mut receipt, ReceiptState::Uncertain)?;
+                tracing::warn!("release merge outcome unknown: {e:#}");
+            }
+        }
+        let status = self
+            .observe_merge(repo, pr, st, &grant, &mut receipt)
+            .await?;
+        if status != MergeStatus::Wait {
+            st.merge_base = None;
+        }
+        Ok(status)
     }
 
     /// The pull request is merged: create the job once, then drive it.
@@ -1783,9 +2440,18 @@ mod tests {
         local: Mutex<bool>,
         info: Mutex<Option<PrInfo>>,
         merges: Mutex<Vec<String>>,
+        ci: Mutex<crate::config::MergeCi>,
+        readiness: Mutex<ReleaseReadiness>,
+        updates: Mutex<Vec<String>>,
+        update_fails: Mutex<bool>,
+        update_refused: Mutex<bool>,
+        update_polling: tokio::sync::Notify,
+        update_observe: tokio::sync::Notify,
         /// `graph.land_approval` as read; `None` is an unreadable config.
         approval: Mutex<Option<bool>>,
         merge_fails: Mutex<bool>,
+        /// Accepted without confirmation, or a lost command response.
+        unconfirmed: Mutex<Option<bool>>,
         /// `Config::discover` itself fails.
         config_fails: Mutex<bool>,
         merge_paused: std::sync::atomic::AtomicBool,
@@ -1801,6 +2467,9 @@ mod tests {
             let s = self.snap.lock().unwrap().clone();
             Box::pin(async move { s.context("unreadable") })
         }
+        fn base<'a>(&'a self, _: &'a Path, _: &'a str) -> Fut<'a, Result<String>> {
+            Box::pin(async { Ok("main".into()) })
+        }
         fn rerun<'a>(&'a self, _: &'a Path, run: &'a str) -> Fut<'a, Result<()>> {
             self.reruns.lock().unwrap().push(run.to_owned());
             Box::pin(async { Ok(()) })
@@ -1810,6 +2479,7 @@ mod tests {
                 return Box::pin(async { bail!("unreadable config") });
             }
             let mut c = crate::config::Config::default();
+            c.merge.ci = *self.ci.lock().unwrap();
             if *self.local.lock().unwrap() {
                 c.release.mode = crate::config::ReleaseMode::Local;
                 c.release.commands = vec!["true".to_owned()];
@@ -1820,15 +2490,61 @@ mod tests {
             let i = self.info.lock().unwrap().clone();
             Box::pin(async move { i.context("no info") })
         }
+        fn merge_ready<'a>(
+            &'a self,
+            _: &'a Path,
+            _: &'a str,
+            _: &'a str,
+            _: &'a str,
+            _: bool,
+        ) -> Fut<'a, Result<ReleaseReadiness>> {
+            let readiness = *self.readiness.lock().unwrap();
+            Box::pin(async move { Ok(readiness) })
+        }
+        fn update_branch<'a>(
+            &'a self,
+            _: &'a Path,
+            _: &'a str,
+            head: &'a str,
+        ) -> Fut<'a, Result<bool>> {
+            self.updates.lock().unwrap().push(head.to_owned());
+            let fails = *self.update_fails.lock().unwrap();
+            let refused = *self.update_refused.lock().unwrap();
+            Box::pin(async move {
+                anyhow::ensure!(!fails, "lost update response");
+                Ok(!refused)
+            })
+        }
+        fn poll_update(&self) -> Fut<'_, ()> {
+            Box::pin(async move {
+                self.update_polling.notify_one();
+                self.update_observe.notified().await;
+            })
+        }
         fn merge<'a>(&'a self, _: &'a Path, _: &'a str, head: &'a str) -> Fut<'a, Result<bool>> {
             self.merges.lock().unwrap().push(head.to_owned());
             let fails = *self.merge_fails.lock().unwrap();
+            let unconfirmed = *self.unconfirmed.lock().unwrap();
             Box::pin(async move {
                 if self.merge_paused.load(std::sync::atomic::Ordering::SeqCst) {
                     self.merge_entered.notify_one();
                     self.merge_release.notified().await;
                 }
-                if fails { bail!("refused") } else { Ok(true) }
+                if let Some(accepted) = unconfirmed {
+                    return if accepted {
+                        Ok(true)
+                    } else {
+                        Err(anyhow::anyhow!("lost response"))
+                    };
+                }
+                if fails {
+                    Ok(false)
+                } else {
+                    if let Some(snap) = self.snap.lock().unwrap().as_mut() {
+                        snap.state = PrLifecycle::Merged;
+                    }
+                    Ok(true)
+                }
             })
         }
         fn land_approval<'a>(&'a self, _: &'a Path) -> Fut<'a, Result<bool>> {
@@ -1844,6 +2560,349 @@ mod tests {
         *fake.approval.lock().unwrap() = Some(true);
         let w = Watcher::new(Box::new(fake.clone()), dir.path().to_path_buf());
         (dir, fake, w)
+    }
+
+    #[tokio::test]
+    async fn actions_release_waits_for_green_and_exact_owner_approval() {
+        let (_dir, fake, watcher) = rig();
+        let repo = Path::new("/nowhere");
+        *fake.snap.lock().unwrap() = Some(open(vec![]));
+        watcher.watch(repo, URL, 60, 1, &|| false).await;
+        assert!(fake.merges.lock().unwrap().is_empty());
+        assert!(watcher.questions().list().is_empty());
+        *fake.snap.lock().unwrap() = Some(open(vec![check("ci", Verdict::Pass, Some("1"))]));
+        watcher.watch(repo, URL, 60, 2, &|| false).await;
+        let question = watcher.questions().list().pop().unwrap();
+        assert_eq!(question.merge_target.unwrap().head, "h1");
+        watcher.watch(repo, URL, 60, 3, &|| false).await;
+        assert!(fake.merges.lock().unwrap().is_empty());
+        answer(&watcher, &question.id, land::APPROVE);
+        *fake.snap.lock().unwrap() = Some(open(vec![check("ci", Verdict::Pending, Some("1"))]));
+        watcher.watch(repo, URL, 60, 4, &|| false).await;
+        assert!(fake.merges.lock().unwrap().is_empty());
+        *fake.snap.lock().unwrap() = Some(open(vec![check("ci", Verdict::Pass, Some("1"))]));
+        watcher.watch(repo, URL, 60, 5, &|| false).await;
+        assert_eq!(fake.merges.lock().unwrap().as_slice(), ["h1"]);
+        assert!(!watcher.state_path("o/r#7").exists());
+    }
+
+    #[test]
+    fn release_readiness_never_treats_missing_protection_state_as_ready() {
+        use ReleaseReadiness::*;
+        let mut view = serde_json::json!({
+            "state": "OPEN",
+            "headRefOid": "h1",
+            "baseRefName": "main",
+            "autoMergeRequest": null,
+            "mergeStateStatus": "CLEAN",
+        });
+        assert_eq!(release_readiness(&view, "main", "h1", false), Ready);
+        assert_eq!(release_readiness(&view, "main", "h2", false), Wait);
+        assert_eq!(release_readiness(&view, "stable", "h1", false), Wait);
+        for status in ["BLOCKED", "DIRTY", "UNKNOWN", "DRAFT"] {
+            view["mergeStateStatus"] = status.into();
+            assert_eq!(release_readiness(&view, "main", "h1", false), Wait);
+        }
+        view["mergeStateStatus"] = "BEHIND".into();
+        assert_eq!(release_readiness(&view, "main", "h1", false), Behind);
+        view.as_object_mut().unwrap().remove("autoMergeRequest");
+        assert_eq!(release_readiness(&view, "main", "h1", false), Wait);
+    }
+
+    #[tokio::test]
+    async fn actions_release_without_ci_still_requires_approval_and_forge_readiness() {
+        let (_dir, fake, watcher) = rig();
+        let repo = Path::new("/nowhere");
+        *fake.ci.lock().unwrap() = crate::config::MergeCi::None;
+        *fake.snap.lock().unwrap() = Some(open(vec![]));
+        *fake.readiness.lock().unwrap() = ReleaseReadiness::Wait;
+        watcher.watch(repo, URL, 60, 1, &|| false).await;
+        let question = watcher.questions().list().pop().unwrap();
+        assert!(question.detail.contains("CI is not expected"));
+        assert_eq!(question.merge_target.unwrap().head, "h1");
+        answer(&watcher, &question.id, land::APPROVE);
+        watcher.watch(repo, URL, 60, 2, &|| false).await;
+        assert!(fake.merges.lock().unwrap().is_empty());
+        *fake.readiness.lock().unwrap() = ReleaseReadiness::Ready;
+        // Switching back to Expected while CI is absent does not merge.
+        *fake.ci.lock().unwrap() = crate::config::MergeCi::Expected;
+        watcher.watch(repo, URL, 60, 3, &|| false).await;
+        assert!(fake.merges.lock().unwrap().is_empty());
+        *fake.ci.lock().unwrap() = crate::config::MergeCi::None;
+        watcher.watch(repo, URL, 60, 4, &|| false).await;
+        assert_eq!(fake.merges.lock().unwrap().as_slice(), ["h1"]);
+    }
+
+    #[tokio::test]
+    async fn behind_release_updates_only_under_lane_and_reapproves_the_new_green_head() {
+        use crate::landing_lane::{self, LaneKey, Wait};
+        for lost_response in [false, true] {
+            let (dir, fake, watcher) = rig();
+            let repo = Path::new("/nowhere");
+            *fake.snap.lock().unwrap() = Some(open(vec![check("ci", Verdict::Pass, Some("1"))]));
+            watcher.watch(repo, URL, 60, 1, &|| false).await;
+            let question = watcher.questions().list().pop().unwrap();
+            answer(&watcher, &question.id, land::APPROVE);
+
+            let key = LaneKey::forge(URL, "main").unwrap();
+            let ordinary = landing_lane::acquire(dir.path(), &key, "ordinary", &Wait::standard())
+                .await
+                .unwrap();
+            let mut lap = Box::pin(watcher.watch(repo, URL, 60, 2, &|| false));
+            tokio::select! {
+                () = &mut lap => panic!("release passed its occupied landing lane"),
+                () = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+            assert!(fake.updates.lock().unwrap().is_empty());
+            *fake.readiness.lock().unwrap() = ReleaseReadiness::Behind;
+            *fake.update_fails.lock().unwrap() = lost_response;
+            drop(ordinary);
+            tokio::select! {
+                () = &mut lap => panic!("release did not wait for the asynchronous update"),
+                () = fake.update_polling.notified() => {}
+                () = tokio::time::sleep(Duration::from_secs(2)) => panic!("update never submitted"),
+            }
+            assert_eq!(fake.updates.lock().unwrap().as_slice(), ["h1"]);
+            assert!(fake.merges.lock().unwrap().is_empty());
+            assert!(
+                landing_lane::acquire(
+                    dir.path(),
+                    &key,
+                    "ordinary",
+                    &Wait::bounded(Duration::from_millis(20)),
+                )
+                .await
+                .is_err(),
+                "the lane must remain held through the update"
+            );
+            // Simulate cancellation while the forge still reports the old head.
+            drop(lap);
+
+            // HTTP acceptance and a lost response alike leave the same head
+            // temporarily visible. Restarting must not repeat the mutation.
+            let restarted = Watcher::new(Box::new(fake.clone()), dir.path().to_path_buf());
+            let mut resumed = Box::pin(restarted.watch(repo, URL, 60, 3, &|| false));
+            tokio::select! {
+                () = &mut resumed => panic!("pending base update not reconciled"),
+                () = fake.update_polling.notified() => {}
+                () = tokio::time::sleep(Duration::from_secs(2)) => panic!("update observation never resumed"),
+            }
+            assert_eq!(fake.updates.lock().unwrap().as_slice(), ["h1"]);
+            *fake.readiness.lock().unwrap() = ReleaseReadiness::Ready;
+            *fake.snap.lock().unwrap() = Some(snap(
+                PrLifecycle::Open,
+                "h2",
+                vec![check("ci", Verdict::Pending, Some("2"))],
+            ));
+            fake.update_observe.notify_one();
+            tokio::select! {
+                () = &mut resumed => panic!("released the lane while new-head CI was pending"),
+                () = fake.update_polling.notified() => {}
+                () = tokio::time::sleep(Duration::from_secs(2)) => panic!("CI observation never started"),
+            }
+            assert!(fake.merges.lock().unwrap().is_empty());
+            assert_eq!(restarted.questions().list().len(), 1);
+            assert!(
+                landing_lane::acquire(
+                    dir.path(),
+                    &key,
+                    "ordinary",
+                    &Wait::bounded(Duration::from_millis(20)),
+                )
+                .await
+                .is_err(),
+                "the lane must remain held through new-head CI"
+            );
+            // A new head with red CI releases the lane for maintenance, not
+            // a merge on the old approval.
+            *fake.snap.lock().unwrap() = Some(snap(
+                PrLifecycle::Open,
+                "h2",
+                vec![check("ci", Verdict::Fail, Some("2"))],
+            ));
+            fake.update_observe.notify_one();
+            resumed.await;
+            restarted.watch(repo, URL, 60, 4, &|| false).await;
+            assert_eq!(fake.reruns.lock().unwrap().as_slice(), ["2"]);
+            assert!(fake.merges.lock().unwrap().is_empty());
+            *fake.snap.lock().unwrap() = Some(snap(
+                PrLifecycle::Open,
+                "h2",
+                vec![check("ci", Verdict::Pass, Some("2"))],
+            ));
+            restarted.watch(repo, URL, 60, 5, &|| false).await;
+            let question = restarted
+                .questions()
+                .list()
+                .into_iter()
+                .find(|q| q.status.open())
+                .unwrap();
+            assert_eq!(question.merge_target.unwrap().head, "h2");
+            assert!(fake.merges.lock().unwrap().is_empty());
+            answer(&restarted, &question.id, land::APPROVE);
+            restarted.watch(repo, URL, 60, 6, &|| false).await;
+            assert_eq!(fake.merges.lock().unwrap().as_slice(), ["h2"]);
+        }
+    }
+
+    #[test]
+    fn base_update_refusal_requires_an_explicit_http_response() {
+        assert!(update_refused("HTTP/2.0 422 Unprocessable Entity\r\n"));
+        assert!(update_refused("HTTP/1.1 403 Forbidden\r\n"));
+        assert!(!update_refused("network failure: HTTP 422"));
+        assert!(!update_refused("HTTP/2.0 502 Bad Gateway\r\n"));
+    }
+
+    #[tokio::test]
+    async fn refused_base_update_holds_only_the_refused_head() {
+        let (_dir, fake, watcher) = rig();
+        let repo = Path::new("/nowhere");
+        *fake.approval.lock().unwrap() = Some(false);
+        *fake.snap.lock().unwrap() = Some(open(vec![check("ci", Verdict::Pass, Some("1"))]));
+        *fake.readiness.lock().unwrap() = ReleaseReadiness::Behind;
+        *fake.update_refused.lock().unwrap() = true;
+        watcher.watch(repo, URL, 60, 1, &|| false).await;
+        let state = watcher.load("o/r#7");
+        assert!(state.base_update.is_none());
+        assert_eq!(state.held_head.as_deref(), Some("h1"));
+        watcher.watch(repo, URL, 60, 2, &|| false).await;
+        assert_eq!(fake.updates.lock().unwrap().as_slice(), ["h1"]);
+        assert!(fake.merges.lock().unwrap().is_empty());
+        *fake.readiness.lock().unwrap() = ReleaseReadiness::Ready;
+        *fake.snap.lock().unwrap() = Some(snap(
+            PrLifecycle::Open,
+            "h2",
+            vec![check("ci", Verdict::Pass, Some("2"))],
+        ));
+        watcher.watch(repo, URL, 60, 3, &|| false).await;
+        assert_eq!(fake.merges.lock().unwrap().as_slice(), ["h2"]);
+    }
+
+    #[tokio::test]
+    async fn release_receipt_fences_accepted_and_lost_submissions_across_restart() {
+        use crate::landing_lane::{self, LaneKey, ReceiptState, Wait};
+        for accepted in [true, false] {
+            let (dir, fake, watcher) = rig();
+            let repo = Path::new("/nowhere");
+            *fake.approval.lock().unwrap() = Some(false);
+            *fake.unconfirmed.lock().unwrap() = Some(accepted);
+            *fake.snap.lock().unwrap() = Some(open(vec![check("ci", Verdict::Pass, Some("1"))]));
+            watcher.watch(repo, URL, 60, 1, &|| false).await;
+            let key = LaneKey::forge(URL, "main").unwrap();
+            let op = release_op(URL);
+            let grant = landing_lane::acquire(dir.path(), &key, &op, &Wait::standard())
+                .await
+                .unwrap();
+            let receipt = grant.receipt(&op).unwrap().unwrap();
+            assert_eq!(receipt.head, "h1");
+            assert_eq!(
+                receipt.state,
+                if accepted {
+                    ReceiptState::Accepted
+                } else {
+                    ReceiptState::Uncertain
+                }
+            );
+            drop(grant);
+            // An OPEN read and a new head do not prove the old call refused.
+            *fake.snap.lock().unwrap() = Some(snap(
+                PrLifecycle::Open,
+                "h2",
+                vec![check("ci", Verdict::Pass, Some("2"))],
+            ));
+            let restarted = Watcher::new(Box::new(fake.clone()), dir.path().to_path_buf());
+            restarted.watch(repo, URL, 60, 2, &|| false).await;
+            assert_eq!(fake.merges.lock().unwrap().as_slice(), ["h1"]);
+            let grant = landing_lane::acquire(dir.path(), &key, &op, &Wait::standard())
+                .await
+                .unwrap();
+            let current = grant.receipt(&op).unwrap().unwrap();
+            assert_eq!(current.state, receipt.state);
+            assert_eq!(current.started_at, receipt.started_at);
+            drop(grant);
+            *fake.snap.lock().unwrap() = Some(snap(PrLifecycle::Merged, "h2", vec![]));
+            restarted.watch(repo, URL, 60, 3, &|| false).await;
+            assert_eq!(fake.merges.lock().unwrap().as_slice(), ["h1"]);
+            let grant = landing_lane::acquire(dir.path(), &key, &op, &Wait::standard())
+                .await
+                .unwrap();
+            assert!(grant.receipt(&op).unwrap().is_none());
+            assert!(!restarted.state_path("o/r#7").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_release_submission_is_not_replayed_by_another_watcher() {
+        use crate::landing_lane::{self, LaneKey, ReceiptState, Wait};
+        let (dir, fake, watcher) = rig();
+        let repo = Path::new("/nowhere");
+        *fake.approval.lock().unwrap() = Some(false);
+        *fake.snap.lock().unwrap() = Some(open(vec![check("ci", Verdict::Pass, Some("1"))]));
+        fake.merge_paused
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut interrupted = Box::pin(watcher.watch(repo, URL, 60, 1, &|| false));
+        tokio::select! {
+            () = fake.merge_entered.notified() => {}
+            () = &mut interrupted => panic!("merge not submitted"),
+            () = tokio::time::sleep(Duration::from_secs(2)) => panic!("merge never started"),
+        }
+        let key = LaneKey::forge(URL, "main").unwrap();
+        let op = release_op(URL);
+        let grant = landing_lane::acquire(dir.path(), &key, &op, &Wait::standard())
+            .await
+            .unwrap();
+        assert_eq!(
+            grant.receipt(&op).unwrap().unwrap().state,
+            ReceiptState::Started
+        );
+        drop(grant);
+        let other = Watcher::new(Box::new(fake.clone()), dir.path().to_path_buf());
+        // A concurrent service or standalone watcher cannot enter while the
+        // first owns the PR; a restart also cannot replay the Started receipt.
+        other.watch(repo, URL, 60, 2, &|| false).await;
+        assert_eq!(fake.merges.lock().unwrap().as_slice(), ["h1"]);
+        drop(interrupted);
+        fake.merge_paused
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        other.watch(repo, URL, 60, 3, &|| false).await;
+        assert_eq!(fake.merges.lock().unwrap().as_slice(), ["h1"]);
+    }
+
+    #[tokio::test]
+    async fn release_rechecks_ci_after_waiting_for_same_target_not_other_target() {
+        use crate::landing_lane::{self, LaneKey, Wait};
+        let (dir, fake, watcher) = rig();
+        let repo = Path::new("/nowhere");
+        *fake.approval.lock().unwrap() = Some(false);
+        *fake.snap.lock().unwrap() = Some(open(vec![check("ci", Verdict::Pass, Some("1"))]));
+        let same = LaneKey::forge("git@github.com:o/r.git", "main").unwrap();
+        let other = LaneKey::forge(URL, "stable").unwrap();
+        let wait = Wait::bounded(Duration::from_secs(1));
+        let same_guard = landing_lane::acquire(dir.path(), &same, "ordinary", &wait)
+            .await
+            .unwrap();
+        let _other_guard = landing_lane::acquire(dir.path(), &other, "stable", &wait)
+            .await
+            .unwrap();
+        let lap = watcher.watch(repo, URL, 60, 1, &|| false);
+        tokio::pin!(lap);
+        tokio::select! {
+            () = &mut lap => panic!("release passed its occupied landing lane"),
+            () = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+        assert!(fake.merges.lock().unwrap().is_empty());
+        *fake.snap.lock().unwrap() = Some(open(vec![check("ci", Verdict::Pending, Some("1"))]));
+        drop(same_guard);
+        lap.await;
+        assert!(fake.merges.lock().unwrap().is_empty());
+        *fake.snap.lock().unwrap() = Some(open(vec![check("ci", Verdict::Pass, Some("1"))]));
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            watcher.watch(repo, URL, 60, 2, &|| false),
+        )
+        .await
+        .expect("unrelated stable lane must not block release into main");
+        assert_eq!(fake.merges.lock().unwrap().as_slice(), ["h1"]);
     }
 
     fn red() -> RollupView {
@@ -2163,13 +3222,13 @@ mod tests {
 
     #[tokio::test]
     async fn an_unreadable_forge_changes_nothing() {
-        let (d, fake, w) = rig();
+        let (_d, fake, w) = rig();
         *fake.snap.lock().unwrap() = None;
         w.lap(&[PathBuf::from("/nowhere")], 60, 99_999, &(|| false))
             .await;
         assert!(fake.reruns.lock().unwrap().is_empty());
         assert!(w.questions().list().is_empty());
-        assert!(!d.path().join("release-watch").exists());
+        assert!(w.stored().is_empty());
     }
 
     #[tokio::test]
@@ -2227,7 +3286,7 @@ mod tests {
             task.origin_chat = Some(chat.id.clone());
             task.status = crate::queue::TaskStatus::Done;
             queue.put(&mut task).unwrap();
-            register(home, &repo, URL, "run1");
+            register(home, &repo, URL, "run1", true);
             *fake.local.lock().unwrap() = true;
             *fake.snap.lock().unwrap() = Some(snap(
                 if choice == HOLD {
@@ -2363,7 +3422,7 @@ mod tests {
         let repo = PathBuf::from("/nowhere");
         let no = || false;
         let pr = pr_key(URL).unwrap();
-        register(dir.path(), &repo, URL, "run1");
+        register(dir.path(), &repo, URL, "run1", true);
         // `register` goes through the real forge; make sure the record exists.
         assert!(w.load(&pr).local);
         w.lap(std::slice::from_ref(&repo), 60, 1, &no).await;
@@ -2426,7 +3485,7 @@ mod tests {
         let repo = PathBuf::from("/nowhere");
         let no = || false;
         let pr = pr_key(URL).unwrap();
-        register(dir.path(), &repo, URL, "run1");
+        register(dir.path(), &repo, URL, "run1", true);
         w.lap(std::slice::from_ref(&repo), 60, 1, &no).await;
         assert!(w.state_path(&pr).exists(), "the record is kept");
     }
@@ -2800,7 +3859,7 @@ mod tests {
         t.runs.push("run1".to_owned());
         t.status = crate::queue::TaskStatus::Done;
         q.put(&mut t).unwrap();
-        register(d.path(), &repo, URL, "run1");
+        register(d.path(), &repo, URL, "run1", true);
         w.lap(std::slice::from_ref(&repo), 60, 1, &(|| false)).await;
         let held = q.get(&t.id).unwrap();
         assert_eq!(held.status, crate::queue::TaskStatus::Held);
@@ -2927,7 +3986,7 @@ mod tests {
     #[tokio::test]
     async fn a_pull_request_registered_at_open_is_picked_up_even_if_unlisted() {
         let (d, _fake, w) = rig();
-        register(d.path(), Path::new("/r"), URL, "run1");
+        register(d.path(), Path::new("/r"), URL, "run1", true);
         let st = w.load("o/r#7");
         assert_eq!(st.url, URL);
         assert_eq!(st.repo, "/r");
@@ -2935,7 +3994,7 @@ mod tests {
         let mut live = st.clone();
         live.head = "keep".to_owned();
         w.save("o/r#7", &live);
-        register(d.path(), Path::new("/r"), URL, "run1");
+        register(d.path(), Path::new("/r"), URL, "run1", true);
         assert_eq!(w.load("o/r#7").head, "keep");
     }
 

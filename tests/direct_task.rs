@@ -191,6 +191,59 @@ async fn a_review_with_no_loop_runs_against_its_own_claimed_task() {
 }
 
 common::e2e! {
+async fn standalone_local_merge_waits_for_the_final_lane_then_progresses() {
+    let home = home_lock().await;
+    let fx = fixture(home, Judges::Unanimous, false);
+    run_git(&fx.repo, &["checkout", "-q", "-b", "feat/by-hand"]);
+    std::fs::write(fx.repo.join("note.txt"), "by hand\n").unwrap();
+    run_git(&fx.repo, &["add", "-A"]);
+    run_git(&fx.repo, &["commit", "-q", "-m", "add note"]);
+    run_git(&fx.repo, &["checkout", "-q", "main"]);
+
+    let config = write_config(&fx);
+    let queue = Queue::open();
+    let home = magi::run::home();
+    let key = magi::landing_lane::LaneKey::resolve(&fx.repo, None, "origin", "main").await;
+    let holder = magi::landing_lane::acquire(
+        &home, &key, "other", &magi::landing_lane::Wait::standard(),
+    ).await.unwrap();
+    let mut filing = review_filing(&fx, "feat/by-hand", config.clone());
+    filing.overrides.merge = Some("local".into());
+    let Filed::Standalone { mut task, claim } = direct::file(
+        &queue, &home, jiff::Timestamp::now(), std::process::id(), filing, false,
+    ).unwrap() else { panic!("no loop is alive") };
+    let opts = Opts {
+        repo: fx.repo.clone(),
+        config: Some(config),
+        worktrees_root: Some(fx.tmp.path().join("wt")),
+        ..Opts::default()
+    };
+    let lane_dir = std::fs::read_dir(home.join("landing-lanes"))
+        .unwrap().next().unwrap().unwrap().path();
+    let run = daemon::run_claimed(&opts, &queue, &mut task);
+    let observe = async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                if std::fs::read_dir(lane_dir.join("tickets")).unwrap().count() == 2 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        }).await.expect("standalone review should reach the final lane");
+        assert!(!fx.repo.join("note.txt").exists());
+        drop(holder);
+    };
+    tokio::join!(run, observe);
+    drop(claim);
+    let stored = queue.get(&task.id).unwrap();
+    assert_eq!(stored.attempts, 1);
+    let state = RunState::load(&stored.runs[0]).unwrap();
+    assert_eq!(state.status, RunStatus::Merged, "{:?}", state.merge);
+    assert_eq!(std::fs::read_to_string(fx.repo.join("note.txt")).unwrap().trim_end(), "by hand");
+}
+}
+
+common::e2e! {
 async fn a_review_of_a_missing_branch_fails_instead_of_competing() {
     let home = home_lock().await;
     let fx = fixture(home, Judges::Unanimous, false);

@@ -236,9 +236,9 @@ async fn public_head_metadata_failure_resumes_without_competing_again() {
     let branch = second.state.winner().unwrap().branch.clone();
     let reviews = second.state.reviews.len();
     let verified_tip = git::rev_parse(&fx.repo, &branch).await.unwrap();
-    let synced_base = second.state.base_sync.clone();
     // Advance the remote base after verification and the failed metadata call.
-    // Publication retry must not rebase the candidate under its old checks.
+    // Publication retry must synchronize and verify the changed head under
+    // the landing lane, without competing again or overwriting third-party work.
     std::fs::write(fx.repo.join("base-update.txt"), "new base").unwrap();
     git::git(&fx.repo, &["add", "base-update.txt"]).await.unwrap();
     git::git(&fx.repo, &["commit", "-m", "test: advance base during publication retry"]).await.unwrap();
@@ -250,9 +250,16 @@ async fn public_head_metadata_failure_resumes_without_competing_again() {
     assert!(!resumed.state.pr_publication_pending);
     assert_eq!(resumed.state.winner().unwrap().branch, branch);
     assert_eq!(resumed.state.reviews.len(), reviews);
-    assert_eq!(git::rev_parse(&fx.repo, &branch).await.unwrap(), verified_tip);
-    assert_eq!(resumed.state.pr_pushed_head.as_deref(), Some(verified_tip.as_str()));
-    assert_eq!(serde_json::to_value(&resumed.state.base_sync).unwrap(), serde_json::to_value(&synced_base).unwrap());
+    let published = git::rev_parse(&fx.repo, &branch).await.unwrap();
+    assert_ne!(published, verified_tip);
+    assert!(git::is_ancestor(&fx.repo, "origin/main", &published).await);
+    assert_eq!(resumed.state.pr_pushed_head.as_deref(), Some(published.as_str()));
+    assert_eq!(resumed.state.gate_head.as_deref(), Some(published.as_str()));
+    assert_eq!(resumed.state.head_e2e.as_ref().unwrap().head, published);
+    assert!(resumed.state.head_e2e.as_ref().unwrap().passed);
+    assert!(resumed.state.verification_history.iter().any(|evidence| {
+        evidence.gate_head.as_deref() == Some(verified_tip.as_str()) && evidence.gate_ran
+    }));
     let calls = std::fs::read_to_string(forge.join("calls")).unwrap();
     assert_eq!(calls.lines().filter(|l| *l == "pr create").count(), 1);
     assert_eq!(RunState::load(&first.id).unwrap().pr_taken_over_by.as_deref(), Some(resumed.state.id.as_str()));

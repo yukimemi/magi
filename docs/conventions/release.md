@@ -48,15 +48,16 @@ check in `drive`) and `branch_version` all take the version-of-record path from
   with an `auto-tag.yml` present, disagreeing files). Unreadable versions are
   unknown, never "unchanged". The already-raised check applies only with
   declared files; the legacy default path is untouched.
-- Approval gates, automerge, local-mode approval and the no-manual-tag rule are
-  not changed by any of this.
+- Approval and CI gates remain in force; release PRs merge through the
+  release watcher under the shared landing lane, never forge auto-merge.
 
 ## Releasing without GitHub Actions (`[release] mode = "local"`)
 
 For repositories whose Actions never run (private, no minutes): the release
 PR's checks never report, so nothing merges it and `auto-tag.yml` /
 `release.yml` never fire. `[release]` in `magi.toml` is opt-in per repository;
-**the default `mode = "actions"` changes nothing**.
+the default `mode = "actions"` waits for green checks before landing, unless
+`[merge] ci = "none"` explicitly declares that CI is not expected.
 
 ```toml
 [release]
@@ -65,10 +66,9 @@ commands = ["cargo build --release", "gh release create \"$MAGI_RELEASE_TAG\" --
 timeout_minutes = 30                # per command
 ```
 
-- **Land gate.** `bump::open_bump_pr` arms no automerge and never merges
-  directly (that would skip the approval): it returns
-  `AutomergeOutcome::LocalGate`, records `ReleaseBump::local`, and registers
-  the PR with the release watcher. `land::decide_with(.., CiExpectation::Absent)`
+- **Land gate.** `bump::open_bump_pr` never arms auto-merge or merges
+  directly. It registers the PR with the release watcher and records
+  `ReleaseBump::local` for local releases. `land::decide_with(.., CiExpectation::Absent)`
   is the "no CI will ever exist" reading of `land::decide` (`Expected`, what
   `decide` always passes, is unchanged); the watcher's own `decide_local` is
   pure and applies the same rule to a `RollupView`. A conflict is not a check
@@ -86,9 +86,10 @@ timeout_minutes = 30                # per command
   already open is still respected, and a recorded `hold` is not undone by
   turning the setting off. Unchanged either way: nothing moves on an unreadable
   forge answer, a moved head is judged afresh, a conflict still stops, no
-  `--admin`. A merge the forge refuses or does not confirm holds that head with
-  a "merge it by hand" notice and is not retried until the head moves. CI rerun
-  and stall escalation do not apply to a local PR.
+  `--admin`. A definitively refused merge holds that head with
+  a "merge it by hand" notice. An uncertain submission is never replayed:
+  its durable lane receipt remains until terminal forge evidence or bounded
+  quarantine. CI rerun and stall escalation do not apply to a local PR.
 - **After the merge** `release_local::run_job` runs from a clean detached
   checkout of the merge commit: the Cargo.toml version there must equal the
   release version; the tag is created (annotated) and pushed with an explicit
@@ -128,12 +129,13 @@ timeout_minutes = 30                # per command
   relative to its first parent; otherwise a mismatch still refuses to tag. A
   record failed with that mismatch recovers on `retry`. Adopting an open release
   PR (`bump.rs`) likewise reads its head's manifest, falling back to the branch name.
-- **Needs `magi serve`** (the watcher is a task inside it) and
-  `[daemon] release_stall_minutes > 0` (`0` switches the watcher off, local
-  releases included). The per-repo config is read with `Config::discover(repo,
-  None)`; if it cannot be read the PR is watched as an Actions release and a
-  `tracing::warn` says so. Releases are driven one at a time (the watcher is a
-  single sequential task), which is the per-repository exclusion.
+- **Needs `magi serve` or `magi release-watch --repo <checkout>`**. The
+  latter drives ongoing release watches without starting the task scheduler;
+  add `--once` for one finite lap. The scheduler starts its watcher when
+  `[daemon] release_stall_minutes > 0`. The per-repo config is read with
+  `Config::discover(repo, None)`; unreadable config cannot authorize a merge.
+  The watcher per-PR OS claim prevents overlapping scheduler and standalone
+  laps from consuming the same approval or racing state writes.
 - **Branch protection.** magi never uses `--admin`. If the base branch
   requires checks that never report, the merge is refused and the watcher
   raises a notice; merge by hand (the next lap releases it) or relax the rule.
@@ -189,7 +191,36 @@ new generation and retain the explicit `serve --config` layer.
   records for one more rerun, `hold` (and silence or an abandoned question)
   holds the current fingerprint until a check or the head changes, `leave it`
   stops watching and dismisses the notice. `WatchState::applied` makes an
-  answer count once. The watcher never merges, closes or pushes.
+  answer count once. The watcher never closes a release branch.
+- **Actions releases enter the same approval and merge path as local
+  releases.** If CI is expected, an empty or unreadable rollup is not green
+  (even `CLEAN` can mean that non-required checks have not reported yet).
+  Repositories without checks on release PRs can set `[merge] ci = "none"`
+  without switching to local publishing: the watcher ignores the rollup
+  but still needs the exact-head approval and forge readiness.
+  After obtaining the canonical repository/target lane, the watcher reads
+  the current target, exact approved head, effective CI and approval settings,
+  check rollup and merge state again; only then can it submit a head-pinned
+  merge. The `bump` callback only opens a PR, so never waits for a second
+  owner while the graph still holds its lane.
+- **A behind release branch is updated under its landing lane.** The watcher
+  checks that the target and head are still the ones it observed, then asks
+  the forge to update that exact head. The request is persisted before the
+  call; an accepted or unreadable response is not replayed on the same head.
+  The lane stays held through observation of the updated head and its CI
+  (when expected), until approval or repair is needed. Cancellation or a
+  45-minute wait parks the watch; a later lap reacquires the lane and
+  continues observing. The previous head's approval does not apply.
+  A conflicting branch, or an update that does not complete, needs the
+  owner's attention. Bump escalation extends the fetched public release
+  head, not the original local branch, and never force-pushes over an update.
+- **Durable receipts.** The watch target is recorded before the lane receipt
+  and before the forge call. Both an accepted-but-open merge and an unreadable
+  response are reconciled on later laps, never resubmitted. A terminal
+  observation settles the receipt; 45 minutes of uncertainty quarantines
+  the lane until a later acquisition observes a terminal outcome.
+  Older forge-side auto-merge reservations observed on release PRs are disarmed
+  under the corresponding lane.
 - Every side effect is best-effort (`tracing::warn`), and every forge access
   goes through `ReleaseForge`, so tests inject a fake and never touch `gh`,
   a port or the real home.

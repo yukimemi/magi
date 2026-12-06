@@ -515,6 +515,23 @@ enum Command {
         #[arg(long, value_enum)]
         merge: Option<MergeArg>,
     },
+    /// Watch release pull requests without starting the task scheduler.
+    ReleaseWatch {
+        /// Repository whose release pull requests to watch.
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+        /// Run one finite watch lap and exit.
+        #[arg(long)]
+        once: bool,
+    },
+    /// Recheck a quarantined final landing lane without submitting a merge.
+    LandingReconcile {
+        /// Repository or pull request URL identifying the lane.
+        url: String,
+        /// Exact target branch of the quarantined lane.
+        #[arg(long)]
+        base: String,
+    },
     /// Serve the phone UI: the same runs and queue, from a browser.
     ///
     /// There is no authentication. The default bind is the machine's Tailscale
@@ -2378,6 +2395,11 @@ async fn dispatch(command: Command) -> Result<()> {
                 worktrees_root: None,
             })
             .await
+        }
+
+        Command::ReleaseWatch { repo, once } => magi::release_watch::standalone(&repo, once).await,
+        Command::LandingReconcile { url, base } => {
+            magi::landing_lane::reconcile_quarantine(&magi::run::home(), &url, &base).await
         }
 
         Command::Web {

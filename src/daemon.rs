@@ -3130,14 +3130,14 @@ pub async fn run_task_worker(home: &Path, payload: serde_json::Value) -> Result<
         run_claimed_until(&request.opts, &queue, &mut task, &stop).await
     } else {
         let status = Arc::new(Mutex::new(Status::new()));
-        Box::pin(attempt(
+        attempt(
             &request.opts,
             &queue,
             &status,
             &stop,
             crate::graph::Pause::new(),
             &mut task,
-        ))
+        )
         .await
     };
     watcher.abort();
@@ -5762,7 +5762,28 @@ pub(crate) async fn public_resume_owner(
 /// Every transition is flushed to the queue as it happens, so the state on disk
 /// is what actually occurred rather than what this process still intends to
 /// write.
-async fn attempt(
+fn attempt<'a>(
+    opts: &'a Opts,
+    queue: &'a Queue,
+    status: &'a Arc<Mutex<Status>>,
+    stop: &'a Stop,
+    interrupt_pause: crate::graph::Pause,
+    task: &'a mut Task,
+) -> impl Future<Output = Vec<QuotaLoss>> + 'a {
+    // Construct the large attempt future outside the caller's poll frame.
+    // Boxing only at an await site leaves room for the construction
+    // temporary on the stack while the graph itself is being polled.
+    Box::pin(attempt_inner(
+        opts,
+        queue,
+        status,
+        stop,
+        interrupt_pause,
+        task,
+    ))
+}
+
+async fn attempt_inner(
     opts: &Opts,
     queue: &Queue,
     status: &Arc<Mutex<Status>>,
@@ -6934,17 +6955,7 @@ async fn run_claimed_until(
     stop: &Stop,
 ) -> Vec<QuotaLoss> {
     let status = Arc::new(Mutex::new(Status::new()));
-    // An attempt embeds startup and graph futures. Keep it off the standalone
-    // caller's stack, on both the initial execution and withheld-text resume.
-    let mut quota = Box::pin(attempt(
-        opts,
-        queue,
-        &status,
-        stop,
-        crate::graph::Pause::new(),
-        task,
-    ))
-    .await;
+    let mut quota = attempt(opts, queue, &status, stop, crate::graph::Pause::new(), task).await;
     // A run parked on the owner's word about a withheld PR title/body has no
     // daemon to finish it. Nobody else will enforce `answer_timeout`, so wait
     // here with the claim still held, and resume once the question is settled
@@ -6980,17 +6991,7 @@ async fn run_claimed_until(
             break;
         }
         resumes += 1;
-        quota.extend(
-            Box::pin(attempt(
-                opts,
-                queue,
-                &status,
-                stop,
-                crate::graph::Pause::new(),
-                task,
-            ))
-            .await,
-        );
+        quota.extend(attempt(opts, queue, &status, stop, crate::graph::Pause::new(), task).await);
     }
     hold_if_runnable(queue, task);
     quota

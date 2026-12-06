@@ -625,3 +625,61 @@ standing or goal turn):
   still showing the leased head as lagging only when that checkpoint, the saved
   lease, retained HEAD and the public ref all name the new commit; any other
   head still refuses with `public head moved outside this run`.
+
+## Landing lanes: one final landing at a time per repository and target
+
+`src/landing_lane.rs` is the only coordination for the tail of a landing. Parallel
+work (candidates, initial review, ordinary tests) is untouched; the graph takes
+its lane before the post-review base sync and gate, retaining it through
+publication and landing. The final base look, any base synchronisation
+publication, integrated check wait and merge hold a **lane**, one per canonical
+forge repository (host/owner/name,
+folded from any remote, SSH, HTTPS or pull request URL, so aliases and worktrees
+share it) and target branch. A repository without a forge keys on its shared git
+directory. Independent targets never wait on each other.
+
+Invariants:
+
+- **Ownership is an OS lock, never a clock.** `lane.lock` belongs to the holder
+  process and disappears with it; a live holder is never displaced for running
+  long, a dead one never blocks. `holder.json`/`generation` fence side effects
+  (`LaneGrant::assert_current`).
+- **FIFO among live waiters.** A waiter's ticket is locked by its executor; the
+  lowest live ticket takes the lane. A crashed, cancelled or parked executor's
+  ticket is dead and pruned by the next contender, so it cannot block successors.
+  Standalone runs wait and prune themselves, so no daemon is needed for progress.
+- **Durable writes.** Sequence, generation, holder and receipt records use
+  `fold_evidence::atomic_write` to sync the file before atomic publication and
+  sync the containing directory on Unix.
+- **Hold only what must be exclusive.** `land_with` takes the grant before
+  recovery, base synchronization and integrated CI, and returns it by returning
+  from the function before every owner approval wait. A
+  grant that had to queue forces one fresh observation (base, head, checks,
+  approval binding) before merging; head and exact-head approval are re-checked
+  under the grant, and a changed head goes back through the existing resync and
+  re-approval path. No approval is ever created by the lane.
+- **Same run re-enters.** Acquisition is keyed by run id, so publication and merge
+  repair nested in the merge stage never deadlock. Never hold a lane while waiting
+  for another lock that a lane holder may need; chat takes the lane after its PR
+  lock with a bounded wait that ends before anything is written.
+- **Waiting is free.** Lane waits end only in `ResourceBlocked` (refunded); they
+  never touch `land_sync_attempts`, repair rounds or attempts.
+- **No replay of an uncertain submission.** Every forge merge records a durable
+  receipt (`receipts/<op>.json`: owner, head, base, PR, generation) before calling
+  the forge. A readable OPEN state or successful command exit alone does not
+  resolve the receipt. Even if the original executor crashes, a successor holds
+  the OS lane lock while observing the predecessor's PR before accepting a grant;
+  it cannot submit a different operation while a receipt remains. A terminal
+  lifecycle settles the receipt. The persisted submission time, not the number
+  of polls, bounds observation to 45 minutes (including accepted merge-queue
+  requests). Other lanes keep going. A quarantined lane rechecks the PR on
+  its next acquisition and reopens only after terminal forge evidence.
+  Operators can also run `magi landing-reconcile <repository-or-pr-url>
+  --base <target>` to recheck without submitting anything. OPEN or unreadable
+  PRs stay fenced; cancel an outstanding request and close the PR on the
+  forge before reconciling a definitively abandoned submission.
+
+Entry points through the lane: land (disarm, base synchronization, publication,
+merge), local-mode merge in `Runner::merge`, chat merge and release watcher
+merge. Magi does not arm release auto-merge; outside magi, forge-side auto-merge
+is governed by the forge's own head pin and branch protection.
