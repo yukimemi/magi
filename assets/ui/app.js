@@ -7965,7 +7965,7 @@ function afterTalkPaint() {
 function acceptTalkUpdate(talk) {
   if (state.talkDetail.id !== talk.id) return;
   cancelDetailSections();
-  state.talkDetail.talk = { ...state.talkDetail.talk, ...talk };
+  state.talkDetail.talk = { ...state.talkDetail.talk, pending_messages: [], ...talk };
   loadTalk(talk.id, { background: true });
 }
 
@@ -7993,7 +7993,9 @@ async function loadTalk(id, { background = false, recoverVersion = true } = {}) 
       trackTalkThinking(talk, observed);
       if (!current()) return;
       detail.coreLoaded = true;
-      detail.talk = { ...detail.talk, ...talk };
+      // The server omits an empty queue, so a merged snapshot would keep the
+      // last non-empty one after the session took it.
+      detail.talk = { ...detail.talk, pending_messages: [], ...talk };
       applyTalkSections(detail);
       sectionNotice("talk-meta", "talk-core-state", "");
       renderTalk();
@@ -8758,8 +8760,8 @@ function renderTalkLive(live) {
   setText(box.querySelector(".talk-live-text"), text);
   show(box.querySelector(".talk-live-text"), Boolean(text));
   show(box, Boolean(text || activity));
-  // Only a running omp turn publishes a snapshot, and only it can stop.
-  show($("talk-stop"), Boolean(live) && !live.stopping);
+  // Only a working omp session can stop; an idle resident one just waits.
+  show($("talk-stop"), Boolean(live?.busy) && !live.stopping);
 }
 
 async function stopTalkTurn() {

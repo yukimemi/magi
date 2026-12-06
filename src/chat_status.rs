@@ -154,11 +154,20 @@ impl Inventory {
     /// rather than to an empty (healthy-looking) answer.
     pub fn collect(home: &Path, tasks: &[Task], questions: &[Question]) -> Self {
         let mut inv = Self::default();
+        let talks = crate::talk::Talks::at(home.join("talks"));
         match crate::worker::observe_active(home) {
             Ok(jobs) => {
                 for job in jobs.iter().filter(|job| job.kind == "chat") {
                     if let Some(chat) = job.payload.get("talk").and_then(serde_json::Value::as_str)
                     {
+                        // A resident omp session keeps its worker for as long
+                        // as it stays; the row's turn lease and live snapshot
+                        // say whether it is working, not the job.
+                        if crate::omp_rpc::read_live(&crate::talk::live_path(&talks, chat))
+                            .is_some_and(|live| live.resident)
+                        {
+                            continue;
+                        }
                         inv.busy_chats.insert(chat.to_owned());
                         // A reservation protects admission but is not proof
                         // of a running turn. The row's turn lease supplies that.

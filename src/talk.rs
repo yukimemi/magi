@@ -2690,35 +2690,51 @@ fn pending_matches(talk: &Talk, expected_text: &str, expected_attachments: &[Str
             .eq(expected_attachments.iter())
 }
 
-/// Where a running omp turn publishes its in-progress reply
-/// ([`crate::omp_rpc::Live`]); absent between turns.
+/// Where a running omp session publishes its in-progress reply
+/// ([`crate::omp_rpc::Live`]); absent when no session runs.
 pub fn live_path(store: &Talks, talk_id: &str) -> PathBuf {
     store.artifacts_of(talk_id).join("live.json")
 }
 
-/// The file whose appearance asks a running omp turn to stop.
+/// The file whose appearance asks a running omp session to stop.
 pub fn live_stop_path(store: &Talks, talk_id: &str) -> PathBuf {
     store.artifacts_of(talk_id).join("stop")
 }
+
+/// A resident omp session holds this conversation but is not working: it
+/// owns the turn lease, yet the chat is not "thinking".
+pub fn resident_idle(store: &Talks, talk_id: &str) -> bool {
+    crate::omp_rpc::read_live(&live_path(store, talk_id))
+        .is_some_and(|live| live.resident && !live.busy)
+}
+
+/// How long a resident omp session waits for the next message.
+const RESIDENT_IDLE: Duration = Duration::from_secs(30 * 60);
 
 /// Peek at queued input without consuming it. Only an RPC admission promotes
 /// it to an operator turn, preserving any messages appended in the meantime.
 /// The promoted index is kept for the reply's write-back.
 ///
-/// Owner input joins only a turn the owner started (`owner_turn`): a turn
-/// running for an automatic notice carries automatic authority, so owner
-/// input waits for its own turn there. Notices join any turn as follow-ups.
+/// While the agent works, owner input joins only a run whose provenance is
+/// an owner input: a run for an automatic notice carries automatic authority,
+/// so owner input waits for that run to end. Notices join any run as
+/// follow-ups. An idle session starts a new run for any input, and that run
+/// takes the input's own provenance (owner input, or the automatic notice's,
+/// captured for standing authorization), exactly as a fresh turn would.
+/// A closed or deleted conversation asks the session to leave.
 fn steer_input(
     store: Talks,
     talk_id: String,
     steered: Arc<Mutex<Vec<usize>>>,
     source: crate::chat_goal::SourceHandle,
-) -> Box<dyn Fn() -> Result<Option<crate::omp_rpc::Input>> + Send + Sync> {
+    standing: bool,
+) -> Box<dyn Fn(bool) -> Result<crate::omp_rpc::Poll> + Send + Sync> {
+    use crate::chat_goal::Source;
+    use crate::omp_rpc::Poll;
     let seen = Mutex::new(None);
-    let owner_turn = matches!(source.snapshot(), crate::chat_goal::Source::Input { .. });
-    Box::new(move || {
-        // Polled every tick for the whole turn: read the record only when it
-        // changed, and take the fence only when something is pending.
+    Box::new(move |idle| {
+        // Polled every tick for the whole session: read the record only when
+        // it changed, and take the fence only when something is pending.
         let modified = std::fs::metadata(store.path_of(&talk_id))
             .and_then(|m| m.modified())
             .ok();
@@ -2727,17 +2743,30 @@ fn steer_input(
                 .lock()
                 .map_err(|_| anyhow::anyhow!("steer poll state poisoned"))?;
             if modified.is_some() && *seen == modified {
-                return Ok(None);
+                return Ok(Poll::Nothing);
             }
             *seen = modified;
         }
-        let fresh = store.get(&talk_id)?;
-        if fresh.pending.is_empty() && fresh.pending_attachments.is_empty() {
-            return Ok(None);
+        if modified.is_none() && !store.path_of(&talk_id).exists() {
+            return Ok(Poll::Exit);
         }
-        let steer = !crate::chat_notify::pending_is_only_notices(&fresh);
-        if steer && !owner_turn {
-            return Ok(None);
+        let fresh = store.get(&talk_id)?;
+        if !fresh.status.open() {
+            return Ok(Poll::Exit);
+        }
+        if fresh.pending.is_empty() && fresh.pending_attachments.is_empty() {
+            return Ok(Poll::Nothing);
+        }
+        let joins = |fresh: &Talk| {
+            idle || crate::chat_notify::pending_is_only_notices(fresh)
+                || matches!(source.snapshot(), Source::Input { .. })
+        };
+        if !joins(&fresh) {
+            // The record will not change when the run ends; look again then.
+            *seen
+                .lock()
+                .map_err(|_| anyhow::anyhow!("steer poll state poisoned"))? = None;
+            return Ok(Poll::Nothing);
         }
         let (Some(_publication), Some(delivery)) = (
             crate::chat_worker::try_publication_guard(&store, &talk_id)?,
@@ -2747,18 +2776,16 @@ fn steer_input(
             *seen
                 .lock()
                 .map_err(|_| anyhow::anyhow!("steer poll state poisoned"))? = None;
-            return Ok(None);
+            return Ok(Poll::Nothing);
         };
         let fresh = store.get(&talk_id)?;
         if !fresh.status.open()
             || (fresh.pending.is_empty() && fresh.pending_attachments.is_empty())
+            || !joins(&fresh)
         {
-            return Ok(None);
+            return Ok(Poll::Nothing);
         }
         let steer = !crate::chat_notify::pending_is_only_notices(&fresh);
-        if steer && !owner_turn {
-            return Ok(None);
-        }
         let turn = Turn {
             sender: Some(Sender::Operator),
             who: Who::Operator,
@@ -2770,15 +2797,6 @@ fn steer_input(
             messages: fresh.pending_messages.clone(),
             posted_by: None,
         };
-        let text = format!(
-            "{}{}",
-            message_prompt(&turn, &fresh, &store),
-            attachment_note(&store, &fresh.id, &turn.attachments)
-        );
-        let store = store.clone();
-        let talk_id = talk_id.clone();
-        let steered = Arc::clone(&steered);
-        let source = source.clone();
         // Legacy owner drafts may have no message list. Typed automatic or
         // external messages must never advance the owner occurrence.
         let owner_input = steer
@@ -2787,7 +2805,34 @@ fn steer_input(
                     .messages
                     .iter()
                     .any(|m| m.sender == Some(Sender::Operator)));
-        Ok(Some(crate::omp_rpc::Input {
+        // A notice that starts a run gets the provenance a fresh notice turn
+        // would: automatic, captured for standing authorization.
+        let notice_source = (idle && !owner_input).then(|| {
+            crate::chat_control::standing::capture(
+                standing,
+                store.home(),
+                &fresh,
+                Some(&turn),
+                Source::Automatic,
+            )
+        });
+        let mut text = format!(
+            "{}{}",
+            message_prompt(&turn, &fresh, &store),
+            attachment_note(&store, &fresh.id, &turn.attachments)
+        );
+        if standing && idle {
+            let briefing = notice_source.clone().unwrap_or(Source::Input { turn: 0 });
+            text.push_str(&format!(
+                "\n\n{}",
+                crate::chat_control::standing::briefing(&briefing)
+            ));
+        }
+        let store = store.clone();
+        let talk_id = talk_id.clone();
+        let steered = Arc::clone(&steered);
+        let source = source.clone();
+        Ok(Poll::Input(crate::omp_rpc::Input {
             text,
             steer,
             accepted: Some(Box::new(move || {
@@ -2825,8 +2870,11 @@ fn steer_input(
                 let index = fresh.turns.len();
                 fresh.turns.push(turn);
                 store.put(&mut fresh)?;
-                if owner_input {
-                    source.advance_owner_input(index);
+                match (idle, owner_input, notice_source) {
+                    (true, true, _) => source.replace(Source::Input { turn: index }),
+                    (true, false, Some(notice)) => source.replace(notice),
+                    (false, true, _) => source.advance_owner_input(index),
+                    _ => {}
                 }
                 steered
                     .lock()
@@ -2836,6 +2884,72 @@ fn steer_input(
             })),
         }))
     })
+}
+
+/// Write each answer of a resident session into the transcript the moment
+/// the agent gives it. The index joins `kept` so the session's final
+/// write-back retains it; an answer that cannot be saved is kept for that
+/// write-back instead. The title follows the answers, not the session's end.
+fn publish_answer(
+    store: Talks,
+    talk_id: String,
+    cfg: Config,
+    kept: Arc<Mutex<Vec<usize>>>,
+    published: Arc<Mutex<Published>>,
+) -> Box<dyn Fn(&str) + Send + Sync> {
+    Box::new(move |text| {
+        let saved = (|| -> Result<usize> {
+            let _guard = store.guard()?;
+            let mut fresh = store.get(&talk_id)?;
+            let index = fresh.turns.len();
+            fresh.turns.push(Turn {
+                sender: Some(Sender::Persona),
+                breaks: None,
+                messages: Vec::new(),
+                posted_by: None,
+                who: Who::Agent,
+                body: text.to_owned(),
+                at: Timestamp::now(),
+                attachments: Vec::new(),
+                usage: None,
+            });
+            // The session has the persona and filing policy by now.
+            fresh.persona_dirty = false;
+            fresh.implementers_dirty = false;
+            store.put(&mut fresh)?;
+            Ok(index)
+        })();
+        let Ok(mut published) = published.lock() else {
+            return;
+        };
+        match saved {
+            Ok(index) => {
+                published.saved += 1;
+                if let Ok(mut kept) = kept.lock() {
+                    kept.push(index);
+                }
+                let (store, talk_id, cfg) = (store.clone(), talk_id.clone(), cfg.clone());
+                tokio::spawn(async move {
+                    if let Ok(mut talk) = store.get(&talk_id) {
+                        title::refresh(&mut talk, &store, &cfg).await;
+                    }
+                });
+            }
+            Err(error) => {
+                tracing::warn!("chat answer could not be saved yet: {error:#}");
+                published.unsaved.push(text.to_owned());
+            }
+        }
+    })
+}
+
+/// What a resident session's answers became.
+#[derive(Debug, Default)]
+struct Published {
+    /// Answers written to the transcript.
+    saved: usize,
+    /// Answers the store refused; the final write-back retries them.
+    unsaved: Vec<String>,
 }
 
 /// Invoke the conversation's agent once and append what it said.
@@ -3053,24 +3167,42 @@ async fn turn(
         String::new()
     };
 
-    // An omp turn runs as an RPC session (`crate::omp_rpc`): it publishes the
-    // reply as it streams, takes input queued meanwhile into the running
-    // session, and stops on request. Other CLIs ignore the hooks.
+    // An omp turn runs as a resident RPC session (`crate::omp_rpc`): it
+    // streams the reply, takes input queued meanwhile into the running
+    // session, stops on request, writes each answer as the agent gives it, and
+    // stays for the next message until it has been idle for `RESIDENT_IDLE`.
+    // Other CLIs ignore the hooks.
     let steered: Arc<Mutex<Vec<usize>>> = Arc::default();
+    let published: Arc<Mutex<Published>> = Arc::default();
     let live_source = crate::chat_goal::SourceHandle::from(source.clone());
     let stop_path = live_stop_path(store, &talk.id);
     let _ = std::fs::remove_file(&stop_path);
     let _ = std::fs::remove_file(live_path(store, &talk.id));
-    let hooks = Arc::new(crate::omp_rpc::Hooks::new(
-        live_path(store, &talk.id),
-        stop_path,
-        steer_input(
-            store.clone(),
-            talk.id.clone(),
-            Arc::clone(&steered),
-            live_source.clone(),
-        ),
-    ));
+    let hooks = Arc::new(
+        crate::omp_rpc::Hooks::new(
+            live_path(store, &talk.id),
+            stop_path,
+            steer_input(
+                store.clone(),
+                talk.id.clone(),
+                Arc::clone(&steered),
+                live_source.clone(),
+                cfg.talk.standing_authorization,
+            ),
+        )
+        .resident(crate::omp_rpc::Resident {
+            publish: publish_answer(
+                store.clone(),
+                talk.id.clone(),
+                cfg.clone(),
+                Arc::clone(&steered),
+                Arc::clone(&published),
+            ),
+            idle_exit: RESIDENT_IDLE,
+            // Leave idle before the invocation's own timeout would kill it.
+            max_age: turn_timeout(cfg).mul_f64(0.9),
+        }),
+    );
     let mut outcome = None;
     let mut fell_back_from: Option<String> = None;
     // What the conversation looked like after the first agent's failed try,
@@ -3346,6 +3478,33 @@ async fn turn(
             None,
         ),
     };
+    // A resident session wrote its answers as the agent gave them. Only a
+    // failure, a stop, or answers the store refused still need a turn here.
+    let reply = {
+        let (saved, unsaved) = published
+            .lock()
+            .map(|p| (p.saved, p.unsaved.clone()))
+            .unwrap_or_default();
+        if saved == 0 || failure.is_some() {
+            Some(reply)
+        } else if stopped {
+            Some(note("stopped by the operator".to_owned()))
+        } else if unsaved.is_empty() {
+            None
+        } else {
+            Some(Turn {
+                sender: Some(Sender::Persona),
+                breaks: None,
+                messages: Vec::new(),
+                posted_by: None,
+                who: Who::Agent,
+                body: unsaved.join("\n\n"),
+                at: Timestamp::now(),
+                attachments: Vec::new(),
+                usage: None,
+            })
+        }
+    };
     // A close landed on disk while this turn was in flight is read back here
     // rather than trusted from the snapshot this call started with. `store`
     // holds nothing else this function does not itself own - the turn guard
@@ -3427,8 +3586,14 @@ async fn turn(
             request.reply_turn = Some(talk.turns.len());
             request.error = failure.clone();
         }
-        talk.turns.push(reply);
+        let pushed = reply.is_some();
+        if let Some(reply) = reply {
+            talk.turns.push(reply);
+        }
         if let Err(put_err) = store.put(talk) {
+            if !pushed {
+                return Err(put_err).context("save the chat session's final state");
+            }
             // `Talks::put` already retried the write itself - reaching here
             // means a passing race is not what this is. An agent's answer,
             // possibly the result of an hour-long call, must not vanish with
@@ -5174,13 +5339,18 @@ mod tests {
         let original = drain_indexed(&mut talk, &talks).unwrap().unwrap();
         assert_eq!(original.1, 0);
         queue(&mut talk, &talks, "steer", Vec::new()).unwrap();
+        let input_of = |poll: crate::omp_rpc::Poll| match poll {
+            crate::omp_rpc::Poll::Input(input) => input,
+            _ => panic!("expected input"),
+        };
         let poll = steer_input(
             talks.clone(),
             talk.id.clone(),
             Arc::clone(&steered),
             source.clone(),
+            false,
         );
-        let input = poll().unwrap().unwrap();
+        let input = input_of(poll(false).unwrap());
         assert_eq!(talks.get(&talk.id).unwrap().pending, "steer");
         assert!(!edit_pending_text(&mut talk, &talks, "changed", "steer", &[]).unwrap());
         assert!(!clear_pending_if_matches(&mut talk, &talks, "steer", &[]).unwrap());
@@ -5197,8 +5367,9 @@ mod tests {
             talk.id.clone(),
             Arc::clone(&steered),
             source.clone(),
+            false,
         );
-        let input = poll().unwrap().unwrap();
+        let input = input_of(poll(false).unwrap());
         queue(&mut talk, &talks, "second", Vec::new()).unwrap();
         input.accepted.unwrap()().unwrap();
         let saved = talks.get(&talk.id).unwrap();
@@ -5216,12 +5387,55 @@ mod tests {
             talk.id.clone(),
             Arc::clone(&steered),
             source.clone(),
+            false,
         );
-        poll().unwrap().unwrap().accepted.unwrap()().unwrap();
+        input_of(poll(false).unwrap()).accepted.unwrap()().unwrap();
+        assert!(
+            matches!(
+                source.snapshot(),
+                crate::chat_goal::Source::Input { turn: 1 }
+            ),
+            "a notice joining a running owner run keeps its provenance"
+        );
+
+        // An idle resident session starts a new run per input, and the run
+        // takes the input's provenance: a notice is automatic, the owner's
+        // next message is the owner's.
+        queue_magi(&mut talk, &talks, "another report").unwrap();
+        let poll = steer_input(
+            talks.clone(),
+            talk.id.clone(),
+            Arc::clone(&steered),
+            source.clone(),
+            false,
+        );
+        input_of(poll(true).unwrap()).accepted.unwrap()().unwrap();
         assert!(matches!(
             source.snapshot(),
-            crate::chat_goal::Source::Input { turn: 1 }
+            crate::chat_goal::Source::Automatic
         ));
+        queue(&mut talk, &talks, "owner again", Vec::new()).unwrap();
+        let busy = steer_input(
+            talks.clone(),
+            talk.id.clone(),
+            Arc::clone(&steered),
+            source.clone(),
+            false,
+        );
+        assert!(
+            matches!(busy(false).unwrap(), crate::omp_rpc::Poll::Nothing),
+            "owner input never joins a running automatic run"
+        );
+        input_of(busy(true).unwrap()).accepted.unwrap()().unwrap();
+        let index = talks.get(&talk.id).unwrap().turns.len() - 1;
+        assert!(matches!(
+            source.snapshot(),
+            crate::chat_goal::Source::Input { turn } if turn == index
+        ));
+
+        // Closing the conversation sends the session away.
+        close(&mut talk, &talks).unwrap();
+        assert!(matches!(busy(true).unwrap(), crate::omp_rpc::Poll::Exit));
     }
 
     #[test]
