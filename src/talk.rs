@@ -5225,34 +5225,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_watch_completion_recovers_once_after_upgrade() {
-        let (tmp, talks) = store();
-        let cfg = config(mock_agent(tmp.path(), REPLY, env("reply")));
-        let talk = begin(&talks, &cfg, tmp.path().to_owned(), None).unwrap();
-        for (id, result) in [("completed", Some("success")), ("lost", None)] {
-            let dir = tmp.path().join("chat-watches").join(id);
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(
-                dir.join("job.json"),
-                serde_json::to_vec(&serde_json::json!({
-                    "id": id, "talk": talk.id, "cwd": ".", "command": ["old"], "timeout": 1,
-                    "supervisor": null, "child": null, "result": result, "tail": "legacy output",
-                    "delivered": false
-                }))
-                .unwrap(),
-            )
-            .unwrap();
-        }
-        crate::chat_watch::sweep(tmp.path(), &talks);
-        let pending = talks.get(&talk.id).unwrap().pending;
-        assert!(pending.contains("success"));
-        assert!(pending.contains("supervisor was lost"));
-        assert!(pending.contains("legacy output"));
-        crate::chat_watch::sweep(tmp.path(), &Talks::at(talks.root().to_owned()));
-        assert_eq!(talks.get(&talk.id).unwrap().pending, pending);
-    }
-
-    #[test]
     fn editing_a_queued_draft_preserves_its_attachments_and_rejects_a_stale_snapshot() {
         let (tmp, talks) = store();
         let cfg = config(mock_agent(tmp.path(), REPLY, env("reply")));

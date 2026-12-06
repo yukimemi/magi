@@ -44,7 +44,6 @@ pub(crate) mod chat_goal_runtime;
 mod chat_merge;
 pub mod chat_notify;
 pub mod chat_status;
-mod chat_watch;
 pub mod chat_worker;
 pub mod clean;
 pub mod conduct;

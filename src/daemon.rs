@@ -5441,7 +5441,6 @@ async fn poll(
         let talks = crate::talk::Talks::at(home.join("talks"));
         crate::chat_notify::sweep(queue, &talks, home, opts.config.as_deref());
         crate::notice_delivery::sweep(queue, &talks, home, &opts.repo);
-        crate::chat_watch::sweep(home, &talks);
         if let Err(error) = crate::chat_control::reconcile_decisions(queue, home) {
             tracing::warn!("decision receipt reconciliation remains pending: {error:#}");
         }
