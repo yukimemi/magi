@@ -283,10 +283,12 @@ Windows machine).
   inspection failures with process creation times: a process predating the
   run cannot be its descendant, so an inspection failure for it alone does
   not block reclamation. Unknown or newer inaccessible processes still defer
-  cleanup, as does a failed `lsof` invocation. This assumes fixtures are
-  used by the run and its children, not passed to unrelated pre-existing
-  processes. Privileged processes and races between inspection and deletion
-  remain outside this protection.
+  cleanup, as does a failed `lsof` invocation. A newer unrelated long-lived
+  process can therefore postpone reclamation indefinitely. The sweep reports
+  the blocking reason rather than silently leaving the slot behind. This
+  assumes fixtures are used by the run and its children, not passed to
+  unrelated pre-existing processes. Privileged processes and races between
+  inspection and deletion remain outside this protection.
   Windows also relies on the filesystem refusing deletion of files held open
   without delete sharing. A namespace-wide OS lock serializes sweep and
   monitor cleanup. Only the namespace is examined for removal.

@@ -419,6 +419,7 @@ fn sweep_with(namespace: &Path, inspect: impl Fn() -> ProcessPaths) -> Report {
         }
         let table = inside.get_or_insert_with(&inspect);
         if let Some(why) = table.occupant(&path, &owner) {
+            report.failed.push((path.clone(), why.clone()));
             report.kept.push((path, why));
             continue;
         }
@@ -1137,6 +1138,12 @@ mod tests {
         let report = sweep_with(ns.path(), inspect);
         assert_eq!(report.kept.len(), 1);
         assert!(report.kept[0].1.contains("permission denied"));
+        assert!(
+            report
+                .lines()
+                .iter()
+                .any(|line| line.contains("permission denied"))
+        );
         assert!(remove_root_with(&run.slot, Duration::ZERO, inspect).is_err());
         assert!(run.root.exists());
     }
