@@ -9385,6 +9385,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
     #[tokio::test]
     #[cfg(unix)]
     async fn landing_restoration_inherits_cancellation_while_waiting_for_a_local_seat() {
+        use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
         let (_tmp, mut state, _) = landing_git_fixture().await;
@@ -9444,6 +9445,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
     #[tokio::test]
     #[cfg(unix)]
     async fn landing_verification_inherits_cancellation_while_waiting_for_a_local_seat() {
+        use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
         for e2e in [false, true] {
