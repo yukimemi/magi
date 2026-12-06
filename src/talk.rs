@@ -5542,7 +5542,7 @@ mod tests {
         let (_, index) = drain_indexed(&mut talk, &talks).unwrap().unwrap();
         let admitted = talk.turns[index].clone();
         assert_eq!(admitted.messages, messages[1..2]);
-        assert_eq!(admitted.attachments, [image.clone()]);
+        assert_eq!(admitted.attachments, std::slice::from_ref(&image));
         assert_eq!(talk.pending, "later");
         assert_eq!(talk.pending_attachments, [image]);
         assert!(restore_recorded_draft(&talks, &talk.id, index, &admitted).unwrap());
