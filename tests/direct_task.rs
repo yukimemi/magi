@@ -256,6 +256,61 @@ async fn a_live_loop_gets_an_urgent_task_and_nothing_runs_here() {
 }
 }
 
+fn assert_queue_chat(queue: &Queue, task: &Task) {
+    use magi::queue::ChatReservation;
+    let stored = queue.get(&task.id).unwrap();
+    let id = format!("task-{}", task.id);
+    for record in [task, &stored] {
+        assert_eq!(record.chat.as_deref(), Some(id.as_str()));
+        assert_eq!(record.chat_reservation, ChatReservation::Established);
+        assert_eq!(record.status, TaskStatus::Queued);
+        assert_eq!(record.attempts, 0);
+        assert!(record.runs.is_empty());
+    }
+    let talks = magi::talk::Talks::at(queue.root().with_file_name("talks"));
+    let talk = talks.get(&id).unwrap();
+    assert_eq!(talk.id, id);
+    assert_eq!(talk.agent, "beta");
+    assert!(talk.turns.is_empty());
+    assert!(talk.pending.is_empty());
+    assert!(talk.pending_messages.is_empty());
+    assert!(talk.pending_attachments.is_empty());
+    assert!(magi::run::list_ids().is_empty());
+}
+
+common::e2e! {
+async fn cli_and_direct_filing_establish_chat_before_execution() {
+    let fx = common::queue_chat_fixture(home_lock().await);
+    let queue = Queue::open();
+    let home = magi::run::home();
+    let task = common::file_queue_chat_cli(&fx);
+    assert_queue_chat(&queue, &task);
+    common::assert_no_queue_chat_spawns(&fx);
+
+    let config = write_config(&fx);
+    let file = |branch| direct::file(
+        &queue, &home, jiff::Timestamp::now(), std::process::id(),
+        review_filing(&fx, branch, config.clone()), false,
+    ).unwrap();
+    let Filed::Standalone { task, claim } = file("feat/standalone") else {
+        panic!("expected standalone filing");
+    };
+    assert_queue_chat(&queue, &task);
+    common::assert_no_queue_chat_spawns(&fx);
+    drop(claim);
+
+    let mut status = Status::new();
+    status.pid = std::process::id().wrapping_add(1);
+    daemon::write_status_to(&daemon::status_path(), &status).unwrap();
+    let Filed::Daemon { task, .. } = file("feat/delegated") else {
+        panic!("expected delegated filing");
+    };
+    assert!(task.urgent);
+    assert_queue_chat(&queue, &task);
+    common::assert_no_queue_chat_spawns(&fx);
+}
+}
+
 common::e2e! {
 async fn cli_persists_build_cache_choices_and_reports_the_effective_dry_run_mode() {
     let home = home_lock().await;
