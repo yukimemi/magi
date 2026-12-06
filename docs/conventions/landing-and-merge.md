@@ -625,3 +625,49 @@ standing or goal turn):
   still showing the leased head as lagging only when that checkpoint, the saved
   lease, retained HEAD and the public ref all name the new commit; any other
   head still refuses with `public head moved outside this run`.
+
+## Landing lanes: one final landing at a time per repository and target
+
+`src/landing_lane.rs` is the only coordination for the tail of a landing. Parallel
+work (candidates, review, ordinary tests, first publication) is untouched; the
+final base look, any base synchronisation publication, the integrated check wait
+and the merge hold a **lane**, one per canonical forge repository (host/owner/name,
+folded from any remote, SSH, HTTPS or pull request URL, so aliases and worktrees
+share it) and target branch. A repository without a forge keys on its shared git
+directory. Independent targets never wait on each other.
+
+Invariants:
+
+- **Ownership is an OS lock, never a clock.** `lane.lock` belongs to the holder
+  process and disappears with it; a live holder is never displaced for running
+  long, a dead one never blocks. `holder.json`/`generation` fence side effects
+  (`LaneGrant::assert_current`).
+- **FIFO among live waiters.** A waiter's ticket is locked by its executor; the
+  lowest live ticket takes the lane. A crashed, cancelled or parked executor's
+  ticket is dead and pruned by the next contender, so it cannot block successors.
+  Standalone runs wait and prune themselves, so no daemon is needed for progress.
+- **Hold only what must be exclusive.** `land_with` takes the grant after approval
+  passes and before the fresh read, keeps it through a base sync and CI wait, and
+  returns it by returning from the function before every owner approval wait. A
+  grant that had to queue forces one fresh observation (base, head, checks,
+  approval binding) before merging; head and exact-head approval are re-checked
+  under the grant, and a changed head goes back through the existing resync and
+  re-approval path. No approval is ever created by the lane.
+- **Same run re-enters.** Acquisition is keyed by run id, so publication and merge
+  repair nested in the merge stage never deadlock. Never hold a lane while waiting
+  for another lock that a lane holder may need; chat takes the lane after its PR
+  lock with a bounded wait that ends before anything is written.
+- **Waiting is free.** Lane waits end only in `ResourceBlocked` (refunded); they
+  never touch `land_sync_attempts`, repair rounds or attempts.
+- **No replay of an uncertain submission.** `submit_merge` records a durable receipt
+  (`receipts/<op>.json`: run, head, base, PR, generation) before calling the
+  forge. A receipt found later is observed only: merged confirms, accepted keeps
+  waiting, anything else counts a check; after `MAX_UNCERTAIN_CHECKS` the lane is
+  quarantined (`quarantine.json`) and the run stops. Other lanes keep going; only
+  `clear_quarantine` reopens it. Confirmed or refused outcomes delete their
+  receipt, so the ledger holds no history.
+
+Entry points through the lane: land (`disarm`, `publish_landing_head` push, merge),
+local-mode merge in `Runner::merge`, chat merge, release watcher merge and the
+release direct merge. The lane does not reach a forge-side auto-merge that was armed
+outside magi; the forge's own head pin and branch protection remain the guard there.

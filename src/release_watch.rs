@@ -690,6 +690,19 @@ impl ReleaseForge for GhForge {
 
     fn merge<'a>(&'a self, repo: &'a Path, url: &'a str, head: &'a str) -> Fut<'a, Result<bool>> {
         Box::pin(async move {
+            // The release lands through the same lane as every other merge
+            // into this repository and branch.
+            let base = land::pr_base(repo, url).await?;
+            let key = crate::landing_lane::LaneKey::forge(url, &base).ok_or_else(|| {
+                anyhow::anyhow!("cannot identify the release pull request's landing lane")
+            })?;
+            let _lane = crate::landing_lane::acquire(
+                &crate::run::home(),
+                &key,
+                &format!("release-{url}"),
+                &crate::landing_lane::Wait::bounded(Duration::from_secs(600)),
+            )
+            .await?;
             let title = self
                 .info(repo, url)
                 .await

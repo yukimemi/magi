@@ -158,6 +158,8 @@ struct Snapshot {
     mergeable: String,
     head_ref_oid: String,
     title: String,
+    #[serde(default)]
+    base_ref_name: String,
 }
 
 trait Forge {
@@ -193,7 +195,7 @@ impl Gh {
                 "view".into(),
                 url.into(),
                 "--json".into(),
-                "url,state,isDraft,mergeable,headRefOid,title".into(),
+                "url,state,isDraft,mergeable,headRefOid,title,baseRefName".into(),
             ],
         )
         .await?;
@@ -309,6 +311,34 @@ pub(crate) fn admit(home: &Path, talks: &Talks, talk: &str, action: &Request) ->
     })
 }
 
+async fn check_open(
+    home: &Path,
+    forge: &impl Forge,
+    repo: &Path,
+    url: &str,
+    action: &Request,
+) -> Result<Snapshot> {
+    refuse_pending(home, url)?;
+    let seen = forge.view(repo, url).await?;
+    ensure!(
+        canonical(&seen.url) == canonical(url),
+        "forge returned a different PR"
+    );
+    ensure!(
+        seen.state == "OPEN" && !seen.is_draft && seen.mergeable == "MERGEABLE",
+        "PR must be open, not draft, and mergeable"
+    );
+    ensure!(
+        seen.head_ref_oid.eq_ignore_ascii_case(&action.head),
+        "PR head differs from the given SHA"
+    );
+    ensure!(
+        !seen.title.trim().is_empty() && !seen.title.contains(['\n', '\r', '\0']),
+        "invalid PR title"
+    );
+    Ok(seen)
+}
+
 pub(crate) async fn merge_admitted(
     home: &Path,
     action: Request,
@@ -342,29 +372,31 @@ async fn merge_admitted_with(
         }
         prior
     } else {
-        let seen = async {
-            refuse_pending(home, &url)?;
-            let seen = forge.view(&admission.repo, &url).await?;
-            ensure!(
-                canonical(&seen.url) == canonical(&url),
-                "forge returned a different PR"
-            );
-            ensure!(
-                seen.state == "OPEN" && !seen.is_draft && seen.mergeable == "MERGEABLE",
-                "PR must be open, not draft, and mergeable"
-            );
-            ensure!(
-                seen.head_ref_oid.eq_ignore_ascii_case(&action.head),
-                "PR head differs from the given SHA"
-            );
-            ensure!(
-                !seen.title.trim().is_empty() && !seen.title.contains(['\n', '\r', '\0']),
-                "invalid PR title"
-            );
-            Ok::<_, anyhow::Error>(seen)
-        }
+        let mut seen = check_open(home, forge, &admission.repo, &url, &action)
+            .await
+            .map_err(BeforeMergeWrite)?;
+        // One landing at a time per repository and target branch. The PR's own
+        // chat lock is still held (a second request for it is refused, never
+        // queued), but the wait is bounded and ends before anything is written.
+        let key = crate::landing_lane::LaneKey::forge(&url, &seen.base_ref_name)
+            .context("cannot identify the repository's landing lane")
+            .map_err(BeforeMergeWrite)?;
+        let grant = crate::landing_lane::acquire(
+            home,
+            &key,
+            &format!("chat-{}", action.request),
+            &crate::landing_lane::Wait::bounded(std::time::Duration::from_secs(300)),
+        )
         .await
         .map_err(BeforeMergeWrite)?;
+        if grant.waited() {
+            // The world moved while queued: judge head, base and state again.
+            seen = check_open(home, forge, &admission.repo, &url, &action)
+                .await
+                .map_err(BeforeMergeWrite)?;
+        }
+        grant.assert_current().map_err(BeforeMergeWrite)?;
+        let _lane = grant;
         let mut rec = Receipt {
             action,
             status: "started".into(),
@@ -468,6 +500,7 @@ mod tests {
             mergeable: "MERGEABLE".into(),
             head_ref_oid: request().head,
             title: "chore(deps): update dependency".into(),
+            base_ref_name: "main".into(),
         }
     }
     fn merged_snapshot() -> Snapshot {

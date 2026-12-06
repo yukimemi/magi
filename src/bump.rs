@@ -2556,7 +2556,7 @@ async fn open_bump_pr(
         Err(e) => {
             let reason = e.to_string();
             if is_clean_status_refusal(&reason) {
-                gh_merge_directly(worktree, &url, &title, reason).await
+                gh_merge_directly(worktree, &url, &state.base_branch, &title, reason).await
             } else {
                 AutomergeOutcome::Failed { reason }
             }
@@ -2633,9 +2633,30 @@ fn resolve_direct_merge(
 async fn gh_merge_directly(
     cwd: &Path,
     pr_url: &str,
+    base: &str,
     subject: &str,
     refusal: String,
 ) -> AutomergeOutcome {
+    let Some(key) = crate::landing_lane::LaneKey::forge(pr_url, base) else {
+        return AutomergeOutcome::Failed {
+            reason: format!("{refusal}; cannot identify the landing lane for {pr_url}"),
+        };
+    };
+    let _lane = match crate::landing_lane::acquire(
+        &crate::run::home(),
+        &key,
+        &format!("release-direct-{pr_url}"),
+        &crate::landing_lane::Wait::bounded(std::time::Duration::from_secs(600)),
+    )
+    .await
+    {
+        Ok(lane) => lane,
+        Err(e) => {
+            return AutomergeOutcome::Failed {
+                reason: format!("{refusal}; landing lane unavailable: {e:#}"),
+            };
+        }
+    };
     let argv = bump_merge_argv(pr_url, subject);
     let out = match tokio::process::Command::new("gh")
         .args(&argv)

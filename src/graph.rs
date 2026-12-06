@@ -10406,6 +10406,21 @@ impl Runner {
                 }
             }
             MergeMode::Local => {
+                // The same lane as every landing on this repository and base.
+                let lane_key = crate::landing_lane::LaneKey::resolve(
+                    &repo,
+                    None,
+                    &self.state.config.merge.remote,
+                    &base,
+                )
+                .await;
+                let _lane = crate::landing_lane::acquire(
+                    &crate::run::home(),
+                    &lane_key,
+                    &self.state.id,
+                    &crate::landing_lane::Wait::standard(),
+                )
+                .await?;
                 let on = git::current_branch(&repo).await?;
                 if on.as_deref() != Some(base.as_str()) {
                     MergeOutcome {

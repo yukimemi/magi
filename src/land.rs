@@ -41,7 +41,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
@@ -3464,33 +3463,139 @@ fn drop_spans(s: &str, open: &str, close: &str) -> String {
     out
 }
 
-/// The lock that keeps at most one run per repository actually moving the
-/// base branch at a time: a rebase push, or `gh pr merge`.
+/// The landing lane of this run: one per canonical forge repository and
+/// target branch, shared by every entry point (see [`crate::landing_lane`]).
+async fn lane_key(state: &RunState) -> crate::landing_lane::LaneKey {
+    // Unit tests share one home and one fixture repository; a private lane per
+    // run keeps their exact forge-call scripts independent of each other.
+    #[cfg(test)]
+    let base = format!("{}#{}", state.base_branch, state.id);
+    #[cfg(not(test))]
+    let base = state.base_branch.clone();
+    crate::landing_lane::LaneKey::resolve(
+        &state.repo,
+        state.pr.as_ref().map(|pr| pr.url.as_str()),
+        &state.config.merge.remote,
+        &base,
+    )
+    .await
+}
+
+/// Wait for this run's turn on its lane. Re-entrant for the same run, so a
+/// held grant covers the base synchronisation nested inside the merge stage.
+/// Waiting costs no attempt or repair budget: expiry is a refunded
+/// [`crate::repo_lock::ResourceBlocked`].
+async fn lane_grant(state: &RunState) -> Result<crate::landing_lane::LaneGrant> {
+    let key = lane_key(state).await;
+    crate::landing_lane::acquire(
+        &crate::run::home(),
+        &key,
+        &state.id,
+        &crate::landing_lane::Wait::standard(),
+    )
+    .await
+}
+
+/// The base branch a pull request targets, as the forge reports it.
+pub(crate) async fn pr_base(repo: &Path, url: &str) -> Result<String> {
+    let out = gh(
+        repo,
+        &[
+            "pr".into(),
+            "view".into(),
+            url.into(),
+            "--json".into(),
+            "baseRefName".into(),
+            "--jq".into(),
+            ".baseRefName".into(),
+        ],
+    )
+    .await?;
+    anyhow::ensure!(
+        out.ok,
+        "pull request base lookup failed: {}",
+        out.combined()
+    );
+    let base = out.stdout.trim().to_owned();
+    anyhow::ensure!(!base.is_empty(), "the forge reported no base branch");
+    Ok(base)
+}
+
+/// Operation id of one merge submission: the run and the exact head.
+fn merge_op(state: &RunState, head: &str) -> String {
+    format!("merge-{}-{}", state.id, head.to_ascii_lowercase())
+}
+
+/// Submit the squash merge once, under the lane, and never replay it.
 ///
-/// Deliberately narrow. Everything else in [`land`]'s loop - watching CI,
-/// running a fix round in the winner's own worktree, waiting on the owner's
-/// approval - touches nothing a *different* run in the same repository could
-/// collide with, and holding a lock across any of that would serialise one
-/// run's CI wait (up to [`WAIT_CEILING`]) against another run's land-approval
-/// resume, which is precisely the "must not wait on another task" property
-/// the daemon's slot-freeing exists to give a resume. Only the two moments
-/// that actually write to the shared base branch need mutual exclusion, and
-/// both are brief.
-///
-/// One entry per repository, each its own `tokio::sync::Mutex`, so two
-/// different repositories' runs never wait on each other. The outer
-/// `std::sync::Mutex` guards only the map itself, held long enough to find or
-/// insert an entry and clone its `Arc`, never across an `.await`.
-fn repo_merge_lock(repo: &Path) -> Arc<tokio::sync::Mutex<()>> {
-    static LOCKS: std::sync::LazyLock<
-        std::sync::Mutex<BTreeMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
-    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(BTreeMap::new()));
-    LOCKS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .entry(repo.to_path_buf())
-        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-        .clone()
+/// A durable receipt is written before the forge is called. A receipt found
+/// on entry means an earlier submission may have reached the forge: it is only
+/// observed (a merged pull request confirms it, an accepted one keeps waiting)
+/// for a bounded number of looks and then the lane is quarantined, so an
+/// uncertain forge call is never repeated and never blocks other lanes.
+/// `Err(reason)` asks the caller to stop the run.
+#[allow(clippy::too_many_arguments)]
+async fn submit_merge<F: Forge>(
+    state: &RunState,
+    grant: &crate::landing_lane::LaneGrant,
+    repo: &Path,
+    pr: &PrState,
+    pr_url: &str,
+    argv: &[String],
+    head: &str,
+    forge: &F,
+) -> Result<std::result::Result<(bool, String), String>> {
+    use crate::landing_lane::ReceiptState;
+    grant.assert_current()?;
+    let op = merge_op(state, head);
+    if let Some(mut receipt) = grant.receipt(&op)? {
+        loop {
+            match forge.view(repo, pr_url).await {
+                Ok(seen) if seen.pr.state == PrLifecycle::Merged => {
+                    return Ok(Ok((
+                        true,
+                        "an earlier merge submission is confirmed merged".to_owned(),
+                    )));
+                }
+                Ok(seen) if seen.pr.state == PrLifecycle::Closed => {
+                    grant.settle(&receipt);
+                    return Ok(Err(
+                        "the pull request was closed after a merge submission".to_owned()
+                    ));
+                }
+                Ok(_) if receipt.state == ReceiptState::Accepted => {
+                    return Ok(Ok((
+                        true,
+                        "merge request already accepted; observing".to_owned(),
+                    )));
+                }
+                _ => {}
+            }
+            if !grant.note_check(&mut receipt)? {
+                return Ok(Err(format!(
+                    "a merge submission was never confirmed or refused; this landing lane is \
+                     quarantined until an owner resolves it ({})",
+                    pr.url
+                )));
+            }
+            forge.poll().await;
+        }
+    }
+    let base = state.base_branch.clone();
+    let mut receipt = grant.begin_receipt(&op, &pr.url, head, &base)?;
+    match forge.merge(repo, argv).await {
+        Ok(out) => {
+            if out.0 {
+                grant.mark(&mut receipt, ReceiptState::Accepted)?;
+            }
+            // A refusal stays `Started` until the caller has read the forge.
+            Ok(Ok(out))
+        }
+        Err(e) => {
+            let _ = grant.mark(&mut receipt, ReceiptState::Uncertain);
+            Err(e)
+        }
+    }
 }
 
 /// `owner/repo` out of a pull request url, falling back to the checkout's
@@ -3843,8 +3948,7 @@ async fn disarm<F: Forge>(
 ) -> std::result::Result<(), String> {
     let argv = disable_automerge_argv(number);
     let out = {
-        let merge_lock = repo_merge_lock(repo);
-        let _merge_slot = merge_lock.lock().await;
+        let _grant = lane_grant(state).await.map_err(|e| format!("{e:#}"))?;
         forge.merge(repo, &argv).await
     };
     match out {
@@ -4197,8 +4301,7 @@ async fn publish_landing_head<F: Forge>(
     let public = state.pr_branch().unwrap_or(&winner.branch).to_owned();
     let lease = format!("--force-with-lease=refs/heads/{public}:{observed}");
     let refspec = format!("{checked}:refs/heads/{public}");
-    let lock = repo_merge_lock(&state.repo);
-    let _slot = lock.lock().await;
+    let _grant = lane_grant(state).await?;
     let pushed = git::git_raw(
         &winner.worktree,
         &["push", &lease, &state.config.merge.remote, &refspec],
@@ -4743,6 +4846,10 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
     let mut awaiting_head: Option<String> = state.pr_pushed_head.clone();
     // Whether a settled-checks refusal has already been given its one re-look.
     let mut rechecked = false;
+    // The landing lane is held from the final base look through the merge
+    // and any integrated check wait. Every owner approval wait returns from
+    // this function, which gives the grant back (see `crate::landing_lane`).
+    let mut lane: Option<crate::landing_lane::LaneGrant> = None;
 
     // Marks the run resumable through exactly this function, not through a
     // fresh competition: `RunStatus::resumable` excludes only `Merged`,
@@ -5279,6 +5386,28 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
                 // A direct merge is checked by the forge at the moment it
                 // happens, so only the approved head can land.
                 let observed_head = seen.head.clone();
+                // From here to the merge only one run per repository and target
+                // branch moves at a time. The grant is taken before the fresh
+                // read, so base, head and the approval below are all judged
+                // after any wait for the lane.
+                if lane.is_none() {
+                    let waited_from = std::time::Instant::now();
+                    lane = Some(lane_grant(state).await?);
+                    if lane.as_ref().is_some_and(|g| g.waited()) {
+                        state.event(
+                            "land",
+                            format!(
+                                "acquired the landing lane after {}s; observing the pull request again before merging",
+                                waited_from.elapsed().as_secs()
+                            ),
+                        );
+                        state.save()?;
+                        // Other landings moved the base while this one queued:
+                        // decide again from a fresh observation (checks, base,
+                        // head, approval) while keeping the grant.
+                        continue;
+                    }
+                }
                 // Read the pull request again just before: the state seen
                 // above can be a moment old.
                 {
@@ -5326,8 +5455,9 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
                 }
                 let argv = merge_argv_at(pr.number, &subject, &observed_head);
                 let out = {
-                    let merge_lock = repo_merge_lock(&repo);
-                    let _merge_slot = merge_lock.lock().await;
+                    let grant = lane
+                        .clone()
+                        .context("the landing lane is not held at merge")?;
                     crate::pr_head::ensure_owner(state)?;
                     if let Some(task_id) = state
                         .origin
@@ -5361,7 +5491,24 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
                             );
                         }
                     }
-                    forge.merge(&repo, &argv).await?
+                    match submit_merge(
+                        state,
+                        &grant,
+                        &repo,
+                        &pr,
+                        pr_url,
+                        &argv,
+                        &observed_head,
+                        forge,
+                    )
+                    .await?
+                    {
+                        Ok(out) => out,
+                        Err(why) => {
+                            stop(state, &repo, &pr, &why).await?;
+                            return Ok(pr);
+                        }
+                    }
                 };
                 if out.0 {
                     // Exit 0 is not proof of a merge: with a merge queue `gh`
@@ -5381,6 +5528,9 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
                         if waited >= WAIT_CEILING {
                             let why = "the merge request succeeded but the pull request \
                                        could not be confirmed merged after waiting";
+                            if let Some(grant) = &lane {
+                                grant.settle_op(&merge_op(state, &observed_head));
+                            }
                             stop(state, &repo, &pr, why).await?;
                             return Ok(pr);
                         }
@@ -5392,6 +5542,9 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
                         waited += POLL;
                         forge.poll().await;
                         continue;
+                    }
+                    if let Some(grant) = &lane {
+                        grant.settle_op(&merge_op(state, &observed_head));
                     }
                     pr.state = PrLifecycle::Merged;
                     state.status = RunStatus::Merged;
@@ -5415,6 +5568,17 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
                     return Ok(pr);
                 }
                 let after_seen = forge.view(&repo, pr_url).await.ok();
+                if let Some(grant) = &lane {
+                    // A readable forge answers for the refusal; an unreadable one
+                    // leaves the submission uncertain, observed but never replayed.
+                    let op = merge_op(state, &observed_head);
+                    if after_seen.is_some() {
+                        grant.settle_op(&op);
+                    } else if let Ok(Some(mut receipt)) = grant.receipt(&op) {
+                        let _ =
+                            grant.mark(&mut receipt, crate::landing_lane::ReceiptState::Uncertain);
+                    }
+                }
                 let after = after_seen.as_ref().map(|s| s.pr.state);
                 if let Some(outcome) = merged_after_all(&argv, &out.1, after) {
                     state.pr_merged_head = after_seen
@@ -9734,35 +9898,6 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         );
     }
 
-    #[tokio::test]
-    async fn the_merge_lock_serialises_one_repository_but_never_a_different_one() {
-        let a = std::path::PathBuf::from("/repo/a");
-        let b = std::path::PathBuf::from("/repo/b");
-
-        let held = repo_merge_lock(&a).lock_owned().await;
-
-        // A second, concurrent land run against the *same* repository must
-        // wait - `try_lock` fails while `held` is alive.
-        assert!(
-            repo_merge_lock(&a).try_lock().is_err(),
-            "a second merge into the same repository must not proceed concurrently"
-        );
-
-        // A run against a *different* repository must not be blocked by it -
-        // this is what keeps a slow rebase or `gh pr merge` in one
-        // repository from also stalling a land-approval resume in another.
-        assert!(
-            repo_merge_lock(&b).try_lock().is_ok(),
-            "a different repository's merge lock must be independent"
-        );
-
-        drop(held);
-        assert!(
-            repo_merge_lock(&a).try_lock().is_ok(),
-            "the lock is released once the holder is done"
-        );
-    }
-
     pub(crate) fn repair_state(major: bool, reject: bool) -> RunState {
         let mut state = landing_state();
         let mut rec = review_record(1, "alpha", "precise rejection reason");
@@ -11574,6 +11709,101 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         // One fresh read, then the head-bound merge.
         assert_eq!(forge.calls(), ["view", "view", "merge", "view"]);
         assert_eq!(state.status, RunStatus::Merged);
+    }
+
+    #[tokio::test]
+    async fn a_busy_lane_holds_the_merge_back_until_released_and_independent_targets_proceed() {
+        let mut state = landing_state();
+        state.base_branch = "lane-busy".to_owned();
+        state.pr = Some(crate::run::PrRecord {
+            url: "https://github.com/yukimemi/magi/pull/42".to_owned(),
+            number: 42,
+            state: "open".to_owned(),
+            checks: "green".to_owned(),
+            round: 0,
+            rounds: 1,
+            red_at_merge: Vec::new(),
+        });
+        let key = lane_key(&state).await;
+        let home = crate::run::home();
+        let wait = crate::landing_lane::Wait::standard();
+        let held = crate::landing_lane::acquire(&home, &key, "another-run", &wait)
+            .await
+            .unwrap();
+        let forge = Scripted::new(
+            vec![seen("a", Checks::Green, "CLEAN", false)],
+            vec![(true, "")],
+        );
+        let url = "https://github.com/o/r/pull/42";
+        let mut other = landing_state();
+        other.base_branch = "lane-free".to_owned();
+        let free = Scripted::new(
+            vec![seen("a", Checks::Green, "CLEAN", false)],
+            vec![(true, "")],
+        );
+        {
+            let waiting = land_with(&mut state, url, &forge);
+            tokio::pin!(waiting);
+            tokio::select! {
+                _ = &mut waiting => panic!("landed past a held lane"),
+                _ = tokio::time::sleep(Duration::from_millis(800)) => {}
+            }
+            assert!(!forge.calls().contains(&"merge"));
+            // Another target branch of the same repository is not blocked.
+            land_with(&mut other, url, &free).await.unwrap();
+            assert_eq!(other.status, RunStatus::Merged);
+            drop(held);
+            waiting.await.unwrap();
+        }
+        assert_eq!(state.status, RunStatus::Merged);
+        assert_eq!(state.land_sync_attempts, 0, "queueing spends no budget");
+        assert_eq!(
+            forge.calls().iter().filter(|c| **c == "merge").count(),
+            1,
+            "{:?}",
+            forge.calls()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_submission_is_observed_never_replayed_and_quarantines_its_lane() {
+        let mut state = landing_state();
+        state.base_branch = "lane-uncertain".to_owned();
+        state.pr = Some(crate::run::PrRecord {
+            url: "https://github.com/yukimemi/magi/pull/43".to_owned(),
+            number: 43,
+            state: "open".to_owned(),
+            checks: "green".to_owned(),
+            round: 0,
+            rounds: 1,
+            red_at_merge: Vec::new(),
+        });
+        let key = lane_key(&state).await;
+        let home = crate::run::home();
+        let grant = crate::landing_lane::acquire(
+            &home,
+            &key,
+            &state.id,
+            &crate::landing_lane::Wait::standard(),
+        )
+        .await
+        .unwrap();
+        // A crash after the receipt and before the answer leaves exactly this.
+        grant
+            .begin_receipt(&merge_op(&state, "a"), "pr", "a", "lane-uncertain")
+            .unwrap();
+        drop(grant);
+        let forge = Scripted::new(
+            vec![seen("a", Checks::Green, "CLEAN", false)],
+            vec![(true, "")],
+        );
+        land_with(&mut state, "https://github.com/o/r/pull/43", &forge)
+            .await
+            .unwrap();
+        assert!(!forge.calls().contains(&"merge"), "{:?}", forge.calls());
+        assert_ne!(state.status, RunStatus::Merged);
+        assert!(crate::landing_lane::quarantined(&home, &key));
+        crate::landing_lane::clear_quarantine(&home, &key).unwrap();
     }
 
     #[tokio::test]
