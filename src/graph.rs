@@ -10343,6 +10343,14 @@ impl Runner {
         let Some(winner) = self.state.winner().cloned() else {
             return Ok(());
         };
+        // Publication resumes and explicit repair grants can reach this node
+        // without the outer final-integration grant. Acquire before checking
+        // the verified head or touching the public branch.
+        let _lane = if self.state.config.merge.mode != MergeMode::None {
+            Some(land::lane_grant(&self.state).await?)
+        } else {
+            None
+        };
         let head = git::rev_parse(&winner.worktree, "HEAD").await?;
         if self.state.gate_head.as_deref() != Some(head.as_str()) {
             self.state.status = RunStatus::Blocked;
@@ -10415,21 +10423,7 @@ impl Runner {
                 }
             }
             MergeMode::Local => {
-                // The same lane as every landing on this repository and base.
-                let lane_key = crate::landing_lane::LaneKey::resolve(
-                    &repo,
-                    None,
-                    &self.state.config.merge.remote,
-                    &base,
-                )
-                .await;
-                let _lane = crate::landing_lane::acquire(
-                    &crate::run::home(),
-                    &lane_key,
-                    &self.state.id,
-                    &crate::landing_lane::Wait::standard(),
-                )
-                .await?;
+                // The final integration grant above also covers local merges.
                 let on = git::current_branch(&repo).await?;
                 if on.as_deref() != Some(base.as_str()) {
                     MergeOutcome {
@@ -10627,14 +10621,10 @@ impl Runner {
 
     /// Enter `land`.
     ///
-    /// Shared between a fresh run's first pass through [`Runner::merge`] and
-    /// a resumed run's re-entry. `land::land` itself is what serialises the
-    /// two git-mutating moments inside the loop — the rebase push and
-    /// `gh pr merge` — per repository (see its own doc); nothing here needs
-    /// to hold a lock across the whole call, and doing so would serialise
-    /// this run's CI wait against a *different* run's land-approval resume
-    /// in the same repository, which is exactly the "must not wait on
-    /// another task" property the daemon's slot-freeing exists to give.
+    /// Shared between fresh publication and landing resume. The fresh graph
+    /// holds its final integration grant through this call; a resumed landing
+    /// reacquires it before synchronizing the base or submitting a merge.
+    /// Owner questions return to the driver rather than waiting under a grant.
     fn run_land(&mut self) -> impl std::future::Future<Output = Result<()>> + '_ {
         Box::pin(self.run_land_inner())
     }

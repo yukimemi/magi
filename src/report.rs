@@ -1376,7 +1376,9 @@ pub fn run_with_liveness(state: &RunState, liveness: Option<&LivenessAssessment>
                 } else if b.problem.is_some() {
                     bold(&red("FAILED"))
                 } else {
-                    dim("not enabled")
+                    dim(
+                        "not used (release watcher lands green PRs; magi serve or magi release-watch)",
+                    )
                 }
             );
         }

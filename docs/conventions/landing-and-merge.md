@@ -664,15 +664,18 @@ Invariants:
   lock with a bounded wait that ends before anything is written.
 - **Waiting is free.** Lane waits end only in `ResourceBlocked` (refunded); they
   never touch `land_sync_attempts`, repair rounds or attempts.
-- **No replay of an uncertain submission.** `submit_merge` records a durable receipt
-  (`receipts/<op>.json`: run, head, base, PR, generation) before calling the
-  forge. A receipt found later is observed only: merged confirms, accepted keeps
-  waiting, anything else counts a check; after `MAX_UNCERTAIN_CHECKS` the lane is
-  quarantined (`quarantine.json`) and the run stops. Other lanes keep going; only
-  `clear_quarantine` reopens it. Confirmed or refused outcomes delete their
-  receipt, so the ledger holds no history.
+- **No replay of an uncertain submission.** Every forge merge records a durable
+  receipt (`receipts/<op>.json`: owner, head, base, PR, generation) before calling
+  the forge. A readable OPEN state or successful command exit alone does not
+  resolve the receipt. Even if the original executor crashes, a successor holds
+  the OS lane lock while observing the predecessor's PR before accepting a grant;
+  it cannot submit a different operation while a receipt remains. A terminal
+  lifecycle settles the receipt; after `MAX_UNCERTAIN_CHECKS` inconclusive
+  observations the lane is quarantined. Other lanes keep going. Explicit
+  `clear_quarantine` also requires the lane lock, and removes the receipts only
+  after the owner has resolved the submission.
 
-Entry points through the lane: land (`disarm`, `publish_landing_head` push, merge),
-local-mode merge in `Runner::merge`, chat merge, release watcher merge and the
-release direct merge. The lane does not reach a forge-side auto-merge that was armed
-outside magi; the forge's own head pin and branch protection remain the guard there.
+Entry points through the lane: land (disarm, base synchronization, publication,
+merge), local-mode merge in `Runner::merge`, chat merge and release watcher
+merge. Magi does not arm release auto-merge; outside magi, forge-side auto-merge
+is governed by the forge's own head pin and branch protection.

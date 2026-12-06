@@ -5,6 +5,7 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
+use crate::landing_lane::{self, LaneKey, ReceiptState, Wait};
 use crate::talk::Talks;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -240,6 +241,8 @@ struct Receipt {
     action: Request,
     status: String,
     detail: String,
+    #[serde(default)]
+    base: Option<String>,
 }
 fn save(path: &Path, receipt: &Receipt) -> Result<()> {
     let tmp = path.with_extension("tmp");
@@ -270,6 +273,7 @@ pub(crate) struct Admission {
     repo: std::path::PathBuf,
     path: std::path::PathBuf,
     receipt: Option<Receipt>,
+    owner: String,
 }
 
 pub(crate) fn admit(home: &Path, talks: &Talks, talk: &str, action: &Request) -> Result<Admission> {
@@ -308,6 +312,7 @@ pub(crate) fn admit(home: &Path, talks: &Talks, talk: &str, action: &Request) ->
         repo,
         path,
         receipt,
+        owner: format!("chat-{talk}/{}", action.request),
     })
 }
 
@@ -336,6 +341,7 @@ async fn check_open(
         !seen.title.trim().is_empty() && !seen.title.contains(['\n', '\r', '\0']),
         "invalid PR title"
     );
+    ensure!(!seen.base_ref_name.is_empty(), "missing PR base branch");
     Ok(seen)
 }
 
@@ -366,50 +372,81 @@ async fn merge_admitted_with(
 ) -> Result<String> {
     let url = action.url();
     let path = &admission.path;
-    let mut receipt = if let Some(prior) = admission.receipt.take() {
+    let (mut receipt, grant, mut submission) = if let Some(prior) = admission.receipt.take() {
         if prior.status == "merged" {
             return Ok(prior.detail);
         }
-        prior
+        // Reconcile the submitted lane, not whatever branch the PR targets now.
+        // Legacy receipts have no recorded lane; they remain read-only.
+        let grant = if let Some(base) = &prior.base
+            && prior.status != "refused"
+        {
+            let key = LaneKey::forge(&url, base).context("cannot identify submitted lane")?;
+            Some(
+                landing_lane::acquire(
+                    home,
+                    &key,
+                    &admission.owner,
+                    &Wait::bounded(std::time::Duration::from_secs(300)),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        let submission = match &grant {
+            Some(grant) => grant.receipt(&admission.owner)?,
+            None => None,
+        };
+        (prior, grant, submission)
     } else {
         let mut seen = check_open(home, forge, &admission.repo, &url, &action)
             .await
             .map_err(BeforeMergeWrite)?;
-        // One landing at a time per repository and target branch. The PR's own
-        // chat lock is still held (a second request for it is refused, never
-        // queued), but the wait is bounded and ends before anything is written.
-        let key = crate::landing_lane::LaneKey::forge(&url, &seen.base_ref_name)
+        let key = LaneKey::forge(&url, &seen.base_ref_name)
             .context("cannot identify the repository's landing lane")
             .map_err(BeforeMergeWrite)?;
-        let grant = crate::landing_lane::acquire(
+        let grant = landing_lane::acquire(
             home,
             &key,
-            &format!("chat-{}", action.request),
-            &crate::landing_lane::Wait::bounded(std::time::Duration::from_secs(300)),
+            &admission.owner,
+            &Wait::bounded(std::time::Duration::from_secs(300)),
         )
         .await
         .map_err(BeforeMergeWrite)?;
         if grant.waited() {
-            // The world moved while queued: judge head, base and state again.
             seen = check_open(home, forge, &admission.repo, &url, &action)
                 .await
                 .map_err(BeforeMergeWrite)?;
+            if LaneKey::forge(&url, &seen.base_ref_name).as_ref() != Some(&key) {
+                return Err(BeforeMergeWrite(anyhow::anyhow!(
+                    "PR target branch changed while waiting for the landing lane"
+                ))
+                .into());
+            }
         }
         grant.assert_current().map_err(BeforeMergeWrite)?;
-        let _lane = grant;
         let mut rec = Receipt {
             action,
             status: "started".into(),
             detail: "merge started; outcome unknown".into(),
+            base: Some(seen.base_ref_name.clone()),
         };
         save(path, &rec)?;
+        // The local receipt prevents a replay; the shared receipt fences other
+        // chat requests, graph landings and release merges on this branch.
+        let mut submission = grant.begin_receipt(
+            &admission.owner,
+            &url,
+            &rec.action.head,
+            &seen.base_ref_name,
+        )?;
         match forge
             .merge(&admission.repo, &url, &rec.action.head, &seen.title)
             .await
         {
             Ok((true, _)) => {
-                // A zero exit can mean queued or auto-merge enabled. Persist
-                // acceptance, then require a forge-confirmed MERGED lifecycle.
+                grant.mark(&mut submission, ReceiptState::Accepted)?;
                 rec.status = "pending".into();
                 rec.detail = "forge accepted merge command; completion not confirmed".into();
                 save(path, &rec)?;
@@ -419,11 +456,15 @@ async fn merge_admitted_with(
             }
             Err(e) => rec.detail = format!("merge outcome unknown: {e:#}"),
         }
-        rec
+        (rec, Some(grant), Some(submission))
     };
     match forge.view(&admission.repo, &url).await {
         Ok(after)
             if canonical(&after.url) == canonical(&url)
+                && receipt
+                    .base
+                    .as_ref()
+                    .is_none_or(|base| *base == after.base_ref_name)
                 && after.state == "MERGED"
                 && after
                     .head_ref_oid
@@ -434,6 +475,13 @@ async fn merge_admitted_with(
         }
         Ok(after)
             if canonical(&after.url) == canonical(&url)
+                && receipt
+                    .base
+                    .as_ref()
+                    .is_none_or(|base| *base == after.base_ref_name)
+                && after
+                    .head_ref_oid
+                    .eq_ignore_ascii_case(&receipt.action.head)
                 && after.state == "OPEN"
                 && receipt.status == "pending" =>
         {
@@ -441,7 +489,17 @@ async fn merge_admitted_with(
                 "merge pending for {url}; forge still reports OPEN; reuse this request ID to check only"
             );
         }
-        Ok(after) if canonical(&after.url) == canonical(&url) && after.state != "MERGED" => {
+        Ok(after)
+            if canonical(&after.url) == canonical(&url)
+                && receipt
+                    .base
+                    .as_ref()
+                    .is_none_or(|base| *base == after.base_ref_name)
+                && after
+                    .head_ref_oid
+                    .eq_ignore_ascii_case(&receipt.action.head)
+                && after.state == "CLOSED" =>
+        {
             if receipt.status != "refused" {
                 receipt.detail = format!(
                     "merge not applied ({}) : {}; no retry will be issued",
@@ -458,6 +516,15 @@ async fn merge_admitted_with(
                 "outcome unknown; reuse this request ID to check only: {}",
                 receipt.detail
             );
+        }
+    }
+    if let (Some(grant), Some(submission)) = (&grant, &mut submission) {
+        if matches!(receipt.status.as_str(), "merged" | "refused") {
+            grant.settle(submission);
+        } else if !grant.note_check(submission)? {
+            receipt
+                .detail
+                .push_str("; landing lane quarantined; owner resolution required");
         }
     }
     save(path, &receipt)?;
@@ -660,6 +727,103 @@ mod tests {
         assert_eq!(receipt.status, "merged");
     }
 
+    async fn lane_submission(home: &Path) -> Option<landing_lane::Receipt> {
+        let grant = landing_lane::acquire(
+            home,
+            &LaneKey::forge(&request().url(), "main").unwrap(),
+            "chat-talk-a/merge-1",
+            &Wait::bounded(std::time::Duration::from_secs(1)),
+        )
+        .await
+        .unwrap();
+        grant.receipt("chat-talk-a/merge-1").unwrap()
+    }
+
+    #[tokio::test]
+    async fn retargeted_while_queued_never_submits_under_the_old_lane() {
+        let (home, talks) = fixture("merge project 7");
+        let held = landing_lane::acquire(
+            home.path(),
+            &LaneKey::forge(&request().url(), "main").unwrap(),
+            "other",
+            &Wait::bounded(std::time::Duration::from_secs(1)),
+        )
+        .await
+        .unwrap();
+        let mut retargeted = snapshot();
+        retargeted.base_ref_name = "release".into();
+        let fake = Fake::new(home.path(), vec![Ok(snapshot()), Ok(retargeted)], true);
+        let (result, ()) = tokio::join!(
+            biased;
+            apply(home.path(), &talks, &fake),
+            async { drop(held) },
+        );
+        let error = result.unwrap_err();
+        assert!(error.downcast_ref::<BeforeMergeWrite>().is_some());
+        assert!(error.to_string().contains("target branch changed"));
+        assert!(!fake.receipt.exists());
+        assert_eq!(*fake.calls.lock().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn retargeted_after_submission_does_not_settle_the_original_lane() {
+        let (home, talks) = fixture("merge project 7");
+        let mut retargeted = merged_snapshot();
+        retargeted.base_ref_name = "release".into();
+        let fake = Fake::new(
+            home.path(),
+            vec![Ok(snapshot()), Ok(retargeted), Ok(merged_snapshot())],
+            true,
+        );
+        assert!(
+            apply(home.path(), &talks, &fake)
+                .await
+                .unwrap()
+                .contains("outcome unknown")
+        );
+        assert!(lane_submission(home.path()).await.is_some());
+        assert!(
+            apply(home.path(), &talks, &fake)
+                .await
+                .unwrap()
+                .starts_with("merged ")
+        );
+        assert!(lane_submission(home.path()).await.is_none());
+        assert_eq!(*fake.calls.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn unresolved_chat_submission_quarantines_its_lane_after_bounded_checks() {
+        let (home, talks) = fixture("merge project 7");
+        let mut views = vec![Ok(snapshot())];
+        views.extend((0..landing_lane::MAX_UNCERTAIN_CHECKS).map(|_| Ok(snapshot())));
+        let fake = Fake::new(home.path(), views, true);
+        let key = LaneKey::forge(&request().url(), "main").unwrap();
+        for _ in 1..landing_lane::MAX_UNCERTAIN_CHECKS {
+            assert!(
+                apply(home.path(), &talks, &fake)
+                    .await
+                    .unwrap()
+                    .starts_with("merge pending")
+            );
+            assert!(!landing_lane::quarantined(home.path(), &key));
+        }
+        let result = apply(home.path(), &talks, &fake).await.unwrap();
+        assert!(result.contains("landing lane quarantined"));
+        assert!(landing_lane::quarantined(home.path(), &key));
+        assert!(
+            landing_lane::acquire(
+                home.path(),
+                &key,
+                "graph-run",
+                &Wait::bounded(std::time::Duration::from_secs(1)),
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(*fake.calls.lock().unwrap(), 1);
+    }
+
     #[tokio::test]
     async fn successful_command_that_only_queues_is_pending_until_confirmed() {
         let (home, talks) = fixture("マージして");
@@ -673,12 +837,17 @@ mod tests {
         let receipt: Receipt =
             serde_json::from_slice(&std::fs::read(&fake.receipt).unwrap()).unwrap();
         assert_eq!(receipt.status, "pending");
+        let submission = lane_submission(home.path()).await.unwrap();
+        assert_eq!(submission.pr, request().url());
+        assert_eq!(submission.head, request().head);
+        assert_eq!(submission.checks, 1);
         assert!(
             apply(home.path(), &talks, &fake)
                 .await
                 .unwrap()
                 .starts_with("merged ")
         );
+        assert!(lane_submission(home.path()).await.is_none());
         assert_eq!(*fake.calls.lock().unwrap(), 1);
     }
 
@@ -747,7 +916,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refused_merge_is_confirmed_and_never_reissued() {
+    async fn nonzero_command_while_open_is_uncertain_and_never_reissued() {
         let (home, talks) = fixture("マージして");
         let fake = Fake::new(
             home.path(),
@@ -760,10 +929,17 @@ mod tests {
             false,
         );
         let first = apply(home.path(), &talks, &fake).await.unwrap();
-        assert!(first.contains("merge not applied"));
-        assert_eq!(apply(home.path(), &talks, &fake).await.unwrap(), first);
+        assert!(first.contains("outcome unknown"));
+        assert!(lane_submission(home.path()).await.is_some());
+        assert!(
+            apply(home.path(), &talks, &fake)
+                .await
+                .unwrap()
+                .contains("outcome unknown")
+        );
+        assert_eq!(lane_submission(home.path()).await.unwrap().checks, 2);
         // An owner may complete the same head through another supported path.
-        // Reconciliation reads the forge and never reissues our refused merge.
+        // Reconciliation reads the forge and never reissues our uncertain merge.
         assert!(
             apply(home.path(), &talks, &fake)
                 .await
@@ -777,6 +953,7 @@ mod tests {
                 .starts_with("merged ")
         );
         assert_eq!(*fake.calls.lock().unwrap(), 1);
+        assert!(lane_submission(home.path()).await.is_none());
     }
 
     #[tokio::test]
@@ -826,7 +1003,7 @@ mod tests {
             apply(home.path(), &talks, &fake)
                 .await
                 .unwrap()
-                .contains("merge not applied")
+                .contains("outcome unknown")
         );
         assert_eq!(*fake.calls.lock().unwrap(), 0);
     }

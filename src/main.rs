@@ -515,6 +515,15 @@ enum Command {
         #[arg(long, value_enum)]
         merge: Option<MergeArg>,
     },
+    /// Watch release pull requests without starting the task scheduler.
+    ReleaseWatch {
+        /// Repository whose release pull requests to watch.
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+        /// Run one finite watch lap and exit.
+        #[arg(long)]
+        once: bool,
+    },
     /// Serve the phone UI: the same runs and queue, from a browser.
     ///
     /// There is no authentication. The default bind is the machine's Tailscale
@@ -2379,6 +2388,8 @@ async fn dispatch(command: Command) -> Result<()> {
             })
             .await
         }
+
+        Command::ReleaseWatch { repo, once } => magi::release_watch::standalone(&repo, once).await,
 
         Command::Web {
             bind,

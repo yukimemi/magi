@@ -257,6 +257,10 @@ impl LaneGrant {
         self.assert_current()?;
         let dir = self.inner.dir.join("receipts");
         std::fs::create_dir_all(&dir)?;
+        anyhow::ensure!(
+            pending_receipts(&self.inner.dir)?.is_empty(),
+            "an earlier landing submission is unresolved"
+        );
         let receipt = Receipt {
             op: op.to_owned(),
             owner: self.inner.owner.clone(),
@@ -274,6 +278,11 @@ impl LaneGrant {
     /// The receipt left by an earlier submission of `op`, if any.
     pub fn receipt(&self, op: &str) -> Result<Option<Receipt>> {
         read_receipt(&self.inner.dir, op)
+    }
+
+    /// The outstanding submission, if any. Reconcile before mutating the PR.
+    pub fn pending_receipt(&self) -> Result<Option<Receipt>> {
+        Ok(pending_receipts(&self.inner.dir)?.into_iter().next())
     }
 
     /// Quarantine this lane after an uncertain submission can no longer be
@@ -372,15 +381,72 @@ fn read_receipt(dir: &Path, op: &str) -> Result<Option<Receipt>> {
     }
 }
 
+fn pending_receipts(dir: &Path) -> Result<Vec<Receipt>> {
+    let entries = match std::fs::read_dir(dir.join("receipts")) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut receipts = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "json") {
+            receipts.push(serde_json::from_slice(&std::fs::read(path)?)?);
+        }
+    }
+    Ok(receipts)
+}
+
+// The OS lane lock must remain held across observation and settlement.
+async fn reconcile_predecessors<F, Fut>(grant: &LaneGrant, wait: &Wait, observe: &F) -> Result<()>
+where
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = Result<crate::land::PrLifecycle>>,
+{
+    for mut receipt in pending_receipts(&grant.inner.dir)? {
+        if receipt.owner == grant.owner() {
+            continue;
+        }
+        loop {
+            if matches!(
+                tokio::time::timeout(Duration::from_secs(60), observe(receipt.pr.clone())).await,
+                Ok(Ok(
+                    crate::land::PrLifecycle::Merged | crate::land::PrLifecycle::Closed
+                ))
+            ) {
+                grant.settle(&receipt);
+                break;
+            }
+            if !grant.note_check(&mut receipt)? {
+                return Err(ResourceBlocked(format!(
+                    "landing lane quarantined after unconfirmed merge of {}",
+                    receipt.pr
+                ))
+                .into());
+            }
+            if (wait.cancelled)() {
+                return Err(ResourceBlocked("landing receipt observation cancelled".into()).into());
+            }
+            tokio::time::sleep(wait.poll).await;
+        }
+    }
+    Ok(())
+}
+
 /// Reopen a quarantined lane after the owner has resolved the submission.
 pub fn clear_quarantine(home: &Path, key: &LaneKey) -> Result<()> {
     let dir = key.dir(home);
-    let _ = std::fs::remove_file(dir.join("quarantine.json"));
-    let receipts = dir.join("receipts");
-    if let Ok(entries) = std::fs::read_dir(receipts) {
-        for entry in entries.flatten() {
-            let _ = std::fs::remove_file(entry.path());
-        }
+    let _guard = guard(&dir)?;
+    let lane = open(&dir.join("lane.lock"), false)?;
+    crate::pr_head::try_lock_file(&lane)
+        .context("cannot clear quarantine while the landing lane is held")?;
+    for receipt in pending_receipts(&dir)? {
+        std::fs::remove_file(receipt_path(&dir, &receipt.op))?;
+    }
+    match std::fs::remove_file(dir.join("quarantine.json")) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
     Ok(())
 }
@@ -509,6 +575,23 @@ fn try_take(dir: &Path, owner: &str, ticket: &Ticket) -> Result<Take> {
 /// Take the lane's turn. FIFO among live waiters; a waiter whose executor died
 /// or gave up its place is skipped. Same-owner calls are re-entrant.
 pub async fn acquire(home: &Path, key: &LaneKey, owner: &str, wait: &Wait) -> Result<LaneGrant> {
+    acquire_with(home, key, owner, wait, |pr| async move {
+        crate::land::lifecycle(home, &pr).await
+    })
+    .await
+}
+
+async fn acquire_with<F, Fut>(
+    home: &Path,
+    key: &LaneKey,
+    owner: &str,
+    wait: &Wait,
+    observe: F,
+) -> Result<LaneGrant>
+where
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = Result<crate::land::PrLifecycle>>,
+{
     let dir = key.dir(home);
     if let Some(inner) = held()
         .get(&(dir.clone(), owner.to_owned()))
@@ -535,8 +618,10 @@ pub async fn acquire(home: &Path, key: &LaneKey, owner: &str, wait: &Wait) -> Re
                     ticket_path: ticket.path.clone(),
                     ticket: file,
                 });
-                held().insert((dir, owner.to_owned()), Arc::downgrade(&inner));
-                return Ok(LaneGrant { inner });
+                let grant = LaneGrant { inner };
+                reconcile_predecessors(&grant, wait, &observe).await?;
+                held().insert((dir, owner.to_owned()), Arc::downgrade(&grant.inner));
+                return Ok(grant);
             }
             Take::Quarantined => {
                 return Err(ResourceBlocked(format!(
@@ -743,5 +828,67 @@ mod tests {
                 .count(),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn crash_writer() {
+        let Some(home) = std::env::var_os("MAGI_LANE_CRASH_TEST_HOME") else {
+            return;
+        };
+        let k = key("git@github.com:o/r.git", "main");
+        let g = acquire(Path::new(&home), &k, "crashed", &fast())
+            .await
+            .unwrap();
+        g.begin_receipt("op", "pr", "head", "base").unwrap();
+        // No Drop: both the ticket and the journal survive an executor exit.
+        std::process::exit(0);
+    }
+
+    #[tokio::test]
+    async fn crashed_holder_fences_an_alias_until_submission_is_resolved() {
+        let home = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "landing_lane::tests::crash_writer"])
+            .env("MAGI_LANE_CRASH_TEST_HOME", home.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let k = key("https://github.com/o/r", "main");
+        let other = key("https://github.com/o/r", "release");
+        drop(
+            acquire(home.path(), &other, "successor", &fast())
+                .await
+                .unwrap(),
+        );
+        let blocked = acquire_with(home.path(), &k, "successor", &fast(), |_| async {
+            Ok(crate::land::PrLifecycle::Open)
+        })
+        .await;
+        assert!(blocked.err().unwrap().is::<ResourceBlocked>());
+        assert!(quarantined(home.path(), &k));
+        clear_quarantine(home.path(), &k).unwrap();
+        let g = acquire(home.path(), &k, "successor", &fast())
+            .await
+            .unwrap();
+        assert!(g.pending_receipt().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn successor_observes_and_settles_confirmed_predecessor() {
+        let home = tempfile::tempdir().unwrap();
+        let k = key("https://github.com/o/r", "main");
+        let g = acquire(home.path(), &k, "first", &fast()).await.unwrap();
+        g.begin_receipt("op", "pr", "head", "base").unwrap();
+        assert!(g.begin_receipt("other", "pr", "head", "base").is_err());
+        assert!(clear_quarantine(home.path(), &k).is_err());
+        drop(g);
+        let g = acquire_with(home.path(), &k, "second", &fast(), |pr| async move {
+            assert_eq!(pr, "pr");
+            Ok(crate::land::PrLifecycle::Merged)
+        })
+        .await
+        .unwrap();
+        assert!(g.pending_receipt().unwrap().is_none());
+        g.begin_receipt("next", "pr2", "head", "base").unwrap();
     }
 }

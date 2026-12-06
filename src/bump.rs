@@ -11,8 +11,8 @@
 //! in [`crate::graph`] hands off here: an agent is asked which digit of
 //! `major.minor.patch` the change earns, and this module opens the same
 //! `chore/release-vX.Y.Z` pull request `AGENTS.md` already documents as the
-//! hand-driven recipe, with automerge enabled so CI green is the only thing
-//! standing between the merge and the tag.
+//! hand-driven recipe. The release watcher owns its eventual merge, through
+//! the same landing lane as ordinary pull requests.
 //!
 //! Everything that can be decided without touching a network or a `cargo`
 //! binary is a pure function - the version arithmetic, the `Cargo.toml`
@@ -1302,8 +1302,8 @@ async fn find_open_release_pr(repo: &Path) -> Result<Option<(String, String)>> {
 /// eligible (every such case returns `Ok` after an event). When it fails
 /// before any release pull request exists, the operator is notified here, so
 /// the caller only has to record the event: nobody would otherwise learn that
-/// a release silently never happened. A failure with a pull request in hand
-/// goes through [`report_problem`] with its URL instead, and is not repeated.
+/// a release silently never happened. An opened release is handled by the
+/// watcher rather than attempting another merge in this callback.
 /// A failure while a pending release pull request is in play (the decision or
 /// an escalation of it) is notified here too, naming that pull request: the
 /// escalation path itself never raises one, so suppressing it would leave the
@@ -1362,8 +1362,7 @@ fn record_skip(state: &mut RunState, store: Option<&Notices>, skip: &Skip) {
 /// The `(version, reason)` to notify with for a failed attempt. Preserve the
 /// complete error chain, including Git's full stderr, in the run record.
 /// A pull request this attempt opened never reaches here: past
-/// `gh pr create` nothing returns `Err`, and automerge trouble goes through
-/// [`report_problem`] itself.
+/// `gh pr create` nothing returns `Err`; the watcher owns later progress.
 fn notice_for_failure(progress: &Progress, err: &anyhow::Error) -> (Option<String>, String) {
     (progress.version.clone(), format!("{err:#}"))
 }
@@ -1678,15 +1677,9 @@ async fn after_merge_using(
         let (version, reason) = notice_for_failure(&progress, e);
         let pending = progress.pending_pr.as_deref();
         let store = store.cloned().unwrap_or_else(Notices::open);
-        report_problem_in(
-            state,
-            &store,
-            pending,
-            version.as_deref(),
-            &reason,
-            pending.is_some(),
-        )
-        .await;
+        if let Err(e) = surface_problem(state, &store, pending, version.as_deref(), &reason) {
+            state.event("bump", format!("could not raise a notice: {e:#}"));
+        }
     }
     result
 }
@@ -1942,7 +1935,7 @@ async fn after_merge_inner(
     let branch = format!("chore/release-v{next}");
     let worktree = state.dir().join("bump");
     let (shared, branch_ref, next_ref, decision_ref) = (&mut *state, &branch, &next, &decision);
-    let (pr_url_opened, outcome) =
+    let pr_url_opened =
         release_attempt(
             &repo,
             &remote,
@@ -1958,12 +1951,7 @@ async fn after_merge_inner(
             },
         )
         .await?;
-    let local = outcome == AutomergeOutcome::LocalGate;
-    let (automerge_warning, merged_detail) = match outcome {
-        AutomergeOutcome::Enabled | AutomergeOutcome::LocalGate => (None, None),
-        AutomergeOutcome::MergedDirectly { detail } => (None, Some(detail)),
-        AutomergeOutcome::Failed { reason } => (Some(reason), None),
-    };
+    let local = state.config.release.is_local();
 
     // The pull request exists on the forge the moment `open_bump_pr` returns
     // its URL, regardless of what happens next - so the event that names it
@@ -2003,24 +1991,9 @@ async fn after_merge_inner(
     state.release_bump = Some(run::ReleaseBump {
         pr_url: Some(pr_url_opened.clone()),
         version: Some(next.clone()),
-        automerge_enabled: automerge_warning.is_none() && merged_detail.is_none() && !local,
-        merged_directly: merged_detail.is_some(),
         local,
         ..run::ReleaseBump::default()
     });
-    if let Some(detail) = merged_detail {
-        // Merged already: a pending marker would make the next merge wait on
-        // a pull request that is gone.
-        clear_marker(&marker);
-        state.event("bump", format!("merged v{next} directly: {detail}"));
-    }
-    if let Some(warning) = automerge_warning {
-        state.event(
-            "bump",
-            format!("could not enable automerge on {pr_url_opened}: {warning}; merge it by hand"),
-        );
-        report_problem(state, Some(&pr_url_opened), Some(&next), &warning).await;
-    }
     Ok(())
 }
 
@@ -2030,65 +2003,18 @@ async fn after_merge_inner(
 /// [`crate::notices`] instead - nothing here is something to answer.
 pub const NOTICE_NODE: &str = "release-bump";
 
-/// What to tell the operator to do about a refused `gh pr merge --auto`.
-///
-/// Keys on the wording GitHub is known to use when the base branch has no
-/// required status checks (`enablePullRequestAutoMerge` / "protected branch
-/// rules"); anything else falls back to the generic advice, with the reason
-/// carried verbatim next to it.
-fn automerge_hint(reason: &str) -> &'static str {
-    let r = reason.to_lowercase();
-    if is_clean_status_refusal(reason) {
-        "merge the release pull request by hand; CI is already green"
-    } else if r.contains("enablepullrequestautomerge") || r.contains("protected branch rules") {
-        "merge the release pull request by hand, and enable branch protection with required \
-         status checks on the base branch so automerge can work next time"
-    } else {
-        "merge the release pull request by hand"
-    }
-}
-
-/// The comment left on the release pull request itself.
-fn automerge_failure_comment(reason: &str) -> String {
-    format!(
-        "magi could not enable automerge on this pull request: {reason}\n\n\
-         Action required: {}. Until then the release does not happen.",
-        automerge_hint(reason)
-    )
-}
-
-/// Record a post-merge problem on the run and raise the operator-facing
-/// notification, without touching the forge. Returns the notice and the
-/// comment body meant for the release pull request when there is one.
-///
-/// Split from [`report_problem`] so the state, the notice and the wording
-/// can be asserted without a `gh`. The notice is keyed on the run, so a retry
-/// of the same failed bump folds into one entry instead of flooding the bell.
-#[cfg(test)]
+/// Record a bump failure and notify once per run. A known PR is a preexisting
+/// release PR that could not be escalated; no merge has been attempted here.
 fn surface_problem(
     state: &mut RunState,
     store: &Notices,
     pr_url: Option<&str>,
     version: Option<&str>,
     reason: &str,
-) -> Result<(Notice, Option<String>)> {
-    surface_problem_in(state, store, pr_url, version, reason, false)
-}
-
-/// [`surface_problem`], where `pending` says `pr_url` is a release pull
-/// request that already existed and could not be raised to `version` - not one
-/// whose automerge failed. It is linked and recorded, but gets no comment.
-fn surface_problem_in(
-    state: &mut RunState,
-    store: &Notices,
-    pr_url: Option<&str>,
-    version: Option<&str>,
-    reason: &str,
-    pending: bool,
-) -> Result<(Notice, Option<String>)> {
+) -> Result<Notice> {
     let reason = crate::scrub::scrub(reason, &crate::scrub::Identity::current());
     let reason = reason.as_str();
-    let action = if let (true, Some(url)) = (pending, pr_url) {
+    let action = if let Some(url) = pr_url {
         let ja = crate::lang::is_japanese(&state.config.graph.language);
         let first = failure_headline(reason);
         let cause = first.map(|l| format!(" ({l})")).unwrap_or_default();
@@ -2103,8 +2029,6 @@ fn surface_problem_in(
                 "the pending release pull request {url} could not be updated{target}{cause}; update it by hand"
             )
         }
-    } else if pr_url.is_some() {
-        automerge_hint(reason).to_owned()
     } else {
         let ja = crate::lang::is_japanese(&state.config.graph.language);
         let first = failure_headline(reason);
@@ -2153,44 +2077,7 @@ fn surface_problem_in(
         )
         .context("raise the release-bump notification")?;
     state.event("bump", format!("needs attention: {action}"));
-    let comment = pr_url
-        .filter(|_| !pending)
-        .map(|_| automerge_failure_comment(reason));
-    Ok((notice, comment))
-}
-
-/// Make a post-merge problem visible: record it, comment on the release pull
-/// request, raise a notification and run the configured notifier. Every step
-/// is best-effort - a failed comment or webhook is an event, never a reason to
-/// lose the record or the run.
-pub async fn report_problem(
-    state: &mut RunState,
-    pr_url: Option<&str>,
-    version: Option<&str>,
-    reason: &str,
-) {
-    report_problem_in(state, &Notices::open(), pr_url, version, reason, false).await;
-}
-
-/// [`report_problem`] against an explicit notice store.
-async fn report_problem_in(
-    state: &mut RunState,
-    store: &Notices,
-    pr_url: Option<&str>,
-    version: Option<&str>,
-    reason: &str,
-    pending: bool,
-) {
-    match surface_problem_in(state, store, pr_url, version, reason, pending) {
-        Ok((_notice, comment)) => {
-            if let (Some(url), Some(body)) = (pr_url, comment)
-                && let Err(e) = gh_pr_comment(state, url, &body).await
-            {
-                state.event("bump", format!("could not comment on {url}: {e:#}"));
-            }
-        }
-        Err(e) => state.event("bump", format!("could not raise a notice: {e:#}")),
-    }
+    Ok(notice)
 }
 
 pub(crate) async fn gh_pr_comment(state: &mut RunState, pr_url: &str, body: &str) -> Result<()> {
@@ -2215,8 +2102,8 @@ pub(crate) async fn gh_pr_comment(state: &mut RunState, pr_url: &str, body: &str
 }
 
 /// Bump an already-open release pull request further, because a change more
-/// severe than what it already covers landed while it waited on CI or
-/// automerge - see [`pending_action`].
+/// severe than what it already covers landed while it waited for the
+/// release watcher's merge - see [`pending_action`].
 ///
 /// Adds a second commit rather than rewriting the first: `gh pr merge
 /// --squash` prefers a single commit's own message over the pull request's
@@ -2505,11 +2392,9 @@ where
     Ok(())
 }
 
-/// Edit the version, let the lockfile follow, commit, push, and open the pull
-/// request with automerge enabled. Returns the opened pull request's URL and,
-/// when enabling automerge itself failed, a note of why - the pull request
-/// still exists on the forge either way, and the caller must not lose track
-/// of its URL over that failure alone.
+/// Edit the version, let the lockfile follow, commit, push and open the pull
+/// request. Only the release watcher merges it, including when CI is already
+/// green: the callback may itself be holding the graph's landing lane.
 async fn open_bump_pr(
     state: &mut RunState,
     worktree: &Path,
@@ -2517,7 +2402,7 @@ async fn open_bump_pr(
     next_version: &str,
     decision: &BumpDecision,
     source_pr_url: &str,
-) -> Result<(String, AutomergeOutcome)> {
+) -> Result<String> {
     write_release_files(state, worktree, next_version).await?;
 
     let committed = git::commit_all(worktree, &format!("chore: release v{next_version}"))
@@ -2542,50 +2427,16 @@ async fn open_bump_pr(
     );
     let (title, body) = crate::github_text::prepare(state, &title, &body);
     let url = gh_pr_create(worktree, &state.base_branch, branch, &title, &body).await?;
-    // Without Actions nothing would ever merge it on green, and a direct merge
-    // here would skip the owner's approval: leave it open for the release
-    // watcher, which asks and then releases.
-    if state.config.release.is_local() {
-        // Watched from now on, so a pull request merged before the watcher's
-        // first lap still gets released.
-        crate::release_watch::register(&crate::run::home(), &state.repo, &url, &state.id);
-        return Ok((url, AutomergeOutcome::LocalGate));
-    }
-    let outcome = match gh_enable_automerge(worktree, &url).await {
-        Ok(()) => AutomergeOutcome::Enabled,
-        Err(e) => {
-            let reason = e.to_string();
-            if is_clean_status_refusal(&reason) {
-                gh_merge_directly(worktree, &url, &state.base_branch, &title, reason).await
-            } else {
-                AutomergeOutcome::Failed { reason }
-            }
-        }
-    };
-    Ok((url, outcome))
-}
-
-/// What became of the release pull request's path to `main`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum AutomergeOutcome {
-    /// Automerge is armed; CI green will merge it.
-    Enabled,
-    /// CI beat us to it, so magi merged the pull request itself.
-    MergedDirectly { detail: String },
-    /// `[release] mode = "local"`: automerge was deliberately not armed.
-    LocalGate,
-    /// Neither worked; a human has to merge it.
-    Failed { reason: String },
-}
-
-/// Is this GitHub's refusal to arm automerge on a pull request that is already
-/// mergeable? Automerge can only be enabled while something is still pending,
-/// so a fast CI that finishes first gets `Pull request is in clean status`.
-/// Both fragments are required so an unrelated "clean status" wording or a
-/// branch-protection refusal does not trigger a direct merge.
-fn is_clean_status_refusal(reason: &str) -> bool {
-    let r = reason.to_lowercase();
-    r.contains("is in clean status") && r.contains("enablepullrequestautomerge")
+    // A persisted watch is discoverable even by a later standalone command
+    // or when the PR no longer appears in the open list.
+    crate::release_watch::register(
+        &crate::run::home(),
+        &state.repo,
+        &url,
+        &state.id,
+        state.config.release.is_local(),
+    );
+    Ok(url)
 }
 
 /// The direct merge, in the same shape [`land::merge_argv`] uses but addressed
@@ -2602,86 +2453,6 @@ pub(crate) fn bump_merge_argv(pr_url: &str, subject: &str) -> Vec<String> {
     ]
     .map(str::to_owned)
     .to_vec()
-}
-
-/// Decide what a direct merge amounted to. No I/O. A zero exit is a merge; a
-/// non-zero one is judged by the forge (`after`), never by the exit code, and
-/// an unreadable forge is not evidence of success.
-fn resolve_direct_merge(
-    refusal: &str,
-    argv: &[String],
-    merge_ok: bool,
-    stderr: &str,
-    after: Option<land::PrLifecycle>,
-) -> AutomergeOutcome {
-    if merge_ok {
-        return AutomergeOutcome::MergedDirectly {
-            detail: format!("automerge was refused ({refusal}); gh {}", argv.join(" ")),
-        };
-    }
-    match land::merged_after_all(argv, stderr, after) {
-        Some(m) => AutomergeOutcome::MergedDirectly { detail: m.detail },
-        None => AutomergeOutcome::Failed {
-            reason: format!("{refusal}; merging directly failed too: {}", stderr.trim()),
-        },
-    }
-}
-
-/// Merge the pull request directly after automerge was refused as clean.
-/// Every failure lands in [`AutomergeOutcome::Failed`] so the caller keeps the
-/// warning-and-comment path.
-async fn gh_merge_directly(
-    cwd: &Path,
-    pr_url: &str,
-    base: &str,
-    subject: &str,
-    refusal: String,
-) -> AutomergeOutcome {
-    let Some(key) = crate::landing_lane::LaneKey::forge(pr_url, base) else {
-        return AutomergeOutcome::Failed {
-            reason: format!("{refusal}; cannot identify the landing lane for {pr_url}"),
-        };
-    };
-    let _lane = match crate::landing_lane::acquire(
-        &crate::run::home(),
-        &key,
-        &format!("release-direct-{pr_url}"),
-        &crate::landing_lane::Wait::bounded(std::time::Duration::from_secs(600)),
-    )
-    .await
-    {
-        Ok(lane) => lane,
-        Err(e) => {
-            return AutomergeOutcome::Failed {
-                reason: format!("{refusal}; landing lane unavailable: {e:#}"),
-            };
-        }
-    };
-    let argv = bump_merge_argv(pr_url, subject);
-    let out = match tokio::process::Command::new("gh")
-        .args(&argv)
-        .current_dir(cwd)
-        .quiet()
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await
-    {
-        Ok(o) => o,
-        Err(e) => {
-            return AutomergeOutcome::Failed {
-                reason: format!("{refusal}; could not spawn gh to merge directly: {e}"),
-            };
-        }
-    };
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    // jj keeps HEAD detached, so `--delete-branch` exits non-zero after the
-    // merge has happened; ask the forge.
-    let after = if out.status.success() {
-        None
-    } else {
-        land::lifecycle(cwd, pr_url).await.ok()
-    };
-    resolve_direct_merge(&refusal, &argv, out.status.success(), &stderr, after)
 }
 
 /// Put `version` into the repository's release files in `worktree`: the
@@ -2832,35 +2603,6 @@ async fn gh_pr_create(
     } else {
         bail!(
             "gh pr create: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )
-    }
-}
-
-/// Enable automerge, mirroring `AGENTS.md`'s `gh pr merge --auto --squash
-/// --delete-branch`. Never `git tag`: `auto-tag.yml` mints the tag once this
-/// merges, and a manual tag would collide with its push.
-async fn gh_enable_automerge(cwd: &Path, pr_url: &str) -> Result<()> {
-    let out = tokio::process::Command::new("gh")
-        .args([
-            "pr",
-            "merge",
-            pr_url,
-            "--auto",
-            "--squash",
-            "--delete-branch",
-        ])
-        .current_dir(cwd)
-        .quiet()
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await
-        .context("spawn gh pr merge --auto")?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        bail!(
-            "gh pr merge --auto: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         )
     }
@@ -3522,7 +3264,7 @@ mod tests {
         let store = Notices::at(dir.path().join("notifications"));
         let mut state = winner_state(&repo, "main");
         state.status = RunStatus::Merged;
-        report_problem_in(&mut state, &store, None, version.as_deref(), &reason, false).await;
+        surface_problem(&mut state, &store, None, version.as_deref(), &reason).unwrap();
         let notices = store.list();
         assert_eq!(notices.len(), 1);
         let notice = &notices[0];
@@ -3711,7 +3453,7 @@ mod tests {
         let store = Notices::at(dir.path().join("notifications"));
         let mut state = merged_state();
         state.config.graph.language = "ja".to_owned();
-        let (n, _) = surface_problem(&mut state, &store, None, Some("0.2.0"), "boom").unwrap();
+        let n = surface_problem(&mut state, &store, None, Some("0.2.0"), "boom").unwrap();
         assert!(n.message.contains("実行されませんでした"), "{}", n.message);
         assert!(n.message.contains("boom") && n.message.contains("v0.2.0"));
     }
@@ -3722,16 +3464,8 @@ mod tests {
         let store = Notices::at(dir.path().join("notifications"));
         let mut state = merged_state();
         let url = "https://example.invalid/pull/9";
-        let (n, comment) = surface_problem_in(
-            &mut state,
-            &store,
-            Some(url),
-            Some("0.3.0"),
-            "push failed",
-            true,
-        )
-        .unwrap();
-        assert!(comment.is_none());
+        let n =
+            surface_problem(&mut state, &store, Some(url), Some("0.3.0"), "push failed").unwrap();
         assert!(
             n.message.contains(url) && n.message.contains("v0.3.0"),
             "{}",
@@ -3773,9 +3507,6 @@ mod tests {
         );
         assert_eq!(failure_headline(" \n\t"), None);
     }
-
-    const NO_RULES: &str = "gh pr merge --auto: GraphQL: Pull request Branch does not have \
-                            required protected branch rules (enablePullRequestAutoMerge)";
 
     fn merged_state() -> RunState {
         // `report::run` prints `state.dir()`; pin the global home like the
@@ -4002,61 +3733,12 @@ mod tests {
     }
 
     #[test]
-    fn the_known_automerge_refusal_names_branch_protection() {
-        assert!(automerge_hint(NO_RULES).contains("branch protection with required"));
-        let other = automerge_hint("gh: network unreachable");
-        assert!(!other.contains("branch protection"), "{other}");
-        let body = automerge_failure_comment(NO_RULES);
-        assert!(body.contains("enablePullRequestAutoMerge"), "{body}");
-        assert!(body.contains("Action required"), "{body}");
-    }
-
-    const CLEAN: &str = "gh pr merge --auto: GraphQL: Pull request Pull request is in clean \
-                         status (enablePullRequestAutoMerge)";
-
-    #[test]
-    fn clean_status_refusal_is_matched_narrowly() {
-        assert!(is_clean_status_refusal(CLEAN));
-        assert!(!is_clean_status_refusal(NO_RULES));
-        assert!(!is_clean_status_refusal("gh: network unreachable"));
-        assert!(!is_clean_status_refusal("Pull request is in clean status"));
-        assert!(automerge_hint(CLEAN).contains("already green"));
-    }
-
-    #[test]
     fn the_direct_merge_argv_matches_the_land_flags() {
         let a = bump_merge_argv("https://github.com/o/r/pull/9", "chore: release v1.0.0");
         let l = land::merge_argv(9, "chore: release v1.0.0");
         assert_eq!(a[..2], l[..2]);
         assert_eq!(a[3..], l[3..]);
         assert_eq!(a[2], "https://github.com/o/r/pull/9");
-    }
-
-    #[test]
-    fn a_direct_merge_is_judged_by_the_forge_not_the_exit_code() {
-        let argv = bump_merge_argv("u", "t");
-        let merged = |o: &AutomergeOutcome| matches!(o, AutomergeOutcome::MergedDirectly { .. });
-        assert!(merged(&resolve_direct_merge(CLEAN, &argv, true, "", None)));
-        let detached = "not on any branch";
-        assert!(merged(&resolve_direct_merge(
-            CLEAN,
-            &argv,
-            false,
-            detached,
-            Some(PrLifecycle::Merged)
-        )));
-        for after in [Some(PrLifecycle::Open), None] {
-            let o = resolve_direct_merge(CLEAN, &argv, false, "boom", after);
-            match o {
-                AutomergeOutcome::Failed { reason } => {
-                    assert!(
-                        reason.contains("clean status") && reason.contains("boom"),
-                        "{reason}"
-                    )
-                }
-                other => panic!("expected Failed, got {other:?}"),
-            }
-        }
     }
 
     #[test]
@@ -4094,19 +3776,15 @@ mod tests {
     }
 
     #[test]
-    fn an_automerge_failure_is_recorded_shown_and_filed_and_survives_settling() {
+    fn an_escalation_failure_is_recorded_shown_and_filed_and_survives_settling() {
         let dir = tempfile::tempdir().unwrap();
         let store = Notices::at(dir.path().join("notifications"));
         let questions = ask::Questions::at(dir.path().join("questions"));
         let mut state = merged_state();
         let url = "https://github.com/o/r/pull/35";
 
-        let (n, comment) =
-            surface_problem(&mut state, &store, Some(url), Some("0.8.0"), NO_RULES).unwrap();
-
-        // The comment goes on the release PR and carries reason and fix.
-        let comment = comment.expect("a PR was opened, so it gets a comment");
-        assert!(comment.contains("branch protection"), "{comment}");
+        let n =
+            surface_problem(&mut state, &store, Some(url), Some("0.8.0"), "push failed").unwrap();
 
         // The run is still Merged, but no longer reads as plain green.
         assert_eq!(state.status, RunStatus::Merged);
@@ -4130,7 +3808,7 @@ mod tests {
         assert!(questions.open_for(&state.id).is_empty());
 
         // A retry of the same failure folds into the same entry.
-        surface_problem(&mut state, &store, Some(url), Some("0.8.0"), NO_RULES).unwrap();
+        surface_problem(&mut state, &store, Some(url), Some("0.8.0"), "push failed").unwrap();
         let listed = store.list();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].count, 2);
@@ -4141,8 +3819,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Notices::at(dir.path().join("notifications"));
         let mut state = merged_state();
-        let (n, comment) = surface_problem(&mut state, &store, None, None, "no agent").unwrap();
-        assert!(comment.is_none());
+        let n = surface_problem(&mut state, &store, None, None, "no agent").unwrap();
         assert!(matches!(n.link, Some(Link::Run { .. })));
         assert!(state.needs_attention());
     }
