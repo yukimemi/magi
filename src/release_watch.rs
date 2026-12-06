@@ -988,7 +988,7 @@ impl Watcher {
     /// One watcher per PR, including the service worker and standalone CLI.
     /// Keep the OS lock file stable across watch retirement; unlinking a lock
     /// while another process has it open would split ownership.
-    fn claim(&self, pr: &str) -> Result<Option<std::fs::File>> {
+    fn claim(&self, pr: &str) -> Result<Option<crate::pr_head::OwnerLock>> {
         std::fs::create_dir_all(self.dir())?;
         let file = std::fs::OpenOptions::new()
             .read(true)
@@ -996,8 +996,8 @@ impl Watcher {
             .create(true)
             .truncate(false)
             .open(self.state_path(pr).with_extension("lock"))?;
-        match crate::pr_head::try_lock_file(&file) {
-            Ok(()) => Ok(Some(file)),
+        match crate::pr_head::OwnerLock::acquire(file) {
+            Ok(claim) => Ok(Some(claim)),
             Err(e)
                 if e.kind() == std::io::ErrorKind::WouldBlock || e.raw_os_error() == Some(33) =>
             {

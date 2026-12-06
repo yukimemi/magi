@@ -1072,7 +1072,25 @@ impl Runner {
         Self::open_selected(repo, state, roles, max_parallel, base_commit, selection).await
     }
 
-    async fn open_selected(
+    fn open_selected(
+        repo: &Path,
+        state: RunState,
+        roles: ResolvedRoles,
+        max_parallel: usize,
+        base_commit: String,
+        selection: crate::pr_recovery::Selection,
+    ) -> impl Future<Output = Result<Self>> + '_ {
+        Box::pin(Self::open_selected_inner(
+            repo,
+            state,
+            roles,
+            max_parallel,
+            base_commit,
+            selection,
+        ))
+    }
+
+    async fn open_selected_inner(
         repo: &Path,
         mut state: RunState,
         roles: ResolvedRoles,
@@ -1161,7 +1179,23 @@ impl Runner {
 
     /// The half of [`Runner::review_taking_over`] that can fail after an
     /// earlier attempt's worktree was released.
-    async fn open_review(
+    fn open_review<'a>(
+        repo: &'a Path,
+        branch: &'a str,
+        state: &'a mut RunState,
+        base_commit: String,
+        takeover: &'a crate::handover::Takeover,
+    ) -> impl Future<Output = Result<()>> + 'a {
+        Box::pin(Self::open_review_inner(
+            repo,
+            branch,
+            state,
+            base_commit,
+            takeover,
+        ))
+    }
+
+    async fn open_review_inner(
         repo: &Path,
         branch: &str,
         state: &mut RunState,
@@ -1782,7 +1816,7 @@ impl Runner {
             }))
             .await
         } else {
-            wait.scope(Box::pin(runner.execute_graph())).await
+            wait.scope(runner.execute_graph()).await
         };
         let result = match result {
             Err(e) if e.is::<crate::repo_lock::ResourceBlocked>() => {
@@ -2309,7 +2343,13 @@ impl Runner {
         }
     }
 
-    async fn execute_graph(&mut self) -> Result<()> {
+    fn execute_graph(&mut self) -> impl Future<Output = Result<()>> + '_ {
+        // The graph walk is shared by initial execution and every resume.
+        // Allocate its future before entering the wait scope's poll frame.
+        Box::pin(self.execute_graph_inner())
+    }
+
+    async fn execute_graph_inner(&mut self) -> Result<()> {
         // Even a terminal run may reenter through an explicit recovery action.
         // Restore before prep shortcuts, saved conversations or graph nodes use
         // a disposable path; GC may already have removed its original objects.
@@ -6112,7 +6152,11 @@ impl Runner {
     /// look at - which is also what makes re-entering this function
     /// afterwards a no-op instead of a second attempt at the same wall. A
     /// push failure ends the same way.
-    async fn sync_to_base(&mut self) -> Result<()> {
+    fn sync_to_base(&mut self) -> impl Future<Output = Result<()>> + '_ {
+        Box::pin(self.sync_to_base_inner())
+    }
+
+    async fn sync_to_base_inner(&mut self) -> Result<()> {
         if self.state.status == RunStatus::AlreadyInBase {
             return Ok(());
         }
@@ -7837,7 +7881,11 @@ impl Runner {
         bail!("recovery repair could not be rolled back: {why}")
     }
 
-    async fn review_loop(&mut self) -> Result<()> {
+    fn review_loop(&mut self) -> impl Future<Output = Result<()>> + '_ {
+        Box::pin(self.review_loop_inner())
+    }
+
+    async fn review_loop_inner(&mut self) -> Result<()> {
         if self.hold_base_sync().await? {
             return Ok(());
         }
@@ -7880,7 +7928,11 @@ impl Runner {
             })
     }
 
-    async fn review_loop_pass(&mut self) -> Result<()> {
+    fn review_loop_pass(&mut self) -> impl Future<Output = Result<()>> + '_ {
+        Box::pin(self.review_loop_pass_inner())
+    }
+
+    async fn review_loop_pass_inner(&mut self) -> Result<()> {
         // A base that would not rebase is a person's decision, not a review
         // round: nothing here would change the answer, and reviewers and a
         // fixer would be spending real budget on a tree that cannot land
@@ -9129,7 +9181,11 @@ impl Runner {
 
     // ----------------------------------------------------------------- gate
 
-    async fn gate(&mut self) -> Result<()> {
+    fn gate(&mut self) -> impl Future<Output = Result<()>> + '_ {
+        Box::pin(self.gate_inner())
+    }
+
+    async fn gate_inner(&mut self) -> Result<()> {
         if self.hold_base_sync().await? {
             return Ok(());
         }

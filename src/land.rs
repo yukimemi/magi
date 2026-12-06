@@ -4847,7 +4847,22 @@ async fn prepare_land_sync_recovery<F: Forge>(
     }
 }
 
-async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> Result<PrState> {
+fn land_with<'a, F: Forge>(
+    state: &'a mut RunState,
+    pr_url: &'a str,
+    forge: &'a F,
+) -> impl Future<Output = Result<PrState>> + 'a {
+    // Landing embeds the synchronization, verification and fixer futures,
+    // even when this pass only needs to wait for approval. Keep that state
+    // machine out of the graph's poll frame on both fresh and resumed land.
+    Box::pin(land_with_inner(state, pr_url, forge))
+}
+
+async fn land_with_inner<F: Forge>(
+    state: &mut RunState,
+    pr_url: &str,
+    forge: &F,
+) -> Result<PrState> {
     crate::pr_head::ensure_owner(state)?;
     anyhow::ensure!(
         state.unfinished_instruction_revision().is_none(),

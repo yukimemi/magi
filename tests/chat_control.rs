@@ -395,6 +395,8 @@ if [ "$1 $2" = 'pr merge' ]; then
   touch merged
 elif [ -f merged ]; then
   cat merged.json
+elif [ -f closed ]; then
+  cat closed.json
 else
   cat open.json
 fi
@@ -483,35 +485,56 @@ fi
     let failed = outbox.get(&inquiry.id).unwrap().decision.unwrap();
     assert_eq!(failed.status, magi::task_decision::Status::RetryNeeded);
     assert!(failed.retry_safe);
-    assert!(
-        !f.tmp
-            .path()
-            .join("chat-controls")
-            .join(&f.talk)
-            .join("merge-once.json")
-            .exists()
-    );
+    let merge_receipt_path = receipt_path.with_file_name("merge-once.json");
+    assert!(!merge_receipt_path.exists());
     assert!(!f.tmp.path().join("sent").exists());
-    for (file, state) in [("open.json", "OPEN"), ("merged.json", "MERGED")] {
+    for (file, state) in [
+        ("open.json", "OPEN"),
+        ("closed.json", "CLOSED"),
+        ("merged.json", "MERGED"),
+    ] {
         std::fs::write(
             f.tmp.path().join(file),
             serde_json::to_vec(&serde_json::json!({
                 "url": "https://github.com/example/project/pull/1", "state": state,
                 "isDraft": false, "mergeable": "MERGEABLE", "headRefOid": head,
-                "title": "Example change"
+                "title": "Example change", "baseRefName": "main"
             }))
             .unwrap(),
         )
         .unwrap();
     }
     std::fs::write(f.tmp.path().join("refuse"), "").unwrap();
-    passed(invoke("merge-once", &head));
+    // A nonzero merge command while the PR is still OPEN is uncertain, not
+    // a definitive refusal. This request can only reconcile its receipt.
+    let receipt = || -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(&merge_receipt_path).unwrap()).unwrap()
+    };
+    assert!(passed(invoke("merge-once", &head)).contains("outcome unknown"));
+    let uncertain = outbox.get(&inquiry.id).unwrap().decision.unwrap();
+    assert_eq!(uncertain.status, magi::task_decision::Status::RetryNeeded);
+    assert!(!uncertain.retry_safe);
+    assert_eq!(receipt()["status"], "unknown");
+    assert_eq!(receipt()["base"], "main");
+    assert!(passed(invoke("merge-once", &head)).contains("outcome unknown"));
+
+    // The forge now confirms the PR was closed without merging. That makes
+    // the receipt definitively refused, but does not authorize reissuing it.
+    std::fs::write(f.tmp.path().join("closed"), "").unwrap();
+    assert!(passed(invoke("merge-once", &head)).contains("merge not applied (CLOSED)"));
+    assert_eq!(receipt()["status"], "refused");
     let refused_decision = outbox.get(&inquiry.id).unwrap().decision.unwrap();
     assert_eq!(
         refused_decision.status,
         magi::task_decision::Status::RetryNeeded
     );
     assert!(!refused_decision.retry_safe);
+    passed(invoke("merge-once", &head));
+    assert_eq!(receipt()["status"], "refused");
+    assert_eq!(
+        std::fs::read_to_string(f.tmp.path().join("sent")).unwrap(),
+        "merge\n"
+    );
     // A separate owner operation merged this head. The next invocation may
     // only read its outcome, even though our saved receipt said refused.
     std::fs::write(f.tmp.path().join("merged"), "").unwrap();
