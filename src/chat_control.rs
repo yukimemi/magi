@@ -985,7 +985,12 @@ fn admit_goal_operation(
                         && let Ok(resolved) = crate::talk_cwd::resolve(&talk, Some(home), false)
                         && resolved.recovered.is_some()
                     {
-                        crate::chat_goal::require_repo("filing", talk_id, &filing.repo, &resolved.cwd)
+                        crate::chat_goal::require_repo(
+                            "filing",
+                            talk_id,
+                            &filing.repo,
+                            &resolved.cwd,
+                        )
                     } else {
                         Err(orig_err)
                     }

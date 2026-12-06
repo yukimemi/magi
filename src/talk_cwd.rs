@@ -302,7 +302,14 @@ fn list_worktrees(common_dir: &Path) -> Result<Vec<WorktreeEntry>> {
     let git_dir_arg = crate::git::path_arg(common_dir);
     let out = git_ro(
         None,
-        &["--git-dir", &git_dir_arg, "worktree", "list", "--porcelain", "-z"],
+        &[
+            "--git-dir",
+            &git_dir_arg,
+            "worktree",
+            "list",
+            "--porcelain",
+            "-z",
+        ],
     )?;
     ensure!(
         out.status.success(),
@@ -476,7 +483,13 @@ fn inspect_root_commit(common_dir: &Path) -> Option<String> {
     let git_dir_arg = crate::git::path_arg(common_dir);
     let out = git_ro(
         None,
-        &["--git-dir", &git_dir_arg, "rev-list", "--max-parents=0", "HEAD"],
+        &[
+            "--git-dir",
+            &git_dir_arg,
+            "rev-list",
+            "--max-parents=0",
+            "HEAD",
+        ],
     )
     .ok()?;
     let stdout = if out.status.success() {
@@ -484,7 +497,13 @@ fn inspect_root_commit(common_dir: &Path) -> Option<String> {
     } else {
         let all = git_ro(
             None,
-            &["--git-dir", &git_dir_arg, "rev-list", "--max-parents=0", "--all"],
+            &[
+                "--git-dir",
+                &git_dir_arg,
+                "rev-list",
+                "--max-parents=0",
+                "--all",
+            ],
         )
         .ok()?;
         if !all.status.success() {
@@ -557,11 +576,7 @@ pub(crate) fn inspect_checkout(dir: &Path) -> Result<Option<RepoIdentity>> {
 /// - Inaccessible paths, non-directories, replaced checkouts, bare/incomplete
 ///   targets, missing metadata, and ambiguous matches all fail explicitly with
 ///   actionable diagnostics.
-pub(crate) fn resolve(
-    talk: &Talk,
-    home: Option<&Path>,
-    inspect_live: bool,
-) -> Result<ResolvedCwd> {
+pub(crate) fn resolve(talk: &Talk, home: Option<&Path>, inspect_live: bool) -> Result<ResolvedCwd> {
     match std::fs::metadata(&talk.repo) {
         Ok(meta) if meta.is_dir() => {
             if let Some(saved) = &talk.repo_identity {
@@ -639,11 +654,7 @@ pub(crate) fn resolve(
 
 /// Resolve a working directory for creating a new task/notice chat when the
 /// task/run's recorded `repo` path may already have been deleted.
-pub(crate) fn resolve_for_new_chat(
-    home: &Path,
-    talk_id: &str,
-    repo: &Path,
-) -> Result<ResolvedCwd> {
+pub(crate) fn resolve_for_new_chat(home: &Path, talk_id: &str, repo: &Path) -> Result<ResolvedCwd> {
     match std::fs::metadata(repo) {
         Ok(meta) if meta.is_dir() => {
             let identity = inspect_checkout(repo).ok().flatten();
@@ -675,7 +686,10 @@ pub(crate) fn resolve_for_new_chat(
 pub(crate) fn resolve_task_repo_for_config(home: &Path, task: &Task) -> Result<PathBuf> {
     match std::fs::metadata(&task.repo) {
         Ok(meta) if meta.is_dir() => Ok(task.repo.clone()),
-        Ok(_) => bail!("task repository `{}` is not a directory", task.repo.display()),
+        Ok(_) => bail!(
+            "task repository `{}` is not a directory",
+            task.repo.display()
+        ),
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => bail!(
             "task repository `{}` is inaccessible ({e})",
             task.repo.display()
@@ -1337,7 +1351,10 @@ done
             let cmd_path = bin.join("omp.cmd");
             std::fs::write(
                 &cmd_path,
-                format!("@echo off\r\nsh \"{}\" %*\r\n", crate::git::path_arg(&sh_script)),
+                format!(
+                    "@echo off\r\nsh \"{}\" %*\r\n",
+                    crate::git::path_arg(&sh_script)
+                ),
             )
             .unwrap();
         }
@@ -1347,7 +1364,10 @@ done
             let omp_path = bin.join("omp");
             std::fs::write(
                 &omp_path,
-                format!("#!/bin/sh\nexec sh \"{}\" \"$@\"\n", crate::git::path_arg(&sh_script)),
+                format!(
+                    "#!/bin/sh\nexec sh \"{}\" \"$@\"\n",
+                    crate::git::path_arg(&sh_script)
+                ),
             )
             .unwrap();
             std::fs::set_permissions(&omp_path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1410,7 +1430,8 @@ done
     #[tokio::test]
     async fn begin_in_live_worktree_persists_repo_identity_and_keeps_live_cwd() {
         let tmp = tempfile::tempdir().unwrap();
-        let (canonical, _) = init_repo_with_origin(tmp.path(), "app", "[graph]\nlanguage = \"en\"\n");
+        let (canonical, _) =
+            init_repo_with_origin(tmp.path(), "app", "[graph]\nlanguage = \"en\"\n");
         let wt = add_worktree(&canonical, &tmp.path().join("wt/feat-live"), "feat-live");
         let home = tmp.path().join("home");
         let talks = Talks::at(home.join("talks"));
@@ -1422,7 +1443,10 @@ done
             .repo_identity
             .as_ref()
             .expect("durable repo_identity captured at creation");
-        assert!(paths_match(&identity.git_common_dir, &canonical.join(".git")));
+        assert!(paths_match(
+            &identity.git_common_dir,
+            &canonical.join(".git")
+        ));
         assert!(paths_match(
             identity.canonical_checkout.as_deref().unwrap(),
             &canonical
@@ -1446,7 +1470,8 @@ done
     #[tokio::test]
     async fn legacy_chat_backfills_identity_on_live_turn_then_recovers_and_resumes_once() {
         let tmp = tempfile::tempdir().unwrap();
-        let (canonical, _) = init_repo_with_origin(tmp.path(), "app", "[graph]\nlanguage = \"en\"\n");
+        let (canonical, _) =
+            init_repo_with_origin(tmp.path(), "app", "[graph]\nlanguage = \"en\"\n");
         let wt = add_worktree(&canonical, &tmp.path().join("wt/feat-bf"), "feat-bf");
         let home = tmp.path().join("home");
         let talks = Talks::at(home.join("talks"));
@@ -1461,11 +1486,21 @@ done
         let mut chat = talks.get("legacy-backfill").unwrap();
         assert!(chat.repo_identity.is_none());
         let lease = talks.claim_turn(&chat.id).unwrap().unwrap();
-        talk::say(&lease, &mut chat, &talks, &cfg, "turn while live", Vec::new())
-            .await
-            .unwrap();
+        talk::say(
+            &lease,
+            &mut chat,
+            &talks,
+            &cfg,
+            "turn while live",
+            Vec::new(),
+        )
+        .await
+        .unwrap();
         let after_live = talks.get(&chat.id).unwrap();
-        assert!(after_live.repo_identity.is_some(), "live turn backfills repo_identity");
+        assert!(
+            after_live.repo_identity.is_some(),
+            "live turn backfills repo_identity"
+        );
         assert!(after_live.cwd_recovery.is_none());
         let cwd0 = std::fs::read_to_string(trace.join("0.cwd")).unwrap();
         assert!(paths_match(Path::new(cwd0.trim()), &wt));
@@ -1476,9 +1511,16 @@ done
 
         // Turn 2 after deletion: recovers to canonical checkout with one-time notice.
         let mut chat = talks.get(&chat.id).unwrap();
-        talk::say(&lease, &mut chat, &talks, &cfg, "turn after delete", Vec::new())
-            .await
-            .unwrap();
+        talk::say(
+            &lease,
+            &mut chat,
+            &talks,
+            &cfg,
+            "turn after delete",
+            Vec::new(),
+        )
+        .await
+        .unwrap();
         assert!(!wt.exists(), "deleted worktree must never be recreated");
         let cwd1 = std::fs::read_to_string(trace.join("1.cwd")).unwrap();
         assert!(
@@ -1487,7 +1529,10 @@ done
             canonical.display()
         );
         let after_rec = talks.get(&chat.id).unwrap();
-        assert!(paths_match(&after_rec.repo, &wt), "Talk.repo remains original path");
+        assert!(
+            paths_match(&after_rec.repo, &wt),
+            "Talk.repo remains original path"
+        );
         let rec = after_rec.cwd_recovery.as_ref().expect("recovery recorded");
         assert_eq!(rec.source, CwdRecoverySource::SavedIdentity);
         assert!(rec.notice_posted);
@@ -1511,7 +1556,10 @@ done
             .iter()
             .filter(|t| t.body.contains("saved worktree"))
             .count();
-        assert_eq!(notices_after_3, 1, "notice must not repeat on subsequent turns");
+        assert_eq!(
+            notices_after_3, 1,
+            "notice must not repeat on subsequent turns"
+        );
         let prompt2 = std::fs::read_to_string(trace.join("2.prompt")).unwrap();
         assert!(
             !prompt2.contains("# Session continuity notice"),
@@ -1627,7 +1675,10 @@ done
 
         let saved = talks.get(&talk_id).unwrap();
         assert_eq!(saved.id, talk_id);
-        assert!(paths_match(&saved.repo, &wt), "Talk.repo control scope preserved");
+        assert!(
+            paths_match(&saved.repo, &wt),
+            "Talk.repo control scope preserved"
+        );
         assert_eq!(
             saved.cwd_recovery.as_ref().unwrap().source,
             CwdRecoverySource::LegacyMetadata
@@ -1655,9 +1706,14 @@ done
     #[test]
     fn legacy_chat_recovers_from_foreign_checkout_and_unpruned_git_admin() {
         let tmp = tempfile::tempdir().unwrap();
-        let (canonical, _) = init_repo_with_origin(tmp.path(), "repo-fc", "[graph]\nlanguage = \"en\"\n");
+        let (canonical, _) =
+            init_repo_with_origin(tmp.path(), "repo-fc", "[graph]\nlanguage = \"en\"\n");
         let wt_fc = add_worktree(&canonical, &tmp.path().join("wt/fc"), "fc-branch");
-        let wt_unpruned = add_worktree(&canonical, &tmp.path().join("wt/unpruned"), "unpruned-branch");
+        let wt_unpruned = add_worktree(
+            &canonical,
+            &tmp.path().join("wt/unpruned"),
+            "unpruned-branch",
+        );
         let fc_git_dir = PathBuf::from(git_ok(&wt_fc, &["rev-parse", "--absolute-git-dir"]))
             .canonicalize()
             .unwrap();
@@ -1701,11 +1757,18 @@ done
         let chat_fc = talks.get("task-20261206-000001-aaaa").unwrap();
         let res_fc = resolve(&chat_fc, Some(&home), false).expect("recover via foreign_checkout");
         assert!(paths_match(&res_fc.cwd, &canonical));
-        assert_eq!(res_fc.recovered.unwrap().source, CwdRecoverySource::LegacyMetadata);
+        assert_eq!(
+            res_fc.recovered.unwrap().source,
+            CwdRecoverySource::LegacyMetadata
+        );
 
         // Case 2: Unpruned Git worktree admin exact path match (no runs, only another task in canonical).
-        let mut canonical_task =
-            Task::new("Other".into(), "other".into(), canonical.clone(), Source::Human);
+        let mut canonical_task = Task::new(
+            "Other".into(),
+            "other".into(),
+            canonical.clone(),
+            Source::Human,
+        );
         canonical_task.id = "20261206-000003-cccc".into();
         queue.put(&mut canonical_task).unwrap();
         write_legacy_talk_json(
@@ -1725,10 +1788,13 @@ done
     }
 
     #[test]
-    fn legacy_recovery_excludes_reassigned_runs_and_refuses_missing_ambiguous_replaced_bare_incomplete() {
+    fn legacy_recovery_excludes_reassigned_runs_and_refuses_missing_ambiguous_replaced_bare_incomplete()
+     {
         let tmp = tempfile::tempdir().unwrap();
-        let (repo_a, _) = init_repo_with_origin(tmp.path(), "repo-a", "[graph]\nlanguage = \"en\"\n");
-        let (repo_b, _) = init_repo_with_origin(tmp.path(), "repo-b", "[graph]\nlanguage = \"en\"\n");
+        let (repo_a, _) =
+            init_repo_with_origin(tmp.path(), "repo-a", "[graph]\nlanguage = \"en\"\n");
+        let (repo_b, _) =
+            init_repo_with_origin(tmp.path(), "repo-b", "[graph]\nlanguage = \"en\"\n");
         let wt_a = add_worktree(&repo_a, &tmp.path().join("wt/shared-name"), "branch-a");
         let review_a = add_worktree(&repo_a, &tmp.path().join("wt/rev-a"), "rev-a");
         let review_b = add_worktree(&repo_b, &tmp.path().join("wt/rev-b"), "rev-b");
@@ -1738,14 +1804,15 @@ done
         let queue = Queue::at(home.join("queue"));
 
         // 1. Reassigned task: run 0 ran in wt_a (repo_a), task later reassigned to repo_b (run 1).
-        let mut reassigned =
-            Task::new("Reassigned".into(), "do work".into(), repo_b.clone(), Source::Human);
+        let mut reassigned = Task::new(
+            "Reassigned".into(),
+            "do work".into(),
+            repo_b.clone(),
+            Source::Human,
+        );
         reassigned.id = "20261206-000010-1111".into();
         reassigned.chat = Some("task-20261206-000010-1111".into());
-        reassigned.runs = vec![
-            "20261206-000011-aaaa".into(),
-            "20261206-000012-bbbb".into(),
-        ];
+        reassigned.runs = vec!["20261206-000011-aaaa".into(), "20261206-000012-bbbb".into()];
         reassigned.reassignments.push(Reassignment {
             from: wt_a.clone(),
             to: repo_b.clone(),
@@ -1786,14 +1853,15 @@ done
 
         // 2. Ambiguous legacy metadata: two runs with same deleted `repo` path pointing to repo_a and repo_b.
         let wt_ambig = tmp.path().join("wt/deleted-ambig");
-        let mut ambig_task =
-            Task::new("Ambig".into(), "ambig".into(), wt_ambig.clone(), Source::Human);
+        let mut ambig_task = Task::new(
+            "Ambig".into(),
+            "ambig".into(),
+            wt_ambig.clone(),
+            Source::Human,
+        );
         ambig_task.id = "20261206-000020-2222".into();
         ambig_task.chat = Some("task-20261206-000020-2222".into());
-        ambig_task.runs = vec![
-            "20261206-000021-aaaa".into(),
-            "20261206-000022-bbbb".into(),
-        ];
+        ambig_task.runs = vec!["20261206-000021-aaaa".into(), "20261206-000022-bbbb".into()];
         queue.put(&mut ambig_task).unwrap();
         for (id, cand_wt) in [
             ("20261206-000021-aaaa", &review_a),
@@ -1819,9 +1887,13 @@ done
             "mock",
             SeatState::new("talk", "mock", 1),
         );
-        let err = resolve(&talks.get("task-20261206-000020-2222").unwrap(), Some(&home), false)
-            .unwrap_err()
-            .to_string();
+        let err = resolve(
+            &talks.get("task-20261206-000020-2222").unwrap(),
+            Some(&home),
+            false,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("multiple repositories"), "got: {err}");
 
         // 3. Missing worktree with no metadata (never guesses by name or unrelated shared-chat tasks).
@@ -1838,9 +1910,10 @@ done
             "x".into(),
             repo_b.clone(),
             Source::Agent {
-            run: "shared-no-proof".into(),
-            node: crate::queue::CHAT_NODE.into(),
-        });
+                run: "shared-no-proof".into(),
+                node: crate::queue::CHAT_NODE.into(),
+            },
+        );
         unrelated_filed.id = "20261206-000030-3333".into();
         queue.put(&mut unrelated_filed).unwrap();
         let err = resolve(&talks.get("shared-no-proof").unwrap(), Some(&home), false)
@@ -1856,11 +1929,17 @@ done
         git_ok(&wt_rep, &["init", "-b", "main"]);
         let mut talk_rep = talk::probe_talk("replaced-wt", wt_rep.clone());
         talk_rep.repo_identity = Some(id_rep);
-        let err = resolve(&talk_rep, Some(&home), false).unwrap_err().to_string();
-        assert!(err.contains("replaced by a different Git repository"), "got: {err}");
+        let err = resolve(&talk_rep, Some(&home), false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("replaced by a different Git repository"),
+            "got: {err}"
+        );
 
         // 5. Replaced canonical checkout IN PLACE (`rm -rf && git init` at exact same path).
-        let (repo_c, _) = init_repo_with_origin(tmp.path(), "repo-c", "[graph]\nlanguage = \"en\"\n");
+        let (repo_c, _) =
+            init_repo_with_origin(tmp.path(), "repo-c", "[graph]\nlanguage = \"en\"\n");
         let wt_c = add_worktree(&repo_c, &tmp.path().join("wt/c"), "c-branch");
         let id_c = inspect_checkout(&wt_c).unwrap().unwrap();
         remove_worktree(&repo_c, &wt_c, true);
@@ -1869,10 +1948,15 @@ done
         git_ok(&repo_c, &["init", "-b", "main"]);
         git_ok(&repo_c, &["config", "user.name", "Other"]);
         git_ok(&repo_c, &["config", "user.email", "other@example.invalid"]);
-        git_ok(&repo_c, &["commit", "--allow-empty", "-m", "unrelated root"]);
+        git_ok(
+            &repo_c,
+            &["commit", "--allow-empty", "-m", "unrelated root"],
+        );
         let mut talk_c = talk::probe_talk("replaced-canonical", wt_c.clone());
         talk_c.repo_identity = Some(id_c);
-        let err = resolve(&talk_c, Some(&home), false).unwrap_err().to_string();
+        let err = resolve(&talk_c, Some(&home), false)
+            .unwrap_err()
+            .to_string();
         assert!(
             err.contains("replaced at the same path") || err.contains("recorded root commit"),
             "got: {err}"
@@ -1890,7 +1974,10 @@ done
         git_ok(&seed, &["commit", "--allow-empty", "-m", "init"]);
         git_ok(&seed, &["push", &crate::git::path_arg(&bare), "main:main"]);
         let bare_wt = tmp.path().join("wt/from-bare");
-        git_ok(&bare, &["worktree", "add", &crate::git::path_arg(&bare_wt), "main"]);
+        git_ok(
+            &bare,
+            &["worktree", "add", &crate::git::path_arg(&bare_wt), "main"],
+        );
         let bare_id = inspect_checkout(&bare_wt).unwrap().unwrap();
         assert!(bare_id.canonical_checkout.is_none());
         remove_worktree(&bare, &bare_wt, true);
@@ -1900,7 +1987,8 @@ done
         assert!(err.contains("bare"), "got: {err}");
 
         // 7. Incomplete clone marker blocks adoption.
-        let (repo_inc, _) = init_repo_with_origin(tmp.path(), "repo-inc", "[graph]\nlanguage = \"en\"\n");
+        let (repo_inc, _) =
+            init_repo_with_origin(tmp.path(), "repo-inc", "[graph]\nlanguage = \"en\"\n");
         let wt_inc = add_worktree(&repo_inc, &tmp.path().join("wt/inc"), "inc-branch");
         let id_inc = inspect_checkout(&wt_inc).unwrap().unwrap();
         remove_worktree(&repo_inc, &wt_inc, true);
@@ -1916,7 +2004,8 @@ done
     #[tokio::test]
     async fn failed_migration_preserves_old_seat_and_surfaces_full_spawn_error() {
         let tmp = tempfile::tempdir().unwrap();
-        let (canonical, _) = init_repo_with_origin(tmp.path(), "app", "[graph]\nlanguage = \"en\"\n");
+        let (canonical, _) =
+            init_repo_with_origin(tmp.path(), "app", "[graph]\nlanguage = \"en\"\n");
         let wt = add_worktree(&canonical, &tmp.path().join("wt/fail-mig"), "fail-mig");
         let home = tmp.path().join("home");
         let talks = Talks::at(home.join("talks"));
@@ -1948,11 +2037,21 @@ done
         remove_worktree(&canonical, &wt, true);
 
         let lease = talks.claim_turn(&chat.id).unwrap().unwrap();
-        let err = talk::say(&lease, &mut chat, &talks, &cfg, "hello after delete", Vec::new())
-            .await
-            .unwrap_err();
+        let err = talk::say(
+            &lease,
+            &mut chat,
+            &talks,
+            &cfg,
+            "hello after delete",
+            Vec::new(),
+        )
+        .await
+        .unwrap_err();
         let msg = format!("{err:#}");
-        assert!(msg.contains("definitely-missing-agent-binary"), "program missing: {msg}");
+        assert!(
+            msg.contains("definitely-missing-agent-binary"),
+            "program missing: {msg}"
+        );
         assert!(msg.contains("for seat talk"), "seat missing: {msg}");
         assert!(msg.contains("in cwd"), "cwd missing: {msg}");
 
@@ -1960,14 +2059,18 @@ done
         let reloaded = talks.get(&chat.id).unwrap();
         let reloaded_val = serde_json::to_value(&reloaded).unwrap();
         assert_eq!(reloaded_val["seat"]["turns"], 2);
-        assert_eq!(reloaded_val["seat"]["captured_session"], "preserve-this-session");
+        assert_eq!(
+            reloaded_val["seat"]["captured_session"],
+            "preserve-this-session"
+        );
         assert!(reloaded.cwd_recovery.is_none());
     }
 
     #[tokio::test]
     async fn migration_does_not_replay_prior_apply_or_grant_write() {
         let tmp = tempfile::tempdir().unwrap();
-        let (canonical, _) = init_repo_with_origin(tmp.path(), "app", "[graph]\nlanguage = \"en\"\n");
+        let (canonical, _) =
+            init_repo_with_origin(tmp.path(), "app", "[graph]\nlanguage = \"en\"\n");
         let wt = add_worktree(&canonical, &tmp.path().join("wt/apply-wt"), "apply-wt");
         let home = tmp.path().join("home");
         let talks = Talks::at(home.join("talks"));
@@ -2028,7 +2131,8 @@ done
             std::env::set_var("MAGI_HOME", &home);
         }
 
-        let (canonical, _) = init_repo_with_origin(tmp.path(), "rpc-app", "[graph]\nlanguage = \"en\"\n");
+        let (canonical, _) =
+            init_repo_with_origin(tmp.path(), "rpc-app", "[graph]\nlanguage = \"en\"\n");
         let wt = add_worktree(&canonical, &tmp.path().join("wt/rpc-wt"), "rpc-wt");
         let talks = Talks::at(home.join("talks"));
         let trace = tmp.path().join("trace");
@@ -2065,9 +2169,16 @@ done
         });
 
         let lease = talks.claim_turn(&talk_id).unwrap().unwrap();
-        talk::say(&lease, &mut chat, &talks, &cfg, "first rpc turn", Vec::new())
-            .await
-            .unwrap();
+        talk::say(
+            &lease,
+            &mut chat,
+            &talks,
+            &cfg,
+            "first rpc turn",
+            Vec::new(),
+        )
+        .await
+        .unwrap();
         leaver1.await.unwrap();
         let cwd0 = std::fs::read_to_string(trace.join("0.cwd")).unwrap();
         assert!(paths_match(Path::new(cwd0.trim()), &wt));
@@ -2090,7 +2201,9 @@ done
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
             loop {
                 if let Ok(t) = talks_bg2.get(&talk_id_bg2)
-                    && t.turns.iter().any(|turn| turn.body.contains("rpc-reply-1-"))
+                    && t.turns
+                        .iter()
+                        .any(|turn| turn.body.contains("rpc-reply-1-"))
                     && talk::resident_idle(&talks_bg2, &talk_id_bg2)
                 {
                     crate::omp_rpc::request_leave(
@@ -2123,7 +2236,12 @@ done
             "migrated omp session must start fresh without resuming deleted-worktree session: {args1}"
         );
         let after_2 = talks.get(&talk_id).unwrap();
-        assert!(after_2.cwd_recovery.as_ref().is_some_and(|r| r.notice_posted));
+        assert!(
+            after_2
+                .cwd_recovery
+                .as_ref()
+                .is_some_and(|r| r.notice_posted)
+        );
         assert_eq!(
             after_2
                 .turns
@@ -2140,7 +2258,9 @@ done
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
             loop {
                 if let Ok(t) = talks_bg3.get(&talk_id_bg3)
-                    && t.turns.iter().any(|turn| turn.body.contains("rpc-reply-2-"))
+                    && t.turns
+                        .iter()
+                        .any(|turn| turn.body.contains("rpc-reply-2-"))
                     && talk::resident_idle(&talks_bg3, &talk_id_bg3)
                 {
                     crate::omp_rpc::request_leave(
@@ -2159,9 +2279,16 @@ done
         });
 
         let mut chat = after_2;
-        talk::say(&lease, &mut chat, &talks, &cfg, "third rpc turn", Vec::new())
-            .await
-            .unwrap();
+        talk::say(
+            &lease,
+            &mut chat,
+            &talks,
+            &cfg,
+            "third rpc turn",
+            Vec::new(),
+        )
+        .await
+        .unwrap();
         leaver3.await.unwrap();
 
         let args2 = std::fs::read_to_string(trace.join("2.args")).unwrap();
@@ -2226,11 +2353,19 @@ done
             attachments: &[],
             writable: &[],
         };
-        let err = format!("{:#}", agent::invoke(&print_spec, &mut seat, &inv).await.unwrap_err());
+        let err = format!(
+            "{:#}",
+            agent::invoke(&print_spec, &mut seat, &inv)
+                .await
+                .unwrap_err()
+        );
         assert!(err.contains("`sh`"), "program missing: {err}");
         assert!(err.contains("for seat talk"), "seat missing: {err}");
         assert!(err.contains("deleted-worktree-dir"), "cwd missing: {err}");
-        assert!(err.contains("directory does not exist"), "cwd state missing: {err}");
+        assert!(
+            err.contains("directory does not exist"),
+            "cwd state missing: {err}"
+        );
 
         // 2. RPC-mode (`omp --mode rpc`) spawn in missing cwd with omp present on PATH.
         let trace = tmp.path().join("trace");
@@ -2249,7 +2384,10 @@ done
         assert!(rpc_err.contains("`omp`"), "program missing: {rpc_err}");
         assert!(rpc_err.contains("(omp rpc)"), "rpc mode missing: {rpc_err}");
         assert!(rpc_err.contains("for seat talk"), "seat missing: {rpc_err}");
-        assert!(rpc_err.contains("deleted-worktree-dir"), "cwd missing: {rpc_err}");
+        assert!(
+            rpc_err.contains("deleted-worktree-dir"),
+            "cwd missing: {rpc_err}"
+        );
         assert!(
             rpc_err.contains("directory does not exist"),
             "cwd state missing: {rpc_err}"
@@ -2259,20 +2397,21 @@ done
     #[test]
     fn control_scope_and_same_checkout_are_not_weakened_by_recovery() {
         let tmp = tempfile::tempdir().unwrap();
-        let (repo_a, _) = init_repo_with_origin(tmp.path(), "scope-a", "[graph]\nlanguage = \"en\"\n");
-        let (repo_b, _) = init_repo_with_origin(tmp.path(), "scope-b", "[graph]\nlanguage = \"en\"\n");
+        let (repo_a, _) =
+            init_repo_with_origin(tmp.path(), "scope-a", "[graph]\nlanguage = \"en\"\n");
+        let (repo_b, _) =
+            init_repo_with_origin(tmp.path(), "scope-b", "[graph]\nlanguage = \"en\"\n");
         let wt_a = add_worktree(&repo_a, &tmp.path().join("wt/scope-a"), "scope-a");
         let home = tmp.path().join("home");
         let talks = Talks::at(home.join("talks"));
         let cfg = Config::default();
 
-        let chat = talk::begin(&talks, &cfg, wt_a.clone(), None)
-            .unwrap_or_else(|_| {
-                let mut t = talk::probe_talk("scope-chat", wt_a.clone());
-                t.repo_identity = inspect_checkout(&wt_a).unwrap();
-                talks.put(&mut t).unwrap();
-                t
-            });
+        let chat = talk::begin(&talks, &cfg, wt_a.clone(), None).unwrap_or_else(|_| {
+            let mut t = talk::probe_talk("scope-chat", wt_a.clone());
+            t.repo_identity = inspect_checkout(&wt_a).unwrap();
+            talks.put(&mut t).unwrap();
+            t
+        });
         remove_worktree(&repo_a, &wt_a, true);
 
         // Execution cwd recovers to repo_a, while Talk.repo stays wt_a.

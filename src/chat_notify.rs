@@ -802,7 +802,11 @@ fn recipients(task: &Task, key: &str) -> Vec<String> {
 }
 
 /// Whether a task not filed by a chat may get its completion chat reserved.
-fn completion_chat_enabled(home: &Path, task: &Task, explicit_config: Option<&Path>) -> Result<bool> {
+fn completion_chat_enabled(
+    home: &Path,
+    task: &Task,
+    explicit_config: Option<&Path>,
+) -> Result<bool> {
     let repo = crate::talk_cwd::resolve_task_repo_for_config(home, task)?;
     let (cfg, _) = crate::config::Config::discover(&repo, explicit_config)?;
     Ok(cfg.talk.completion_chat)

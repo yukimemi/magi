@@ -1793,8 +1793,8 @@ pub(crate) fn begin_with_id(
         ),
         None => (new_id(), None, None, None),
     };
-    let repo_identity = supplied_identity
-        .or_else(|| crate::talk_cwd::inspect_checkout(&repo).ok().flatten());
+    let repo_identity =
+        supplied_identity.or_else(|| crate::talk_cwd::inspect_checkout(&repo).ok().flatten());
     let mut talk = Talk {
         title: None,
         context_summary: None,
