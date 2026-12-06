@@ -152,7 +152,7 @@ pub struct Invocation<'a> {
 }
 
 /// A repository editing seat: implementer, fixer, grafter, gate fixer, land
-/// or rebase resolver, or a chat turn the repository opted into writing.
+/// or rebase resolver, or a chat turn authorized for a direct change.
 ///
 /// For codex this is also the whole sandbox policy: these seats run with
 /// `--dangerously-bypass-approvals-and-sandbox` (owner decision 2026-10-27),
@@ -1533,7 +1533,7 @@ fn build_command(
             // CLI rather than by the prompt: a judge or reviewer seat cannot
             // write even if it decides to try. Repository editing seats
             // (implementer, fixer, grafter, gate fixer, land, rebase and an
-            // opted-in chat turn - see `repository_writer`) drop sandbox and
+            // authorized chat editing turn - see `repository_writer`) drop sandbox and
             // approvals altogether, as claude's `bypassPermissions` does: the
             // seatbelt sandbox refuses `$TMPDIR` and aborts Chrome, so the
             // repository's own tests could not run (owner decision

@@ -8,8 +8,8 @@ and panel assets live in `questions`. Filing a question covers matching notices
 in `notifications` through `Questions::put` / `notices::quiet_for`.
 
 `agent::invoke` prepares these additional directories before starting editing
-nodes (`implement`, `fix`, `graft`, `gate-fix`, `land`, `rebase`) and ordinary
-write-enabled chat turns. For checkouts it resolves
+nodes (`implement`, `fix`, `graft`, `gate-fix`, `land`, `rebase`) and chat
+turns authorized for direct changes with `/apply`. For checkouts it resolves
 `git rev-parse --path-format=absolute --git-common-dir` from the actual seat,
 canonicalizes the directories, and pins the child's `MAGI_HOME` to the parent
 store. Checkout resolution or store preparation failure prevents agent startup;
@@ -35,7 +35,7 @@ grants and do not gain repository metadata access through this policy.
 
 Owner decision 2026-10-27: a codex repository editing seat
 (`agent::repository_writer`: write-enabled `implement`, `fix`, `graft`,
-`gate-fix`, `land`, `rebase`, and an opted-in chat turn) runs with
+`gate-fix`, `land`, `rebase`, and a confirmed chat editing turn) runs with
 `--dangerously-bypass-approvals-and-sandbox`, exactly like claude seats under
 `bypassPermissions`. Inside codex's macOS seatbelt sandbox the seat could not
 create temporary directories under `$TMPDIR` (`Operation not permitted`) and
@@ -208,11 +208,11 @@ They never acquire or wait on a `SeatLease` or the per-repository gate. A
 consultation turn is an ordinary chat turn: no separate investigation or
 control mode and no repository lease.
 
-Ordinary chats retain their existing filesystem grants and sandbox policy without
-repository scheduling. Read-only chats remain read-only; a chat in a repository
-that opted in with `[talk] allow_write` may write, runs unsandboxed and gets the
-question and queue stores as writable roots. An open question or a consultation
-grants no extra write access and no repository edit permission. A chat's
+Chat runs outside repository scheduling. Direct changes require a single
+current operator message starting with `/apply <action>`; `[talk] allow_write`
+defaults to true but can disable this even for confirmed actions. Only the
+authorized turn gets the question and queue stores as writable roots and the
+Codex sandbox bypass. An open question or consultation grants neither. A chat's
 `magi answer --reply` / `--reply-other` and `magi task control ...` go over the
 turn's inherited control bridge instead: the launcher records them outside the
 sandbox, including an obsolete approval's dismissal that saves its run record,

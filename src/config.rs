@@ -1651,14 +1651,9 @@ pub struct Notify {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Talk {
-    /// Let the conversation's agent edit files in the repository instead of
-    /// filing a task for one. **Off by default** - see
-    /// [`crate::talk`]'s module doc for why an edit made mid-conversation is
-    /// an edit no run and no review can be attributed to, which is exactly
-    /// the property a repository entered in a competition depends on. A
-    /// repository that is never judged - dotfiles, a personal config
-    /// checkout - has nothing to lose by turning this on in its own
-    /// `magi.toml`, and a one-line fix stops costing a queued task to get.
+    /// Accept `/apply <action>` from the operator for a single Chat turn.
+    /// On by default; ordinary messages never authorize direct changes.
+    /// Set false to disable direct changes even with confirmation.
     pub allow_write: bool,
     /// Allow bounded recovery on automatic chat turns; only the machine layer can set it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1685,7 +1680,7 @@ pub const OPERATOR_NAME_MAX: usize = 64;
 impl Default for Talk {
     fn default() -> Self {
         Self {
-            allow_write: false,
+            allow_write: true,
             standing_authorization: false,
             completion_chat: true,
             personas: Vec::new(),
@@ -2667,8 +2662,9 @@ impl Config {
              # spawned. Never counted against an agent's own timeout; expiry\n\
              # holds the run (resumable) instead of failing the agent.\n\
              # timeout_resource_wait = 1800\n\n\
-             # What the chat calls you (persona address and the Chat's turn label).\n\
+             # Standing chat policy and operator name.\n\
              # [talk]\n\
+             # allow_write = true # accept /apply <action> for one turn; false disables direct changes\n\
              # standing_authorization = false # machine layer only; bounded chat recovery\n\
              # completion_chat = true # report human/issue-filed task completion to its task chat\n\
              # operator_name = \"Commander\"\n\n\
