@@ -524,6 +524,14 @@ enum Command {
         #[arg(long)]
         once: bool,
     },
+    /// Recheck a quarantined final landing lane without submitting a merge.
+    LandingReconcile {
+        /// Repository or pull request URL identifying the lane.
+        url: String,
+        /// Exact target branch of the quarantined lane.
+        #[arg(long)]
+        base: String,
+    },
     /// Serve the phone UI: the same runs and queue, from a browser.
     ///
     /// There is no authentication. The default bind is the machine's Tailscale
@@ -2390,6 +2398,9 @@ async fn dispatch(command: Command) -> Result<()> {
         }
 
         Command::ReleaseWatch { repo, once } => magi::release_watch::standalone(&repo, once).await,
+        Command::LandingReconcile { url, base } => {
+            magi::landing_lane::reconcile_quarantine(&magi::run::home(), &url, &base).await
+        }
 
         Command::Web {
             bind,

@@ -793,13 +793,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unresolved_chat_submission_quarantines_its_lane_after_bounded_checks() {
+    async fn unresolved_chat_submission_quarantines_only_after_elapsed_deadline() {
         let (home, talks) = fixture("merge project 7");
-        let mut views = vec![Ok(snapshot())];
-        views.extend((0..landing_lane::MAX_UNCERTAIN_CHECKS).map(|_| Ok(snapshot())));
-        let fake = Fake::new(home.path(), views, true);
+        let fake = Fake::new(home.path(), (0..12).map(|_| Ok(snapshot())).collect(), true);
         let key = LaneKey::forge(&request().url(), "main").unwrap();
-        for _ in 1..landing_lane::MAX_UNCERTAIN_CHECKS {
+        for _ in 0..10 {
             assert!(
                 apply(home.path(), &talks, &fake)
                     .await
@@ -808,19 +806,22 @@ mod tests {
             );
             assert!(!landing_lane::quarantined(home.path(), &key));
         }
+        let grant = landing_lane::acquire(
+            home.path(),
+            &key,
+            "chat-talk-a/merge-1",
+            &Wait::bounded(std::time::Duration::ZERO),
+        )
+        .await
+        .unwrap();
+        let mut submission = grant.pending_receipt().unwrap().unwrap();
+        assert_eq!(submission.state, ReceiptState::Accepted);
+        submission.started_at = Some(0);
+        grant.mark(&mut submission, ReceiptState::Accepted).unwrap();
+        drop(grant);
         let result = apply(home.path(), &talks, &fake).await.unwrap();
         assert!(result.contains("landing lane quarantined"));
         assert!(landing_lane::quarantined(home.path(), &key));
-        assert!(
-            landing_lane::acquire(
-                home.path(),
-                &key,
-                "graph-run",
-                &Wait::bounded(std::time::Duration::from_secs(1)),
-            )
-            .await
-            .is_err()
-        );
         assert_eq!(*fake.calls.lock().unwrap(), 1);
     }
 

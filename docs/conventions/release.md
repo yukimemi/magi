@@ -56,7 +56,8 @@ check in `drive`) and `branch_version` all take the version-of-record path from
 For repositories whose Actions never run (private, no minutes): the release
 PR's checks never report, so nothing merges it and `auto-tag.yml` /
 `release.yml` never fire. `[release]` in `magi.toml` is opt-in per repository;
-the default `mode = "actions"` waits for green checks before landing.
+the default `mode = "actions"` waits for green checks before landing, unless
+`[merge] ci = "none"` explicitly declares that CI is not expected.
 
 ```toml
 [release]
@@ -190,17 +191,34 @@ new generation and retain the explicit `serve --config` layer.
   records for one more rerun, `hold` (and silence or an abandoned question)
   holds the current fingerprint until a check or the head changes, `leave it`
   stops watching and dismisses the notice. `WatchState::applied` makes an
-  answer count once. The watcher never closes or pushes a release branch.
-- **Green Actions checks enter the same approval and merge path as local
-  releases.** An empty or unreadable rollup is not green. After obtaining the
-  canonical repository/target lane, the watcher reads the current target,
-  exact approved head, check rollup and merge state again; only then can it
-  submit a head-pinned merge. The `bump` callback only opens a PR, so never
-  waits for a second owner while the graph still holds its lane.
+  answer count once. The watcher never closes a release branch.
+- **Actions releases enter the same approval and merge path as local
+  releases.** If CI is expected, an empty or unreadable rollup is not green
+  (even `CLEAN` can mean that non-required checks have not reported yet).
+  Repositories without checks on release PRs can set `[merge] ci = "none"`
+  without switching to local publishing: the watcher ignores the rollup
+  but still needs the exact-head approval and forge readiness.
+  After obtaining the canonical repository/target lane, the watcher reads
+  the current target, exact approved head, effective CI and approval settings,
+  check rollup and merge state again; only then can it submit a head-pinned
+  merge. The `bump` callback only opens a PR, so never waits for a second
+  owner while the graph still holds its lane.
+- **A behind release branch is updated under its landing lane.** The watcher
+  checks that the target and head are still the ones it observed, then asks
+  the forge to update that exact head. The request is persisted before the
+  call; an accepted or unreadable response is not replayed on the same head.
+  The lane stays held through observation of the updated head and its CI
+  (when expected), until approval or repair is needed. Cancellation or a
+  45-minute wait parks the watch; a later lap reacquires the lane and
+  continues observing. The previous head's approval does not apply.
+  A conflicting branch, or an update that does not complete, needs the
+  owner's attention. Bump escalation extends the fetched public release
+  head, not the original local branch, and never force-pushes over an update.
 - **Durable receipts.** The watch target is recorded before the lane receipt
   and before the forge call. Both an accepted-but-open merge and an unreadable
   response are reconciled on later laps, never resubmitted. A terminal
-  observation settles the receipt; repeated uncertainty quarantines the lane.
+  observation settles the receipt; 45 minutes of uncertainty quarantines
+  the lane until a later acquisition observes a terminal outcome.
   Older forge-side auto-merge reservations observed on release PRs are disarmed
   under the corresponding lane.
 - Every side effect is best-effort (`tracing::warn`), and every forge access

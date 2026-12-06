@@ -3555,7 +3555,8 @@ async fn submit_merge<F: Forge>(
     use crate::landing_lane::ReceiptState;
     grant.assert_current()?;
     let op = merge_op(state, head);
-    let mut receipt = grant.begin_receipt(&op, &pr.url, head, &state.base_branch)?;
+    let mut receipt =
+        grant.begin_receipt_at(&op, &pr.url, head, &state.base_branch, forge.now())?;
     match forge.merge(repo, argv).await {
         Ok(out) => {
             if out.0 {
@@ -3601,12 +3602,19 @@ async fn observe_merge_receipt<F: Forge>(
             grant.settle(&receipt);
             return Ok(Some(current));
         }
-        if !grant.note_check(&mut receipt)? {
+        if !grant.note_check_at(&mut receipt, forge.now())? {
             return Ok(None);
         }
         forge.poll().await;
-        seen = forge.view(repo, &receipt.pr).await.ok();
+        seen = receipt_view(forge, repo, &receipt.pr).await;
     }
+}
+
+async fn receipt_view<F: Forge>(forge: &F, repo: &Path, url: &str) -> Option<Seen> {
+    tokio::time::timeout(Duration::from_secs(60), forge.view(repo, url))
+        .await
+        .ok()?
+        .ok()
 }
 
 fn uncertain_merge_detail(pr_url: &str) -> String {
@@ -4442,12 +4450,16 @@ async fn restore_landing_worktree(
         );
         state.land_sync_checkpoint = Some(checkpoint);
     }
+    if state.land_rebase_from.is_some() {
+        let head = git::rev_parse(&winner.worktree, "HEAD").await?;
+        state.reconcile_verification_head(&head);
+    }
     state.land_rebase_from = None;
     state.save()?;
     Ok(())
 }
 
-async fn rebase_landing_worktree(
+pub(crate) async fn rebase_landing_worktree(
     state: &mut RunState,
     onto: &str,
 ) -> Result<crate::rebase::Rebased> {
@@ -4863,7 +4875,7 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
     // this lane, even if the PR head or the owner's decision has since moved.
     let reconciled_submission = if let Some(receipt) = lane.pending_receipt()? {
         let repo = state.repo.clone();
-        let observed = forge.view(&repo, &receipt.pr).await.ok();
+        let observed = receipt_view(forge, &repo, &receipt.pr).await;
         match observe_merge_receipt(&lane, receipt, &repo, forge, observed.clone()).await? {
             Some(terminal) => {
                 first = Some(terminal);
@@ -5560,7 +5572,7 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
                     submit_merge(state, grant, &repo, &pr, &argv, &observed_head, forge).await?
                 };
                 let op = merge_op(state, &observed_head);
-                let after_seen = forge.view(&repo, pr_url).await.ok();
+                let after_seen = receipt_view(forge, &repo, pr_url).await;
                 let definitive_refusal = !out.0 && definitive_merge_refusal(pr.number, &out.1);
                 let after_seen = if definitive_refusal {
                     after_seen
@@ -11939,7 +11951,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         .unwrap();
         // A crash after the receipt and before the answer leaves exactly this.
         grant
-            .begin_receipt(&merge_op(&state, "a"), &url, "a", &state.base_branch)
+            .begin_receipt_at(&merge_op(&state, "a"), &url, "a", &state.base_branch, 1_000)
             .unwrap();
         drop(grant);
         let forge = Scripted::new(vec![seen("b", Checks::Green, "BEHIND", false)], vec![]);
@@ -11947,7 +11959,6 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         assert!(!forge.calls().contains(&"merge"), "{:?}", forge.calls());
         assert_ne!(state.status, RunStatus::Merged);
         assert!(crate::landing_lane::quarantined(&home, &key));
-        crate::landing_lane::clear_quarantine(&home, &key).unwrap();
     }
 
     #[tokio::test]
@@ -12002,12 +12013,38 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         land_with(&mut state, &url, &forge).await.unwrap();
         assert_ne!(state.status, RunStatus::Merged);
         assert_eq!(forge.argvs().len(), 1);
+        let receipt = grant
+            .receipt(&op)
+            .unwrap()
+            .expect("accepted request remains durable");
+        assert_eq!(receipt.state, crate::landing_lane::ReceiptState::Accepted);
         assert!(
-            grant.receipt(&op).unwrap().is_some(),
-            "accepted request remains durable"
+            forge.calls().iter().filter(|&&call| call == "poll").count()
+                >= (WAIT_CEILING.as_secs() / POLL.as_secs()) as usize
         );
         drop(grant);
         assert!(crate::landing_lane::quarantined(
+            &lane_home(),
+            &lane_key(&state).await
+        ));
+    }
+
+    #[tokio::test]
+    async fn accepted_merge_queue_can_finish_after_more_than_five_polls() {
+        let mut state = landing_state();
+        track_pr(&mut state);
+        let url = state.pr.as_ref().unwrap().url.clone();
+        let mut views = vec![seen("a", Checks::Green, "CLEAN", false); 12];
+        let mut terminal = seen("a", Checks::Green, "CLEAN", false);
+        terminal.pr.state = PrLifecycle::Merged;
+        views.push(terminal);
+        let forge = Scripted::new(views, vec![(true, "")]);
+        *forge.queued.lock().unwrap() = true;
+        land_with(&mut state, &url, &forge).await.unwrap();
+        assert_eq!(state.status, RunStatus::Merged);
+        assert_eq!(forge.argvs().len(), 1);
+        assert!(forge.calls().iter().filter(|&&call| call == "poll").count() > 5);
+        assert!(!crate::landing_lane::quarantined(
             &lane_home(),
             &lane_key(&state).await
         ));
@@ -12037,9 +12074,10 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         assert_eq!(state.status, RunStatus::Blocked);
         assert!(grant.receipt(&op).unwrap().is_some());
         drop(grant);
-        let result = land_with(&mut state, &url, &forge).await;
-        assert!(result.is_err(), "quarantine fences another execution pass");
-        assert_eq!(forge.argvs().len(), 1);
+        assert!(crate::landing_lane::quarantined(
+            &lane_home(),
+            &lane_key(&state).await
+        ));
     }
 
     #[tokio::test]
@@ -12051,7 +12089,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         let grant = lane_grant(&state).await.unwrap();
         let op = merge_op(&state, "a");
         grant
-            .begin_receipt(&op, &url, "a", &state.base_branch)
+            .begin_receipt_at(&op, &url, "a", &state.base_branch, 1_000)
             .unwrap();
         drop(grant);
         let mut terminal = seen("a", Checks::Green, "UNKNOWN", false);

@@ -651,9 +651,9 @@ Invariants:
 - **Durable writes.** Sequence, generation, holder and receipt records use
   `fold_evidence::atomic_write` to sync the file before atomic publication and
   sync the containing directory on Unix.
-- **Hold only what must be exclusive.** `land_with` takes the grant after approval
-  passes and before the fresh read, keeps it through a base sync and CI wait, and
-  returns it by returning from the function before every owner approval wait. A
+- **Hold only what must be exclusive.** `land_with` takes the grant before
+  recovery, base synchronization and integrated CI, and returns it by returning
+  from the function before every owner approval wait. A
   grant that had to queue forces one fresh observation (base, head, checks,
   approval binding) before merging; head and exact-head approval are re-checked
   under the grant, and a changed head goes back through the existing resync and
@@ -670,10 +670,14 @@ Invariants:
   resolve the receipt. Even if the original executor crashes, a successor holds
   the OS lane lock while observing the predecessor's PR before accepting a grant;
   it cannot submit a different operation while a receipt remains. A terminal
-  lifecycle settles the receipt; after `MAX_UNCERTAIN_CHECKS` inconclusive
-  observations the lane is quarantined. Other lanes keep going. Explicit
-  `clear_quarantine` also requires the lane lock, and removes the receipts only
-  after the owner has resolved the submission.
+  lifecycle settles the receipt. The persisted submission time, not the number
+  of polls, bounds observation to 45 minutes (including accepted merge-queue
+  requests). Other lanes keep going. A quarantined lane rechecks the PR on
+  its next acquisition and reopens only after terminal forge evidence.
+  Operators can also run `magi landing-reconcile <repository-or-pr-url>
+  --base <target>` to recheck without submitting anything. OPEN or unreadable
+  PRs stay fenced; cancel an outstanding request and close the PR on the
+  forge before reconciling a definitively abandoned submission.
 
 Entry points through the lane: land (disarm, base synchronization, publication,
 merge), local-mode merge in `Runner::merge`, chat merge and release watcher

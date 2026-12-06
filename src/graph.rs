@@ -2203,6 +2203,11 @@ impl Runner {
                     self.state.save()?;
                 }
                 Phase::Gating => {
+                    let _lane = if self.state.config.merge.mode == MergeMode::Pr {
+                        Some(land::lane_grant(&self.state).await?)
+                    } else {
+                        None
+                    };
                     let head = git::rev_parse(&winner.worktree, "HEAD").await?;
                     self.state.reconcile_verification_head(&head);
                     let wait = self.repository_wait();
@@ -2217,6 +2222,19 @@ impl Runner {
                         self.state.event(
                             "repair-grant",
                             "head changed since fresh review; repair held",
+                        );
+                        self.state.save()?;
+                        return Ok(());
+                    }
+                    if self.state.config.merge.mode == MergeMode::Pr
+                        && let Err(e) = verify_publication_base(&self.state, &head).await
+                    {
+                        self.state.status = RunStatus::Blocked;
+                        self.state.event(
+                            "repair-grant",
+                            format!(
+                                "{e:#}; synchronize and freshly review the repair before publishing"
+                            ),
                         );
                         self.state.save()?;
                         return Ok(());
@@ -2355,7 +2373,19 @@ impl Runner {
         self.persist_candidates().await?;
         // A saved base stop outranks stage markers, including legacy Voting.
         // Recovery never reenters implementation, deliberation or voting.
-        if self.state.base_sync_blocked() {
+        if self.state.base_sync_blocked()
+            && !(self.state.pr_publication_pending
+                && self.state.task_pr_branch().is_some()
+                && self.state.pr_recovery.is_none())
+        {
+            let _lane = if self.state.config.merge.mode != MergeMode::None
+                && review_conclusion(&self.state.reviews, self.state.config.graph.review_rounds)
+                    == Some(RunStatus::Gating)
+            {
+                Some(land::lane_grant(&self.state).await?)
+            } else {
+                None
+            };
             self.sync_to_base().await?;
             if !self.state.base_sync_blocked()
                 && self.state.status != RunStatus::AlreadyInBase
@@ -2419,10 +2449,11 @@ impl Runner {
             self.settle_questions();
             return Ok(());
         }
-        // Publication already passed review and gate. Resume only that node:
-        // syncing to a newer base here could change the verified commit.
+        // Publication debt still belongs to this run. Revalidate the exact
+        // verified head and base under the final integration grant; a safe
+        // task-head synchronization may require fresh command evidence.
         if self.state.pr_publication_pending {
-            self.merge().await?;
+            self.resume_publication().await?;
             if self.resource_halt()? {
                 return Ok(());
             }
@@ -2473,10 +2504,9 @@ impl Runner {
             self.settle_questions();
             return Ok(());
         }
-        // A run parked at `merge` on the owner's word about a withheld PR text
-        // resumes straight into `merge`. Re-walking the tail would sync to the
-        // base again (possibly rebasing, possibly spending the fixer) after the
-        // gate had passed, and then push a tree nobody reviewed or gated.
+        // The PR-text question also resumes at publication. The publisher
+        // must reject a stale base even when the previously gated SHA itself
+        // has not changed while the owner was deciding.
         if self.state.github_text.is_some()
             && self.state.merge.is_none()
             && self.state.status == RunStatus::Gating
@@ -2708,6 +2738,16 @@ impl Runner {
         // review rounds can themselves take long enough for the base to move
         // a second time, and the gate is the one node whose "green" gets
         // acted on.
+        // On resume after review, even the first sync is now final
+        // integration; do not rebase that retained head outside the lane.
+        let mut lane = if self.state.config.merge.mode != MergeMode::None
+            && review_conclusion(&self.state.reviews, self.state.config.graph.review_rounds)
+                == Some(RunStatus::Gating)
+        {
+            Some(land::lane_grant(&self.state).await?)
+        } else {
+            None
+        };
         self.sync_to_base().await?;
         if self.hold_base_sync().await? || self.resource_halt()? {
             return Ok(());
@@ -2720,14 +2760,14 @@ impl Runner {
             return Ok(());
         }
         // Initial review stays parallel; serialize the final integration tail.
-        let _lane = if self.state.config.merge.mode != MergeMode::None
+        if lane.is_none()
+            && self.state.config.merge.mode != MergeMode::None
             && review_conclusion(&self.state.reviews, self.state.config.graph.review_rounds)
                 == Some(RunStatus::Gating)
         {
-            Some(land::lane_grant(&self.state).await?)
-        } else {
-            None
-        };
+            lane = Some(land::lane_grant(&self.state).await?);
+        }
+        let _lane = lane;
         self.sync_to_base().await?;
         if self.hold_base_sync().await? || self.resource_halt()? {
             return Ok(());
@@ -10289,6 +10329,93 @@ impl Runner {
         decision
     }
 
+    /// A task-head publication checkpoint owns the verified candidate, even
+    /// when the metadata step failed after the push. Only this kind of branch
+    /// can use graph synchronization here: that path never pushes its
+    /// rebased candidate before verification and the final publication lease.
+    fn resume_publication(&mut self) -> impl Future<Output = Result<()>> + '_ {
+        Box::pin(async move {
+            let _lane = land::lane_grant(&self.state).await?;
+            let winner = self
+                .state
+                .winner()
+                .cloned()
+                .context("publication has no winner")?;
+            let head = git::rev_parse(&winner.worktree, "HEAD").await?;
+            let can_sync =
+                self.state.task_pr_branch().is_some() && self.state.pr_recovery.is_none();
+            let pending = self.state.pending_base_operation().is_some();
+            // Synchronization archives the old gate before the new commands
+            // run. Only the recorded result of that Git operation may
+            // continue a publication whose old gate is no longer current.
+            let synchronized = !self.state.gate_ran
+                && self
+                    .state
+                    .base_sync_recovery
+                    .episodes
+                    .last()
+                    .is_some_and(|episode| {
+                        episode.last_sync_head.as_deref() == Some(head.as_str())
+                    });
+            if !can_sync {
+                return self.merge().await;
+            }
+            if !pending && !synchronized && self.state.gate_head.as_deref() != Some(head.as_str()) {
+                self.state.status = RunStatus::Blocked;
+                self.state.event(
+                    "merge",
+                    "publication head changed without a recorded synchronization; inspect and freshly review it",
+                );
+                return self.state.save();
+            }
+            if !pending && !git::is_clean(&winner.worktree).await? {
+                self.state.status = RunStatus::Blocked;
+                self.state.event(
+                    "merge",
+                    "publication worktree changed after verification; inspect and freshly review it",
+                );
+                return self.state.save();
+            }
+            let tip = match fetch_publication_base(&self.state).await {
+                Ok(tip) => tip,
+                Err(e) => {
+                    self.state.status = RunStatus::Blocked;
+                    self.state.event(
+                        "merge",
+                        format!("cannot establish current publication base: {e:#}; retry publication after restoring access"),
+                    );
+                    return self.state.save();
+                }
+            };
+            if pending
+                || self.state.base_sync_blocked()
+                || !git::ancestry(&self.state.repo, &tip, &head).await?
+            {
+                self.sync_to_base().await?;
+                if self.hold_base_sync().await? || self.resource_halt()? {
+                    return Ok(());
+                }
+                if self.state.status == RunStatus::AlreadyInBase {
+                    self.state.pr_publication_pending = false;
+                    return self.state.save();
+                }
+                let fresh = git::rev_parse(&winner.worktree, "HEAD").await?;
+                // A failed fetch during synchronization must not make the
+                // older tracking ref sufficient for verification.
+                if !git::ancestry(&self.state.repo, &tip, &fresh).await? {
+                    self.state.status = RunStatus::Blocked;
+                    self.state.event(
+                        "merge",
+                        "candidate still lacks the current base after synchronization; retry publication",
+                    );
+                    return self.state.save();
+                }
+            }
+            self.gate().await?;
+            self.merge().await
+        })
+    }
+
     fn merge(&mut self) -> impl std::future::Future<Output = Result<()>> + '_ {
         Box::pin(self.merge_inner())
     }
@@ -10361,6 +10488,17 @@ impl Runner {
             self.state.save()?;
             return Ok(());
         }
+        if self.state.config.merge.mode != MergeMode::None
+            && let Err(e) = verify_publication_base(&self.state, &head).await
+        {
+            self.state.status = RunStatus::Blocked;
+            self.state.event(
+                "merge",
+                format!("{e:#}; synchronize and verify the branch before publishing"),
+            );
+            self.state.save()?;
+            return Ok(());
+        }
         let wait = self.repository_wait();
         if !verify_current_head(&mut self.state, &winner, &wait).await? {
             return Ok(());
@@ -10402,6 +10540,28 @@ impl Runner {
         let message = pr.commit_message();
 
         let delivery_head = git::rev_parse(&winner.worktree, "HEAD").await?;
+        if mode != MergeMode::None
+            && (delivery_head != head || !git::is_clean(&winner.worktree).await?)
+        {
+            self.state.status = RunStatus::Blocked;
+            self.state.event(
+                "merge",
+                "winner changed during publication preparation; fresh verification required",
+            );
+            self.state.save()?;
+            return Ok(());
+        }
+        if mode != MergeMode::None
+            && let Err(e) = verify_publication_base(&self.state, &delivery_head).await
+        {
+            self.state.status = RunStatus::Blocked;
+            self.state.event(
+                "merge",
+                format!("{e:#}; synchronize and verify the branch before publishing"),
+            );
+            self.state.save()?;
+            return Ok(());
+        }
         if !crate::foreign_checkout::write_back(&mut self.state, &delivery_head).await? {
             return Ok(());
         }
@@ -10762,11 +10922,14 @@ impl Runner {
             return Ok(false);
         }
         if request.phase == Phase::Requested {
-            let pr = match land::repair_preflight(&self.state, &request.pr, &request.head).await {
-                Ok(pr) => pr,
-                Err(e) => {
-                    self.hold_merge_repair(i, format!("cannot resume repair: {e:#}; restore the reviewed PR branch and run an explicit review"))?;
-                    return Ok(false);
+            let pr = {
+                let _lane = land::lane_grant(&self.state).await?;
+                match land::repair_preflight(&self.state, &request.pr, &request.head).await {
+                    Ok(pr) => pr,
+                    Err(e) => {
+                        self.hold_merge_repair(i, format!("cannot resume repair: {e:#}; restore the reviewed PR branch and run an explicit review"))?;
+                        return Ok(false);
+                    }
                 }
             };
             self.state.merge_repairs[i].phase = Phase::Fixing;
@@ -10818,6 +10981,114 @@ impl Runner {
             self.begin_merge_repair_review(i)?;
         }
         self.review_loop().await?;
+        if self.resource_halt()? || self.state.parked {
+            return Ok(false);
+        }
+        if review_conclusion(&self.state.reviews, self.state.config.graph.review_rounds)
+            != Some(RunStatus::Gating)
+        {
+            self.hold_merge_repair(
+                i,
+                "updated review did not pass; inspect the new results and resume review explicitly"
+                    .to_owned(),
+            )?;
+            return Ok(false);
+        }
+        // A resumed owner repair reaches this point directly, not through
+        // the ordinary final-integration tail. Keep the initial review
+        // parallel, but serialize the final gate and the leased publication.
+        let _lane = land::lane_grant(&self.state).await?;
+        let winner = self
+            .state
+            .winner()
+            .cloned()
+            .context("repair has no winning branch")?;
+        let mut head = git::rev_parse(&winner.worktree, "HEAD").await?;
+        // A lane wait cannot authorize a local edit made since the saved gate.
+        if self.state.gate_ran
+            && (self.state.gate_head.as_deref() != Some(head.as_str())
+                || !git::is_clean(&winner.worktree).await?)
+        {
+            self.hold_merge_repair(i, "repair branch changed after its recorded gate; nothing was published. Inspect the branch and run an explicit review".to_owned())?;
+            return Ok(false);
+        }
+        let mut expected = self
+            .state
+            .pr_pushed_head
+            .as_deref()
+            .unwrap_or(&request.head)
+            .to_owned();
+        let public = self.state.pr_branch().unwrap_or(&winner.branch).to_owned();
+        // A fresh base is not permission to replace somebody else's PR
+        // update. The only exception is our own interrupted, recorded push.
+        let observed =
+            git::remote_head(&winner.worktree, &self.state.config.merge.remote, &public).await?;
+        let self_published = observed.as_deref() == Some(head.as_str())
+            && self
+                .state
+                .pr_publication
+                .as_ref()
+                .is_some_and(|publication| {
+                    publication.previous == expected
+                        && publication.branch == public
+                        && publication.head == head
+                });
+        if observed.as_deref() != Some(expected.as_str()) && !self_published {
+            self.hold_merge_repair(i, "public repair head changed; inspect the PR and run an explicit review before publishing".to_owned())?;
+            return Ok(false);
+        }
+        let tip = match fetch_publication_base(&self.state).await {
+            Ok(tip) => tip,
+            Err(e) => {
+                self.state.status = RunStatus::Blocked;
+                self.state.event(
+                    "repair",
+                    format!(
+                        "cannot establish current repair base: {e:#}; retry after restoring access"
+                    ),
+                );
+                self.state.save()?;
+                return Ok(false);
+            }
+        };
+        let needs_sync = self.state.land_sync_target.is_some()
+            || !git::ancestry(&self.state.repo, &tip, &head).await?;
+        if needs_sync && self_published && expected != head {
+            // This push completed before the last save. Retain its
+            // exact lease before rewriting the local candidate again.
+            expected = head.clone();
+            self.state.pr_pushed_head = Some(expected.clone());
+            self.state.save()?;
+        }
+        while self.state.land_sync_target.is_some()
+            || !git::ancestry(&self.state.repo, &tip, &head).await?
+        {
+            match land::rebase_landing_worktree(&mut self.state, &tip).await {
+                Ok(crate::rebase::Rebased::Applied) => {}
+                Ok(crate::rebase::Rebased::Stopped(why)) => {
+                    self.hold_merge_repair(i, format!("repair base synchronization stopped: {why}; resolve and review explicitly"))?;
+                    return Ok(false);
+                }
+                Err(e) if e.is::<crate::repo_lock::ResourceBlocked>() => return Err(e),
+                Err(e) => {
+                    self.hold_merge_repair(i, format!("repair base synchronization failed: {e:#}; inspect and review explicitly"))?;
+                    return Ok(false);
+                }
+            }
+            head = git::rev_parse(&winner.worktree, "HEAD").await?;
+            self.state.reconcile_verification_head(&head);
+            self.state.save()?;
+        }
+        // Bind the new command evidence to the base actually integrated.
+        let attempts = self.state.base_sync.as_ref().map_or(0, |s| s.attempts);
+        self.state.base_sync = Some(BaseSync {
+            tip,
+            behind: 0,
+            attempts,
+            conflict: None,
+            already_in: None,
+        });
+        self.state.save()?;
         self.gate().await?;
         if self.resource_halt()? || self.state.parked {
             return Ok(false);
@@ -10831,11 +11102,6 @@ impl Runner {
         }
         // Review and gate may have added commits after the initial repair.
         // Publish exactly their final head to the existing PR, with a lease.
-        let winner = self
-            .state
-            .winner()
-            .cloned()
-            .context("repair has no winning branch")?;
         let after = git::rev_parse(&winner.worktree, "HEAD").await?;
         if self.state.gate_head.as_deref() != Some(after.as_str())
             || !git::is_clean(&winner.worktree).await?
@@ -10843,13 +11109,10 @@ impl Runner {
             self.hold_merge_repair(i, "repair branch changed after its recorded gate, or the verified head is unknown; nothing was published. Inspect the branch and run an explicit review before requesting a new merge decision".to_owned())?;
             return Ok(false);
         }
-        let expected = self
-            .state
-            .pr_pushed_head
-            .as_deref()
-            .unwrap_or(&request.head)
-            .to_owned();
-        let public = self.state.pr_branch().unwrap_or(&winner.branch).to_owned();
+        if let Err(e) = verify_publication_base(&self.state, &after).await {
+            self.hold_merge_repair(i, format!("{e:#}; inspect the retained repair, synchronize to the target and request a fresh review"))?;
+            return Ok(false);
+        }
         // Push the checked commit itself: a local ref moving after the check
         // must not change which commit the forge receives.
         if !crate::foreign_checkout::write_back(&mut self.state, &after).await? {
@@ -10889,6 +11152,7 @@ impl Runner {
         }
         self.state.pr_pushed_head = Some(after);
         self.state.land_sync_checkpoint = None;
+        self.state.land_sync_pending = false;
         self.state.merge_repairs[i].phase = Phase::Complete;
         self.state.status = RunStatus::Landing;
         self.state.event(
@@ -14560,6 +14824,39 @@ fn seeded_instruction(state: &RunState) -> String {
             inputs.join("\n")
         )
     }
+}
+
+/// Publication cannot rely on the tracking ref from an earlier pass: another
+/// landing may have advanced the target while this driver did not own its lane.
+async fn fetch_publication_base(state: &RunState) -> Result<String> {
+    let remote = &state.config.merge.remote;
+    let base = &state.base_branch;
+    let fetched = git::fetch(&state.repo, remote, base).await?;
+    anyhow::ensure!(
+        fetched.ok(),
+        "cannot fetch publication base {remote}/{base}: {}",
+        fetched.stderr
+    );
+    git::rev_parse(&state.repo, &format!("refs/remotes/{remote}/{base}")).await
+}
+
+/// The tested commit must already contain the current target. For a local
+/// merge the checked-out base can also have independent local commits.
+async fn verify_publication_base(state: &RunState, head: &str) -> Result<()> {
+    let tip = fetch_publication_base(state).await?;
+    anyhow::ensure!(
+        git::ancestry(&state.repo, &tip, head).await?,
+        "publication head {head} does not contain current base {tip}"
+    );
+    if state.config.merge.mode == MergeMode::Local {
+        let local =
+            git::rev_parse(&state.repo, &format!("refs/heads/{}", state.base_branch)).await?;
+        anyhow::ensure!(
+            git::ancestry(&state.repo, &local, head).await?,
+            "publication head {head} does not contain current local base {local}"
+        );
+    }
+    Ok(())
 }
 
 /// Does the winner have no commits ahead of the base it would land on?
@@ -21198,6 +21495,218 @@ esac
             phase,
             failure: None,
         }
+    }
+
+    #[tokio::test]
+    async fn pending_publication_reacquires_lane_and_reverifies_updated_base() {
+        let (_tmp, mut runner, old, _) = exhausted_base_fixture().await;
+        runner.state.base_sync = None;
+        runner.state.base_sync_recovery = Default::default();
+        runner.state.config.merge.mode = MergeMode::Pr;
+        runner.state.config.graph.gate_fix_rounds = 0;
+        let e2e = "git rev-parse --verify HEAD:retained".to_owned();
+        // Successful on the originally verified commit, red once another
+        // landing changes the tree. The old green result cannot publish.
+        let gate = format!("git diff --exit-code {old} HEAD");
+        runner.state.config.verify.e2e = vec![e2e.clone()];
+        runner.state.config.verify.gate = vec![gate.clone()];
+        let mut review = review_round(true, 0, 1, 1, false, true);
+        review.head = old.clone();
+        review.verified_head = Some(old.clone());
+        review.e2e[0].command = e2e;
+        runner.state.reviews = vec![review];
+        runner.state.gate = vec![CommandOutcome {
+            command: gate,
+            ..outcome(Some(0), false)
+        }];
+        runner.state.gate_ran = true;
+        runner.state.gate_head = Some(old.clone());
+        runner.state.pr_publication_pending = true;
+        let public = runner.state.task_pr_branch().unwrap();
+        runner.state.save().unwrap();
+        runner.state = RunState::load(&runner.state.id).unwrap();
+
+        let mut holder = runner_at(RunStatus::Landing).state;
+        holder.repo = runner.state.repo.clone();
+        let held = land::lane_grant(&holder).await.unwrap();
+        let error = crate::repo_lock::WaitPolicy::immediate()
+            .scope(runner.resume_publication())
+            .await
+            .unwrap_err();
+        assert!(error.is::<crate::repo_lock::ResourceBlocked>());
+        assert_eq!(
+            git::rev_parse(&runner.state.repo, "HEAD").await.unwrap(),
+            old
+        );
+        assert_eq!(runner.state.base_episode_used(), 0);
+        drop(held);
+
+        runner.resume_publication().await.unwrap();
+        let fresh = git::rev_parse(&runner.state.repo, "HEAD").await.unwrap();
+        assert_ne!(fresh, old);
+        assert!(
+            git::ancestry(&runner.state.repo, "origin/main", &fresh)
+                .await
+                .unwrap()
+        );
+        assert_eq!(runner.state.head_e2e.as_ref().unwrap().head, fresh);
+        assert!(runner.state.head_e2e.as_ref().unwrap().passed);
+        assert_eq!(runner.state.gate_head.as_deref(), Some(fresh.as_str()));
+        assert!(!runner.state.gate_allows_progress());
+        assert_eq!(runner.state.status, RunStatus::Blocked);
+        assert!(runner.state.pr_publication_pending);
+        assert_eq!(
+            git::remote_head(&runner.state.repo, "origin", &public)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(runner.state.verification_history.iter().any(|record| {
+            record.gate_head.as_deref() == Some(old.as_str())
+                && record.gate.first().is_some_and(CommandOutcome::ok)
+        }));
+    }
+
+    #[tokio::test]
+    async fn publication_refuses_stale_or_unreadable_base_even_with_current_gate_head() {
+        let (_tmp, mut runner, head, _) = exhausted_base_fixture().await;
+        runner.state.base_sync = None;
+        runner.state.base_sync_recovery = Default::default();
+        runner.state.origin = None;
+        let mut review = review_round(true, 0, 1, 1, false, true);
+        review.head = head.clone();
+        review.verified_head = Some(head.clone());
+        runner.state.reviews = vec![review];
+        runner.state.gate = vec![outcome(Some(0), false)];
+        runner.state.gate_ran = true;
+        runner.state.gate_head = Some(head.clone());
+        // The old tracking ref still looks current until the fresh fetch.
+        git::git(
+            &runner.state.repo,
+            &[
+                "update-ref",
+                "refs/remotes/origin/main",
+                &runner.state.base_commit,
+            ],
+        )
+        .await
+        .unwrap();
+        for mode in [MergeMode::Pr, MergeMode::Local] {
+            runner.state.config.merge.mode = mode;
+            runner.merge().await.unwrap();
+            assert_eq!(runner.state.status, RunStatus::Blocked);
+            assert!(runner.state.merge.is_none());
+            assert!(
+                runner
+                    .state
+                    .events
+                    .last()
+                    .unwrap()
+                    .message
+                    .contains("does not contain current base")
+            );
+        }
+        runner.state.config.merge.remote = "missing-remote".into();
+        runner.merge().await.unwrap();
+        assert!(
+            runner
+                .state
+                .events
+                .last()
+                .unwrap()
+                .message
+                .contains("cannot fetch publication base")
+        );
+        assert!(runner.state.merge.is_none());
+        assert_eq!(
+            git::rev_parse(&runner.state.repo, "HEAD").await.unwrap(),
+            head
+        );
+    }
+
+    #[tokio::test]
+    async fn resumed_merge_repair_gates_and_pushes_only_under_the_lane() {
+        let (_tmp, mut runner, old, _) = exhausted_base_fixture().await;
+        runner.state.base_sync = None;
+        runner.state.base_sync_recovery = Default::default();
+        runner.state.config.merge.mode = MergeMode::Pr;
+        runner.state.config.graph.land_rounds = 1;
+        runner.state.config.graph.gate_fix_rounds = 0;
+        std::fs::write(runner.state.repo.join("repair"), "owner repair").unwrap();
+        git::commit_all(&runner.state.repo, "repair").await.unwrap();
+        let repaired = git::rev_parse(&runner.state.repo, "HEAD").await.unwrap();
+        let public = runner.state.task_pr_branch().unwrap();
+        git::git(
+            &runner.state.repo,
+            &["push", "origin", &format!("{old}:refs/heads/{public}")],
+        )
+        .await
+        .unwrap();
+        runner.state.pr_head = Some(public.clone());
+        runner.state.pr_pushed_head = Some(old.clone());
+        let mut review = review_round(true, 0, 1, 1, false, true);
+        review.head = repaired.clone();
+        review.verified_head = Some(repaired.clone());
+        runner.state.reviews = vec![review];
+        runner.state.config.verify.e2e = vec!["git rev-parse --verify HEAD:repair".into()];
+        runner.state.config.verify.gate = vec!["git rev-parse --verify HEAD:base-change".into()];
+        let mut request = merge_repair_request(crate::run::MergeRepairPhase::Reviewing);
+        request.head = old.clone();
+        runner.state.merge_repairs.push(request);
+        runner.state.status = RunStatus::Reviewing;
+        runner.state.save().unwrap();
+        runner.state = RunState::load(&runner.state.id).unwrap();
+
+        let mut holder = runner_at(RunStatus::Landing).state;
+        holder.repo = runner.state.repo.clone();
+        let held = land::lane_grant(&holder).await.unwrap();
+        let error = crate::repo_lock::WaitPolicy::immediate()
+            .scope(runner.repair_merge_review())
+            .await
+            .unwrap_err();
+        assert!(error.is::<crate::repo_lock::ResourceBlocked>());
+        assert!(!runner.state.gate_ran);
+        assert_eq!(
+            runner.state.merge_repairs[0].phase,
+            crate::run::MergeRepairPhase::Reviewing
+        );
+        assert_eq!(runner.state.land_sync_attempts, 0);
+        assert_eq!(
+            git::rev_parse(&runner.state.repo, "HEAD").await.unwrap(),
+            repaired
+        );
+        assert_eq!(
+            git::remote_head(&runner.state.repo, "origin", &public)
+                .await
+                .unwrap(),
+            Some(old)
+        );
+        drop(held);
+
+        assert!(runner.repair_merge_review().await.unwrap());
+        let fresh = git::rev_parse(&runner.state.repo, "HEAD").await.unwrap();
+        assert_ne!(fresh, repaired);
+        assert_eq!(runner.state.land_sync_attempts, 1);
+        assert!(
+            git::ancestry(&runner.state.repo, "origin/main", &fresh)
+                .await
+                .unwrap()
+        );
+        assert_eq!(runner.state.head_e2e.as_ref().unwrap().head, fresh);
+        assert!(runner.state.head_e2e.as_ref().unwrap().passed);
+        assert_eq!(runner.state.gate_head.as_deref(), Some(fresh.as_str()));
+        assert!(runner.state.gate_allows_progress());
+        assert_eq!(
+            git::remote_head(&runner.state.repo, "origin", &public)
+                .await
+                .unwrap(),
+            Some(fresh)
+        );
+        assert_eq!(
+            runner.state.merge_repairs[0].phase,
+            crate::run::MergeRepairPhase::Complete
+        );
+        assert!(runner.state.land_approval.is_none());
     }
 
     #[tokio::test]

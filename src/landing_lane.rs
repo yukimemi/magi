@@ -22,10 +22,9 @@
 //! * `holder.json` / `generation` - informational owner record; the generation
 //!   increases with every grant and fences side effects ([`LaneGrant::assert_current`]).
 //! * `receipts/<op>.json` - written before a forge submission, removed once the
-//!   outcome is known. At most [`MAX_UNCERTAIN_CHECKS`] observations of an
-//!   uncertain submission are made before the lane is quarantined
-//!   (`quarantine.json`): the executor's ownership is gone, other lanes go on,
-//!   and only an explicit [`clear_quarantine`] reopens this one.
+//!   outcome is known. After [`RECEIPT_WAIT_LIMIT`] unresolved submissions
+//!   quarantine the lane (`quarantine.json`). A later acquisition observes
+//!   the PR again and reopens the lane only on terminal forge evidence.
 //!
 //! Waiting here spends no repair or attempt budget: the only errors are
 //! [`crate::repo_lock::ResourceBlocked`], which the graph refunds.
@@ -42,8 +41,9 @@ use sha2::{Digest as _, Sha256};
 use crate::fold_evidence::atomic_write;
 use crate::repo_lock::ResourceBlocked;
 
-/// Observations of an uncertain submission before the lane is quarantined.
-pub const MAX_UNCERTAIN_CHECKS: u32 = 5;
+/// Maximum elapsed time for observing a submitted merge before escalation.
+pub const RECEIPT_WAIT_LIMIT: Duration = crate::land::WAIT_CEILING;
+const RECEIPT_POLL: Duration = crate::land::POLL;
 
 /// How long a standalone or daemon executor queues before giving the attempt
 /// back (a refunded resource block, never a failure).
@@ -254,6 +254,17 @@ impl LaneGrant {
 
     /// Durably record an intended forge submission before making it.
     pub fn begin_receipt(&self, op: &str, pr: &str, head: &str, base: &str) -> Result<Receipt> {
+        self.begin_receipt_at(op, pr, head, base, jiff::Timestamp::now().as_second())
+    }
+
+    pub(crate) fn begin_receipt_at(
+        &self,
+        op: &str,
+        pr: &str,
+        head: &str,
+        base: &str,
+        now: i64,
+    ) -> Result<Receipt> {
         self.assert_current()?;
         let dir = self.inner.dir.join("receipts");
         std::fs::create_dir_all(&dir)?;
@@ -270,6 +281,7 @@ impl LaneGrant {
             base: base.to_owned(),
             state: ReceiptState::Started,
             checks: 0,
+            started_at: Some(now),
         };
         receipt.write(&self.inner.dir)?;
         Ok(receipt)
@@ -295,13 +307,20 @@ impl LaneGrant {
         )
     }
 
-    /// Record one observation of an uncertain submission; quarantines the lane
-    /// once the bound is reached. Returns whether observation may continue.
+    /// Persist an observation. Accepted operations remain accepted; rapid
+    /// polling and transient errors cannot prematurely expire the time limit.
     pub fn note_check(&self, receipt: &mut Receipt) -> Result<bool> {
-        receipt.state = ReceiptState::Uncertain;
-        receipt.checks += 1;
+        self.note_check_at(receipt, jiff::Timestamp::now().as_second())
+    }
+
+    pub(crate) fn note_check_at(&self, receipt: &mut Receipt, now: i64) -> Result<bool> {
+        if receipt.state == ReceiptState::Started {
+            receipt.state = ReceiptState::Uncertain;
+        }
+        receipt.checks = receipt.checks.saturating_add(1);
+        let started = *receipt.started_at.get_or_insert(now);
         receipt.write(&self.inner.dir)?;
-        if receipt.checks >= MAX_UNCERTAIN_CHECKS {
+        if now.saturating_sub(started) >= RECEIPT_WAIT_LIMIT.as_secs() as i64 {
             self.quarantine(
                 receipt,
                 "the forge never confirmed or refused the submitted merge",
@@ -359,6 +378,9 @@ pub struct Receipt {
     pub state: ReceiptState,
     /// Observations of an uncertain outcome so far.
     pub checks: u32,
+    /// Durable observation epoch; old receipts start their clock on first observation.
+    #[serde(default)]
+    pub started_at: Option<i64>,
 }
 
 impl Receipt {
@@ -398,13 +420,19 @@ fn pending_receipts(dir: &Path) -> Result<Vec<Receipt>> {
 }
 
 // The OS lane lock must remain held across observation and settlement.
-async fn reconcile_predecessors<F, Fut>(grant: &LaneGrant, wait: &Wait, observe: &F) -> Result<()>
+async fn reconcile_predecessors<F, Fut>(
+    grant: &LaneGrant,
+    wait: &Wait,
+    started: tokio::time::Instant,
+    observe: &F,
+) -> Result<()>
 where
     F: Fn(String) -> Fut,
     Fut: Future<Output = Result<crate::land::PrLifecycle>>,
 {
+    let quarantined = grant.inner.dir.join("quarantine.json").exists();
     for mut receipt in pending_receipts(&grant.inner.dir)? {
-        if receipt.owner == grant.owner() {
+        if !quarantined && receipt.owner == grant.owner() {
             continue;
         }
         loop {
@@ -414,40 +442,49 @@ where
                     crate::land::PrLifecycle::Merged | crate::land::PrLifecycle::Closed
                 ))
             ) {
-                grant.settle(&receipt);
+                std::fs::remove_file(receipt_path(&grant.inner.dir, &receipt.op))?;
                 break;
             }
-            if !grant.note_check(&mut receipt)? {
+            if quarantined || !grant.note_check(&mut receipt)? {
                 return Err(ResourceBlocked(format!(
-                    "landing lane quarantined after unconfirmed merge of {}",
+                    "landing lane quarantined after unconfirmed merge of {}; \
+                     reconcile after the forge confirms a terminal outcome",
                     receipt.pr
                 ))
                 .into());
             }
-            if (wait.cancelled)() {
-                return Err(ResourceBlocked("landing receipt observation cancelled".into()).into());
+            if (wait.cancelled)() || started.elapsed() >= wait.limit {
+                return Err(ResourceBlocked("landing receipt observation deferred".into()).into());
             }
-            tokio::time::sleep(wait.poll).await;
+            tokio::time::sleep(RECEIPT_POLL.min(wait.limit.saturating_sub(started.elapsed())))
+                .await;
         }
+    }
+    if quarantined {
+        // A crash between settlement and marker deletion is also recoverable.
+        anyhow::ensure!(
+            pending_receipts(&grant.inner.dir)?.is_empty(),
+            "unresolved quarantine receipt"
+        );
+        std::fs::remove_file(grant.inner.dir.join("quarantine.json"))?;
     }
     Ok(())
 }
 
-/// Reopen a quarantined lane after the owner has resolved the submission.
-pub fn clear_quarantine(home: &Path, key: &LaneKey) -> Result<()> {
-    let dir = key.dir(home);
-    let _guard = guard(&dir)?;
-    let lane = open(&dir.join("lane.lock"), false)?;
-    crate::pr_head::try_lock_file(&lane)
-        .context("cannot clear quarantine while the landing lane is held")?;
-    for receipt in pending_receipts(&dir)? {
-        std::fs::remove_file(receipt_path(&dir, &receipt.op))?;
+/// Explicitly recheck a quarantined lane without submitting any operation.
+/// OPEN or unreadable PRs remain fenced; only terminal forge evidence clears it.
+pub async fn reconcile_quarantine(home: &Path, url: &str, branch: &str) -> Result<()> {
+    let key = LaneKey::forge(url, branch).context("invalid forge repository URL")?;
+    if !quarantined(home, &key) {
+        return Ok(());
     }
-    match std::fs::remove_file(dir.join("quarantine.json")) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
-    }
+    let _grant = acquire(
+        home,
+        &key,
+        &format!("operator-reconcile-{}", std::process::id()),
+        &Wait::bounded(Duration::ZERO),
+    )
+    .await?;
     Ok(())
 }
 
@@ -514,16 +551,12 @@ fn enqueue(dir: &Path) -> Result<Ticket> {
 enum Take {
     Granted(File, u64),
     Waiting(usize),
-    Quarantined,
 }
 
 /// Decide, atomically, whether `ticket` is first among live waiters and the
 /// lane is free. Dead tickets met on the way are pruned.
 fn try_take(dir: &Path, owner: &str, ticket: &Ticket) -> Result<Take> {
     let g = guard(dir)?;
-    if dir.join("quarantine.json").exists() {
-        return Ok(Take::Quarantined);
-    }
     let mut ahead = 0usize;
     for entry in std::fs::read_dir(dir.join("tickets"))?.flatten() {
         let path = entry.path();
@@ -619,17 +652,9 @@ where
                     ticket: file,
                 });
                 let grant = LaneGrant { inner };
-                reconcile_predecessors(&grant, wait, &observe).await?;
+                reconcile_predecessors(&grant, wait, started, &observe).await?;
                 held().insert((dir, owner.to_owned()), Arc::downgrade(&grant.inner));
                 return Ok(grant);
-            }
-            Take::Quarantined => {
-                return Err(ResourceBlocked(format!(
-                    "landing lane {} is quarantined after an unconfirmed merge submission; \
-                     an owner must resolve it",
-                    key.label()
-                ))
-                .into());
             }
             Take::Waiting(ahead) => {
                 queued = true;
@@ -795,22 +820,36 @@ mod tests {
         let k = key("https://github.com/o/r", "main");
         let other = key("https://github.com/o/r", "release");
         let g = acquire(home.path(), &k, "a", &fast()).await.unwrap();
-        let mut r = g.begin_receipt("op-1", "pr", "head", "base").unwrap();
+        let mut r = g
+            .begin_receipt_at("op-1", "pr", "head", "base", 1_000)
+            .unwrap();
         assert_eq!(
             g.receipt("op-1").unwrap().unwrap().state,
             ReceiptState::Started
         );
-        for _ in 1..MAX_UNCERTAIN_CHECKS {
-            assert!(g.note_check(&mut r).unwrap());
+        for _ in 0..10 {
+            assert!(g.note_check_at(&mut r, 1_001).unwrap());
         }
-        assert!(!g.note_check(&mut r).unwrap());
+        assert!(!quarantined(home.path(), &k));
+        let deadline = 1_000 + RECEIPT_WAIT_LIMIT.as_secs() as i64;
+        assert!(g.note_check_at(&mut r, deadline - 1).unwrap());
+        assert!(!g.note_check_at(&mut r, deadline).unwrap());
         drop(g);
         assert!(quarantined(home.path(), &k));
-        let err = acquire(home.path(), &k, "b", &fast()).await.err().unwrap();
+        let err = acquire_with(home.path(), &k, "b", &fast(), |_| async {
+            Ok(crate::land::PrLifecycle::Open)
+        })
+        .await
+        .err()
+        .unwrap();
         assert!(err.is::<ResourceBlocked>());
         drop(acquire(home.path(), &other, "b", &fast()).await.unwrap());
-        clear_quarantine(home.path(), &k).unwrap();
-        let g = acquire(home.path(), &k, "b", &fast()).await.unwrap();
+        let g = acquire_with(home.path(), &k, "b", &fast(), |_| async {
+            Ok(crate::land::PrLifecycle::Merged)
+        })
+        .await
+        .unwrap();
+        assert!(!quarantined(home.path(), &k));
         assert!(g.receipt("op-1").unwrap().is_none());
     }
 
@@ -860,16 +899,20 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let blocked = acquire_with(home.path(), &k, "successor", &fast(), |_| async {
-            Ok(crate::land::PrLifecycle::Open)
+        let short = Wait::bounded(Duration::ZERO);
+        for _ in 0..10 {
+            let blocked = acquire_with(home.path(), &k, "successor", &short, |_| async {
+                anyhow::bail!("temporary forge outage")
+            })
+            .await;
+            assert!(blocked.err().unwrap().is::<ResourceBlocked>());
+            assert!(!quarantined(home.path(), &k));
+        }
+        let g = acquire_with(home.path(), &k, "successor", &fast(), |_| async {
+            Ok(crate::land::PrLifecycle::Closed)
         })
-        .await;
-        assert!(blocked.err().unwrap().is::<ResourceBlocked>());
-        assert!(quarantined(home.path(), &k));
-        clear_quarantine(home.path(), &k).unwrap();
-        let g = acquire(home.path(), &k, "successor", &fast())
-            .await
-            .unwrap();
+        .await
+        .unwrap();
         assert!(g.pending_receipt().unwrap().is_none());
     }
 
@@ -880,7 +923,6 @@ mod tests {
         let g = acquire(home.path(), &k, "first", &fast()).await.unwrap();
         g.begin_receipt("op", "pr", "head", "base").unwrap();
         assert!(g.begin_receipt("other", "pr", "head", "base").is_err());
-        assert!(clear_quarantine(home.path(), &k).is_err());
         drop(g);
         let g = acquire_with(home.path(), &k, "second", &fast(), |pr| async move {
             assert_eq!(pr, "pr");

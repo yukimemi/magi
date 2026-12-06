@@ -2101,6 +2101,24 @@ pub(crate) async fn gh_pr_comment(state: &mut RunState, pr_url: &str, body: &str
     }
 }
 
+/// The watcher can update the public release head while the original local
+/// branch is unchanged (or on another host). Extend the fresh remote head,
+/// not the local branch that originally opened the pull request.
+async fn checkout_pending_head(
+    repo: &Path,
+    remote: &str,
+    worktree: &Path,
+    branch: &str,
+) -> Result<()> {
+    let fetched = git::fetch(repo, remote, branch).await?;
+    anyhow::ensure!(
+        fetched.ok(),
+        "fetching release branch {branch} failed: {}",
+        fetched.stderr
+    );
+    git::worktree_add_detached(repo, worktree, &format!("{remote}/{branch}")).await
+}
+
 /// Bump an already-open release pull request further, because a change more
 /// severe than what it already covers landed while it waited for the
 /// release watcher's merge - see [`pending_action`].
@@ -2123,7 +2141,7 @@ async fn escalate_pending(
         .to_string();
     let worktree = state.dir().join("bump");
     git::worktree_remove(repo, &worktree).await.ok();
-    git::worktree_add_existing(repo, &worktree, &pending.branch, true)
+    checkout_pending_head(repo, remote, &worktree, &pending.branch)
         .await
         .with_context(|| format!("checking out the pending release branch {}", pending.branch))?;
 
@@ -2145,7 +2163,10 @@ async fn escalate_pending(
         if !committed {
             bail!("escalating the version bump left nothing to commit");
         }
-        let pushed = git::push(&worktree, remote, &pending.branch).await?;
+        // Do not force: a concurrent head update must refuse this push,
+        // never lose its integrated base.
+        let refspec = format!("HEAD:refs/heads/{}", pending.branch);
+        let pushed = git::git_raw(&worktree, &["push", remote, &refspec]).await?;
         if !pushed.ok() {
             bail!("pushing {} failed: {}", pending.branch, pushed.stderr);
         }
@@ -3161,17 +3182,37 @@ mod tests {
         assert_eq!(head, base);
         assert!(!worktree.exists());
 
-        // Pending bump escalation uses the forced existing-branch path.
-        git::worktree_add_existing(&repo, &worktree, "release-test", true)
+        // Pending escalation must start from the *public* release head after
+        // the forge updated it; the original local branch is still at base.
+        git::git(&repo, &["push", "origin", "release-test"])
             .await
             .unwrap();
-        assert_eq!(git::rev_parse(&worktree, "HEAD").await.unwrap(), base);
+        let public = root.join("updated release");
+        git::worktree_add_detached(&repo, &public, "origin/release-test")
+            .await
+            .unwrap();
+        tokio::fs::write(public.join("f"), "updated by forge\n")
+            .await
+            .unwrap();
+        git::git(&public, &["commit", "-am", "update from base"])
+            .await
+            .unwrap();
+        let new_head = git::rev_parse(&public, "HEAD").await.unwrap();
+        git::git(&public, &["push", "origin", "HEAD:refs/heads/release-test"])
+            .await
+            .unwrap();
+        git::worktree_remove(&repo, &public).await.unwrap();
+        assert_eq!(git::rev_parse(&repo, "release-test").await.unwrap(), base);
+        checkout_pending_head(&repo, "origin", &worktree, "release-test")
+            .await
+            .unwrap();
+        assert_eq!(git::rev_parse(&worktree, "HEAD").await.unwrap(), new_head);
         assert_eq!(
             tokio::fs::read_to_string(worktree.join("f"))
                 .await
                 .unwrap()
                 .replace("\r\n", "\n"),
-            "remote base\n"
+            "updated by forge\n"
         );
         git::worktree_remove(&repo, &worktree).await.unwrap();
         git::branch_delete(&repo, "release-test").await.unwrap();
