@@ -979,23 +979,7 @@ fn admit_goal_operation(
         Operation::Standing { .. } => bail!("standing authorization is disabled for this turn"),
         Operation::Goal { .. } => {}
         Operation::Add { filing } => {
-            let repo_ok = crate::chat_goal::require_repo("filing", talk_id, &filing.repo, repo)
-                .or_else(|orig_err| {
-                    if goal.repo.is_none()
-                        && let Ok(resolved) = crate::talk_cwd::resolve(&talk, Some(home), false)
-                        && resolved.recovered.is_some()
-                    {
-                        crate::chat_goal::require_repo(
-                            "filing",
-                            talk_id,
-                            &filing.repo,
-                            &resolved.cwd,
-                        )
-                    } else {
-                        Err(orig_err)
-                    }
-                });
-            repo_ok?;
+            crate::chat_goal::require_repo("filing", talk_id, &filing.repo, repo)?;
             ensure!(
                 matches!(&filing.source, crate::queue::Source::Agent { run, node }
                     if run == talk_id && node == crate::queue::CHAT_NODE),

@@ -3519,6 +3519,10 @@ async fn turn(
         input,
     );
     let allow_write = write_gate.is_confirmed();
+    anyhow::ensure!(
+        !allow_write || resolved.recovered.is_none(),
+        "the original chat checkout was removed; direct changes require a new chat in the intended checkout"
+    );
 
     let artifacts = store.artifacts_of(&talk.id);
     // From the transcript, not the seat: a switched agent's seat restarts at

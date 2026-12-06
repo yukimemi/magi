@@ -694,9 +694,10 @@ repository affiliation.
   absent, recovery collects `git_common_dir` proofs from associated tasks and
   runs (`RunState` with exact `run.repo` match and surviving candidate/review
   worktree, exact `ForeignCheckout.path` match, and exact unpruned
-  `<common>/worktrees/*/gitdir` path match). Reassigned runs whose assignment
-  repository differs from `talk.repo` are excluded. Name or remote URL matches
-  are never used. Zero matches, multiple conflicting repositories,
+  `<common>/worktrees/*/gitdir` path match). Legacy task destinations must
+  match the exact task's chat and repository, have no reassignment history,
+  and every recorded run must identify the same repository and task.
+  Name or remote URL matches are never used. Zero matches, multiple conflicting repositories,
   inaccessible directories, bare repositories, incomplete clones and replaced
   checkouts fail closed with an explicit actionable error.
 - **Explicit session migration.** `SeatState::session_cwd` (`#[serde(default)]`)
@@ -719,3 +720,5 @@ repository affiliation.
   observation and PR evidence lookups) use the resolved cwd. Both print-mode
   and RPC spawn failures surface executable, resolved path, seat, cwd and the
   underlying OS error chain (`{e:#}`).
+  Direct `/apply` changes in a recovered checkout require a new chat;
+  automatic goal filing retains the original repository scope.

@@ -812,9 +812,16 @@ struct LegacyRunEvidence {
     #[serde(default)]
     repo: PathBuf,
     #[serde(default)]
+    origin: Option<LegacyRunOrigin>,
+    #[serde(default)]
     foreign_checkout: Option<LegacyForeignCheckout>,
     #[serde(default)]
     candidates: Vec<LegacyCandidate>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LegacyRunOrigin {
+    task: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1011,6 +1018,20 @@ fn recover_from_legacy_metadata(talk: &Talk, home: Option<&Path>) -> Result<Reso
 
     let task_id_from_talk = talk.id.strip_prefix("task-");
     let tasks = Queue::at(home.join("queue")).list();
+    let exact_task = if let Some(id) = task_id_from_talk {
+        let task = Queue::at(home.join("queue")).get(id)?;
+        ensure!(
+            task.id == id
+                && task.chat.as_deref() == Some(talk.id.as_str())
+                && paths_match(&task.repo, &talk.repo)
+                && task.reassignments.is_empty()
+                && !task.runs.is_empty(),
+            "task repository ownership is not unambiguous; start a new conversation"
+        );
+        Some(task)
+    } else {
+        None
+    };
     for task in &tasks {
         // Any existing task checkout is eligible only for exact unpruned
         // `.git/worktrees/*/gitdir` path matching (never name/URL guessing).
@@ -1050,11 +1071,26 @@ fn recover_from_legacy_metadata(talk: &Talk, home: Option<&Path>) -> Result<Reso
             }
         }
     }
+    if let Some(task) = &exact_task {
+        candidate_run_ids = task.runs.iter().cloned().collect();
+    }
 
     for run_id in &candidate_run_ids {
         let Some(ev) = read_legacy_run(home, run_id) else {
+            ensure!(
+                exact_task.is_none(),
+                "missing retained run `{run_id}`; start a new conversation"
+            );
             continue;
         };
+        if let Some(task) = &exact_task {
+            ensure!(
+                ev.origin.as_ref().and_then(|origin| origin.task.as_deref())
+                    == Some(task.id.as_str()),
+                "retained run `{run_id}` does not belong to the task; start a new conversation"
+            );
+        }
+        let mut run_common_dirs = BTreeSet::new();
         if ev.repo.is_dir() {
             unpruned_probe_repos.insert(ev.repo.clone());
         }
@@ -1067,20 +1103,20 @@ fn recover_from_legacy_metadata(talk: &Talk, home: Option<&Path>) -> Result<Reso
         if let Some(fc) = fc_match {
             let mut found_fc_common = false;
             if let Some(common) = common_dir_from_worktree_git_dir(&fc.git_dir) {
-                proven_common_dirs.insert(common);
+                run_common_dirs.insert(common);
                 found_fc_common = true;
             }
             if ev.repo.is_dir()
                 && let Ok(Some(info)) = inspect_rev_parse(&ev.repo)
                 && (found_fc_common || unpruned_worktrees_match(&info.git_common_dir, &talk.repo))
             {
-                proven_common_dirs.insert(info.git_common_dir);
+                run_common_dirs.insert(info.git_common_dir);
             }
             for cand in &ev.candidates {
                 if cand.worktree.is_dir()
                     && let Ok(Some(info)) = inspect_rev_parse(&cand.worktree)
                 {
-                    proven_common_dirs.insert(info.git_common_dir);
+                    run_common_dirs.insert(info.git_common_dir);
                 }
             }
         }
@@ -1091,10 +1127,17 @@ fn recover_from_legacy_metadata(talk: &Talk, home: Option<&Path>) -> Result<Reso
                 if cand.worktree.is_dir()
                     && let Ok(Some(info)) = inspect_rev_parse(&cand.worktree)
                 {
-                    proven_common_dirs.insert(info.git_common_dir);
+                    run_common_dirs.insert(info.git_common_dir);
                 }
             }
         }
+        if exact_task.is_some() {
+            ensure!(
+                run_common_dirs.len() == 1,
+                "retained run `{run_id}` has missing or conflicting repository evidence; start a new conversation"
+            );
+        }
+        proven_common_dirs.extend(run_common_dirs);
     }
 
     // Evidence C: exact unpruned Git worktree admin path match across existing
@@ -1611,6 +1654,7 @@ done
             "schema": crate::run::SCHEMA,
             "id": run_id,
             "repo": wt,
+            "origin": {"task": task_id},
             "base_branch": "main",
             "base_commit": "0000000000000000000000000000000000000000",
             "pr_head": "fix-switch-from-prompt",
@@ -1640,6 +1684,13 @@ done
 
         // Config discovery via Talk::config_in succeeds from origin/main through canonical checkout.
         let mut chat = talks.get(&talk_id).unwrap();
+        let mut wrong_owner = run_json.clone();
+        wrong_owner["origin"]["task"] = serde_json::json!("another-task");
+        std::fs::write(&run_path, wrong_owner.to_string()).unwrap();
+        assert!(resolve(&chat, Some(&home), false).is_err());
+        std::fs::remove_file(&run_path).unwrap();
+        assert!(resolve(&chat, Some(&home), false).is_err());
+        std::fs::write(&run_path, &run_before).unwrap();
         let discovered = chat
             .config_in(Some(&home))
             .expect("legacy chat discovers config via recovered canonical checkout");
@@ -1701,6 +1752,18 @@ done
         let task_after = queue.get(task_id).unwrap();
         assert!(paths_match(&task_after.repo, &wt));
         assert_eq!(task_after.runs, vec![run_id]);
+        let err = talk::say(
+            &lease,
+            &mut chat,
+            &talks,
+            &cfg,
+            "/apply change the checkout",
+            Vec::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("direct changes require a new chat"));
+        assert!(!trace.join("1.cwd").exists());
     }
 
     #[test]
@@ -1734,6 +1797,7 @@ done
             run_dir.join("run.json"),
             serde_json::to_string_pretty(&serde_json::json!({
                 "id": "20261206-000002-bbbb",
+                "origin": {"task": task_fc.id},
                 "repo": canonical,
                 "foreign_checkout": {
                     "branch": "fc-branch",
@@ -1803,7 +1867,7 @@ done
         let talks = Talks::at(home.join("talks"));
         let queue = Queue::at(home.join("queue"));
 
-        // 1. Reassigned task: run 0 ran in wt_a (repo_a), task later reassigned to repo_b (run 1).
+        // 1. Reassigned tasks cannot establish legacy chat ownership.
         let mut reassigned = Task::new(
             "Reassigned".into(),
             "do work".into(),
@@ -1847,9 +1911,7 @@ done
         );
         remove_worktree(&repo_a, &wt_a, true);
         let chat_reassigned = talks.get("task-20261206-000010-1111").unwrap();
-        let resolved = resolve(&chat_reassigned, Some(&home), false)
-            .expect("reassigned run in repo_b is excluded; recovers cleanly to repo_a");
-        assert!(paths_match(&resolved.cwd, &repo_a));
+        assert!(resolve(&chat_reassigned, Some(&home), false).is_err());
 
         // 2. Ambiguous legacy metadata: two runs with same deleted `repo` path pointing to repo_a and repo_b.
         let wt_ambig = tmp.path().join("wt/deleted-ambig");
@@ -1873,6 +1935,7 @@ done
                 dir.join("run.json"),
                 serde_json::to_string(&serde_json::json!({
                     "id": id,
+                    "origin": {"task": ambig_task.id},
                     "repo": wt_ambig,
                     "candidates": [{"worktree": cand_wt}]
                 }))
@@ -2424,5 +2487,8 @@ done
         assert!(!crate::git::same_checkout(&repo_a, &repo_b).unwrap());
         assert!(crate::chat_goal::require_repo("task", "t1", &repo_b, &chat.repo).is_err());
         assert!(crate::chat_goal::require_repo("task", "t1", &repo_b, &resolved.cwd).is_err());
+        assert!(
+            crate::chat_goal::require_repo("filing", &chat.id, &resolved.cwd, &chat.repo).is_err()
+        );
     }
 }
