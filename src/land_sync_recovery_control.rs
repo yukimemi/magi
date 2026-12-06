@@ -9,7 +9,7 @@
 //! Uncertain or corrupt receipts refuse without inventing a second grant.
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +35,93 @@ fn before_write<T>(result: Result<T>) -> Result<T> {
             anyhow::Error::new(BeforeWrite(error))
         }
     })
+}
+
+/// Verify that `state` is still `task`'s latest execution run.
+pub(crate) fn check_latest_execution_run(task: &Task, state: &RunState) -> Result<()> {
+    match task.execution_runs().last() {
+        Some(latest) if latest == &state.id => Ok(()),
+        Some(latest) => bail!(
+            "run {} is not task {}'s latest execution run (latest is {latest}); target the latest retained run instead",
+            state.id,
+            task.id,
+        ),
+        None => bail!(
+            "run {} is not task {}'s latest execution run (task has no execution runs); target a task whose latest execution run is {}",
+            state.id,
+            task.id,
+            state.id,
+        ),
+    }
+}
+
+/// Verify that `task` is neither currently running nor already done.
+pub(crate) fn check_task_not_running_or_done(task: &Task) -> Result<()> {
+    match task.status {
+        TaskStatus::Running => bail!(
+            "task {} is currently running; wait for the active attempt to stop so the task is no longer running",
+            task.id,
+        ),
+        TaskStatus::Done => bail!(
+            "task {} is already done; this control requires a task that is not done",
+            task.id,
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// Verify task ownership and queue eligibility, reporting the exact failing condition.
+pub(crate) fn check_task_ownership(
+    task: &Task,
+    state: &RunState,
+    allow_review_branch: bool,
+) -> Result<()> {
+    check_latest_execution_run(task, state)?;
+    ensure!(
+        task.assignment_accepts(state),
+        "run {} (assignment {}) is not accepted by task {}'s current repository assignment (assignment {}); target a run belonging to the current assignment, in the same repository and created after the last reassignment",
+        state.id,
+        state.task_assignment,
+        task.id,
+        task.reassignments.len(),
+    );
+    check_task_not_running_or_done(task)?;
+    ensure!(
+        !task.fresh_start,
+        "task {} is marked fresh_start for a new competition; clear fresh_start or let the new competition run instead of targeting run {}",
+        task.id,
+        state.id,
+    );
+    if !allow_review_branch && let Some(branch) = task.review_branch.as_deref() {
+        bail!(
+            "task {} has a saved review_branch ({branch}) from a hold; clear the saved review_branch hold before targeting run {}",
+            task.id,
+            state.id,
+        );
+    }
+    if let Some(selection) = &task.pr_recovery {
+        bail!(
+            "task {} has an active pr_recovery selection ({} on branch {}); finish or clear pr_recovery before targeting run {}",
+            task.id,
+            selection.url,
+            selection.branch,
+            state.id,
+        );
+    }
+    Ok(())
+}
+
+fn ensure_review_head(task: &Task, local: &str, other: &str, source: &str) -> Result<()> {
+    if let Some(branch) = &task.review_branch {
+        ensure!(
+            local.eq_ignore_ascii_case(other),
+            "task {} has a saved review_branch ({branch}) from a hold; \
+             retained worktree HEAD ({local}) must match {source} ({other}); \
+             recover-land-sync requires the retained worktree HEAD, --head, and open PR head to match",
+            task.id,
+        );
+    }
+    Ok(())
 }
 
 /// Validated landing base-sync recovery request.
@@ -257,15 +344,7 @@ pub async fn recover_with<O: PrObserver>(
     crate::pr_head::ensure_owner(&state).map_err(&wrap_err)?;
 
     let check_ownership = (|| -> Result<()> {
-        ensure!(
-            task.execution_runs().last().is_some_and(|r| r == &state.id)
-                && task.assignment_accepts(&state)
-                && !matches!(task.status, TaskStatus::Running | TaskStatus::Done)
-                && !task.fresh_start
-                && task.review_branch.is_none()
-                && task.pr_recovery.is_none(),
-            "run task ownership or queue status changed"
-        );
+        check_task_ownership(&task, &state, true)?;
         ensure!(
             state
                 .origin
@@ -377,6 +456,7 @@ pub async fn recover_with<O: PrObserver>(
             "retained worktree does not match the winner branch"
         )));
     }
+    ensure_review_head(&task, &local_head, &request.head, "--head").map_err(&wrap_err)?;
     if !local_head.eq_ignore_ascii_case(&request.head) {
         return Err(wrap_err(anyhow!(
             "retained HEAD changed since the owner request (expected {}, actual {})",
@@ -389,6 +469,13 @@ pub async fn recover_with<O: PrObserver>(
         .as_deref()
         .context("run has no recorded published PR head")
         .map_err(&wrap_err)?;
+    ensure_review_head(
+        &task,
+        &local_head,
+        pushed_head,
+        "recorded published PR head",
+    )
+    .map_err(&wrap_err)?;
     crate::land_sync_recovery::validate_heads(
         &state,
         state.land_sync_recovery.stop.as_ref(),
@@ -420,6 +507,7 @@ pub async fn recover_with<O: PrObserver>(
             observed_pr.head.len() == 40 && observed_pr.head.bytes().all(|b| b.is_ascii_hexdigit()),
             "observed pull request head is unreadable"
         );
+        ensure_review_head(&task, &local_head, &observed_pr.head, "open PR head")?;
         ensure!(
             observed_pr.head.eq_ignore_ascii_case(pushed_head),
             "published PR head ({}) does not match recorded published HEAD ({pushed_head})",
@@ -547,6 +635,10 @@ pub async fn recover_with<O: PrObserver>(
         {
             queued.release_operator("land-sync-recovery", None);
         }
+        if queued.review_branch.is_some() {
+            queued.review_branch = None;
+            queued.review_instruction = None;
+        }
         queued.resume_override = Some(OperatorResume {
             question_id: String::new(),
             at: Timestamp::now(),
@@ -610,4 +702,309 @@ pub async fn recover_with<O: PrObserver>(
         repeated: false,
         reconciled,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        config::{Config, MergeMode},
+        land_sync_recovery::{DispatchDecision, ObservedPr},
+        pr_recovery::Selection,
+        queue::{Reassignment, Source},
+        run::{GateRepairE2e, MergeOutcome, PrRecord, RunStatus},
+    };
+
+    fn sample_pair() -> (Task, RunState) {
+        let repo = PathBuf::from(".");
+        let state = RunState::new(
+            repo.clone(),
+            "main".into(),
+            "a".repeat(40),
+            "ship recovery".into(),
+            Config::default(),
+        );
+        let mut task = Task::new("sample".into(), "ship recovery".into(), repo, Source::Human);
+        task.link_run(&state.id);
+        task.hold_machine(Some("stopped".into()));
+        (task, state)
+    }
+
+    #[test]
+    fn check_task_ownership_reports_each_failed_condition() {
+        let (base_task, state) = sample_pair();
+        assert!(check_task_ownership(&base_task, &state, false).is_ok());
+
+        // 1a. No execution runs on task.
+        let mut no_runs = base_task.clone();
+        no_runs.runs.clear();
+        let err = check_task_ownership(&no_runs, &state, false).unwrap_err();
+        assert!(
+            err.to_string().contains("task has no execution runs"),
+            "{err:#}"
+        );
+
+        // 1b. Another run is the latest execution run.
+        let mut newer_run = base_task.clone();
+        newer_run.link_run("20261206-999999-ffff");
+        let err = check_task_ownership(&newer_run, &state, false).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("latest execution run"), "{msg}");
+        assert!(msg.contains("20261206-999999-ffff"), "{msg}");
+
+        // 2. Repository assignment mismatch (`!assignment_accepts`).
+        let mut reassigned = base_task.clone();
+        reassigned.reassignments.push(Reassignment {
+            from: PathBuf::from("."),
+            to: PathBuf::from("."),
+            actor: "cli".into(),
+            at: Timestamp::now(),
+            run_boundary: 0,
+        });
+        let err = check_task_ownership(&reassigned, &state, false).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("repository assignment"), "{msg}");
+        assert!(msg.contains("assignment 0"), "{msg}");
+        assert!(msg.contains("assignment 1"), "{msg}");
+        assert!(msg.contains("same repository"), "{msg}");
+        assert!(msg.contains("created after the last reassignment"), "{msg}");
+
+        // 3a. Running status.
+        let mut running = base_task.clone();
+        running.status = TaskStatus::Running;
+        let err = check_task_ownership(&running, &state, false).unwrap_err();
+        assert!(err.to_string().contains("currently running"), "{err:#}");
+
+        // 3b. Done status.
+        let mut done = base_task.clone();
+        done.status = TaskStatus::Done;
+        let err = check_task_ownership(&done, &state, false).unwrap_err();
+        assert!(err.to_string().contains("already done"), "{err:#}");
+
+        // 4. fresh_start set.
+        let mut fresh = base_task.clone();
+        fresh.fresh_start = true;
+        let err = check_task_ownership(&fresh, &state, false).unwrap_err();
+        assert!(err.to_string().contains("fresh_start"), "{err:#}");
+
+        // 5. review_branch refused when `allow_review_branch == false`, allowed when `true`.
+        let mut reviewed = base_task.clone();
+        reviewed.review_branch = Some("magi/e6c5/A".into());
+        let err = check_task_ownership(&reviewed, &state, false).unwrap_err();
+        assert!(
+            err.to_string().contains("review_branch (magi/e6c5/A)"),
+            "{err:#}"
+        );
+        assert!(check_task_ownership(&reviewed, &state, true).is_ok());
+
+        // 6. pr_recovery active.
+        let mut pr_rec = base_task.clone();
+        pr_rec.pr_recovery = Some(Selection {
+            url: "https://github.com/example/repo/pull/42".into(),
+            branch: "task-head".into(),
+            head: "b".repeat(40),
+            source_head: None,
+            source_run: None,
+            source_proof: None,
+            disposition: None,
+            instruction: pr_rec.instruction.clone(),
+            approved_at: Timestamp::now(),
+        });
+        let err = check_task_ownership(&pr_rec, &state, true).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("pr_recovery"), "{msg}");
+        assert!(
+            msg.contains("https://github.com/example/repo/pull/42"),
+            "{msg}"
+        );
+    }
+
+    struct StaticObserver(ObservedPr);
+
+    impl PrObserver for StaticObserver {
+        async fn observe_pr(&self, _repo: &Path, _pr_url: &str) -> Result<ObservedPr> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn run_git(repo: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().into()
+    }
+
+    #[tokio::test]
+    async fn dispatch_check_proceeds_after_recover_clears_stale_review_branch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let repo = home.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        run_git(&repo, &["init", "-b", "main"]);
+        run_git(&repo, &["config", "user.name", "fixture"]);
+        run_git(&repo, &["config", "user.email", "fixture@example.invalid"]);
+        std::fs::write(repo.join("base"), "base").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "base"]);
+        let base = run_git(&repo, &["rev-parse", "HEAD"]);
+
+        let origin = home.join("origin.git");
+        run_git(&repo, &["init", "--bare", origin.to_str().unwrap()]);
+        run_git(
+            &repo,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        run_git(&repo, &["push", "origin", "main"]);
+
+        run_git(&repo, &["checkout", "-b", "winner"]);
+        std::fs::write(repo.join("feature"), "impl").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "feat: impl"]);
+        let head = run_git(&repo, &["rev-parse", "HEAD"]);
+        run_git(&repo, &["push", "origin", "HEAD:refs/heads/task-head"]);
+
+        run_git(&repo, &["checkout", "main"]);
+        std::fs::write(repo.join("upstream"), "upstream").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "upstream"]);
+        run_git(&repo, &["push", "origin", "main"]);
+        run_git(&repo, &["checkout", "winner"]);
+
+        let pr_url = "https://github.com/example/repo/pull/42";
+        let mut config = Config::default();
+        config.graph.land = true;
+        config.graph.land_rounds = 4;
+        config.graph.land_approval = true;
+
+        let mut run = RunState::new(
+            repo.clone(),
+            "main".into(),
+            base,
+            "ship recovery".into(),
+            config,
+        );
+        run.begin_pass();
+        run.status = RunStatus::Blocked;
+        run.driver_exited = true;
+        run.candidates.push(
+            serde_json::from_value(serde_json::json!({
+                "index": 0,
+                "label": "A",
+                "agent": "fixture",
+                "branch": "winner",
+                "worktree": repo
+            }))
+            .unwrap(),
+        );
+        run.tally = Some(
+            serde_json::from_value(serde_json::json!({
+                "first_choice": {},
+                "borda": {},
+                "winner": "A",
+                "unanimous_initial": true,
+                "deliberated": false,
+                "changed_votes": 0,
+                "unanimous_final": true
+            }))
+            .unwrap(),
+        );
+        run.reviews.push(
+            serde_json::from_value(serde_json::json!({
+                "round": 1,
+                "head": head,
+                "expected": 2,
+                "answered": 2,
+                "reviews": [],
+                "clean": true,
+                "e2e": [{"command": "cargo test", "code": 0, "output_tail": "ok", "duration_ms": 10}],
+                "verified_head": head,
+                "verified_at": Timestamp::now(),
+                "e2e_deferred": false
+            }))
+            .unwrap(),
+        );
+        run.head_e2e = Some(GateRepairE2e::new(head.clone(), true, Vec::new()));
+        run.gate_ran = true;
+        run.gate_head = Some(head.clone());
+        run.pr_head = Some("task-head".into());
+        run.pr_pushed_head = Some(head.clone());
+        run.pr = Some(PrRecord {
+            url: pr_url.to_owned(),
+            number: 42,
+            state: "open".to_owned(),
+            checks: "green".to_owned(),
+            round: 0,
+            rounds: 4,
+            red_at_merge: Vec::new(),
+        });
+        run.merge = Some(MergeOutcome {
+            mode: MergeMode::Pr,
+            ok: false,
+            detail:
+                "could not synchronize landing base: landing base synchronization budget exhausted"
+                    .into(),
+            empty: false,
+        });
+        run.land_sync_attempts = 4;
+        run.land_sync_pending = true;
+        run.event(
+            "land",
+            "stopped: could not synchronize landing base: landing base synchronization budget exhausted",
+        );
+
+        let queue = Queue::at(home.join("queue"));
+        let mut task = Task::new(
+            "landing sync".into(),
+            run.instruction.clone(),
+            repo,
+            Source::Human,
+        );
+        task.link_run(&run.id);
+        task.hold_for_handover(
+            Some("magi/e6c5/A".into()),
+            "landing base synchronization budget exhausted".into(),
+        );
+        queue.put(&mut task).unwrap();
+        run.origin = Some(crate::run::Origin::queue(&task.id));
+        run.save_under(home).unwrap();
+
+        let observer = StaticObserver(ObservedPr {
+            url: pr_url.to_owned(),
+            number: 42,
+            open: true,
+            head: head.clone(),
+            base_branch: Some("main".to_owned()),
+        });
+
+        let outcome = recover_with(
+            &queue,
+            home,
+            Request {
+                run: run.id.clone(),
+                head,
+                actor: "cli".into(),
+                request: "req-dispatch".into(),
+            },
+            &observer,
+        )
+        .await
+        .unwrap();
+        assert!(outcome.task.review_branch.is_none());
+        assert!(outcome.task.review_instruction.is_none());
+
+        let decision =
+            crate::land_sync_recovery::dispatch_check_with(&queue, home, &outcome.task, &observer)
+                .await;
+        assert!(
+            matches!(decision, DispatchDecision::Proceed),
+            "dispatch_check_with must proceed once stale review_branch is cleared"
+        );
+    }
 }

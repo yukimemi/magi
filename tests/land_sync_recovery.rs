@@ -733,3 +733,357 @@ async fn admission_replays_unpublished_checkpoint_without_spending_grant() {
         fx.head
     );
 }
+
+#[tokio::test]
+async fn stale_review_branch_accepted_when_dead_and_heads_match_and_cleared_atomically() {
+    let fx = Fixture::new_legacy_landing_exhausted();
+    let home = fx.tmp.path();
+    let observer = fx.observer();
+
+    // Simulate a machine hold that left review_branch + review_instruction set.
+    let task_id = fx.queue.list().pop().unwrap().id;
+    let mut task = fx.queue.get(&task_id).unwrap();
+    task.hold_for_handover(
+        Some("magi/e6c5/A".into()),
+        "landing base synchronization budget exhausted".into(),
+    );
+    fx.queue.put(&mut task).unwrap();
+    let stored = fx.queue.get(&task_id).unwrap();
+    assert_eq!(stored.review_branch.as_deref(), Some("magi/e6c5/A"));
+    assert_eq!(
+        stored.review_instruction.as_deref(),
+        Some(stored.instruction.as_str())
+    );
+
+    let outcome = land_sync_recovery_control::recover_with(
+        &fx.queue,
+        home,
+        Request {
+            run: fx.run.id.clone(),
+            head: fx.head.clone(),
+            actor: "cli".into(),
+            request: "req-stale-review-ok".into(),
+        },
+        &observer,
+    )
+    .await
+    .unwrap();
+    assert!(!outcome.repeated);
+    assert!(!outcome.reconciled);
+    assert_eq!(outcome.task.status, magi::queue::TaskStatus::Queued);
+    assert!(outcome.task.review_branch.is_none());
+    assert!(outcome.task.review_instruction.is_none());
+    assert_eq!(
+        outcome
+            .task
+            .resume_override
+            .as_ref()
+            .and_then(|pin| pin.pinned_run.as_deref()),
+        Some(fx.run.id.as_str())
+    );
+    assert!(
+        outcome
+            .task
+            .land_sync_recovery_requests
+            .contains(&"cli/req-stale-review-ok".to_owned())
+    );
+    assert_eq!(fx.state().land_sync_recovery.authorizations.len(), 1);
+    assert!(fx.state().land_sync_recovery_pending());
+
+    // Verify interrupted reconciliation after Phase 2a (Authorized) still clears
+    // review_branch + review_instruction atomically against the pre-mutation snapshot.
+    let receipt_file = land_sync_recovery_control::receipt_path(home, "cli", "req-stale-review-ok");
+    let full_receipt: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&receipt_file).unwrap()).unwrap();
+    assert_eq!(
+        full_receipt["binding"]["task"]["review_branch"],
+        "magi/e6c5/A"
+    );
+    assert!(full_receipt["queued"]["review_branch"].is_null());
+    assert!(full_receipt["queued"]["review_instruction"].is_null());
+
+    let task_file = home.join("queue").join(format!("{task_id}.json"));
+    std::fs::write(
+        &task_file,
+        serde_json::to_vec_pretty(&full_receipt["binding"]["task"]).unwrap(),
+    )
+    .unwrap();
+    let mut interrupted = full_receipt.clone();
+    interrupted["phase"] = serde_json::json!("authorized");
+    interrupted["applied_at"] = serde_json::Value::Null;
+    std::fs::write(
+        &receipt_file,
+        serde_json::to_vec_pretty(&interrupted).unwrap(),
+    )
+    .unwrap();
+
+    let reconciled = land_sync_recovery_control::recover_with(
+        &fx.queue,
+        home,
+        Request {
+            run: fx.run.id.clone(),
+            head: fx.head.clone(),
+            actor: "cli".into(),
+            request: "req-stale-review-ok".into(),
+        },
+        &observer,
+    )
+    .await
+    .unwrap();
+    assert!(!reconciled.repeated);
+    assert!(reconciled.reconciled);
+    assert!(reconciled.task.review_branch.is_none());
+    assert!(reconciled.task.review_instruction.is_none());
+    assert_eq!(fx.state().land_sync_recovery.authorizations.len(), 1);
+}
+
+#[tokio::test]
+async fn stale_review_branch_refused_with_specific_message_when_head_mismatches() {
+    use magi::land_sync_recovery::{Checkpoint, EXHAUSTED_DETAIL, Stop};
+
+    let fx = Fixture::new_legacy_landing_exhausted();
+    let home = fx.tmp.path();
+    let observer = fx.observer();
+
+    let task_id = fx.queue.list().pop().unwrap().id;
+    let mut task = fx.queue.get(&task_id).unwrap();
+    task.hold_for_handover(
+        Some("magi/e6c5/A".into()),
+        "landing base synchronization budget exhausted".into(),
+    );
+    fx.queue.put(&mut task).unwrap();
+
+    // 0. Live driver with stale review_branch is still refused by the liveness check.
+    {
+        let mut live = fx.state();
+        live.driver_exited = false;
+        live.driver_pid = Some(std::process::id());
+        live.driver_claimed = Some(true);
+        live.save_under(home).unwrap();
+
+        let err = land_sync_recovery_control::recover_with(
+            &fx.queue,
+            home,
+            Request {
+                run: fx.run.id.clone(),
+                head: fx.head.clone(),
+                actor: "cli".into(),
+                request: "req-review-live".into(),
+            },
+            &observer,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.is::<BeforeWrite>(), "{err:#}");
+        assert!(
+            err.to_string()
+                .contains("run is live or its ownership is unknown"),
+            "{err:#}"
+        );
+        assert!(!land_sync_recovery_control::receipt_path(home, "cli", "req-review-live").exists());
+
+        live.driver_exited = true;
+        live.driver_pid = None;
+        live.save_under(home).unwrap();
+    }
+
+    // 1. Mismatched --head vs retained worktree HEAD.
+    let err = land_sync_recovery_control::recover_with(
+        &fx.queue,
+        home,
+        Request {
+            run: fx.run.id.clone(),
+            head: "a".repeat(40),
+            actor: "cli".into(),
+            request: "req-review-bad-arg-head".into(),
+        },
+        &observer,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.is::<BeforeWrite>(), "{err:#}");
+    let msg = err.to_string();
+    assert!(msg.contains("review_branch (magi/e6c5/A)"), "{msg}");
+    assert!(msg.contains("--head"), "{msg}");
+    assert!(
+        !land_sync_recovery_control::receipt_path(home, "cli", "req-review-bad-arg-head").exists()
+    );
+
+    // 2. Mismatched open PR head vs retained worktree HEAD.
+    let moved_pr = StaticObserver(ObservedPr {
+        head: "b".repeat(40),
+        ..observer.0.clone()
+    });
+    let err = land_sync_recovery_control::recover_with(
+        &fx.queue,
+        home,
+        Request {
+            run: fx.run.id.clone(),
+            head: fx.head.clone(),
+            actor: "cli".into(),
+            request: "req-review-bad-pr-head".into(),
+        },
+        &moved_pr,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.is::<BeforeWrite>(), "{err:#}");
+    let msg = err.to_string();
+    assert!(msg.contains("review_branch (magi/e6c5/A)"), "{msg}");
+    assert!(msg.contains("open PR head"), "{msg}");
+    assert!(
+        !land_sync_recovery_control::receipt_path(home, "cli", "req-review-bad-pr-head").exists()
+    );
+
+    // 3. Valid unpublished checkpoint where retained worktree HEAD != published PR head:
+    //    ordinary validate_heads would allow this, but stale review_branch requires strict equality.
+    git(&fx.repo, &["rebase", "main"]);
+    let rebased = git(&fx.repo, &["rev-parse", "HEAD"]);
+    let tip = git(&fx.repo, &["rev-parse", "main"]);
+    assert_ne!(rebased, fx.head);
+    let mut state = fx.state();
+    let checkpoint = Checkpoint {
+        published: fx.head.clone(),
+        from: fx.head.clone(),
+        base: tip.clone(),
+        head: rebased.clone(),
+        attempt: state.land_sync_attempts,
+        at: jiff::Timestamp::now(),
+        previous: None,
+    };
+    let stop = Stop {
+        attempts: state.land_sync_attempts,
+        limit: state.land_sync_budget(),
+        head: rebased.clone(),
+        pr_head: fx.head.clone(),
+        checkpoint: Some(checkpoint.clone()),
+        pr_url: PR_URL.into(),
+        pr_number: 42,
+        tip,
+        detail: EXHAUSTED_DETAIL.into(),
+        at: checkpoint.at,
+    };
+    state.land_sync_checkpoint = Some(checkpoint);
+    state.land_sync_recovery.stop = Some(stop.clone());
+    state.land_sync_recovery.stops.push(stop);
+    state.save_under(home).unwrap();
+
+    let err = land_sync_recovery_control::recover_with(
+        &fx.queue,
+        home,
+        Request {
+            run: fx.run.id.clone(),
+            head: rebased,
+            actor: "cli".into(),
+            request: "req-review-checkpoint-head".into(),
+        },
+        &observer,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.is::<BeforeWrite>(), "{err:#}");
+    let msg = err.to_string();
+    assert!(msg.contains("review_branch (magi/e6c5/A)"), "{msg}");
+    assert!(msg.contains("recorded published PR head"), "{msg}");
+    assert!(
+        !land_sync_recovery_control::receipt_path(home, "cli", "req-review-checkpoint-head")
+            .exists()
+    );
+
+    // No durable state was mutated across all three refusals.
+    let untouched = fx.queue.get(&task_id).unwrap();
+    assert_eq!(untouched.review_branch.as_deref(), Some("magi/e6c5/A"));
+    assert!(fx.state().land_sync_recovery.authorizations.is_empty());
+}
+
+#[tokio::test]
+async fn ownership_checks_report_specific_diagnostic_per_condition() {
+    use magi::pr_recovery::Selection;
+    use magi::queue::TaskStatus;
+
+    let fx = Fixture::new_legacy_landing_exhausted();
+    let home = fx.tmp.path();
+    let observer = fx.observer();
+    let task_id = fx.queue.list().pop().unwrap().id;
+
+    let run_req = |req: &str| Request {
+        run: fx.run.id.clone(),
+        head: fx.head.clone(),
+        actor: "cli".into(),
+        request: req.into(),
+    };
+
+    // Running status
+    {
+        let mut t = fx.queue.get(&task_id).unwrap();
+        t.status = TaskStatus::Running;
+        fx.queue.put(&mut t).unwrap();
+        let err =
+            land_sync_recovery_control::recover_with(&fx.queue, home, run_req("s-run"), &observer)
+                .await
+                .unwrap_err();
+        assert!(err.is::<BeforeWrite>(), "{err:#}");
+        assert!(err.to_string().contains("currently running"), "{err:#}");
+    }
+
+    // Done status
+    {
+        let mut t = fx.queue.get(&task_id).unwrap();
+        t.status = TaskStatus::Done;
+        fx.queue.put(&mut t).unwrap();
+        let err =
+            land_sync_recovery_control::recover_with(&fx.queue, home, run_req("s-done"), &observer)
+                .await
+                .unwrap_err();
+        assert!(err.is::<BeforeWrite>(), "{err:#}");
+        assert!(err.to_string().contains("already done"), "{err:#}");
+    }
+
+    // fresh_start
+    {
+        let mut t = fx.queue.get(&task_id).unwrap();
+        t.status = TaskStatus::Held;
+        t.fresh_start = true;
+        fx.queue.put(&mut t).unwrap();
+        let err = land_sync_recovery_control::recover_with(
+            &fx.queue,
+            home,
+            run_req("s-fresh"),
+            &observer,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.is::<BeforeWrite>(), "{err:#}");
+        assert!(err.to_string().contains("fresh_start"), "{err:#}");
+    }
+
+    // pr_recovery
+    {
+        let mut t = fx.queue.get(&task_id).unwrap();
+        t.fresh_start = false;
+        t.pr_recovery = Some(Selection {
+            url: PR_URL.into(),
+            branch: "task-head".into(),
+            head: fx.head.clone(),
+            source_head: None,
+            source_run: None,
+            source_proof: None,
+            disposition: None,
+            instruction: t.instruction.clone(),
+            approved_at: jiff::Timestamp::now(),
+        });
+        fx.queue.put(&mut t).unwrap();
+        let err = land_sync_recovery_control::recover_with(
+            &fx.queue,
+            home,
+            run_req("s-pr-rec"),
+            &observer,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.is::<BeforeWrite>(), "{err:#}");
+        let msg = err.to_string();
+        assert!(msg.contains("pr_recovery"), "{msg}");
+        assert!(msg.contains(PR_URL), "{msg}");
+    }
+}

@@ -443,3 +443,177 @@ async fn interrupted_acceptance_resumes_without_a_second_adoption() {
         );
     }
 }
+
+#[tokio::test]
+async fn ownership_checks_report_specific_diagnostic_per_condition() {
+    use magi::pr_recovery::Selection;
+    use magi::queue::TaskStatus;
+
+    let fx = Fixture::new();
+    let home = fx.tmp.path();
+    let observer = fx.observer();
+    let task_id = fx.revise(REVISED).id;
+
+    // Running status
+    {
+        let mut t = fx.queue.get(&task_id).unwrap();
+        t.status = TaskStatus::Running;
+        fx.queue.put(&mut t).unwrap();
+        let err = instruction_revision_control::adopt_with(
+            &fx.queue,
+            home,
+            fx.request("ir-run"),
+            &observer,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.is::<BeforeWrite>(), "{err:#}");
+        assert!(err.to_string().contains("currently running"), "{err:#}");
+    }
+
+    // Done status
+    {
+        let mut t = fx.queue.get(&task_id).unwrap();
+        t.status = TaskStatus::Done;
+        fx.queue.put(&mut t).unwrap();
+        let err = instruction_revision_control::adopt_with(
+            &fx.queue,
+            home,
+            fx.request("ir-done"),
+            &observer,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.is::<BeforeWrite>(), "{err:#}");
+        assert!(err.to_string().contains("already done"), "{err:#}");
+    }
+
+    // fresh_start
+    {
+        let mut t = fx.queue.get(&task_id).unwrap();
+        t.status = TaskStatus::Held;
+        t.fresh_start = true;
+        fx.queue.put(&mut t).unwrap();
+        let err = instruction_revision_control::adopt_with(
+            &fx.queue,
+            home,
+            fx.request("ir-fresh"),
+            &observer,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.is::<BeforeWrite>(), "{err:#}");
+        assert!(err.to_string().contains("fresh_start"), "{err:#}");
+    }
+
+    // review_branch (instruction adoption never accepts a saved review_branch)
+    {
+        let mut t = fx.queue.get(&task_id).unwrap();
+        t.fresh_start = false;
+        t.review_branch = Some("magi/e6c5/A".into());
+        fx.queue.put(&mut t).unwrap();
+        let err = instruction_revision_control::adopt_with(
+            &fx.queue,
+            home,
+            fx.request("ir-review"),
+            &observer,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.is::<BeforeWrite>(), "{err:#}");
+        assert!(
+            err.to_string().contains("review_branch (magi/e6c5/A)"),
+            "{err:#}"
+        );
+    }
+
+    // pr_recovery
+    {
+        let mut t = fx.queue.get(&task_id).unwrap();
+        t.review_branch = None;
+        t.pr_recovery = Some(Selection {
+            url: PR_URL.into(),
+            branch: "task-head".into(),
+            head: fx.head.clone(),
+            source_head: None,
+            source_run: None,
+            source_proof: None,
+            disposition: None,
+            instruction: t.instruction.clone(),
+            approved_at: jiff::Timestamp::now(),
+        });
+        fx.queue.put(&mut t).unwrap();
+        let err = instruction_revision_control::adopt_with(
+            &fx.queue,
+            home,
+            fx.request("ir-pr-rec"),
+            &observer,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.is::<BeforeWrite>(), "{err:#}");
+        let msg = err.to_string();
+        assert!(msg.contains("pr_recovery"), "{msg}");
+        assert!(msg.contains(PR_URL), "{msg}");
+    }
+
+    // Interrupted replay after run adoption (`adopted == true`) still reports specific status errors.
+    for (status, expected, req_id) in [
+        (TaskStatus::Running, "currently running", "ir-replay-run"),
+        (TaskStatus::Done, "already done", "ir-replay-done"),
+    ] {
+        let fx = Fixture::new();
+        let home = fx.tmp.path();
+        let mut task = fx.revise(REVISED);
+        task.status = status;
+        fx.queue.put(&mut task).unwrap();
+        let task = fx.queue.get(&task.id).unwrap();
+        let mut queued = task.clone();
+        queued.release_operator("instruction-revision", None);
+        queued
+            .instruction_revision_requests
+            .push(format!("cli/{req_id}"));
+        let receipt = serde_json::json!({
+            "request": fx.request(req_id),
+            "phase": "authorized",
+            "binding": {
+                "task": task,
+                "instruction": REVISED,
+                "rev": task.instruction_rev,
+                "head": fx.head,
+                "pr": PR_URL,
+                "repair": format!("instruction-cli-{req_id}"),
+            },
+            "queued": queued,
+            "created_at": jiff::Timestamp::now(),
+        });
+        let path = instruction_revision_control::receipt_path(home, "cli", req_id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+        let mut run = fx.state();
+        instruction_revision_control::adopt_into_run(
+            &mut run,
+            &format!("cli/{req_id}"),
+            &format!("instruction-cli-{req_id}"),
+            REVISED,
+            task.instruction_rev,
+            &fx.head,
+            PR_URL,
+        );
+        run.save_under(home).unwrap();
+
+        let err = instruction_revision_control::adopt_with(
+            &fx.queue,
+            home,
+            fx.request(req_id),
+            &fx.observer(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            !err.is::<BeforeWrite>(),
+            "replay error must not be BeforeWrite: {err:#}"
+        );
+        assert!(err.to_string().contains(expected), "{err:#}");
+    }
+}
