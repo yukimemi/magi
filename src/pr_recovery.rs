@@ -235,7 +235,7 @@ async fn replace_closed_with(
                 // Every landing resume sets this flag before observing the PR.
                 // A completed repair can publish and then observe closure before
                 // the ordinary synchronization path consumes the flag.
-                || ((state.status == RunStatus::Ready
+                || ((matches!(state.status, RunStatus::Ready | RunStatus::Blocked)
                     || (state.status == RunStatus::Superseded && state.closed_replacement.is_some()))
                     && state.pr.as_ref().is_some_and(|pr| pr.state == "closed")
                     && state.pr_publication.is_some()
@@ -1301,7 +1301,11 @@ mod tests {
         unresolved.pr_publication = None;
         // Match the actual landing-resume closure: the repair push succeeded,
         // but the subsequent closed PR observation bypassed synchronization.
-        unresolved.status = RunStatus::Ready;
+        unresolved.status = if migrated {
+            RunStatus::Ready
+        } else {
+            RunStatus::Blocked
+        };
         unresolved.pr.as_mut().unwrap().state = "closed".into();
         unresolved.land_sync_pending = true;
         unresolved.pr_publication = Some(crate::run::PrPublication {
