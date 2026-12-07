@@ -231,7 +231,15 @@ async fn replace_closed_with(
                     && state.pr_pushed_head.as_deref() == Some(head)
             })
             && state.land_armed_head.is_none()
-            && !state.land_sync_pending
+            && (!state.land_sync_pending
+                // Every landing resume sets this flag before observing the PR.
+                // A completed repair can publish and then observe closure before
+                // the ordinary synchronization path consumes the flag.
+                || ((state.status == RunStatus::Ready
+                    || (state.status == RunStatus::Superseded && state.closed_replacement.is_some()))
+                    && state.pr.as_ref().is_some_and(|pr| pr.state == "closed")
+                    && state.pr_publication.is_some()
+                    && state.merge_repairs.iter().any(|r| r.phase == crate::run::MergeRepairPhase::Complete)))
             && !state.has_unconsumed_land_sync_authorization()
             && state.github_text.as_ref().is_none_or(|g| g.resolved)
             && state.land_rebase_from.is_none()
@@ -1291,6 +1299,20 @@ mod tests {
         unresolved.save_under(home.path()).unwrap();
         assert!(retire("CLOSED", &head).await.is_err());
         unresolved.pr_publication = None;
+        // Match the actual landing-resume closure: the repair push succeeded,
+        // but the subsequent closed PR observation bypassed synchronization.
+        unresolved.status = RunStatus::Ready;
+        unresolved.pr.as_mut().unwrap().state = "closed".into();
+        unresolved.land_sync_pending = true;
+        unresolved.pr_publication = Some(crate::run::PrPublication {
+            previous: "b".repeat(40),
+            head: head.clone(),
+            branch: "public".into(),
+        });
+        unresolved.land_sync_target = Some("c".repeat(40));
+        unresolved.save_under(home.path()).unwrap();
+        assert!(retire("CLOSED", &head).await.is_err());
+        unresolved.land_sync_target = None;
         unresolved.save_under(home.path()).unwrap();
         assert!(queue.get(&task.id).unwrap().replacement.is_none());
         retire("CLOSED", &head).await.unwrap();
