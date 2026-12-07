@@ -625,6 +625,178 @@ async fn pages_render_with_visible_titles_and_no_console_errors() {
     );
 }
 
+#[tokio::test]
+async fn backlog_admission_badges_fit_short_and_wrapped_messages() {
+    let Some(chrome) = cdp::find_chrome() else {
+        assert!(std::env::var_os("CI").is_none(), "CI requires Chrome");
+        eprintln!("SKIP web_render: no Chrome/Chromium found");
+        return;
+    };
+    let guard = common::home_lock().await;
+    let fx = common::fixture(guard, common::Judges::Unanimous, false);
+    let home = fx.tmp.path().join("magi-home");
+    let queue = Queue::at(home.join("queue"));
+    let holder = "another run executing verification with the shared build cache lease";
+    let mut workers = Vec::new();
+    let mut cases = Vec::new();
+    for waiting in [false, true] {
+        let mut run = RunState::new(
+            fx.repo.clone(),
+            "main".into(),
+            "0000000".into(),
+            "Verify changes".into(),
+            fx.config.clone(),
+        );
+        run.status = RunStatus::Reviewing;
+        if waiting {
+            run.resource_wait = Some(magi::run::ResourceWait {
+                node: "e2e".into(),
+                kind: "shared build cache".into(),
+                holder: holder.into(),
+                since: jiff::Timestamp::now(),
+                limit_secs: 600,
+            });
+        }
+        run.save_under(&home).unwrap();
+        let mut task = Task::new(
+            if waiting {
+                "Waiting task"
+            } else {
+                "Running task"
+            }
+            .into(),
+            "Verify changes".into(),
+            fx.repo.clone(),
+            Source::Human,
+        );
+        task.urgent = waiting;
+        task.start(run.id);
+        queue.put(&mut task).unwrap();
+        workers.push(magi::daemon::live_task_fixture(&home, &task.id).unwrap());
+        let mut label = "Running (standalone, ordinary lane)".to_owned();
+        if waiting {
+            label.push_str(&format!(" — waiting for shared build cache ({holder})"));
+        }
+        cases.push((task.id, label, waiting));
+    }
+
+    let base = serve(
+        &home,
+        queue,
+        Talks::at(home.join("talks")),
+        home.join("runs"),
+        &fx.repo,
+    )
+    .await;
+    let mut browser = cdp::Browser::launch(&chrome).await.expect("Chrome");
+    for (w, h, mobile) in [(390, 844, true), (1280, 900, false)] {
+        let page = browser
+            .open_page(&format!("{base}#/queue"), w, h, mobile)
+            .await
+            .unwrap();
+        for (id, label, wrapped) in &cases {
+            let selector =
+                format!("#queue-sections li[data-task-id='{id}'] .task-admission-status");
+            let selector = serde_json::to_string(&selector).unwrap();
+            browser
+                .wait_for(
+                    &page,
+                    &format!(
+                        "document.querySelector({selector})?.getBoundingClientRect().height > 0"
+                    ),
+                    Duration::from_secs(30),
+                )
+                .await
+                .unwrap();
+            let measurement = browser
+                .eval(
+                    &page,
+                    &format!(
+                        r#"document.fonts.ready.then(() => {{
+                          const badge = document.querySelector({selector});
+                          const card = badge.closest('.task-card');
+                          const pane = badge.closest('#view-queue');
+                          const bounds = badge.getBoundingClientRect();
+                          const range = document.createRange();
+                          range.selectNodeContents(badge);
+                          const lines = [...range.getClientRects()];
+                          const style = getComputedStyle(badge);
+                          const colors = s => [s.backgroundColor, s.color,
+                            s.borderTopColor, s.borderRightColor, s.borderBottomColor, s.borderLeftColor];
+                          const probe = document.createElement('span');
+                          probe.style.cssText = 'position:fixed;visibility:hidden';
+                          card.appendChild(probe);
+                          const expectedColors = (bg, ink, border) => {{
+                            probe.style.backgroundColor = `var(${{bg}})`;
+                            probe.style.color = `var(${{ink}})`;
+                            probe.style.borderColor = `var(${{border}})`;
+                            return colors(getComputedStyle(probe));
+                          }};
+                          const blue = expectedColors('--tint-blue', '--on-blue', '--on-blue');
+                          const rust = expectedColors('--on-rust', '--tint-rust', '--on-rust');
+                          probe.remove();
+                          const urgent = card.querySelector('.tag-urgent');
+                          const cardBounds = card.getBoundingClientRect();
+                          const radii = s => [s.borderTopLeftRadius, s.borderTopRightRadius,
+                            s.borderBottomRightRadius, s.borderBottomLeftRadius];
+                          const radius = radii(style);
+                          const root = document.documentElement;
+                          const token = parseFloat(style.getPropertyValue('--radius-sm'));
+                          const oldStyle = root.getAttribute('style');
+                          const override = token === 5 ? '6px' : '5px';
+                          root.style.setProperty('--radius-sm', override);
+                          const follows = radii(style).every(r => r === override);
+                          const urgentUnchanged = urgent !== null &&
+                            urgent.getBoundingClientRect().height > 0 &&
+                            JSON.stringify(colors(getComputedStyle(urgent))) === JSON.stringify(rust) &&
+                            radii(getComputedStyle(urgent)).every(r => r === '0px');
+                          if (oldStyle === null) root.removeAttribute('style');
+                          else root.setAttribute('style', oldStyle);
+                          return {{
+                            text: badge.innerText,
+                            state: badge.dataset.state,
+                            radiusMatches: radius.every(r => parseFloat(r) === token),
+                            follows,
+                            blueColors: JSON.stringify(colors(style)) === JSON.stringify(blue),
+                            urgentUnchanged,
+                            lines: lines.length,
+                            contained: lines.every(r => r.left >= bounds.left - 1 &&
+                              r.right <= bounds.right + 1 && r.top >= bounds.top - 1 &&
+                              r.bottom <= bounds.bottom + 1),
+                            insideCard: bounds.left >= cardBounds.left - 1 &&
+                              bounds.right <= cardBounds.right + 1 && bounds.top >= cardBounds.top - 1 &&
+                              bounds.bottom <= cardBounds.bottom + 1,
+                            overflow: [badge, card, pane, document.documentElement].some(
+                              e => e.scrollWidth > e.clientWidth + 1) ||
+                              badge.scrollHeight > badge.clientHeight + 1
+                          }};
+                        }})"#
+                    ),
+                )
+                .await
+                .unwrap();
+            eprintln!("{w}px: {measurement}");
+            assert_eq!(measurement["text"], label.as_str());
+            assert_eq!(measurement["state"], "running");
+            let lines = measurement["lines"].as_u64().unwrap();
+            if *wrapped {
+                assert!(lines > 1);
+                assert_eq!(measurement["urgentUnchanged"], true);
+            } else {
+                assert_eq!(lines, 1);
+            }
+            assert_eq!(measurement["contained"], true);
+            assert_eq!(measurement["overflow"], false);
+            assert_eq!(measurement["insideCard"], true);
+            assert_eq!(measurement["radiusMatches"], true);
+            assert_eq!(measurement["follows"], true);
+            assert_eq!(measurement["blueColors"], true);
+        }
+        assert!(console_problems(&browser.take_events(&page.session)).is_empty());
+        browser.close_page(&page).await;
+    }
+}
+
 /// The Runs search over a history longer than the loaded window: a match that
 /// only the server saw is listed as an extra row and must not be counted as
 /// hidden, and a run whose text is markup must be shown as text, not parsed.
