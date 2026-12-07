@@ -647,7 +647,7 @@ handling; do not print capabilities, copy them into session files, edit stores,
 or widen sandbox grants. Reopening a conversation recreates the same broken
 launch path and is not a repair. Once the launcher/backend is repaired, the next
 ordinary turn of the existing conversation gets a fresh channel. Reassignment
-and base recovery always require authentication. Other operations retain their
+always requires authentication. Other operations retain their
 previous authorized local fallback only when transport preparation fails before
 sending an operation and the seat already has local write permission.
 Authentication failure never enables fallback. After transmission starts, a

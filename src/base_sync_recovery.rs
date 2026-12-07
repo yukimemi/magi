@@ -1,4 +1,5 @@
-//! Durable bounded synchronization intervals and single-use owner recovery approvals.
+//! Durable bounded synchronization intervals and the single-use grants magi
+//! issues for its own retry of an exhausted base movement stop.
 use anyhow::{Result, ensure};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -44,19 +45,10 @@ pub struct Stop {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-/// One explicit owner request, consumed durably before rebasing.
+/// One grant of a new interval, consumed durably before rebasing.
 pub struct Authorization {
     #[serde(default)]
     pub scope: Option<Scope>,
-    /// Standing-control request key, absent for terminal recovery.
-    #[serde(default)]
-    pub request: Option<String>,
-    /// Owner decision retained by the exact queue transition.
-    #[serde(default)]
-    pub decision: Option<Timestamp>,
-    /// Exact routed decision, when recovery came from a typed owner choice.
-    #[serde(default)]
-    pub question: Option<String>,
     /// Older approvals authorized one attempt only.
     #[serde(default)]
     pub interval: bool,
@@ -72,9 +64,6 @@ pub struct Authorization {
     pub at: Timestamp,
     /// Persisted before any Git mutation. An interrupted consumption grants no retry.
     pub consumed: bool,
-    /// Queue approval generation, absent for an explicit recovery command.
-    #[serde(default)]
-    pub generation: Option<u64>,
     /// Historical evidence stays attached to its original heads.
     pub reviews: Vec<ReviewRound>,
     /// Prior gate outcomes, never evidence for the recovered head.
@@ -155,8 +144,6 @@ pub struct Scope {
     pub tip: String,
     pub instruction: String,
     pub episode: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preparation_digest: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -200,7 +187,7 @@ impl RunState {
             .last()
             .and_then(|a| a.invalidated.as_ref())
         {
-            return format!("Approval invalidated: {reason}");
+            return format!("Grant invalidated: {reason}");
         }
         if crate::repair_budget::legacy::legacy_sequencer_head(self).is_some() {
             return crate::repair_budget::legacy::LEGACY_EXEC_ACTION.into();
@@ -235,27 +222,63 @@ impl RunState {
         }
         match self.base_sync_recovery.stop.as_ref().map(|s| &s.kind) {
             Some(StopKind::Exhausted) => {
-                let why = if self.base_sync_recovery.stop.as_ref().is_some_and(|s| s.unverified_sync) {
+                let why = if self
+                    .base_sync_recovery
+                    .stop
+                    .as_ref()
+                    .is_some_and(|s| s.unverified_sync)
+                {
                     "The synchronized HEAD never reached its gate before the base moved again. "
                 } else {
                     ""
                 };
                 if self.base_recovery_pending() {
-                    format!("{why}Approval recorded; resume the retained run to open the approved bounded synchronization interval")
+                    format!("{why}Interval granted; resuming the retained run opens it")
                 } else {
-                    format!("{why}Authorize a new bounded synchronization interval with `magi run --resume {} --recover-base`, or, from a standing chat, `magi task control recover-base {} --request <unique-id> --head {}`", self.id, self.id, self.base_sync_recovery.stop.as_ref().unwrap().head)
+                    let task = self
+                        .origin
+                        .as_ref()
+                        .and_then(|o| o.task.as_deref())
+                        .unwrap_or("<task>");
+                    format!(
+                        "{why}magi retries with a new bounded synchronization interval automatically while synchronization makes progress; after {} identical stops, `magi task release {task}` grants one more",
+                        crate::queue::LOOP_LIMIT
+                    )
                 }
-            },
+            }
             Some(StopKind::Conflict) => {
                 let stop = self.base_sync_recovery.stop.as_ref().unwrap();
-                let task = self.origin.as_ref().and_then(|origin| origin.task.as_deref()).unwrap_or("<task>");
-                format!("Authorize a narrow history-preserving repair with `magi task grant-repair {task} --run {} --kind base-conflict --rounds 1 --head {} --tip {} --expect-pass {} --request <unique-id> --reason <reason> --instruction <approved-resolution>`; retain the original review criteria. Base-budget recovery cannot resolve a textual conflict", self.id, stop.head, stop.tip, self.passes.last().map_or(0, |p| p.index))
-            },
-            Some(StopKind::Divergence) => "Reconcile foreign remote branch commits before resuming; do not overwrite them".into(),
-            Some(StopKind::Publication) => "Inspect the retained publication failure and remote lease before resuming".into(),
-            Some(StopKind::ClosingIntegratedPr) => "Resume to retry closing the already integrated pull request".into(),
-            Some(StopKind::Unknown) if self.base_recovery_pending() => "Preparation recovery approval recorded; resume the retained run using only its remaining synchronization budget".into(),
-            Some(StopKind::Unknown) => format!("Inspect the retained synchronization state with `magi task inspect-base-stop {} --run {}`. Only a recognized preparation failure with evidence and remaining budget permits recovery", self.origin.as_ref().and_then(|o| o.task.as_deref()).unwrap_or("<task>"), self.id),
+                let task = self
+                    .origin
+                    .as_ref()
+                    .and_then(|origin| origin.task.as_deref())
+                    .unwrap_or("<task>");
+                format!(
+                    "Authorize a narrow history-preserving repair with `magi task grant-repair {task} --run {} --kind base-conflict --rounds 1 --head {} --tip {} --expect-pass {} --request <unique-id> --reason <reason> --instruction <approved-resolution>`; retain the original review criteria. Base-budget recovery cannot resolve a textual conflict",
+                    self.id,
+                    stop.head,
+                    stop.tip,
+                    self.passes.last().map_or(0, |p| p.index)
+                )
+            }
+            Some(StopKind::Divergence) => {
+                "Reconcile foreign remote branch commits before resuming; do not overwrite them"
+                    .into()
+            }
+            Some(StopKind::Publication) => {
+                "Inspect the retained publication failure and remote lease before resuming".into()
+            }
+            Some(StopKind::ClosingIntegratedPr) => {
+                "Resume to retry closing the already integrated pull request".into()
+            }
+            Some(StopKind::Unknown) => format!(
+                "Inspect the retained synchronization state with `magi task inspect-base-stop {} --run {}`",
+                self.origin
+                    .as_ref()
+                    .and_then(|o| o.task.as_deref())
+                    .unwrap_or("<task>"),
+                self.id
+            ),
             None => "Continue verification on the current synchronized HEAD".into(),
         }
     }
@@ -346,11 +369,6 @@ impl RunState {
             .renewals
             .iter()
             .any(|r| r.task == task && r.generation >= approval.generation)
-            || self
-                .base_sync_recovery
-                .authorizations
-                .iter()
-                .any(|a| a.task == task && a.generation.is_some_and(|g| g >= approval.generation))
         {
             return false;
         }
@@ -538,81 +556,16 @@ impl RunState {
             })
     }
 
-    /// Recognize only the historical Windows scratch preparation failure.
-    /// No sequencer was started by this diagnostic.
-    pub(crate) fn unknown_preparation_stop(&self, head: &str) -> bool {
-        let Some(stop) = &self.base_sync_recovery.stop else {
-            return false;
-        };
-        let Some(sync) = &self.base_sync else {
-            return false;
-        };
-        let Some(winner) = self.winner() else {
-            return false;
-        };
-        let prefix = format!(
-            "could not rebase {} onto {}/{}: spawn git rev-parse --git-path magi-rebase-heads: ",
-            winner.branch, self.config.merge.remote, self.base_branch
-        );
-        stop.kind == StopKind::Unknown
-            && stop.head == head
-            && stop.tip == sync.tip
-            && stop.attempts == sync.attempts
-            && stop.attempts > 0
-            && self.base_sync_recovery.stops.contains(stop)
-            && self
-                .base_sync_recovery
-                .operations
-                .iter()
-                .all(|op| op.finished)
-            && self
-                .base_sync_recovery
-                .episodes
-                .iter()
-                .try_fold(0usize, |sum, e| sum.checked_add(e.used))
-                == Some(stop.attempts)
-            && sync.conflict.as_ref() == Some(&stop.detail)
-            && stop.detail.strip_prefix(&prefix).is_some_and(|suffix| {
-                suffix.ends_with(" (os error 267)") && !suffix.contains(['\r', '\n'])
-            })
-            && self
-                .events
-                .iter()
-                .any(|e| e.node == "land" && e.message == stop.detail && e.at == stop.at)
-            && self.base_episode_used() < crate::graph::BASE_SYNC_ROUNDS
-            && self.base_sync_recovery.operations.last().is_some_and(|op| {
-                op.finished
-                    && op.id == self.base_sync_recovery.operations.len() - 1
-                    && op.validated_head.is_none()
-                    && op.head == head
-                    && op.tip == stop.tip
-                    && self
-                        .base_sync_recovery
-                        .episodes
-                        .last()
-                        .is_some_and(|e| e.id == op.episode)
-            })
-            && self.rebase_fixes.is_empty()
-    }
-
-    pub(crate) fn preparation_digest(&self, head: &str) -> Option<String> {
-        use sha2::{Digest, Sha256};
-        self.unknown_preparation_stop(head).then(|| {
-            let evidence = serde_json::json!({
-                "run": self.id,
-                "assignment": self.task_assignment,
-                "stop": self.base_sync_recovery.stop,
-                "sync": self.base_sync,
-                "episodes": self.base_sync_recovery.episodes,
-                "operations": self.base_sync_recovery.operations,
-                "task": self.origin.as_ref().and_then(|o| o.task.as_ref()),
-                "branch": self.winner().map(|w| &w.branch),
-            });
-            Sha256::digest(evidence.to_string())
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect()
-        })
+    /// The exhausted movement stop magi retries by itself, as its retained
+    /// head and stopped base tip. Conflicts, divergence, publication, closure
+    /// and unknown stops keep their own explicit workflows.
+    pub(crate) fn auto_retry_base_stop(&self) -> Option<(&str, &str)> {
+        let stop = self.base_sync_recovery.stop.as_ref()?;
+        (stop.kind == StopKind::Exhausted
+            && self.base_sync_blocked()
+            && self.resource_block.is_none()
+            && !self.base_recovery_pending())
+        .then_some((stop.head.as_str(), stop.tip.as_str()))
     }
 
     pub(crate) fn authorize_base_sync(&mut self, task: &str) -> Result<()> {
@@ -622,8 +575,8 @@ impl RunState {
             .clone()
             .ok_or_else(|| anyhow::anyhow!("no recorded base-sync stop"))?;
         ensure!(
-            stop.kind == StopKind::Exhausted || self.unknown_preparation_stop(&stop.head),
-            "only exhausted base movement or a proven scratch preparation stop permits recovery"
+            stop.kind == StopKind::Exhausted,
+            "only exhausted base movement permits recovery"
         );
         ensure!(
             !self
@@ -635,9 +588,6 @@ impl RunState {
         );
         self.base_sync_recovery.authorizations.push(Authorization {
             scope: None,
-            request: None,
-            decision: None,
-            question: None,
             interval: true,
             invalidated: None,
             task: task.to_owned(),
@@ -645,7 +595,6 @@ impl RunState {
             stop,
             at: Timestamp::now(),
             consumed: false,
-            generation: None,
             reviews: Vec::new(),
             gate: Vec::new(),
             gate_head: None,
@@ -654,65 +603,21 @@ impl RunState {
         Ok(())
     }
 
-    pub(crate) fn authorize_base_sync_resumption(
-        &mut self,
-        task: &str,
-        approval: &crate::queue::Resumption,
-    ) -> Result<()> {
-        let stop = self
-            .base_sync_recovery
-            .stop
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("no recorded base-sync stop"))?;
-        ensure!(
-            approval.at > stop.at,
-            "approval predates the base-sync stop"
-        );
-        ensure!(
-            !self.base_sync_recovery.authorizations.iter().any(|a| {
-                a.task == task && a.generation.is_some_and(|g| g >= approval.generation)
-            }) && !self
-                .base_sync_recovery
-                .renewals
-                .iter()
-                .any(|r| r.task == task && r.generation >= approval.generation),
-            "operator resumption generation already used"
-        );
-        self.authorize_base_sync(task)?;
-        self.base_sync_recovery
-            .authorizations
-            .last_mut()
-            .unwrap()
-            .generation = Some(approval.generation);
-        Ok(())
-    }
-
-    /// Consume the approved recovery and detach old verification evidence atomically.
-    /// Preparation recovery keeps the same interval. Save before reserving Git work.
+    /// Consume the granted interval and detach old verification evidence
+    /// atomically. Save before reserving Git work.
     pub(crate) fn consume_base_recovery(&mut self, head: &str) -> bool {
         if !self.base_recovery_pending() {
             return false;
         }
-        let preparation_valid = self
-            .base_sync_recovery
-            .authorizations
-            .last()
-            .is_some_and(|a| {
-                a.stop.kind != StopKind::Unknown
-                    || a.scope.as_ref().is_some_and(|scope| {
-                        scope.preparation_digest.is_some()
-                            && scope.preparation_digest == self.preparation_digest(head)
-                    })
-            });
         let a = self.base_sync_recovery.authorizations.last_mut().unwrap();
         a.consumed = true;
-        if !preparation_valid {
-            a.refuse("preparation stop evidence changed; inspect and authorize again");
+        if a.stop.kind != StopKind::Exhausted {
+            a.refuse("only exhausted base movement is retried");
             return false;
         }
         if a.stop.head != head {
             a.refuse(format!(
-                "retained HEAD changed from {} to {head}; inspect it and authorize again with --recover-base",
+                "retained HEAD changed from {} to {head}; the next automatic retry inspects the new head",
                 a.stop.head
             ));
             return false;
@@ -723,40 +628,19 @@ impl RunState {
         a.gate_ran = std::mem::replace(&mut self.gate_ran, false);
         let interval = a.interval;
         self.base_sync.as_mut().unwrap().conflict = None;
-        if a.stop.kind == StopKind::Unknown {
-            for review in &mut self.reviews {
-                review.verified_head = None;
-            }
-            for e2e in [self.head_e2e.take(), self.gate_repair_e2e.take()]
-                .into_iter()
-                .flatten()
-            {
-                self.verification_history
-                    .push(crate::run::VerificationEvidence {
-                        superseded_by: None,
-                        archived_at: Some(Timestamp::now()),
-                        fixes_spent: Some(self.gate_fixes.len()),
-                        gate_head: None,
-                        gate_ran: false,
-                        gate: Vec::new(),
-                        e2e: Some(e2e),
-                    });
-            }
-            self.pre_gate.clear();
-            self.pre_gate_commit = None;
-        } else {
-            self.open_base_episode("explicit exhausted-base recovery");
-            if !interval {
-                self.base_sync_recovery.episodes.last_mut().unwrap().used =
-                    crate::graph::BASE_SYNC_ROUNDS - 1;
-            }
+        self.open_base_episode("automatic exhausted-base retry");
+        if !interval {
+            self.base_sync_recovery.episodes.last_mut().unwrap().used =
+                crate::graph::BASE_SYNC_ROUNDS - 1;
         }
         self.base_sync_recovery.stop = None;
         true
     }
 }
 
-/// A generic task release cannot authorize a stopped base synchronization.
+/// Is the task's latest run stopped on base synchronization with no granted
+/// interval waiting? Only the dispatch grant or an explicit stop-specific
+/// workflow moves it on, never a generic resume.
 /// Use the queue's own home, including isolated triage stores.
 pub(crate) fn held_task(queue: &crate::queue::Queue, task: &crate::queue::Task) -> bool {
     held_run(queue, task).is_some()
@@ -820,12 +704,6 @@ pub fn ensure_generic_release(
         anyhow::bail!(
             "generic release cannot authorize this stopped synchronization. {}",
             state.base_sync_next_action()
-        );
-    }
-    if let Some(state) = crate::land_sync_recovery::held_run(queue, task) {
-        anyhow::bail!(
-            "generic release cannot authorize exhausted landing base synchronization. {}",
-            state.land_sync_next_action()
         );
     }
     Ok(())

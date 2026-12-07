@@ -182,7 +182,7 @@ merge retained feature branches to recover this ordering failure.
 
 ## Repairing a retained textual base conflict
 
-A generic `retry`, release, resume or `--recover-base` does not authorize editing
+A generic `retry`, release or resume does not authorize editing
 through a textual conflict. `retry` and release report the dedicated transition
 before changing the task. After inspecting the conflict, explicitly authorize
 one narrow repair on the existing run:
@@ -313,8 +313,8 @@ does not establish modern provenance either: a structured synchronization
 operation or sequencer stop must bind the retained HEAD. When that structured
 proof matches the current stop, unrelated historical legacy repair records stay
 historical and do not force legacy admission or block an interrupted grant.
-Missing textual evidence is distinct from spending the movement budget;
-`recover-base` cannot repair it.
+Missing textual evidence is distinct from spending the movement budget; a new
+synchronization interval cannot repair it.
 
 For eligible legacy evidence, inspection prints the exact owner command:
 

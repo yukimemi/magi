@@ -145,7 +145,9 @@ by task-head publication; existing evidence-based closure rules still apply.
 **Conditional owner approval for internal review objections.**
 `land::approval_reasons` is the dedicated merge approval policy, independent
 of repair-choice availability. `graph.land_approval` asks about every merge.
-`graph.hold_contested_merge` (default on) asks when open Major-or-above
+`graph.hold_contested_merge` (default off since 2026-12-07, by owner decision:
+with approvals off, internal objections are PR-body and follow-up evidence, not
+a stop) asks when open Major-or-above
 findings OR a final rejecting vote remain, including a reject with zero Major
 findings. Final votes come from `ReviewRound::final_votes`: an answered
 reconsideration replaces the initial vote, otherwise the initial vote stands.

@@ -208,8 +208,15 @@ facts in the outbox; they do not execute external commands.
 - Legacy unread history follows the same checks. Read/dismissed history never
   replays. Pending unread deliveries are exempt from the 200-record history cap.
 - Automatic reports use a fixed English heading, scrubbed/defused/clipped facts,
-  full task/run IDs, state and PR. The briefing permits investigation and summary;
-  only an owner's request authorizes supported `magi task control` actions.
+  full task/run IDs, state and PR. The text is data, never owner words. With the
+  destination's `[talk] standing_authorization` off, the report permits
+  investigation and summary; only an owner's request authorizes supported
+  `magi task control` actions. With it on, the closing line
+  (`standing::REPORT_ACTION`) tells the chat to recover with `--standing-task`
+  when the evidence shows progress is possible and to ask the owner only for real
+  decisions or a standing refusal. A producer that cannot see the destination's
+  setting (task decisions, chosen at delivery) stays neutral and leaves the rule
+  to the briefing. Legacy readers keep recognising the old off-setting templates.
 - The historical `notifications` directory is internal. It has no list,
   read or dismiss API. `decisions_rev` tracks task inquiries and their
   migration records independently of attention report delivery.
@@ -297,13 +304,13 @@ own turn machinery runs it. No new seat, no new waiter, never a fresh agent.
 
 ## The chat controls tasks and runs directly
 
-`src/chat_control.rs`, `magi task control resume|recover-base|hold|release|retry|rerun-checks|decide|abandon`.
-`recover-base` alone bridges an explicit standing-chat exhaustion recovery to
-`Runner::authorize_base_recovery_request`; `src/base_recovery_control.rs` owns
-request receipts and the exact-run queue marker. Keep its owner/execution locks
-through authorization and queue publication. Ordinary resume never grants a new
-base interval. Persisted decision actions carry the exact stop and episode and
-must agree with the eligible and routed task owner.
+`src/chat_control.rs`, `magi task control resume|hold|release|retry|rerun-checks|decide|abandon`.
+No chat operation grants a synchronization interval: an exhausted base or
+landing synchronization gets its grant from the daemon on dispatch, after
+magi's own retry or after a `release` past the loop limit
+(`docs/conventions/queue-daemon.md`). Ordinary resume never grants one. A
+stored decision action this magi no longer performs (the retired
+`recoverbase` choice) loads as `ChoiceAction::Withdrawn` and applies nothing.
 It adds who-may-ask and what-about, nothing else: every effect reuses an
 existing transition (`resume::pin_queued`, extracted from the daemon's
 `ResumeRun` branch; `Task::hold_manual`; `Task::release_operator`;
@@ -650,20 +657,28 @@ task claim, and retain the existing goal-generation fence.
 `Task::chat`); `Task::chat` is written only by `task_chat::destination` and kept by
 `Queue::put_unlocked`, never from agent input, so no agent can enrol a chat.
 
-Use the producer's semantic stop identity. A new execution pass may deliver
-another report, but it does not renew a spent cause. The task-wide reservation in
-`standing-actions` is written before dispatch; interrupted or uncertain effects
-are never replayed. The additive `Talk::standing_actions` record binds a MAGI
-transcript entry to the operation, evidence and outcome. Do not turn standing
-resume into an operator release or manufacture owner input for a standing goal.
-Landing decisions, manual holds, abandonment, replacement, reassignment, force
-and configuration remain outside the allowlist. No sandbox grants change.
+Use the producer's semantic stop identity. A stop magi caused itself is
+recovered again while it makes progress: every new occurrence of a cause may be
+acted on. Under `standing-actions/<task>/<cause>/` a per-occurrence directory is
+created before dispatch, so the same exact occurrence is never acted on twice and
+an interrupted or uncertain effect is never replayed. `streak.json` counts
+consecutive actions on the cause; a new latest run or a readable retained head
+that moved resets it. The third occurrence in a row with the same run and head
+(`standing::LOOP_LIMIT`) is a loop: standing refuses, and the briefing and the
+recurrence report tell the chat to report the loop and ask the owner. The
+additive `Talk::standing_actions` record binds a MAGI transcript entry to the
+operation, evidence and outcome. Do not turn standing resume into an operator
+release or manufacture owner input for a standing goal. Releasing a machine
+hold on exhausted synchronization is how standing hands it back to the
+daemon's automatic grant. Landing decisions, manual
+holds, abandonment, replacement, reassignment, force and configuration remain
+outside the allowlist. No sandbox grants change.
 
 Two rules keep the setting additive. A goal the owner established
 (`Goal::owner_input` non-empty) keeps its own authority on a wake:
 `standing::capture` leaves that turn as `Source::Goal`, and only a goal
 registered under this setting is confined to the allowlist (with the setting
 off, such a goal's wake is refused by `admit_goal_operation`). And a goal
-establish/update is audited but neither needs nor spends the per-cause
-reservation; the chat registers the goal first, because the report stops
-matching once the recovery moves the task.
+establish/update is audited but neither needs nor advances the cause's streak;
+the chat registers the goal first, because the report stops matching once the
+recovery moves the task.

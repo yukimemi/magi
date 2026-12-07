@@ -206,8 +206,7 @@ async fn explicit_conflict_grant_resumes_review_only_run_and_requires_fresh_veri
     let after = RunState::load(&request.run).unwrap();
     let queued = Queue::open().get(&task.id).unwrap();
     assert_eq!(queued.runs, vec![request.run.clone()]);
-    assert_eq!(queued.status, TaskStatus::Held, "{:?}", queued.last_error);
-    assert!(queued.has_awaiting_landing_cause(), "{:?}", queued.hold_reason);
+    assert_eq!(queued.status, TaskStatus::Done, "a reviewed --merge none run is finished: {:?}", queued.last_error);
     assert_eq!(queued.instruction, task.instruction);
     assert_eq!(queued.review_branch, task.review_branch);
     assert_eq!(after.instruction, old_instruction);
@@ -229,8 +228,7 @@ async fn explicit_conflict_grant_resumes_review_only_run_and_requires_fresh_veri
     assert!(!after.verification_history.is_empty());
     assert_eq!(grant(&request).await, receipt);
     let settled = Queue::open().get(&task.id).unwrap();
-    assert_eq!(settled.status, TaskStatus::Held);
-    assert!(settled.has_awaiting_landing_cause());
+    assert_eq!(settled.status, TaskStatus::Done);
 }
 }
 
@@ -484,8 +482,7 @@ async fn explicit_followup_review_retains_selection_and_rejects_changed_scope() 
     tokio::time::timeout(std::time::Duration::from_secs(120), magi::daemon::serve(opts)).await.unwrap().unwrap();
     let after = RunState::load(&request.run).unwrap();
     let owner = queue.get(&task.id).unwrap();
-    assert_eq!(owner.status, TaskStatus::Held, "{:?}", owner.last_error);
-    assert!(owner.has_awaiting_landing_cause(), "{:?}", owner.hold_reason);
+    assert_eq!(owner.status, TaskStatus::Done, "a reviewed --merge none run is finished: {:?}", owner.last_error);
     assert_eq!(owner.runs, vec![request.run.clone()]);
     assert_eq!(owner.review_branch, task.review_branch);
     assert_eq!(owner.instruction, task.instruction);
@@ -605,8 +602,7 @@ async fn moved_base_approval_can_be_explicitly_replaced_without_rewinding_or_res
     tokio::time::timeout(std::time::Duration::from_secs(120), magi::daemon::serve(opts)).await.unwrap().unwrap();
     let after = RunState::load(&original.run).unwrap();
     let owner = Queue::open().get(&task.id).unwrap();
-    assert_eq!(owner.status, TaskStatus::Held, "{:?}", owner.last_error);
-    assert!(owner.has_awaiting_landing_cause(), "{:?}", owner.hold_reason);
+    assert_eq!(owner.status, TaskStatus::Done, "a reviewed --merge none run is finished: {:?}", owner.last_error);
     assert_eq!(owner.runs, vec![original.run.clone()]);
     assert_eq!(owner.instruction, task.instruction);
     assert_eq!(owner.repair_grants, vec![first.clone(), second, third.clone()]);
@@ -629,8 +625,7 @@ async fn moved_base_approval_can_be_explicitly_replaced_without_rewinding_or_res
     assert_eq!(grant(&original).await, first);
     assert_eq!(grant(&latest).await, third);
     let settled = Queue::open().get(&task.id).unwrap();
-    assert_eq!(settled.status, TaskStatus::Held);
-    assert!(settled.has_awaiting_landing_cause());
+    assert_eq!(settled.status, TaskStatus::Done);
 }
 }
 
@@ -980,7 +975,7 @@ async fn historical_recording_exec_failure_refuses_textual_repair_without_migrat
 }
 
 common::e2e! {
-async fn legacy_movement_diagnostics_use_recover_base_without_mutation() {
+async fn legacy_movement_diagnostics_point_to_release_without_mutation() {
     let (_fx, task, mut runner, request) = stopped().await;
     legacy_stop(&mut runner, &request.head, false);
     let branch = runner.state.winner().unwrap().branch.clone();
@@ -997,10 +992,10 @@ async fn legacy_movement_diagnostics_use_recover_base_without_mutation() {
         assert_eq!(assessment.class, magi::repair_budget::legacy::Class::MovementExhausted);
         let report = inspect(&request).await;
         assert_eq!(report["classification"], "movement-exhaustion");
-        assert!(report["next_step"].as_str().unwrap().contains("recover-base"));
+        assert!(report["next_step"].as_str().unwrap().contains("magi task release"));
         let refused = grant_output(&request);
         assert!(!refused.status.success());
-        assert!(String::from_utf8_lossy(&refused.stderr).contains("recover-base"));
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("movement exhaustion"));
         assert_eq!(std::fs::read(&run_path).unwrap(), before);
         assert_eq!(std::fs::read(Queue::open().path_of(&task.id)).unwrap(), owner_before);
         runner.state.base_sync.as_mut().unwrap().conflict = Some(format!("{detail}; unrecognized suffix"));

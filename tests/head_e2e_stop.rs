@@ -369,14 +369,9 @@ async fn conclusive_head_e2e_stop_holds_once_suppresses_automatic_retries_and_al
     let s_done = RunState::load_under(&run_id, &home).unwrap();
     assert_eq!(
         t_done.status,
-        TaskStatus::Held,
-        "unlanded Ready settles to awaiting landing: {:?}",
+        TaskStatus::Done,
+        "a reviewed --merge none run is finished: {:?}",
         t_done.last_error
-    );
-    assert!(
-        t_done.has_awaiting_landing_cause(),
-        "expected awaiting-landing hold: {:?}",
-        t_done.hold_reason
     );
     assert_eq!(s_done.status, RunStatus::Ready);
     assert_eq!(count(&counter), 3, "passing E2E ran on the updated candidate HEAD");

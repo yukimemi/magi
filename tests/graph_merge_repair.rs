@@ -111,6 +111,7 @@ async fn held_pr_choice(
         std::fs::write(fx.tmp.path().join("forge/noop"), "").unwrap();
     }
     runner.state.config.graph.land_approval = false;
+    runner.state.config.graph.hold_contested_merge = true;
     runner.state.config.merge.mode = MergeMode::Pr;
     if !keep_findings {
         for a in &mut runner.state.config.agents {

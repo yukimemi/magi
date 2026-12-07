@@ -29,7 +29,7 @@ resolution. If the proof or retry fails, the scratch checkout, reservation
 and Git diagnostic remain available. Fix the infrastructure problem and
 resume the owning run normally. A later explicit task resumption can retry
 the verified exec once; restarting the daemon does not renew the retry.
-Neither `--recover-base` nor a base-conflict repair grant is needed.
+No base-conflict repair grant is needed.
 
 If the initial pick ledger cannot be saved, magi pauses before continuing Git
 or calling a fixer. A scratch-local marker created before Git starts lets
@@ -58,62 +58,47 @@ A new interval begins with no progress evidence of its own. Synchronization does
 not replenish gate-fix, review, or conflict-fixer budgets. Separate repair-budget
 grants retain their existing interface and accounting.
 
-## Historical exhaustion and explicit recovery
+## Exhaustion: automatic retry and owner release
 
-Inspect the retained changes and ownership, then authorize a new finite interval:
+An exhausted movement stop (`StopKind::Exhausted`, no resource stop) is retried
+by magi itself (`docs/conventions/queue-daemon.md`, "Machine stops retry while
+they make progress"): triage requeues the task after a backoff, and dispatch
+calls `Runner::authorize_base_recovery` as the daemon requester. That grants a
+new four-slot interval under the existing owner lock and execution maintenance
+lease, and rejects live/unknown drivers (including descendants), transferred
+ownership, non-latest runs, dirty trees and branch/worktree mismatches.
+Publication and landing checkpoints retain their own workflow (for exhausted
+landing base synchronization on an existing open PR, see
+`docs/land-sync-recovery.md`). Conflict, divergence, publication and unknown
+stops are never retried this way. Unknown stops, including Windows scratch
+preparation failures, have no dedicated recovery; inspect them with
+`magi task inspect-base-stop`.
 
-```sh
-magi run --resume <saved-run> --recover-base
-```
+Once the same stop (run, retained head, stopped base tip) recurs three times in
+a row, automatic retries stop and the hold names `magi task release <task>`.
+Releasing the task (CLI, web, chat or standing release of a machine hold)
+queues it again, and that dispatch grants one new interval the same way; the
+streak then starts over. A generic resume grants nothing by itself. Standing
+reservations saved before this retry existed (`standing-actions/<task>/<cause>/`
+without a streak) are not read: standing release is repeatable now, so an
+upgrade allows at most one extra action.
 
-From a standing chat, on the owner's explicit recovery request, use the inherited
-control channel instead of starting another run driver:
-
-```sh
-magi task control recover-base <saved-run> --request <unique-id> --head <retained-head-sha>
-```
-
-`--head` accepts the full retained SHA or a prefix of at least seven hex digits.
-The actual HEAD must also match the recorded stop HEAD when present.
-
-This uses the same validated maintenance transition and queues the exact existing
-run for the daemon. Ordinary `task control resume`, generic release and idle
-polling cannot authorize exhaustion recovery. A typed decision can offer
-`{"do":"recoverbase","run":"<saved-run>","stop":<exact saved stop>,"episode":<active interval id>}`;
-its answer must still belong to the eligible owning task, agree with routed
-ownership and remain newer than other owner decisions.
-
-The request receipt records `started` evidence before authorization, saves the
-request key on the authorization, then atomically saves an exact-run pin and a
-completion marker on the task before recording completion. Repeat the same ID
-and arguments after interruption. An unconsumed matching authorization can
-complete queue publication; changed stop, HEAD, fetched base, instructions or
-owner decisions refuse it. A completed request returns its prior result without
-re-authorizing or queueing again, even after consumption or a later hold. Never
-reuse an ID with changed arguments. Receipts live in `base-recovery-controls/`.
-
-Authorization takes the existing owner lock and execution maintenance lease and
-rejects live/unknown drivers (including descendants), transferred ownership,
-non-latest runs, dirty trees and branch/worktree mismatches. Publication and
-landing checkpoints retain their own workflow (for exhausted landing base
-synchronization on an existing open PR, see `docs/land-sync-recovery.md` and
-`magi task control recover-land-sync`). Conflicts and foreign branch
-commits cannot be bypassed with `--recover-base`.
-
-Approval is pinned to run, task, immutable stop HEAD, fetched base SHA, task
-instruction, active interval and, for queue approval, its generation. Consumption
-rechecks these bindings. A moved base or changed instruction invalidates the
-approval, records why, and requires a new explicit approval. Resume a pending
-request rather than creating duplicates. The CLI, notices and web report the
+A grant is pinned to run, task, immutable stop HEAD, fetched base SHA, task
+instruction and active interval. Consumption rechecks these bindings. A moved
+base, changed HEAD or changed instruction invalidates the grant and records
+why; the next automatic retry inspects the stop again. A pending grant saved
+before a crash is consumed, never doubled. The CLI, notices and web report the
 actual next action and both interval and lifetime consumption.
 
 Older records migrate conservatively: their lifetime count becomes initial
 interval usage; dates and old wait messages grant nothing. Exact historical
 `rebase(s)` and current `synchronization(s)` exhaustion diagnostics are recognized.
+An exhaustion saved without a structured stop gets no recovery code: magi
+neither retries nor grants it, so the owner closes the task.
 Existing authorization, attempt and stop evidence remains readable. A pending
-old-format single-attempt approval retains its original one-attempt limit; a new
-approval grants the documented four-slot interval. No saved task records need
-manual editing, deletion or replacement.
+approval recorded by an older owner request is consumed like an automatic
+grant; an old-format single-attempt approval retains its original one-attempt
+limit. No saved task records need manual editing, deletion or replacement.
 
 ## Crash recovery and verification
 
@@ -152,8 +137,8 @@ new synchronization allowance.
 ## 停止診断と消費数の表示
 
 次の行動には、現在のエピソード番号、エピソード内の消費数／上限、
-生涯の同期回数が一行で表示されます。承認済みなら、その承認を使って
-保存済みの実行を再開するよう案内します。
+生涯の同期回数が一行で表示されます。付与済みなら、保存済みの実行を
+再開すると新しい枠が開くことを示します。
 
 停止記録の `unverified_sync` は、同期が成功したHEADについてゲートが
 実行される前にbaseが再び進んだことを示します。これは原因を説明する
@@ -182,10 +167,9 @@ or incomplete evidence stays intact for inspection and grants no new attempt.
 
 ## Verification
 
-Run `RUSTUP_TOOLCHAIN=stable cargo test --locked --test chat_base_recovery` for
-the inherited standing-control bridge, request receipts, crash boundaries,
-routed decisions and refusal guards. Run `cargo test --locked --lib base_recovery`
-for the recovery state-machine and real-Git scratch-rebase scenarios, then the
-full `cargo make check` gate. The
-legacy paused-conflict fixture has no recorded agent outage; it must retain
+Run `RUSTUP_TOOLCHAIN=stable cargo test --locked --lib base_recovery` for the
+recovery state-machine and real-Git scratch-rebase scenarios, and
+`cargo test --locked --lib an_owner_release_after_the_loop_limit` for the
+dispatch grant after an owner release, then the full `cargo make check` gate.
+The legacy paused-conflict fixture has no recorded agent outage; it must retain
 `RebaseFixRecord::outage = None` when the record gains outage bookkeeping.

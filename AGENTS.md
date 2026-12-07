@@ -545,8 +545,9 @@ area, read its file.** What is written there is not repeated here.
 ### Rules that apply to every change
 
 - Asked to change this repository, make the change in the working directory
-  you were given. Nothing here requires the work to go through a magi run
-  first.
+  you were given. Changes to magi itself are made directly, not filed as magi
+  tasks, and add no new budgets, receipts or hold kinds: a stop magi caused
+  itself retries while it makes progress (`docs/conventions/owner-workflow.md`).
 - magi drives agent CLIs only (`claude`, `opencode`, `agy`, `codex`, `omp`).
   No HTTP API path, no API key, no `reqwest`-shaped dependency, no Gemini
   adapter; any other CLI is `kind = "command"`.

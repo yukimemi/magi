@@ -1397,48 +1397,10 @@ impl Runner {
         Ok(())
     }
 
-    /// Authorize one bounded synchronization interval, under the caller's queue task
+    /// Grant the next bounded synchronization interval of an exhausted base
+    /// movement stop, as the daemon requester, under the caller's queue task
     /// claim and the same owner/execution locks used by run maintenance.
     pub async fn authorize_base_recovery(home: &Path, id: &str, task: &str) -> Result<()> {
-        Self::authorize_base_recovery_request(home, id, task, false, None, None).await
-    }
-
-    /// Authorize a known preparation failure against the inspected evidence.
-    pub async fn authorize_base_preparation_recovery(
-        home: &Path,
-        id: &str,
-        task: &str,
-        digest: &str,
-    ) -> Result<()> {
-        Self::authorize_base_recovery_request(home, id, task, false, None, Some(digest)).await
-    }
-
-    /// Queue release uses its durable approval generation exactly once.
-    pub(crate) async fn authorize_base_recovery_from_resumption(
-        home: &Path,
-        id: &str,
-        task: &str,
-    ) -> Result<()> {
-        Self::authorize_base_recovery_request(home, id, task, true, None, None).await
-    }
-
-    pub(crate) async fn authorize_base_recovery_control(
-        home: &Path,
-        task: &str,
-        control: &mut crate::base_recovery_control::Transaction,
-    ) -> Result<()> {
-        let id = control.request.run.clone();
-        Self::authorize_base_recovery_request(home, &id, task, false, Some(control), None).await
-    }
-
-    async fn authorize_base_recovery_request(
-        home: &Path,
-        id: &str,
-        task: &str,
-        resumption: bool,
-        mut control: Option<&mut crate::base_recovery_control::Transaction>,
-        terminal_digest: Option<&str>,
-    ) -> Result<()> {
         let _owner = crate::pr_head::owner_lock(home, id)?;
         let mut state = RunState::load_under(id, home)?;
         crate::pr_head::ensure_owner(&state)?;
@@ -1491,20 +1453,6 @@ impl Runner {
             git::rev_parse(&state.repo, &format!("refs/heads/{}", winner.branch)).await? == head,
             "retained worktree does not match the winner branch"
         );
-        if let Some(control) = control.as_ref() {
-            anyhow::ensure!(
-                head.starts_with(&control.request.head),
-                "retained HEAD changed since the owner request"
-            );
-            anyhow::ensure!(
-                state
-                    .base_sync_recovery
-                    .stop
-                    .as_ref()
-                    .is_none_or(|stop| stop.head == head),
-                "retained HEAD differs from the recorded stop head; inspect it first"
-            );
-        }
         anyhow::ensure!(
             crate::repair_budget::legacy::legacy_sequencer_head(&state).is_none(),
             "{}",
@@ -1512,15 +1460,13 @@ impl Runner {
         );
         state.ensure_base_episode();
         state.record_base_sync_stop(&head);
-        let preparation = state.unknown_preparation_stop(&head);
         anyhow::ensure!(
             state
                 .base_sync_recovery
                 .stop
                 .as_ref()
-                .is_some_and(|s| s.kind == crate::base_sync_recovery::StopKind::Exhausted)
-                || (preparation && !resumption),
-            "base recovery refused: missing eligible movement-exhaustion or preparation-stop evidence; inspect with `magi task inspect-base-stop {task} --run {id}`. Textual stops require an evidence-bound base-conflict grant"
+                .is_some_and(|s| s.kind == crate::base_sync_recovery::StopKind::Exhausted),
+            "base recovery refused: missing eligible movement-exhaustion evidence; inspect with `magi task inspect-base-stop {task} --run {id}`. Textual stops require an evidence-bound base-conflict grant"
         );
         let fetched =
             git::fetch(&state.repo, &state.config.merge.remote, &state.base_branch).await?;
@@ -1533,80 +1479,7 @@ impl Runner {
             &format!("{}/{}", state.config.merge.remote, state.base_branch),
         )
         .await?;
-        let preparation_digest = state.preparation_digest(&head);
-        anyhow::ensure!(
-            preparation
-                || (terminal_digest.is_none()
-                    && control
-                        .as_ref()
-                        .is_none_or(|c| c.request.evidence_digest.is_none())),
-            "preparation evidence digest does not name an eligible preparation stop"
-        );
-        if preparation {
-            anyhow::ensure!(
-                crate::daemon::compatible_run_instruction(&state, &queued),
-                "task instruction does not match the retained run"
-            );
-            if let Some(control) = control.as_ref() {
-                anyhow::ensure!(
-                    control.request.head == head
-                        && control.request.evidence_digest.is_some()
-                        && control.request.evidence_digest == preparation_digest
-                        && control.request.decision.is_none(),
-                    "preparation stop requires the full HEAD and current inspected evidence digest"
-                );
-            } else {
-                anyhow::ensure!(
-                    terminal_digest.is_some() && terminal_digest == preparation_digest.as_deref(),
-                    "preparation stop requires the current inspected evidence digest"
-                );
-            }
-            let stop = state.base_sync_recovery.stop.as_ref().unwrap();
-            anyhow::ensure!(
-                git::is_ancestor(&state.repo, &stop.tip, &approved_tip).await,
-                "current base does not descend from the stopped base"
-            );
-            git::probe_rebase_preparation(
-                &state,
-                &head,
-                &home.join("runs").join(id),
-                &repository_wait(&state, None),
-            )
-            .await?;
-        }
-        if let Some(control) = control.as_deref_mut() {
-            let queue = crate::queue::Queue::at(home.join("queue"));
-            control.prepare(&queue, &state, &queued, &head, &approved_tip)?;
-            if let Some(prior) = state
-                .base_sync_recovery
-                .authorizations
-                .iter()
-                .find(|a| a.request.as_deref() == Some(&control.key()))
-            {
-                anyhow::ensure!(
-                    !prior.consumed && prior.invalidated.is_none() && state.base_recovery_pending(),
-                    "recovery request was consumed or invalidated; it cannot queue again"
-                );
-                return control.enqueue(&queue);
-            }
-        }
-        if resumption {
-            anyhow::ensure!(
-                crate::daemon::compatible_run_instruction(&state, &queued),
-                "resumption instruction does not match the retained run"
-            );
-            let approval = queued
-                .resumption
-                .as_ref()
-                .context("no operator resumption")?;
-            anyhow::ensure!(
-                approval.instruction == queued.instruction,
-                "resumption approval does not match the current task instruction"
-            );
-            state.authorize_base_sync_resumption(task, approval)?;
-        } else {
-            state.authorize_base_sync(task)?;
-        }
+        state.authorize_base_sync(task)?;
         let episode = state.base_sync_recovery.episodes.last().unwrap().id;
         state
             .base_sync_recovery
@@ -1617,31 +1490,12 @@ impl Runner {
             tip: approved_tip,
             instruction: queued.instruction.clone(),
             episode,
-            preparation_digest,
         });
-        if let Some(control) = control.as_deref_mut() {
-            let authorization = state.base_sync_recovery.authorizations.last_mut().unwrap();
-            authorization.request = Some(control.key());
-            authorization.generation = control.generation();
-            authorization.decision = control.decision();
-            authorization.question = control
-                .request
-                .decision
-                .as_ref()
-                .map(|_| control.request.request.clone());
-        }
         state.event(
             "base-recovery",
-            if preparation {
-                "owner authorized the proven preparation-stop recovery; remaining budget retained; fresh verification required"
-            } else {
-                "owner authorized a bounded base synchronization interval; fresh verification required"
-            },
+            "magi granted a bounded base synchronization interval for its automatic retry; fresh verification required",
         );
         state.save_under(home)?;
-        if let Some(control) = control {
-            control.enqueue(&crate::queue::Queue::at(home.join("queue")))?;
-        }
         Ok(())
     }
 
@@ -5906,7 +5760,7 @@ impl Runner {
             && authorization.stop.head != head
         {
             authorization.refuse(format!(
-                "retained HEAD changed from {} to {head}; inspect it and authorize again with --recover-base",
+                "retained HEAD changed from {} to {head}; the next automatic retry inspects the new head",
                 authorization.stop.head
             ));
         }
@@ -6311,34 +6165,8 @@ impl Runner {
             });
             let invalidation = if !owner_valid {
                 Some("latest task ownership changed")
-            } else if !owner.as_ref().is_ok_and(|t| {
-                authorization
-                    .generation
-                    .is_none_or(|g| t.resumption.as_ref().is_some_and(|r| r.generation == g))
-            }) {
-                Some("owner approval generation changed")
-            } else if authorization.question.as_ref().is_some_and(|question| {
-                !crate::base_recovery_control::decision_current(
-                    &crate::queue::Queue::at(crate::run::home().join("queue")),
-                    &self.state,
-                    &authorization.task,
-                    question,
-                )
-            }) {
-                Some("recovery decision ownership, routing or stop evidence changed")
-            } else if authorization.request.is_some()
-                && !owner
-                    .as_ref()
-                    .is_ok_and(|t| t.operator_decided_at == authorization.decision)
-            {
-                Some("owner decision changed")
-            } else if authorization.stop.kind == crate::base_sync_recovery::StopKind::Unknown
-                && !authorization.scope.as_ref().is_some_and(|scope| {
-                    scope.preparation_digest.is_some()
-                        && scope.preparation_digest == self.state.preparation_digest(&head)
-                })
-            {
-                Some("scratch preparation stop evidence changed")
+            } else if authorization.stop.kind != crate::base_sync_recovery::StopKind::Exhausted {
+                Some("only exhausted base movement is retried")
             } else if let Some(scope) = &authorization.scope {
                 if scope.tip != tip {
                     Some("fetched base changed")
@@ -6368,7 +6196,9 @@ impl Runner {
                     .authorizations
                     .last_mut()
                     .unwrap();
-                authorization.refuse(format!("{reason}; authorize again with --recover-base"));
+                authorization.refuse(format!(
+                    "{reason}; the next automatic retry grants a fresh interval"
+                ));
                 self.state.save()?;
                 return Ok(());
             }
@@ -6378,9 +6208,6 @@ impl Runner {
                 || !owner.is_ok_and(|t| t.execution_runs().last() == Some(&self.state.id))
             {
                 return Ok(());
-            }
-            if authorization.stop.kind == crate::base_sync_recovery::StopKind::Unknown {
-                git::check_rebase_preparation(&self.state, &head, &self.state.dir()).await?;
             }
         }
         let recovery = conflicted && self.state.consume_base_recovery(&head);
@@ -8873,9 +8700,10 @@ impl Runner {
     /// blocked cache leaves this call without deciding rather than guessing
     /// — the caller retries on a later reentry.
     /// Record, once, that the review loop handed off over a blocking finding
-    /// a reviewer rejected on (see [`ReviewRound::contested_handoff`]), so
-    /// `land` asks the owner even with `land_approval` off. Called from every
-    /// path that concludes `Gating`; a reentry keeps the first record.
+    /// a reviewer rejected on (see [`ReviewRound::contested_handoff`]). It is
+    /// evidence for the merge decision; whether `land` asks is
+    /// [`crate::land::approval_reasons`]. Called from every path that concludes
+    /// `Gating`; a reentry keeps the first record.
     fn record_contested_handoff(&mut self) {
         if self.state.contested_handoff.is_some() {
             return;
@@ -8891,8 +8719,7 @@ impl Runner {
         self.state.event(
             "review",
             format!(
-                "{} blocking finding(s) open and {} reviewer(s) rejecting — the merge will \
-                 wait for the owner's approval",
+                "{} blocking finding(s) open and {} reviewer(s) rejecting at hand-off",
                 contested.findings.len(),
                 contested.rejecters.len()
             ),
@@ -15314,7 +15141,7 @@ async fn ensure_setup_config(state: &mut RunState, repo: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[tokio::test]
     async fn launcher_base_fetch_requires_remote_success() {
         let tmp = tempfile::tempdir().unwrap();
@@ -16550,7 +16377,7 @@ mod tests {
         runner.state.resource_block = None;
         runner.state.quota.clear();
         let mut mixed = jobs;
-        mixed[1].spec.command = vec!["false".into()];
+        mixed[1].spec.command = vec!["sh".into(), "-c".into(), "exit 1".into()];
         let results = ask_wave_with(
             mixed,
             runner.sem.clone(),
@@ -18778,7 +18605,7 @@ mod tests {
         assert_eq!(task.attempts, 0);
     }
 
-    async fn exhausted_base_fixture() -> (tempfile::TempDir, Runner, String, String) {
+    pub(crate) async fn exhausted_base_fixture() -> (tempfile::TempDir, Runner, String, String) {
         ask_test_home();
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
@@ -19000,95 +18827,6 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn base_recovery_control_rechecks_owner_decision_and_routing_at_consumption() {
-        for routed in [false, true] {
-            let (_tmp, mut runner, head, owner) = exhausted_base_fixture().await;
-            let home = crate::run::home();
-            let queue = crate::queue::Queue::open();
-            let task = queue.get(&owner).unwrap();
-            runner.state.task_instruction = Some(task.instruction.clone());
-            runner.state.driver_exited = true;
-            runner.state.save().unwrap();
-            let questions = crate::ask::Questions::at(home.join("questions"));
-            let mut q = crate::ask::Question::new(
-                runner.state.id.clone(),
-                "base-recovery".into(),
-                "owner".into(),
-                "Recover bounded base movement?".into(),
-                String::new(),
-                vec!["recover".into()],
-            );
-            q.actions.insert(
-                "recover".into(),
-                crate::ask::ChoiceAction::RecoverBase {
-                    run: runner.state.id.clone(),
-                    stop: runner.state.base_sync_recovery.stop.clone().unwrap(),
-                    episode: runner.state.base_sync_recovery.episodes.last().unwrap().id,
-                },
-            );
-            q.routed_task = Some(owner.clone());
-            q.answer(crate::ask::Answer::Choice("recover".into()))
-                .unwrap();
-            questions.put(&mut q).unwrap();
-            crate::base_recovery_control::recover(
-                &queue,
-                &home,
-                crate::base_recovery_control::Request {
-                    run: runner.state.id.clone(),
-                    head: head.clone(),
-                    actor: "decisions".into(),
-                    request: q.id.clone(),
-                    decision: Some((owner.clone(), q.answered_at.unwrap())),
-                    expected_stop: Some((
-                        runner.state.base_sync_recovery.stop.clone().unwrap(),
-                        runner.state.base_sync_recovery.episodes.last().unwrap().id,
-                    )),
-                    evidence_digest: None,
-                },
-            )
-            .await
-            .unwrap();
-            if routed {
-                questions
-                    .update(&q.id, |q| {
-                        q.routed_task = Some("another-owner".into());
-                        Ok(())
-                    })
-                    .unwrap();
-            } else {
-                let mut task = queue.get(&owner).unwrap();
-                task.hold_manual(Some("new owner decision".into()));
-                // Keep the generation to exercise the separate owner-decision binding.
-                task.status = crate::queue::TaskStatus::Queued;
-                queue.put(&mut task).unwrap();
-            }
-            runner.state = RunState::load(&runner.state.id).unwrap();
-            runner.sync_to_base().await.unwrap();
-            let approval = runner
-                .state
-                .base_sync_recovery
-                .authorizations
-                .last()
-                .unwrap();
-            assert!(approval.consumed);
-            assert!(approval.invalidated.as_ref().unwrap().contains(if routed {
-                "routing"
-            } else {
-                "owner decision"
-            }));
-            assert_eq!(
-                runner.state.base_sync.as_ref().unwrap().attempts,
-                BASE_SYNC_ROUNDS
-            );
-            assert_eq!(
-                git::rev_parse(&runner.state.repo, "HEAD").await.unwrap(),
-                head
-            );
-        }
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
     async fn base_recovery_authorizes_its_worker_but_rejects_other_workers() {
         const CHILD: &str = "MAGI_BASE_RECOVERY_WORKER_TEST";
         if std::env::var_os(CHILD).is_none() {
@@ -19153,7 +18891,7 @@ mod tests {
         let _own = reserve("abcdef");
         let other = reserve("fedcba");
         assert!(
-            Runner::authorize_base_recovery_from_resumption(&home, &runner.state.id, &task)
+            Runner::authorize_base_recovery(&home, &runner.state.id, &task)
                 .await
                 .is_err()
         );
@@ -19173,7 +18911,7 @@ mod tests {
         assert!(
             !crate::daemon::is_working_on_other(&home, &runner.state.id, Timestamp::now()).unwrap()
         );
-        Runner::authorize_base_recovery_from_resumption(&home, &runner.state.id, &task)
+        Runner::authorize_base_recovery(&home, &runner.state.id, &task)
             .await
             .unwrap();
         assert!(
@@ -19407,110 +19145,6 @@ esac
                 head
             );
         }
-    }
-
-    #[tokio::test]
-    async fn base_recovery_preparation_stop_keeps_remaining_budget() {
-        let (_tmp, mut runner, head, task) = exhausted_base_fixture().await;
-        let state = &mut runner.state;
-        let tip = state.base_sync.as_ref().unwrap().tip.clone();
-        let branch = state.winner().unwrap().branch.clone();
-        state.base_sync_recovery = Default::default();
-        state.base_sync.as_mut().unwrap().attempts = 0;
-        state.reserve_base_operation(&head, &tip);
-        state.finish_base_operation(None);
-        let detail = format!(
-            "could not rebase {branch} onto origin/main: spawn git rev-parse --git-path magi-rebase-heads: Invalid directory (os error 267)"
-        );
-        state.base_sync.as_mut().unwrap().conflict = Some(detail.clone());
-        state.event("land", detail);
-        state.record_base_sync_stop_as(&head, Some(crate::base_sync_recovery::StopKind::Unknown));
-        assert!(state.unknown_preparation_stop(&head));
-        let digest = state.preparation_digest(&head).unwrap();
-        state
-            .base_sync_recovery
-            .operations
-            .last_mut()
-            .unwrap()
-            .validated_head = Some(head.clone());
-        assert!(!state.unknown_preparation_stop(&head));
-        state
-            .base_sync_recovery
-            .operations
-            .last_mut()
-            .unwrap()
-            .validated_head = None;
-        state.task_instruction = Some(crate::queue::Queue::open().get(&task).unwrap().instruction);
-        state.driver_exited = true;
-        state.save().unwrap();
-        let home = crate::run::home();
-        let queue = crate::queue::Queue::open();
-        let inspection = crate::repair_budget::legacy::inspect(&queue, &home, &task, &state.id)
-            .await
-            .unwrap();
-        assert_eq!(inspection["classification"], "recoverable-unknown-stop");
-        assert_eq!(inspection["evidence_digest"], digest);
-        let request = crate::base_recovery_control::Request {
-            run: state.id.clone(),
-            head: head.clone(),
-            actor: "test".into(),
-            request: "preparation".into(),
-            decision: None,
-            expected_stop: None,
-            evidence_digest: Some(digest),
-        };
-        let mut stale = request.clone();
-        stale.evidence_digest = Some("stale".into());
-        assert!(
-            crate::base_recovery_control::recover(&queue, &home, stale)
-                .await
-                .is_err()
-        );
-        let scratch = state.dir().join("base-sync");
-        std::fs::create_dir(&scratch).unwrap();
-        assert!(
-            crate::base_recovery_control::recover(&queue, &home, request.clone())
-                .await
-                .is_err()
-        );
-        std::fs::remove_dir(&scratch).unwrap();
-        git::git(&state.repo, &["checkout", "main"]).await.unwrap();
-        git::git(
-            &state.repo,
-            &[
-                "commit",
-                "--allow-empty",
-                "-m",
-                "base advanced after inspection",
-            ],
-        )
-        .await
-        .unwrap();
-        git::git(&state.repo, &["push", "origin", "main"])
-            .await
-            .unwrap();
-        git::git(&state.repo, &["checkout", "fix/retained"])
-            .await
-            .unwrap();
-        let outcome = crate::base_recovery_control::recover(&queue, &home, request.clone())
-            .await
-            .unwrap();
-        assert!(!outcome.repeated);
-        assert!(
-            crate::base_recovery_control::recover(&queue, &home, request)
-                .await
-                .unwrap()
-                .repeated
-        );
-        runner.state = RunState::load(&runner.state.id).unwrap();
-        assert!(runner.state.base_recovery_pending());
-        runner.sync_to_base().await.unwrap();
-        assert!(!runner.state.base_sync_blocked());
-        assert!(!runner.state.consume_base_recovery(&head));
-        assert_eq!(runner.state.base_episode_used(), 2);
-        assert_eq!(runner.state.base_sync.as_ref().unwrap().attempts, 2);
-        assert_eq!(runner.state.base_sync_recovery.episodes.len(), 1);
-        assert_eq!(runner.state.base_sync_recovery.stops.len(), 1);
     }
 
     #[cfg(unix)]
@@ -19820,7 +19454,7 @@ esac
             runner
                 .state
                 .base_sync_next_action()
-                .contains("Approval recorded")
+                .contains("Interval granted")
         );
         assert!(
             runner
@@ -19862,7 +19496,7 @@ esac
             runner
                 .state
                 .base_sync_next_action()
-                .contains("Approval invalidated")
+                .contains("Grant invalidated")
         );
         assert!(!runner.state.base_recovery_pending());
         assert!(runner.state.base_sync_blocked());
@@ -20707,39 +20341,22 @@ esac
     async fn base_recovery_moving_base_uses_bounded_authorized_interval() {
         let (_tmp, mut runner, _head, task) = exhausted_base_fixture().await;
         let queue = crate::queue::Queue::open();
-        let mut owner = queue.get(&task).unwrap();
-        owner.release_operator("test-resume", None);
-        queue.put(&mut owner).unwrap();
-        let generation = owner.resumption.as_ref().unwrap().generation;
+        let owner = queue.get(&task).unwrap();
         runner.state.task_instruction = Some(owner.instruction.clone());
         runner.state.driver_exited = true;
         runner.state.save().unwrap();
         let home = crate::run::home();
         let _claim = queue.claim(&task).unwrap();
-        owner.resumption.as_mut().unwrap().at =
-            runner.state.base_sync_recovery.stop.as_ref().unwrap().at;
-        queue.put(&mut owner).unwrap();
-        assert!(
-            Runner::authorize_base_recovery_from_resumption(&home, &runner.state.id, &task)
-                .await
-                .is_err(),
-            "an approval from before the stop grants nothing"
-        );
-        owner.resumption.as_mut().unwrap().at = Timestamp::now();
-        queue.put(&mut owner).unwrap();
-        Runner::authorize_base_recovery_from_resumption(&home, &runner.state.id, &task)
+        Runner::authorize_base_recovery(&home, &runner.state.id, &task)
             .await
             .unwrap();
         assert!(
-            Runner::authorize_base_recovery_from_resumption(&home, &runner.state.id, &task)
+            Runner::authorize_base_recovery(&home, &runner.state.id, &task)
                 .await
-                .is_err()
+                .is_err(),
+            "a pending grant is never doubled"
         );
         runner.state = RunState::load(&runner.state.id).unwrap();
-        assert_eq!(
-            runner.state.base_sync_recovery.authorizations[0].generation,
-            Some(generation)
-        );
         runner.sync_to_base().await.unwrap();
         let repo = runner.state.repo.clone();
         let head = git::rev_parse(&repo, "HEAD").await.unwrap();
@@ -20760,11 +20377,9 @@ esac
         let fresh = git::rev_parse(&repo, "HEAD").await.unwrap();
         assert_ne!(fresh, head);
         assert!(!runner.state.base_recovery_pending());
-        // Even replaying the generation with a later timestamp grants nothing.
-        owner.resumption.as_mut().unwrap().at = Timestamp::now();
-        queue.put(&mut owner).unwrap();
+        // A synchronized run has no stop left to grant another interval for.
         assert!(
-            Runner::authorize_base_recovery_from_resumption(&home, &runner.state.id, &task)
+            Runner::authorize_base_recovery(&home, &runner.state.id, &task)
                 .await
                 .is_err()
         );
@@ -25775,7 +25390,7 @@ esac
         crate::run::pin_test_home();
         let dir = tempfile::tempdir().unwrap();
         let mut exhausted = spec("alpha");
-        exhausted.command = vec!["false".into()];
+        exhausted.command = vec!["sh".into(), "-c".into(), "exit 1".into()];
         let mut runner = rewrite_runner(
             dir.path(),
             false,
@@ -25809,7 +25424,7 @@ esac
         crate::run::pin_test_home();
         let dir = tempfile::tempdir().unwrap();
         let mut broken = spec("bad");
-        broken.command = vec!["false".into()];
+        broken.command = vec!["sh".into(), "-c".into(), "exit 1".into()];
         let mut runner = rewrite_runner(
             dir.path(),
             true,

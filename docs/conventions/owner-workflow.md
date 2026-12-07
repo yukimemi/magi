@@ -19,11 +19,23 @@ go into a task file:
   and in parallel, and no node stops to ask. Anything that outlives deleting a
   worktree is not something to hand to three of them at once.
 
-## Every friction with magi becomes a task
+## Every friction with magi gets fixed
 
-- If using magi is annoying, write the task file and run it, however small the
-  fix looks. Left alone, the tool stays as inconvenient as the day it was
-  written, because the one person who notices has memorised the workaround.
+- If using magi is annoying, fix it, however small the fix looks. Left alone,
+  the tool stays as inconvenient as the day it was written, because the one
+  person who notices has memorised the workaround.
+- **Changes to magi itself are made directly** (an interactive omp or other
+  agent session in a renri worktree), not as magi tasks. A task that edits
+  magi's own recovery, landing or review machinery is gated by that same
+  machinery, which is how earlier fixes stalled on the stops they were meant to
+  remove. Queue magi tasks for other repositories and for work worth competing
+  over. Direct changes still go through `magi review <branch> --merge none`.
+- **No new safety machinery by default** (budgets, receipts, one-shot
+  reservations, extra hold kinds). A stop magi caused itself retries on its own
+  and stops only when it is not making progress (see
+  `docs/conventions/queue-daemon.md`, "Machine stops retry while they make
+  progress"). Prefer deleting a guard to adding one; a wrong action is
+  reverted (owner decision, 2026-10-23).
 - **One change per competition.** Bundling unrelated fixes into one task makes
   the diff unjudgeable and the statistics meaningless.
 - The examples already collected, which are the queue to work from:

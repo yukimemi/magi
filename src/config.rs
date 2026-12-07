@@ -530,8 +530,12 @@ pub struct Graph {
     pub land_approval: bool,
     /// Ask the owner when open Major-or-above internal findings OR a final
     /// rejecting reviewer vote remain. Final votes use reconsideration when
-    /// answered, otherwise the initial vote. On by default; even a reject with
-    /// zero Major findings requires approval when this control is enabled.
+    /// answered, otherwise the initial vote.
+    ///
+    /// Off by default (owner decision, 2026-12-07): with `land_approval` off,
+    /// internal review objections are evidence carried into the PR body and
+    /// the follow-up tasks (`file_followups`), not a reason to stop. Turn it on
+    /// to have them reach a human before an unattended merge.
     ///
     /// `land_approval` independently asks about every merge. With both controls
     /// off, new ordinary approvals are skipped. Neither control bypasses an
@@ -653,7 +657,7 @@ impl Default for Graph {
             land_rounds: 4,
             rerun_flaky_checks: true,
             land_approval: true,
-            hold_contested_merge: true,
+            hold_contested_merge: false,
             question_routing: true,
             file_followups: true,
             release_deputy_followups: true,
@@ -5331,8 +5335,8 @@ lock_file = "{{ vars.bad }}"
         );
         assert!(g.land_rounds > 0, "a loop with no budget never terminates");
         assert!(
-            g.hold_contested_merge,
-            "a contested hand-off must still reach a human when approvals are off"
+            !g.hold_contested_merge,
+            "internal review objections are evidence, not a stop, once approvals are off"
         );
     }
     #[test]
