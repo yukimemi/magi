@@ -709,6 +709,122 @@ pub fn check_with(
     hits
 }
 
+/// An unfinished review of the branch a new `magi review` names, whose run is
+/// on a different head than the branch now offers (force-pushed, or new
+/// commits on top). The new review replaces it rather than duplicating it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Superseded {
+    /// Full id of the older review task.
+    pub task: String,
+    /// The commit its run is reviewing: the tip of its checked-out branch,
+    /// fixer commits included.
+    pub reviewed: String,
+    /// The tip the new review would take: `<remote>/<branch>`, or the local
+    /// branch when there is no remote-tracking ref.
+    pub tip: String,
+}
+
+/// The review tasks for `branch` that a new review supersedes: unfinished,
+/// same repository, with a run whose reviewed head does not already contain
+/// the branch tip. A run already holding the tip (the same head, or unpushed
+/// fixer commits on top of it) is still the same work, and stays a duplicate.
+/// Nothing provable (no tip, no run, no readable head) supersedes anything.
+/// Fetch `<remote>/<branch>` first so the tip is current.
+pub fn superseded_reviews(
+    queue: &Queue,
+    runs_root: &Path,
+    repo: &Path,
+    branch: &str,
+    remote: &str,
+) -> Vec<Superseded> {
+    let commit = |reference: String| {
+        git(
+            repo,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{reference}^{{commit}}"),
+            ],
+        )
+    };
+    let Some(tip) = commit(format!("refs/remotes/{remote}/{branch}"))
+        .or_else(|| commit(format!("refs/heads/{branch}")))
+    else {
+        return Vec::new();
+    };
+    let mut idents = Idents::default();
+    let here = idents.of(repo);
+    queue
+        .list()
+        .into_iter()
+        .filter(|t| {
+            t.status != TaskStatus::Done
+                && (t.review_of.as_deref() == Some(branch)
+                    || t.review_branch.as_deref() == Some(branch))
+        })
+        .filter(|t| idents.of(&t.repo) == here)
+        .filter_map(|t| {
+            let view = RunView::read(runs_root, t.execution_runs().last()?)?;
+            // A foreign checkout is reviewed on a shadow branch of its own.
+            let reviewing = view
+                .candidates
+                .iter()
+                .find(|c| c.branch == branch)
+                .or_else(|| {
+                    view.foreign_checkout
+                        .as_ref()
+                        .filter(|f| f.branch == branch)
+                        .and(view.candidates.first())
+                })?;
+            let reviewed = commit(format!("refs/heads/{}", reviewing.branch))?;
+            (!is_ancestor(repo, &tip, &reviewed)?).then(|| Superseded {
+                task: t.id,
+                reviewed,
+                tip: tip.clone(),
+            })
+        })
+        .collect()
+}
+
+/// `hits` without the claims of the reviews a new review supersedes: those
+/// tasks' own claims and their runs'.
+pub fn without_superseded(queue: &Queue, hits: Vec<Hit>, superseded: &[Superseded]) -> Vec<Hit> {
+    if superseded.is_empty() {
+        return hits;
+    }
+    let runs: BTreeSet<String> = superseded
+        .iter()
+        .filter_map(|s| queue.get(&s.task).ok())
+        .flat_map(|t| t.runs)
+        .collect();
+    hits.into_iter()
+        .filter(|h| match h.owner {
+            Owner::Task => !superseded.iter().any(|s| s.task == h.id),
+            Owner::Run => !runs.contains(&h.id),
+            Owner::Pr => true,
+        })
+        .collect()
+}
+
+/// `git merge-base --is-ancestor`: `None` when git could not tell.
+fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> Option<bool> {
+    let status = Command::new("git")
+        .quiet()
+        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .current_dir(repo)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok()?;
+    match status.code() {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        _ => None,
+    }
+}
+
 /// Ask the forge, via `gh`, whether PR `n` is open. Best effort and bounded:
 /// any failure (no `gh`, no remote, offline, a slow answer) is `None`, i.e.
 /// today's behaviour. `GH_REPO` is dropped so the PR is looked up in `repo`'s
@@ -1416,6 +1532,61 @@ mod tests {
         assert!(
             hits.iter().any(|hit| hit.owner == Owner::Pr),
             "an unrelated destination PR cannot be ignored: {hits:?}"
+        );
+    }
+
+    #[test]
+    fn a_review_of_another_head_supersedes_the_old_review_and_the_same_head_stays_a_duplicate() {
+        const BRANCH: &str = "magi/aaaa/A";
+        let (f, base, _) = fx();
+        write_run(&f, RID, "reviewing", &base, None);
+        let mut old = file_task(&f, TaskStatus::Running, &[RID]);
+        old.review_of = Some(BRANCH.to_owned());
+        f.q.put(&mut old).unwrap();
+        let screened = |remote_tip: &str| {
+            sh(
+                &f.repo,
+                &[
+                    "update-ref",
+                    &format!("refs/remotes/origin/{BRANCH}"),
+                    remote_tip,
+                ],
+            );
+            let superseded = superseded_reviews(&f.q, &f.runs, &f.repo, BRANCH, "origin");
+            let left = without_superseded(&f.q, run(&f, "", Some(BRANCH)), &superseded);
+            (superseded, left)
+        };
+
+        // The remote holds what the run is reviewing, or is behind it (fixer
+        // commits not pushed yet): the same work.
+        for tip in [BRANCH, base.as_str()] {
+            let (superseded, left) = screened(tip);
+            assert!(superseded.is_empty(), "{tip}: {superseded:?}");
+            assert!(
+                left.iter()
+                    .any(|h| h.owner == Owner::Task && h.id == old.id),
+                "{tip}: still a duplicate: {left:?}"
+            );
+        }
+
+        // The branch was force-pushed to a head the run never saw.
+        sh(&f.repo, &["checkout", "-q", "-b", "rewritten", &base]);
+        std::fs::write(f.repo.join("a"), "rewritten").unwrap();
+        sh(&f.repo, &["commit", "-q", "-am", "rewrite"]);
+        let rewritten = sh(&f.repo, &["rev-parse", "HEAD"]);
+        sh(&f.repo, &["checkout", "-q", "main"]);
+        let (superseded, left) = screened(&rewritten);
+        assert_eq!(
+            superseded,
+            vec![Superseded {
+                task: old.id.clone(),
+                reviewed: sh(&f.repo, &["rev-parse", BRANCH]),
+                tip: rewritten,
+            }]
+        );
+        assert!(
+            left.is_empty(),
+            "neither the old task nor its run claims the branch: {left:?}"
         );
     }
 

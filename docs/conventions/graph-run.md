@@ -359,6 +359,40 @@ the repaired tree and fast-forward delivery ancestry. `land_rebase_from` remains
 the recovery checkpoint until restoration and that ancestry join complete;
 resumes must perform the same join before clearing it.
 
+## A review task reviews its branch's current head
+
+A `magi review <branch>` task (`Task::review_of`) is about the branch as it is
+now, and after the run the branch the owner named holds exactly what was
+reviewed and fixed.
+
+- **Retry and resume** (`daemon::review_head_moved`, `review_retry_starter`).
+  Before an unfinished review run is resumed, the branch tip is read from the
+  remote after a successful fetch, else the local branch. While
+  `graph::holds_tip` calls it the run's own work (the tip is the run's head, an
+  ancestor of it, i.e. the run's fixes on top, or a head the run held before
+  its own base sync rewrote it) the run is resumed as before. Any other tip
+  starts a fresh review of the branch: the old run's clean, driverless worktree
+  is released through the ordinary handover (unknown liveness still refuses),
+  and when the local ref is only the old run's work it is moved onto the remote
+  tip through the `reconcile::Choice` `KeepRemote` path (stale tips refuse).
+  The new run records a `review-head` event naming both heads. Unreadable refs
+  never redirect: the run resumes. An explicit resume pin or grant still wins.
+- **Delivery** (`graph::Runner::deliver_review_head`), for a review-only
+  `--merge none` run of a branch magi checked out itself (no foreign checkout,
+  no inherited task PR head, no selected PR recovery). It runs after every
+  review fix round, at every base sync that finds the branch current (in place
+  of `publish_resumed_rebase`), and at the merge node. On the remote: a normal
+  push of the head; a remote tip `holds_tip` accepts but the head does not
+  descend from (the run's own rebase) is replaced with a lease pinned to that
+  exact tip. Any other remote tip is somebody else's work: the run stops
+  `Superseded` (`review-push` event) without pushing or rebasing over it, and
+  the base-sync rebase arm applies the same rule before rebasing.
+  `daemon::settle` refunds a superseded review and leaves the task `Failed`, so
+  the retry reviews the new head. A local-only branch is fast-forwarded with
+  `git branch -f` (refused while checked out elsewhere, never moved otherwise).
+  An unreadable remote or a push refused for another reason keeps the fixes
+  local with an event; the next delivery tries again.
+
 ## A red `verify.e2e` is rerun once on the same commit before it is believed
 
 `graph::run_e2e_with_retry` is the one implementation, called by every place

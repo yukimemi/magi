@@ -123,6 +123,15 @@ the agent CLIs' quota, not local CPU.
 - Ctrl-C does not abandon a run in flight. Killing the graph mid-node leaves
   worktrees, branches and agent sessions behind, and throws away agent calls
   already paid for.
+- **The owner stops a task with `magi task stop`, never with a kill.** An
+  unclaimed task is held at once (manual hold, `queue::STOPPED_BY_OWNER`). A
+  claimed one gets `<queue>/<id>.stop` (`queue::StopRequest`) plus the park
+  control; the task worker's watcher parks the run at its next node boundary
+  and `daemon::settle_stop` holds the task before the claim is released, so
+  the park's requeue never becomes visible. Unknown liveness changes nothing:
+  the request waits for whichever worker next holds the claim, which settles
+  it before executing. A later owner hold or release spends an older request.
+  No new hold kind: the result is the ordinary manual hold.
 
 ## Machine stops retry while they make progress
 
@@ -191,6 +200,16 @@ PR and public-head claims, like `released_to`; the successor owns them.
 `task_claims` keeps those claims within the owning task rather than attributing
 the same PR to each attempt.
 
+A `magi review <branch>` is not a duplicate of an unfinished review of the
+same branch whose run is on another head: `dupes::superseded_reviews` compares
+the fetched `<remote>/<branch>` (else the local branch) with the tip of the
+old run's checked-out branch, and only a tip the old run already contains
+(same head, or fixer commits not pushed yet) keeps the claim. A superseded
+task's claims are dropped before the judge, the new task is filed blocked on
+it, and the old one is stopped as above with `superseded_by`, which closes it
+`done --discard` naming the new task instead of holding it. The same head is
+still refused as before; `--force` skips the comparison along with the check.
+
 ## Task attachments live beside the task file, outside the worktree
 
 `magi task add|edit --attach <PATH>` copies a file into `<queue>/<id>.attachments/`
@@ -216,6 +235,11 @@ branch rather than competing. Standalone failures hold instead of auto-retrying.
 `--dry-run` never dispatches. CLI, Web and owner-choice resumes share atomic
 `direct::claim_resume_owner`, a forced run pin and the same task-worker handoff;
 an ownerless legacy run is filed under its claim before it becomes runnable.
+A `review_of` task's retry resumes its unfinished run only while the branch
+tip is still that run's work; otherwise it starts a fresh review of the current
+head, and a review run stopped `Superseded` settles refunded and retries
+(`docs/conventions/graph-run.md`, "A review task reviews its branch's current
+head").
 
 ## A stuck handover must be diagnosable from files alone
 

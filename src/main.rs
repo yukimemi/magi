@@ -1133,6 +1133,14 @@ enum TaskCmd {
         #[arg(value_name = "REASON", trailing_var_arg = true)]
         reason: Vec<String>,
     },
+    /// Stop a task and leave it held ("stopped by the owner"), never retried
+    /// automatically. A running task finishes the node it is on and parks at
+    /// the next boundary; nothing is killed and its work stays on disk.
+    /// `magi task release` resumes it.
+    Stop {
+        /// Task id or unambiguous prefix/suffix.
+        id: String,
+    },
     /// Put a held or finished task back in line, attempts reset.
     Release {
         /// Task id or unambiguous prefix/suffix.
@@ -1924,6 +1932,7 @@ async fn dispatch(command: Command) -> Result<()> {
                     None,
                     None,
                     Some(&cfg),
+                    &[],
                 )
                 .await?;
             }
@@ -1990,7 +1999,18 @@ async fn dispatch(command: Command) -> Result<()> {
             let repo = resolve_repo(&repo, &cwd, None).await?;
             let (mut cfg, from) =
                 Config::discover_fetched(&repo, overrides.config.as_deref()).await?;
+            let mut superseded = Vec::new();
             if !force {
+                // The tip this review would take: an older review of the same
+                // branch on another head is replaced, not a duplicate.
+                let _ = magi::git::fetch(&repo, &cfg.merge.remote, &branch).await;
+                superseded = magi::dupes::superseded_reviews(
+                    &queue,
+                    &magi::run::runs_root(),
+                    &repo,
+                    &branch,
+                    &cfg.merge.remote,
+                );
                 refuse_duplicates(
                     &queue,
                     &magi::run::runs_root(),
@@ -1999,6 +2019,7 @@ async fn dispatch(command: Command) -> Result<()> {
                     Some(&branch),
                     None,
                     Some(&cfg),
+                    &superseded,
                 )
                 .await?;
             }
@@ -2024,7 +2045,11 @@ async fn dispatch(command: Command) -> Result<()> {
                 sources: Default::default(),
                 review_of: Some(branch),
             };
-            run_as_task(&queue, filing, false).await
+            if superseded.is_empty() {
+                run_as_task(&queue, filing, false).await
+            } else {
+                run_superseding(&queue, filing, &superseded).await
+            }
         }
 
         Command::Fix {
@@ -3769,7 +3794,9 @@ fn print_question_record(q: &ask::Question) {
 /// The `magi task` verbs.
 /// Refuse to start or file work that names a branch, commit or pull request
 /// unfinished work already owns. Runs before anything is written, so a refusal
-/// leaves no trace; `--force` skips it.
+/// leaves no trace; `--force` skips it. The claims of `superseded` reviews
+/// (see [`magi::dupes::superseded_reviews`]) do not count.
+#[allow(clippy::too_many_arguments)]
 async fn refuse_duplicates(
     q: &Queue,
     runs: &Path,
@@ -3778,8 +3805,13 @@ async fn refuse_duplicates(
     review_branch: Option<&str>,
     ignore_task: Option<&str>,
     cfg: Option<&Config>,
+    superseded: &[magi::dupes::Superseded],
 ) -> Result<()> {
-    let hits = magi::dupes::check(q, runs, repo, text, review_branch, ignore_task);
+    let hits = magi::dupes::without_superseded(
+        q,
+        magi::dupes::check(q, runs, repo, text, review_branch, ignore_task),
+        superseded,
+    );
     let screened = magi::dupes::screen_with_config(hits, text, review_branch, repo, cfg)
         .await
         .map_err(|dup| {
@@ -3940,6 +3972,7 @@ fn task_cmd_on(
                     None,
                     own.as_deref(),
                     chat_cfg.as_ref(),
+                    &[],
                 )
                 .await?;
             }
@@ -4732,6 +4765,28 @@ async fn task_cmd_inner(command: TaskCmd, q: Queue) -> Result<()> {
             Ok(())
         }
 
+        TaskCmd::Stop { id } => {
+            match magi::daemon::stop_task(&q, &magi::run::home(), &id, None).await? {
+                magi::daemon::Stopped::Settled(t) => {
+                    println!(
+                        "held {} {} ({})",
+                        t.short(),
+                        t.title,
+                        queue::STOPPED_BY_OWNER
+                    );
+                }
+                magi::daemon::Stopped::Requested(t) => println!(
+                    "asked {} {} to stop at its next node boundary; it is then held ({}), \
+                     not retried. Follow it with `magi task show {}`",
+                    t.short(),
+                    t.title,
+                    queue::STOPPED_BY_OWNER,
+                    t.short()
+                ),
+            }
+            Ok(())
+        }
+
         TaskCmd::Implementers { id, count } => {
             let resolved = q.resolve_id(&id)?;
             let _claim = q
@@ -5107,6 +5162,7 @@ async fn task_cmd_inner(command: TaskCmd, q: Queue) -> Result<()> {
                 Some(&selected.branch),
                 Some(&t.id),
                 Some(&config),
+                &[],
             )
             .await?;
             magi::pr_recovery::retain_sources(&t, &magi::run::home())?;
@@ -5519,6 +5575,110 @@ async fn run_as_task(queue: &Queue, filing: magi::direct::Filing, dry_run: bool)
         filing,
         dry_run,
     )?;
+    run_filed(queue, &home, filed, dry_run).await
+}
+
+/// `magi review` of a branch an older review task is still on with another
+/// head: stop each such task (`magi task stop`), closing it as superseded by
+/// the new task once it has stopped, and run the new review after them. The
+/// new task is filed blocked on the ones still running, so neither this
+/// process nor a live scheduler starts it on top of a run that still has the
+/// branch checked out.
+async fn run_superseding(
+    queue: &Queue,
+    filing: magi::direct::Filing,
+    superseded: &[magi::dupes::Superseded],
+) -> Result<()> {
+    let home = magi::run::home();
+    let mut task = filing.into_task();
+    let short_sha = |sha: &str| sha.chars().take(7).collect::<String>();
+    let mut pending = Vec::new();
+    for old in superseded {
+        let stopped = magi::daemon::stop_task(queue, &home, &old.task, Some(&task.id))
+            .await
+            .with_context(|| {
+                format!(
+                    "could not supersede review task {} (reviewing {}); nothing was filed. \
+                     Stop it with `magi task stop {}`, or repeat with --force",
+                    queue::short(&old.task),
+                    short_sha(&old.reviewed),
+                    queue::short(&old.task)
+                )
+            })?;
+        match stopped {
+            magi::daemon::Stopped::Settled(t) => println!(
+                "task {} reviewed {} and is closed: superseded by task {} for {}",
+                t.short(),
+                short_sha(&old.reviewed),
+                task.short(),
+                short_sha(&old.tip)
+            ),
+            magi::daemon::Stopped::Requested(t) => {
+                println!(
+                    "task {} is reviewing {}; asked it to stop at its next node boundary, \
+                     then it is closed as superseded by task {} for {}",
+                    t.short(),
+                    short_sha(&old.reviewed),
+                    task.short(),
+                    short_sha(&old.tip)
+                );
+                pending.push(t.id);
+            }
+        }
+    }
+    if !pending.is_empty() {
+        let names = pending
+            .iter()
+            .map(|id| queue::short(id))
+            .collect::<Vec<_>>();
+        task.block(
+            pending.clone(),
+            Some(format!(
+                "waiting for superseded review task(s) {} to stop",
+                names.join(", ")
+            )),
+        );
+    }
+    let mut filed = magi::direct::file_task(
+        queue,
+        &home,
+        jiff::Timestamp::now(),
+        std::process::id(),
+        task,
+        false,
+    )?;
+    if !pending.is_empty() {
+        let (magi::direct::Filed::Daemon { task, .. }
+        | magi::direct::Filed::Standalone { task, .. }) = &mut filed;
+        println!(
+            "task {} waits for them to stop (Ctrl-C leaves it blocked on them; it starts once they have)",
+            task.short()
+        );
+        while pending.iter().any(|id| {
+            queue
+                .get(id)
+                .is_ok_and(|t| !matches!(t.status, TaskStatus::Done | TaskStatus::Held))
+        }) {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+        queue.modify(&task.id, |t| {
+            for id in &pending {
+                t.unblock(id);
+            }
+            true
+        })?;
+        *task = queue.get(&task.id)?;
+    }
+    run_filed(queue, &home, filed, false).await
+}
+
+/// Run or follow a task [`magi::direct::file`] has filed.
+async fn run_filed(
+    queue: &Queue,
+    home: &Path,
+    filed: magi::direct::Filed,
+    dry_run: bool,
+) -> Result<()> {
     match filed {
         magi::direct::Filed::Daemon { task, pid } => {
             println!(
@@ -5527,7 +5687,7 @@ async fn run_as_task(queue: &Queue, filing: magi::direct::Filing, dry_run: bool)
                 pid.map_or_else(String::new, |p| format!(" (pid {p})")),
                 task.short()
             );
-            follow_task(queue, &home, &task.id).await
+            follow_task(queue, home, &task.id).await
         }
         magi::direct::Filed::Standalone { mut task, claim } => {
             println!(

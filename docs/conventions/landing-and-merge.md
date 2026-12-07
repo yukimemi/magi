@@ -327,7 +327,8 @@ the repair / janitor pass reaches it.
 `src/followup.rs` files the findings a run's last review round left open as
 queue tasks once the pull request is confirmed merged. The merge itself is
 never blocked or changed by it (`land_approval`, `review_rounds` untouched);
-`[graph] file_followups` (default on) switches it off.
+`[graph] file_followups` turns it on; it is off by default since 2026-12-08
+(owner decision: unattended follow-up tasks piled up in the queue).
 
 - **What is filed.** Read from the last `ReviewRound` directly, never from
   `open_findings()` (empty on a clean round) or the fixer's report: every
