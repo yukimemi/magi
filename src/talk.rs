@@ -69,7 +69,7 @@ const SEAT: &str = "talk";
 
 #[path = "talk_title.rs"]
 mod title;
-pub use title::{ChatTitle, TitleSource};
+pub use title::{ChatTitle, ContextView, DisplayContext, TitleSource, display_context};
 
 #[path = "talk_external.rs"]
 pub mod external;
@@ -571,6 +571,12 @@ pub struct Talk {
     /// Durable title; absent records retain the opener display.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<ChatTitle>,
+    /// Display metadata only; never included in execution authority or prompts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_summary: Option<DisplayContext>,
+    /// 表示文脈の試行境界。タイトルの変更や試行とは独立して保持する。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_attempted_at: Option<usize>,
     /// Goal selected for compact presentation.
     #[serde(default)]
     pub selected_goal: Option<String>,
@@ -933,6 +939,8 @@ impl Talks {
             if preserve_title {
                 t.title = old.title;
                 t.title_attempted_at = old.title_attempted_at;
+                t.context_summary = old.context_summary;
+                t.context_attempted_at = old.context_attempted_at;
             }
         }
         t.updated_at = Timestamp::now();
@@ -1186,6 +1194,8 @@ const TICKET_SWEEP_AGE: Duration = Duration::from_secs(3600);
 pub(crate) fn seeded_for_test(id: &str, repo: PathBuf) -> Talk {
     Talk {
         title: None,
+        context_summary: None,
+        context_attempted_at: None,
         goals: Vec::new(),
         selected_goal: None,
         title_attempted_at: None,
@@ -1738,6 +1748,8 @@ pub(crate) fn begin_with_id(
     };
     let mut talk = Talk {
         title: None,
+        context_summary: None,
+        context_attempted_at: None,
         goals: Vec::new(),
         selected_goal: None,
         title_attempted_at: None,
@@ -4401,6 +4413,8 @@ mod tests {
     fn ctx_talk(agent: &str, turns: Vec<Turn>) -> Talk {
         Talk {
             title: None,
+            context_summary: None,
+            context_attempted_at: None,
             goals: Vec::new(),
             selected_goal: None,
             title_attempted_at: None,
@@ -4770,6 +4784,8 @@ mod tests {
         let (tmp, talks) = store();
         let mut talk = Talk {
             title: None,
+            context_summary: None,
+            context_attempted_at: None,
             goals: Vec::new(),
             selected_goal: None,
             title_attempted_at: None,
@@ -7507,6 +7523,8 @@ mod tests {
         let make = |id: &str, status: TalkStatus| {
             let mut t = Talk {
                 title: None,
+                context_summary: None,
+                context_attempted_at: None,
                 goals: Vec::new(),
                 selected_goal: None,
                 title_attempted_at: None,

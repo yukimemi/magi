@@ -1540,10 +1540,22 @@ mod worker_tests {
         let temp = tempfile::tempdir().unwrap();
         let talks = crate::talk::Talks::at(temp.path().join("talks"));
         let script = temp.path().join("finite-agent.sh");
-        std::fs::write(&script,
-            "cat > \"$GOAL_PROMPT\"\nprintf 'step\\n' >> \"$GOAL_CALLS\"\nprintf 'Inspected the retained work; waiting for the registered event.\\n'\n"
-        ).unwrap();
+        std::fs::write(
+            &script,
+            r#"if [ "$MAGI_NODE" = talk-title ]; then
+  cat >/dev/null
+  printf 'summary\n' >> "$CONTEXT_CALLS"
+  printf '%s\n' '{"title":"Retained work","purpose":"Following the retained patch"}'
+  exit 0
+fi
+cat > "$GOAL_PROMPT"
+printf 'step\n' >> "$GOAL_CALLS"
+printf 'Inspected the retained work; waiting for the registered event.\n'
+"#,
+        )
+        .unwrap();
         let calls = temp.path().join("calls");
+        let context_calls = temp.path().join("context-calls");
         let prompt = temp.path().join("prompt");
         let cfg = Config {
             agents: vec![AgentSpec {
@@ -1555,6 +1567,10 @@ mod worker_tests {
                 env: std::collections::BTreeMap::from([
                     ("GOAL_CALLS".into(), calls.to_string_lossy().into_owned()),
                     ("GOAL_PROMPT".into(), prompt.to_string_lossy().into_owned()),
+                    (
+                        "CONTEXT_CALLS".into(),
+                        context_calls.to_string_lossy().into_owned(),
+                    ),
                 ]),
                 prompt_delivery: None,
                 max_turn_secs: None,
@@ -1612,6 +1628,21 @@ mod worker_tests {
         duplicate.unwrap();
         assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 1);
         let saved = talks.get(&talk.id).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&context_calls)
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        assert_eq!(
+            saved.title.as_ref().unwrap().source,
+            crate::talk::TitleSource::Manual
+        );
+        assert_eq!(
+            crate::talk::display_context(&saved).purpose,
+            "Following the retained patch"
+        );
         assert_eq!(saved.goals[0].handled, 1);
         assert!(saved.goals[0].started.is_none());
         assert!(!talks.turn_held(&talk.id));
@@ -1644,6 +1675,14 @@ mod worker_tests {
             .await
             .unwrap();
         assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 2);
+        assert_eq!(
+            std::fs::read_to_string(&context_calls)
+                .unwrap()
+                .lines()
+                .count(),
+            1,
+            "a later goal wake must not bypass the display-summary cadence"
+        );
         let input = std::fs::read_to_string(prompt).unwrap();
         assert!(input.contains("Repair the existing patch without a second owner message"));
         assert!(input.contains("current head checks failed"));

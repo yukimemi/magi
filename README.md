@@ -889,16 +889,32 @@ Uncertain interrupted execution pauses for reconciliation instead of replaying i
 Automatic continuations are capped at 32 and evidence probes at 240 per
 authorization; exhaustion is visible rather than an indefinite polling loop.
 
-The compact Chat progress area shows purpose, state, target repository, current
-step/wait reason and the relevant existing Run (or Task before a run exists).
-Referenced tasks take precedence; otherwise the newest valid explicitly
-referenced same-repository Run is used. Graph stages, reviews, verification and
-logs remain on Run. A completed task or a newly opened PR is not goal
-completion: landing requires a fresh confirmed merge of the recorded head.
+The compact Chat progress area stays with the message composer at the transcript
+tail, on phones and in the desktop split pane, including closed conversations.
+It shows purpose, state, target repository, current step/wait reason and the relevant
+existing Run (or Task before a run exists). Referenced tasks take precedence; otherwise the
+newest valid explicitly referenced same-repository Run is used. Expand the summary
+for its full text; graph stages, reviews, verification and logs remain on Run.
+A completed task or a newly opened PR is not goal completion: landing requires
+a fresh confirmed merge of the recorded head.
 Implementation-only goals retain the distinction between a delivered, verified
 artifact and owner approval to merge. Automatic events never supply that approval.
 Stop/cancel is a goal transition, and stale queued continuations cannot admit
 new typed effects. Closing a chat does not authorize reopening it for a goal.
+
+Conversations without executable goals still show their current discussion topic.
+The existing finite, read-only title turn also saves display context: after the
+first successful owner/persona exchange, then every five exchanges, including
+failed generation attempts. Manual titles stay unchanged. Older conversations
+and newly changed topics immediately show a bounded, labelled excerpt of the
+latest recorded owner message until the next summary attempt; automatic notices
+and external submissions do not replace it. Unavailable generation is labelled.
+Opening or refreshing Chat makes no summary call. Display context never establishes
+execution authority, starts work, sends a draft, or changes a goal's status.
+
+タイトルと表示文脈は試行境界・保存判定を別々に保持します。生成中に手動タイトルを
+変更しても、有効な文脈要約は保存されます。purpose は最大120文字の単一行とし、
+空白だけの値や制御文字を含む値は保存しません。
 
 ### External CLI conversations
 
