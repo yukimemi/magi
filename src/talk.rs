@@ -5777,7 +5777,12 @@ mod tests {
         for (source, input, default, opt_in) in [
             (&src_input, Some(&plain_op), Discussion, ConfirmedOperator),
             (&src_input, Some(&apply_op), ConfirmedApply, ConfirmedApply),
-            (&src_input, Some(&quoted_apply), Discussion, ConfirmedOperator),
+            (
+                &src_input,
+                Some(&quoted_apply),
+                Discussion,
+                ConfirmedOperator,
+            ),
             (&src_auto, Some(&apply_op), Discussion, Discussion),
             (&src_ext, Some(&apply_op), Discussion, Discussion),
             (&src_goal, Some(&apply_op), Discussion, Discussion),
