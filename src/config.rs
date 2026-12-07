@@ -1635,14 +1635,39 @@ impl Prompts {
     }
 }
 
+/// How direct repository changes are confirmed in [`crate::talk`].
+///
+/// Only read from the machine config layer so a repository config cannot turn
+/// ordinary operator discussion into direct write authority.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WriteConfirmation {
+    /// Require a single current operator message starting with `/apply <action>`.
+    #[default]
+    PerApply,
+    /// Treat any single current explicit operator message as confirmed for the
+    /// request in that message, without requiring the `/apply` prefix.
+    Operator,
+}
+
+impl WriteConfirmation {
+    fn is_default(&self) -> bool {
+        *self == Self::PerApply
+    }
+}
+
 /// Policy for [`crate::talk`], the standing conversation.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Talk {
-    /// Accept `/apply <action>` from the operator for a single Chat turn.
-    /// On by default; ordinary messages never authorize direct changes.
-    /// Set false to disable direct changes even with confirmation.
+    /// Accept `/apply <action>` (or, with `write_confirmation = "operator"`,
+    /// any single explicit operator message) for a single Chat turn.
+    /// On by default; set false to disable direct changes even when confirmed.
     pub allow_write: bool,
+    /// How direct changes are confirmed when `allow_write` is true; only the
+    /// machine layer can set it. Defaults to `"per-apply"`.
+    #[serde(default, skip_serializing_if = "WriteConfirmation::is_default")]
+    pub write_confirmation: WriteConfirmation,
     /// Allow bounded recovery on automatic chat turns; only the machine layer can set it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub standing_authorization: bool,
@@ -1669,6 +1694,7 @@ impl Default for Talk {
     fn default() -> Self {
         Self {
             allow_write: true,
+            write_confirmation: WriteConfirmation::PerApply,
             standing_authorization: false,
             completion_chat: true,
             personas: Vec::new(),
@@ -1904,36 +1930,69 @@ impl Config {
         let mut table = merged.config;
         Self::normalize_renamed_keys(paths, &mut engine, &ctx, &mut table)?;
         // Repository templates and explicit execution config cannot supply or
-        // override this authority, including through includes or rendered vars.
-        let standing = table
+        // override machine-only chat authorities, including through includes or
+        // rendered vars.
+        let (standing_merged, write_confirmation_merged) = table
             .get_mut("talk")
             .and_then(toml::Value::as_table_mut)
-            .and_then(|talk| talk.remove("standing_authorization"));
-        let standing = if standing.is_some()
+            .map(|talk| {
+                (
+                    talk.remove("standing_authorization"),
+                    talk.remove("write_confirmation"),
+                )
+            })
+            .unwrap_or((None, None));
+        let machine_layer_config = if (standing_merged.is_some()
+            || write_confirmation_merged.is_some())
             && let Some(machine) = machine.filter(|machine| paths.contains(machine))
         {
             let machine_paths = [machine];
             let mut engine = teravars::Engine::default();
-            let layer = teravars::load_merged(
-                &machine_paths,
-                &mut engine,
-                &Self::render_ctx(&machine_paths),
+            Some(
+                teravars::load_merged(
+                    &machine_paths,
+                    &mut engine,
+                    &Self::render_ctx(&machine_paths),
+                )
+                .context("read machine chat authority")?
+                .config,
             )
-            .context("read machine standing authorization")?;
-            layer
-                .config
-                .get("talk")
-                .and_then(|talk| talk.get("standing_authorization"))
-                .map(|value| {
-                    value.as_bool().context(
-                        "[talk] standing_authorization in the machine layer must be a boolean",
-                    )
-                })
-                .transpose()?
-                .unwrap_or(false)
         } else {
-            false
+            None
         };
+        let standing = machine_layer_config
+            .as_ref()
+            .and_then(|config| config.get("talk"))
+            .and_then(|talk| talk.get("standing_authorization"))
+            .map(|value| {
+                value
+                    .as_bool()
+                    .context("[talk] standing_authorization in the machine layer must be a boolean")
+            })
+            .transpose()?
+            .unwrap_or(false);
+        let machine_write_confirmation = machine_layer_config
+            .as_ref()
+            .and_then(|config| config.get("talk"))
+            .and_then(|talk| talk.get("write_confirmation"));
+        let write_confirmation = machine_write_confirmation
+            .map(|value| {
+                value
+                    .clone()
+                    .try_into::<WriteConfirmation>()
+                    .context(
+                        "[talk] write_confirmation in the machine layer must be \"per-apply\" or \"operator\"",
+                    )
+            })
+            .transpose()?
+            .unwrap_or_default();
+        if let Some(merged_value) = write_confirmation_merged
+            && machine_write_confirmation != Some(&merged_value)
+        {
+            tracing::warn!(
+                "[talk] write_confirmation is only read from the machine layer; ignoring non-machine layer setting"
+            );
+        }
         // `[vars]` is teravars' own input, already resolved into the render
         // context; `deny_unknown_fields` must not trip over it.
         table.remove("vars");
@@ -1946,6 +2005,7 @@ impl Config {
             .context("deserializing magi config")
             .context(ConfigFailure::layers("config-deserialize", paths))?;
         cfg.talk.standing_authorization = standing;
+        cfg.talk.write_confirmation = write_confirmation;
         if cfg.retired_notify.is_some() {
             tracing::warn!("[notify] is retired and ignored; remove it from your configuration");
         }
@@ -2655,6 +2715,7 @@ impl Config {
              # Standing chat policy and operator name.\n\
              # [talk]\n\
              # allow_write = true # accept /apply <action> for one turn; false disables direct changes\n\
+             # write_confirmation = \"per-apply\" # machine layer only; \"per-apply\" (default) or \"operator\" (single explicit operator message without /apply)\n\
              # standing_authorization = false # machine layer only; bounded chat recovery\n\
              # completion_chat = true # report human/issue-filed task completion to its task chat\n\
              # operator_name = \"Commander\"\n\n\
@@ -3965,6 +4026,82 @@ mod tests {
         std::fs::write(&machine, "[talk]\nstanding_authorization = true\n").unwrap();
         std::fs::write(&repo, "[talk]\nstanding_authorization = false\n").unwrap();
         assert!(load(&layers).talk.standing_authorization);
+    }
+
+    #[test]
+    fn write_confirmation_defaults_to_per_apply_and_is_only_from_machine_layer() {
+        assert_eq!(
+            Talk::default().write_confirmation,
+            WriteConfirmation::PerApply
+        );
+        assert!(
+            !toml::to_string(&Talk::default())
+                .unwrap()
+                .contains("write_confirmation"),
+            "default write_confirmation is omitted when serializing Talk"
+        );
+        assert!(
+            Config::starter_toml().contains("# write_confirmation = \"per-apply\""),
+            "starter config documents write_confirmation"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let machine = dir.path().join("machine.toml");
+        let repo = dir.path().join("magi.toml");
+        let layers = [machine.clone(), repo.clone()];
+        let load = |paths| Config::load_layers_with_machine(paths, Some(machine.clone()));
+
+        // Repo layer alone or overriding machine layer cannot enable "operator".
+        std::fs::write(&machine, "[talk]\nwrite_confirmation = \"per-apply\"\n").unwrap();
+        std::fs::write(&repo, "[talk]\nwrite_confirmation = \"operator\"\n").unwrap();
+        assert_eq!(
+            load(&layers).unwrap().talk.write_confirmation,
+            WriteConfirmation::PerApply
+        );
+        assert_eq!(
+            load(std::slice::from_ref(&repo))
+                .unwrap()
+                .talk
+                .write_confirmation,
+            WriteConfirmation::PerApply
+        );
+
+        // Machine layer absent of write_confirmation + repo layer setting "operator" stays PerApply.
+        std::fs::write(&machine, "[talk]\nallow_write = true\n").unwrap();
+        std::fs::write(&repo, "[talk]\nwrite_confirmation = \"operator\"\n").unwrap();
+        assert_eq!(
+            load(&layers).unwrap().talk.write_confirmation,
+            WriteConfirmation::PerApply
+        );
+
+        // Machine layer setting "operator" takes effect and repo layer cannot override it.
+        std::fs::write(&machine, "[talk]\nwrite_confirmation = \"operator\"\n").unwrap();
+        std::fs::write(&repo, "[talk]\nwrite_confirmation = \"per-apply\"\n").unwrap();
+        assert_eq!(
+            load(&layers).unwrap().talk.write_confirmation,
+            WriteConfirmation::Operator
+        );
+
+        // Repo layer vars cannot hijack a templated machine-layer value.
+        std::fs::write(
+            &machine,
+            "[vars]\nmode = \"per-apply\"\n[talk]\nwrite_confirmation = \"{{ vars.mode }}\"\n",
+        )
+        .unwrap();
+        std::fs::write(&repo, "[vars]\nmode = \"operator\"\n").unwrap();
+        assert_eq!(
+            load(&layers).unwrap().talk.write_confirmation,
+            WriteConfirmation::PerApply
+        );
+
+        // Invalid machine layer value fails closed.
+        std::fs::write(&machine, "[talk]\nwrite_confirmation = \"always\"\n").unwrap();
+        std::fs::write(&repo, "").unwrap();
+        let err = load(&layers).expect_err("invalid write_confirmation must fail");
+        assert!(
+            format!("{err:#}").contains("write_confirmation"),
+            "unexpected error: {err:#}"
+        );
     }
 
     #[test]

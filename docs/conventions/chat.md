@@ -5,15 +5,32 @@ one before changing the code it covers.
 
 ## Direct changes require confirmation for this turn
 
-`[talk] allow_write` defaults to true. It enables the operator to send a
+`[talk] allow_write` defaults to true. By default
+(`[talk] write_confirmation = "per-apply"`), it enables the operator to send a
 single message starting with `/apply <action>`; it is not itself a write
-grant. The launcher decides from the current input and explicit operator
-provenance, not rendered text, prior confirmations, automatic reports,
-external input or goals. False disables direct changes even when confirmed.
-The briefing describes the policy; a fresh seat and a resumed seat both get
-the current turn's authority. Confirmation is for the named action, with no
-size or operation allowlist and no mandatory task filing. Subsequent input
-must not expand that scope. Typed chat controls retain their own authorization.
+grant. Setting `[talk] write_confirmation = "operator"` in the **machine layer
+only** (non-machine layers are ignored with a warning, independently of
+repository templates and their variables, just like `standing_authorization`)
+opts out of the `/apply` prefix so any single current explicit operator message
+(`Turn.who == Who::Operator`, `Message.sender == Some(Sender::Operator)`,
+`Source::Input`) is confirmed for
+the request in that message without requiring `/apply`.
+
+The launcher always decides from the current input and explicit operator
+provenance (`WriteGate::for_input`), never from rendered text, quotes, prior
+confirmations, automatic reports, task notices, watch output, external input,
+goals, legacy records without explicit `Message.sender`, or multi-message /
+mixed batches, all of which stay `Discussion` (or `Disabled` when
+`allow_write = false`). `allow_write = false` always disables direct changes
+regardless of `write_confirmation` or `/apply`. The briefing describes the
+policy (`talk::briefing_for_policy`; `briefing` / `briefing_with` /
+`briefing_for` keep the default `"per-apply"` text byte-for-byte unchanged); a
+fresh seat and a resumed seat both get the current turn's authority, and a turn
+authorized via `write_confirmation = "operator"` (`WriteGate::ConfirmedOperator`)
+never claims the operator wrote `/apply`. Confirmation is for the request in
+that single message only, with no size or operation allowlist and no mandatory
+task filing. Subsequent input must not expand that scope. Typed chat controls
+retain their own authorization.
 
 ## Chat personas are a tone, never a behaviour
 
@@ -414,9 +431,11 @@ their invocation ends when the turn settles.
   snapshots pending input. A separate delivery fence refuses draft edits and
   clears until RPC admission or transport failure; appends remain allowed.
   Only acknowledged input is promoted, consuming exactly the delivered prefix.
-  A pending `/apply` request makes the session leave once idle, without
-  consuming the draft. An authorized edit starts a separate non-resident
-  invocation and admits no further input.
+  A pending `/apply` request — or, when `allow_write` is true and
+  `write_confirmation = "operator"`, a pending single explicit operator message —
+  makes the session leave without consuming the draft. `/apply` retains this
+  behavior even when `allow_write` is false. An authorized edit starts a
+  separate non-resident invocation and admits no further input.
   While the agent works, input is a `prompt` with `streamingBehavior` `steer`
   (owner input) or `followUp` (notice-only), owner input joins only a run
   whose control source is an owner input, and its admission advances that

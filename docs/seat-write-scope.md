@@ -9,7 +9,9 @@ in `notifications` through `Questions::put` / `notices::quiet_for`.
 
 `agent::invoke` prepares these additional directories before starting editing
 nodes (`implement`, `fix`, `graft`, `gate-fix`, `land`, `rebase`) and chat
-turns authorized for direct changes with `/apply`. For checkouts it resolves
+turns authorized for direct changes (via `/apply`, or a single explicit operator
+message when machine-layer `[talk] write_confirmation = "operator"` is enabled
+and `allow_write` is true). For checkouts it resolves
 `git rev-parse --path-format=absolute --git-common-dir` from the actual seat,
 canonicalizes the directories, and pins the child's `MAGI_HOME` to the parent
 store. Checkout resolution or store preparation failure prevents agent startup;
@@ -208,10 +210,12 @@ consultation turn is an ordinary chat turn: no separate investigation or
 control mode and no repository lease.
 
 Chat runs outside repository scheduling. Direct changes require a single
-current operator message starting with `/apply <action>`; `[talk] allow_write`
-defaults to true but can disable this even for confirmed actions. Only the
-authorized turn gets the question and queue stores as writable roots and the
-Codex sandbox bypass. An open question or consultation grants neither. A chat's
+current operator message starting with `/apply <action>` by default, or any
+single current explicit operator message when machine-layer
+`[talk] write_confirmation = "operator"` is set; `[talk] allow_write` defaults
+to true but disables direct changes even for confirmed actions when false. Only
+the authorized turn gets the question and queue stores as writable roots and
+the Codex sandbox bypass. An open question or consultation grants neither. A chat's
 `magi answer --reply` / `--reply-other` and `magi task control ...` go over the
 turn's inherited control bridge instead: the launcher records them outside the
 sandbox, including an obsolete approval's dismissal that saves its run record,
