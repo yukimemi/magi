@@ -744,13 +744,12 @@ fn approval_evidence(state: &RunState, head: &str) -> String {
     .to_owned();
     let mut carried_approval = false;
     for reason in approval_reasons(state) {
-        if !current
+        let carried = !current
             && matches!(
                 reason,
                 ApprovalReason::OpenBlockingFindings | ApprovalReason::FinalReject
-            )
-        {
-            carried_approval = true;
+            );
+        if carried && carried_approval {
             continue;
         }
         let label = match (reason, ja) {
@@ -820,7 +819,11 @@ fn approval_evidence(state: &RunState, head: &str) -> String {
                 );
             }
         }
-        let _ = writeln!(s, "- {label}");
+        if carried {
+            carried_approval = true;
+        } else {
+            let _ = writeln!(s, "- {label}");
+        }
     }
     if carried_approval {
         let label = if ja {
@@ -10092,6 +10095,12 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
                     "{}=true from the reviewed branch's {file}",
                     control.key()
                 )));
+                if control == crate::config::OwnerHold::HoldContestedMerge {
+                    assert!(question.detail.contains(
+                        "An approval requirement carried over from the earlier head remains in effect"
+                    ));
+                    assert!(!question.detail.contains("hold_contested_merge=true:"));
+                }
                 assert_eq!(state.branch_owner_holds, holds);
                 state.save().unwrap();
                 let resumed = RunState::load(&state.id).unwrap();
