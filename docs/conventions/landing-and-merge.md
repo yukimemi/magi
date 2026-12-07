@@ -627,3 +627,10 @@ standing or goal turn):
   still showing the leased head as lagging only when that checkpoint, the saved
   lease, retained HEAD and the public ref all name the new commit; any other
   head still refuses with `public head moved outside this run`.
+- Approval evidence (`land::approval_evidence`, the panel, `contested_to_ask`) shows
+  findings and votes as current only when the last review round's `head` equals the
+  PR head being approved (and its `verified_head`, when recorded, does too). Otherwise
+  both full heads are printed, the findings are labelled history that was not
+  re-reviewed, and no contested hand-off is attached. A catch-up verify on a later
+  head never counts as a re-review. `approval_reasons` is unchanged: the head moving
+  never removes an approval requirement.
