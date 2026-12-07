@@ -191,6 +191,15 @@ pub struct Fixture {
     _home: HomeGuard,
 }
 
+impl Fixture {
+    pub fn clone_repo(&self, name: &str) -> PathBuf {
+        run_git(self.tmp.path(), &["clone", "fixture-origin.git", name]);
+        let repo = self.tmp.path().join(name);
+        configure_git_identity(&repo);
+        repo
+    }
+}
+
 const MOCK: &str = r##"#!/bin/sh
 # Mock agent. Dispatches on the prompt magi generated for this seat.
 set -e
@@ -778,6 +787,11 @@ fn run_git(repo: &Path, args: &[&str]) {
     );
 }
 
+fn configure_git_identity(repo: &Path) {
+    run_git(repo, &["config", "user.name", "magi test"]);
+    run_git(repo, &["config", "user.email", "magi@example.com"]);
+}
+
 /// Build a repository, a mock agent, and a config wired to both.
 ///
 /// `require_fix` makes the reviewers raise one blocking finding on the first
@@ -793,8 +807,7 @@ pub fn fixture(home: HomeGuard, judges: Judges, require_fix: bool) -> Fixture {
     let repo = tmp.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     run_git(&repo, &["init", "-b", "main"]);
-    run_git(&repo, &["config", "user.name", "magi test"]);
-    run_git(&repo, &["config", "user.email", "magi@example.com"]);
+    configure_git_identity(&repo);
     std::fs::write(repo.join("README.md"), "# fixture\n").unwrap();
     run_git(&repo, &["add", "-A"]);
     run_git(&repo, &["commit", "-m", "init"]);

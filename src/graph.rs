@@ -14673,10 +14673,12 @@ async fn remove_read_seat_worktree(state: &mut RunState, path: &Path) -> Result<
         return remove_preserved_worktree(&state.repo, path).await;
     }
     let changes = git::status_porcelain(path).await?;
-    if !git::worktree_remove(&state.repo, path).await? {
+    let removal = git::worktree_remove_raw(&state.repo, path).await?;
+    if !removal.ok() {
         bail!(
-            "read-only seat worktree removal refused: {}",
-            path.display()
+            "read-only seat worktree removal refused: {}: {}",
+            path.display(),
+            removal.stderr
         );
     }
     if !changes.is_empty() {
