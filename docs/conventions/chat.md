@@ -688,8 +688,9 @@ repository affiliation.
 - **Single resolver (`talk_cwd::resolve`).** When `talk.repo` exists and is a
   directory, a saved `repo_identity` verifies the same `git_common_dir`
   and original linked-worktree registration (admin path, creation times and
-  symbolic branch). A recreated registration or changed branch requires a new
-  conversation rather than silently resuming an old session. When `talk.repo` is missing (`NotFound`),
+  filesystem file IDs). Branch changes within the same registration remain
+  valid; a recreated registration requires a new conversation. When `talk.repo`
+  is missing (`NotFound`),
   saved identity or unambiguous legacy metadata resolves only the repository's
   verified main non-bare checkout (`absolute-git-dir == git-common-dir`,
   non-bare, non-prunable, not `repo_clone::acquisition_incomplete`).

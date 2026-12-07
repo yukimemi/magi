@@ -46,8 +46,61 @@ pub struct RepoIdentity {
 struct WorktreeIdentity {
     git_dir: PathBuf,
     created: Option<[std::time::SystemTime; 2]>,
-    #[serde(default)]
-    branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_ids: Option<[RegistrationFileId; 2]>,
+}
+
+type RegistrationFileId = (u64, [u8; 16]);
+
+#[cfg(unix)]
+fn registration_file_id(path: &Path) -> Option<RegistrationFileId> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.dev(), u128::from(meta.ino()).to_le_bytes()))
+}
+
+#[cfg(windows)]
+fn registration_file_id(path: &Path) -> Option<RegistrationFileId> {
+    use std::os::windows::{fs::OpenOptionsExt as _, io::AsRawHandle as _};
+    #[repr(C)]
+    struct FileId {
+        volume: u64,
+        id: [u8; 16],
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandleEx(
+            file: *mut std::ffi::c_void,
+            class: i32,
+            output: *mut std::ffi::c_void,
+            size: u32,
+        ) -> i32;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(0x02000000) // FILE_FLAG_BACKUP_SEMANTICS permits directories.
+        .open(path)
+        .ok()?;
+    let mut id = std::mem::MaybeUninit::<FileId>::uninit();
+    // FileIdInfo (18) fills a FILE_ID_INFO buffer on success.
+    unsafe {
+        if GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            18,
+            id.as_mut_ptr().cast(),
+            std::mem::size_of::<FileId>() as u32,
+        ) == 0
+        {
+            return None;
+        }
+        let id = id.assume_init();
+        Some((id.volume, id.id))
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn registration_file_id(_: &Path) -> Option<RegistrationFileId> {
+    None
 }
 
 impl WorktreeIdentity {
@@ -57,9 +110,12 @@ impl WorktreeIdentity {
         }
         Some(Self {
             git_dir: info.git_dir.clone(),
-            branch: std::fs::read_to_string(info.git_dir.join("HEAD"))
-                .ok()
-                .and_then(|head| head.trim().strip_prefix("ref: ").map(str::to_owned)),
+            file_ids: (|| {
+                Some([
+                    registration_file_id(&info.git_dir)?,
+                    registration_file_id(&info.git_dir.join("gitdir"))?,
+                ])
+            })(),
             created: (|| {
                 Some([
                     std::fs::metadata(&info.git_dir).ok()?.created().ok()?,
@@ -681,7 +737,7 @@ pub(crate) fn resolve(talk: &Talk, home: Option<&Path>, inspect_live: bool) -> R
                     (Some(old), Some(now)) => {
                         paths_match(&old.git_dir, &now.git_dir)
                             && old.created == now.created
-                            && old.branch == now.branch
+                            && old.file_ids.is_none_or(|ids| now.file_ids == Some(ids))
                     }
                     (Some(_), None) => false,
                     (None, Some(now)) => now.created.is_none_or(|times| {
@@ -1756,6 +1812,23 @@ done
         );
         assert!(chat.cwd_recovery.is_none());
         assert!(paths_match(&chat.repo, &wt));
+        git_ok(&wt, &["switch", "-c", "switched-branch"]);
+        let mut chat = talks.get(&chat.id).unwrap();
+        assert!(resident_cwd_compatible(&wt, &chat, Some(&home)));
+        talk::say(
+            &lease,
+            &mut chat,
+            &talks,
+            &cfg,
+            "check switched branch",
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        assert!(paths_match(
+            Path::new(std::fs::read_to_string(trace.join("1.cwd")).unwrap().trim()),
+            &wt
+        ));
         remove_worktree(&canonical, &wt, true);
         let recreated = add_worktree(&canonical, &wt, "different-branch");
         let saved = talks.get(&chat.id).unwrap();
