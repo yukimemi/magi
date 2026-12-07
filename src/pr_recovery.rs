@@ -294,9 +294,13 @@ async fn replace_closed_with(
             && decision.error.is_none()
             && !decision.legacy_settled
             && decision.closure != Some(crate::task_decision::Closure::Obsolete)
-            && decision.request.as_deref() == Some(format!("decision: {}", land::REPAIR).as_str())
-            && decision.source_answer_at.is_some()
-            && decision.source_answer_at == question.answered_at
+            && question.answered_at.is_some()
+            && ((decision.request.as_deref()
+                == Some(format!("decision: {}", land::REPAIR).as_str())
+                && decision.source_answer_at == question.answered_at)
+                || (decision.closure == Some(crate::task_decision::Closure::Applied)
+                    && decision.request.is_none()
+                    && decision.source_answer_at.is_none()))
             && state
                 .merge_repairs
                 .iter()
@@ -1086,6 +1090,15 @@ fn validate_view(raw: &str, branch: &str, base: &str, lease: &str) -> Result<()>
 mod tests {
     #[tokio::test]
     async fn settled_repair_closed_pr_requires_explicit_replacement() {
+        settled_repair_closed_pr(false).await;
+    }
+
+    #[tokio::test]
+    async fn migrated_applied_repair_can_authorize_closed_pr_retirement() {
+        settled_repair_closed_pr(true).await;
+    }
+
+    async fn settled_repair_closed_pr(migrated: bool) {
         use crate::{
             ask::{Answer, Question, Questions},
             queue::{Queue, Source, Task, TaskStatus},
@@ -1179,31 +1192,33 @@ mod tests {
         task.fresh_start = true;
         queue.put(&mut task).unwrap();
         let outbox = Outbox::at(home.path());
-        let mut decision = Decision::awaiting("repair?".into());
-        decision
-            .accept(&format!("decision: {}", land::REPAIR))
-            .unwrap();
-        decision.source_answer_at = question.answered_at;
-        outbox
-            .enqueue(Inquiry {
-                schema: 1,
-                id: question.id.clone(),
-                task: task.id.clone(),
-                run: Some(state.id.clone()),
-                repo: task.repo.clone(),
-                source: land::APPROVAL_NODE.into(),
-                occurrence: None,
-                text: "repair".into(),
-                display: "repair".into(),
-                key: format!("question:{}", question.id),
-                evidence: None,
-                created_at: question.asked_at,
-                delivered_to: None,
-                decision: Some(decision),
-                delivery_error: None,
-                archived: false,
-            })
-            .unwrap();
+        if !migrated {
+            let mut decision = Decision::awaiting("repair?".into());
+            decision
+                .accept(&format!("decision: {}", land::REPAIR))
+                .unwrap();
+            decision.source_answer_at = question.answered_at;
+            outbox
+                .enqueue(Inquiry {
+                    schema: 1,
+                    id: question.id.clone(),
+                    task: task.id.clone(),
+                    run: Some(state.id.clone()),
+                    repo: task.repo.clone(),
+                    source: land::APPROVAL_NODE.into(),
+                    occurrence: None,
+                    text: "repair".into(),
+                    display: "repair".into(),
+                    key: format!("question:{}", question.id),
+                    evidence: None,
+                    created_at: question.asked_at,
+                    delivered_to: None,
+                    decision: Some(decision),
+                    delivery_error: None,
+                    archived: false,
+                })
+                .unwrap();
+        }
         let retire = async |lifecycle: &str, observed_head: &str| {
             replace_closed_with(&queue, home.path(), ClosedRequest { task: &task.id, run: &state.id, pr, head: &head, inquiry: &question.id, agent: "selected", actor: "cli" },
                 async |state, pr, head| {
@@ -1213,8 +1228,24 @@ mod tests {
                     }))
                 }).await
         };
-        assert!(retire("CLOSED", &head).await.is_err());
-        crate::task_chat::sync_effect_receipt(home.path(), &queue, &question);
+        if migrated {
+            crate::task_chat::sweep(
+                &queue,
+                &crate::talk::Talks::at(home.path().join("talks")),
+                &questions,
+                home.path(),
+            );
+            let imported = outbox.get(&question.id).unwrap().decision.unwrap();
+            assert_eq!(
+                imported.closure,
+                Some(crate::task_decision::Closure::Applied)
+            );
+            assert!(imported.request.is_none());
+            assert!(imported.source_answer_at.is_none());
+        } else {
+            assert!(retire("CLOSED", &head).await.is_err());
+            crate::task_chat::sync_effect_receipt(home.path(), &queue, &question);
+        }
         let settled = outbox.get(&question.id).unwrap();
         assert_eq!(
             settled.decision.as_ref().unwrap().status,
