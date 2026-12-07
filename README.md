@@ -307,6 +307,23 @@ superseded without removing its source or historical approval. The task remains
 undelivered; the replacement must obtain fresh verification and merge approval.
 Repeating the command before the replacement starts reconciles the same receipt.
 
+For a deliberately closed PR whose fix-and-re-review decision was already
+applied and settled, do not select an existing replacement PR or cancel the
+historical repair. To explicitly choose a new implementation, run:
+
+```sh
+magi task control retire-closed-pr <task-id> --run <full-run-id> --pr <PR-URL> --head <full-public-SHA> --decision-id <settled-repair-inquiry-id> --agent <implementer-id>
+```
+
+This requires the owner's terminal or an explicit authenticated chat turn.
+It verifies the closed, unmerged PR and exact recorded head, stopped execution,
+current repository assignment, and completed repair receipt. Unresolved
+decisions and uncertain publication or merge effects prevent retirement.
+The original instruction, attempts, source artifacts and decision history
+remain intact. Only the selected implementer runs, on a new public branch,
+with fresh review, verification and merge approval. Repeat the same command
+after an interrupted retirement; a different or stale selection is refused.
+
 Recovery synchronizes through the ordinary current-base path and still needs
 verification, review and owner merge approval. Publication checks ownership
 again and leases the public update to the approved head (or this run's last

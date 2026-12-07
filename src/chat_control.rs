@@ -202,6 +202,21 @@ pub enum Operation {
         /// Durable idempotency key; reuse only for identical arguments.
         request: String,
     },
+    /// Retire the old closed unmerged PR after a settled repair, selecting a new implementer.
+    RetireClosedPr {
+        /// Exact task ID or unambiguous reference.
+        task: String,
+        /// Full retained run ID.
+        run: String,
+        /// Exact closed PR URL.
+        pr: String,
+        /// Full public head.
+        head: String,
+        /// Settled repair inquiry.
+        inquiry: String,
+        /// Explicit implementer.
+        agent: String,
+    },
     /// 既存 run の再開を queue に登録する。
     Resume {
         /// 完全な run ID。
@@ -359,6 +374,7 @@ pub async fn dispatch(
             | Operation::RecoverBase { .. }
             | Operation::RecoverLandSync { .. }
             | Operation::AdoptInstruction { .. }
+            | Operation::RetireClosedPr { .. }
             | Operation::SyncBaseOnly { .. }
             | Operation::Goal { .. }
             | Operation::Standing { .. }
@@ -780,6 +796,37 @@ async fn execute(
                 )
             }
         }
+        Operation::RetireClosedPr {
+            task,
+            run,
+            pr,
+            head,
+            inquiry,
+            agent,
+        } => {
+            ensure!(
+                matches!(
+                    crate::chat_goal::current_source(),
+                    crate::chat_goal::Source::Input { .. }
+                ),
+                "retire-closed-pr requires explicit owner input"
+            );
+            Box::pin(crate::pr_recovery::replace_closed(
+                queue,
+                home,
+                crate::pr_recovery::ClosedRequest {
+                    task: &task,
+                    run: &run,
+                    pr: &pr,
+                    head: &head,
+                    inquiry: &inquiry,
+                    agent: &agent,
+                    actor: talk,
+                },
+            ))
+            .await?;
+            format!("closed PR retirement recorded for {run}")
+        }
         Operation::Resume { run } => {
             let t = resume(queue, home, &run)?;
             format!(
@@ -1025,6 +1072,11 @@ fn admit_goal_operation(
         Operation::RecoverLandSync { .. } => {
             bail!(
                 "automatic goal turns cannot authorize landing base-sync recovery; explicit owner input is required"
+            )
+        }
+        Operation::RetireClosedPr { .. } => {
+            bail!(
+                "automatic goal turns cannot authorize closed PR retirement; explicit owner input is required"
             )
         }
         Operation::Resume { run }

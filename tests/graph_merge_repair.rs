@@ -20,8 +20,10 @@ printf '%s\n' "$*" >> "$REPAIR_FORGE/calls"
 pr_state=OPEN
 if test -f "$REPAIR_FORGE/closed"; then pr_state=CLOSED; fi
 sha=$(git ls-remote --refs origin "refs/heads/$REPAIR_BRANCH" 2>/dev/null | cut -f1)
+if test -f "$REPAIR_FORGE/close-after-head" && test "$sha" != "$(cat "$REPAIR_FORGE/close-after-head")"; then pr_state=CLOSED; fi
 case "$1 $2" in
- 'pr view') printf '{"url":"https://github.com/example/repo/pull/42","number":42,"state":"%s","title":"feat: existing work","reviews":[],"comments":[],"mergeStateStatus":"CLEAN","headRefOid":"%s","baseRefName":"main","autoMergeRequest":null,"headRefName":"%s","isCrossRepository":false}\n' "$pr_state" "$sha" "$REPAIR_BRANCH" ;;
+ 'repo view') echo '{"url":"https://github.com/example/repo"}' ;;
+ 'pr view') printf '{"url":"https://github.com/example/repo/pull/42","number":42,"state":"%s","title":"feat: existing work","reviews":[],"comments":[],"mergeStateStatus":"CLEAN","headRefOid":"%s","baseRefName":"main","autoMergeRequest":null,"headRefName":"%s","isCrossRepository":false,"mergedAt":null}\n' "$pr_state" "$sha" "$REPAIR_BRANCH" ;;
  'api graphql') printf '{"data":{"repository":{"pullRequest":{"commits":{"nodes":[{"commit":{"oid":"%s","statusCheckRollup":{"contexts":{"pageInfo":{"hasNextPage":false},"nodes":[{"__typename":"CheckRun","name":"ci","status":"COMPLETED","conclusion":"SUCCESS"}]}}}}]}}}}}\n' "$sha" ;;
  'api repos/{owner}/{repo}/pulls/42/comments') echo '[]' ;;
  'pr merge') case "$*" in *--disable-auto*)
@@ -999,6 +1001,70 @@ async fn decision_replacement_crash_checkpoint_does_not_start_a_second_attempt()
     assert_eq!(owner.runs, task.runs);
     assert!(owner.hold_reason.as_ref().unwrap().contains("ownership"));
     assert!(Runner::resume(&old.id).is_err());
+}
+}
+
+common::e2e! {
+async fn closed_pr_replacement_after_real_repair_and_settlement() {
+    use magi::{queue::{Queue, TaskStatus}, task_inquiry::Outbox};
+    let (fx, mut runner, question) = held_pr(false, false).await;
+    let mut task = decision_owner(&mut runner, &fx).await;
+    let queue = Queue::open();
+    let old_head = runner.state.land_approval.as_ref().unwrap().head.clone();
+    // The operator's repair answer now belongs to the task, not a standalone driver.
+    Questions::open().update(&question, |q| {
+        q.status = magi::ask::QuestionStatus::Open;
+        q.answer = None;
+        q.answered_at = None;
+        Ok(())
+    }).unwrap();
+    task.hold_manual(Some("Pause this PR".into()));
+    queue.put(&mut task).unwrap();
+    run_cli(&fx, &["answer", &question, "--reply", REPAIR]);
+    // Close the PR immediately after the reviewed repair is pushed, before
+    // land can offer another approval question.
+    std::fs::write(fx.tmp.path().join("forge/close-after-head"), &old_head).unwrap();
+    serve_decision(&fx, &runner.state).await;
+    let repaired = RunState::load(&runner.state.id).unwrap();
+    assert_eq!(repaired.merge_repairs[0].phase, MergeRepairPhase::Complete);
+    let head = repaired.pr_pushed_head.as_ref().unwrap();
+    assert_ne!(head, &old_head);
+    let owner = queue.get(&task.id).unwrap();
+    assert_eq!(owner.status, TaskStatus::Held, "{:?}", owner.hold_reason);
+    assert!(owner.replacement.is_none());
+    let outbox = Outbox::at(&magi::run::home());
+    let settled = outbox.get(&question).unwrap();
+    assert_eq!(settled.decision.as_ref().unwrap().status, magi::task_decision::Status::Resolved);
+    let args = ["task", "control", "retire-closed-pr", &task.id, "--run", &repaired.id,
+        "--pr", &repaired.pr.as_ref().unwrap().url, "--head", head, "--decision-id", &question, "--agent", "beta"];
+    run_cli(&fx, &args);
+    run_cli(&fx, &args);
+    let queued = queue.get(&task.id).unwrap();
+    assert_eq!(queued.status, TaskStatus::Queued);
+    assert_eq!(queued.attempts, owner.attempts);
+    let retired = RunState::load(&repaired.id).unwrap();
+    assert_eq!(retired.status, RunStatus::Superseded);
+    assert!(Runner::resume(&retired.id).is_err());
+    assert_eq!(outbox.get(&question).unwrap().decision, settled.decision);
+    // Make the chosen implementer unavailable after dispatch. This tests the
+    // real successor startup and attempt accounting without needing to create a
+    // second PR in this single-PR forge fixture.
+    let mut dispatch = repaired.clone();
+    for agent in &mut dispatch.config.agents {
+        if agent.id == "beta" { agent.env.insert("MOCK_QUOTA_SEAT".into(), "impl-A".into()); }
+    }
+    serve_decision(&fx, &dispatch).await;
+    let after = queue.get(&task.id).unwrap();
+    assert_eq!(after.runs.len(), 2, "{:?}", after.hold_reason);
+    let next = RunState::load(after.runs.last().unwrap()).unwrap();
+    assert_eq!(next.candidates.len(), 1);
+    assert_eq!(next.candidates[0].agent, "beta");
+    assert!(next.handovers.is_empty());
+    assert_ne!(next.task_pr_branch(), retired.task_pr_branch());
+    assert!(next.config.graph.land_approval);
+    let history = RunState::load(&retired.id).unwrap();
+    assert_eq!(history.closed_replacement.unwrap().successor.as_deref(), Some(next.id.as_str()));
+    assert_eq!(outbox.get(&question).unwrap().decision, settled.decision);
 }
 }
 

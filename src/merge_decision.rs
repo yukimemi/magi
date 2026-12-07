@@ -42,7 +42,7 @@ pub struct Decision {
 }
 
 /// Same task and attachments, a new attempt with an immutable implementer pin.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Replacement {
     /// Approval question id and operation idempotency key.
     pub question: String,

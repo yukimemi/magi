@@ -2756,6 +2756,9 @@ pub struct RunState {
     /// Explicitly cancelled delivery ownership; retained sources are not retired.
     #[serde(default)]
     pub closed_pr_retirement: Option<crate::pr_recovery::ClosedRetirement>,
+    /// Owner-authorized replacement of a deliberately closed, repaired PR.
+    #[serde(default)]
+    pub closed_replacement: Option<crate::pr_recovery::ClosedReplacement>,
     /// Actual ordered load inputs (remote-layer paths contain their source commit).
     /// The resolved commands are retained in `config`, without re-rendering provenance.
     #[serde(default)]
@@ -3396,6 +3399,7 @@ impl RunState {
             pr_head: None,
             pr_recovery: None,
             closed_pr_retirement: None,
+            closed_replacement: None,
             recovery_config: None,
             pr_pushed_head: None,
             pr_merged_head: None,
