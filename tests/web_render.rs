@@ -6611,10 +6611,7 @@ async fn chat_task_progress_refreshes_and_survives_operation_races() {
             out.summary = document.getElementById('talk-tasks-count').textContent;
             return out;
         })()"#).await.expect("measure progress");
-        assert!(
-            got["text"].as_str().unwrap().contains("Tasks 1/7"),
-            "{got}"
-        );
+        assert!(got["text"].as_str().unwrap().contains("Tasks 1/7"), "{got}");
         for key in ["folded", "fits", "open", "focused", "reachable"] {
             assert_eq!(got[key], true, "@{width} {key}: {got}");
         }
@@ -6657,12 +6654,7 @@ async fn chat_task_progress_refreshes_and_survives_operation_races() {
             )
             .await
             .expect("completed text");
-        assert!(
-            got.as_str()
-                .unwrap()
-                .contains("Tasks 7/7"),
-            "{got}"
-        );
+        assert!(got.as_str().unwrap().contains("Tasks 7/7"), "{got}");
         assert!(
             got.as_str().unwrap().contains("Other unresolved matters"),
             "{got}"
@@ -6698,10 +6690,7 @@ async fn chat_task_progress_refreshes_and_survives_operation_races() {
             .await
             .expect("requeue refresh");
         assert_eq!(got["details"], 1, "{got}");
-        assert!(
-            got["text"].as_str().unwrap().contains("Tasks 6/7"),
-            "{got}"
-        );
+        assert!(got["text"].as_str().unwrap().contains("Tasks 6/7"), "{got}");
         let got = browser.eval(&page, r#"(async () => {
             const native = window.fetch, id = deck.state.talkDetail.id;
             const snapshot = structuredClone(deck.state.talkDetail.talk);
