@@ -756,8 +756,26 @@ impl Talks {
                 talk.id = id.to_owned();
                 let body = serde_json::to_string_pretty(talk).context("serialize new talk")?;
                 let path = self.path_of(id);
-                let tmp = path.with_extension(format!("json.new.{}", fresh_token()));
-                publish_exclusive(&path, &tmp, &body)
+                #[cfg(windows)]
+                {
+                    // Move directly into place without leaving a second link
+                    // whose removal could contend with a filesystem reader.
+                    use std::io::Write as _;
+                    let mut temp = tempfile::NamedTempFile::new_in(&self.root)?;
+                    temp.write_all(body.as_bytes())?;
+                    match temp.into_temp_path().persist_noclobber(&path) {
+                        Ok(()) => Ok(true),
+                        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+                        Err(e) => {
+                            Err(e.error).with_context(|| format!("create {}", path.display()))
+                        }
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    let tmp = path.with_extension(format!("json.new.{}", fresh_token()));
+                    publish_exclusive(&path, &tmp, &body)
+                }
             },
         )?;
         Ok(())
