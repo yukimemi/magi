@@ -1326,6 +1326,8 @@ mod tests {
         assert_eq!(queued.attempts, task.attempts);
         assert_eq!(queued.instruction, task.instruction);
         assert_eq!(retired.status, RunStatus::Superseded);
+        assert!(crate::pr_head::ensure_owner_record(&retired, None).is_err());
+        assert!(crate::pr_head::ensure_owner_record(&state, Some(&retired)).is_err());
         assert_eq!(
             queued.replacement,
             retired.closed_replacement.map(|r| r.selection)

@@ -1038,6 +1038,31 @@ async fn closed_pr_replacement_after_real_repair_and_settlement() {
     assert_eq!(settled.decision.as_ref().unwrap().status, magi::task_decision::Status::Resolved);
     let args = ["task", "control", "retire-closed-pr", &task.id, "--run", &repaired.id,
         "--pr", &repaired.pr.as_ref().unwrap().url, "--head", head, "--decision-id", &question, "--agent", "beta"];
+    // Housekeeping can file a task-level triage question about the machine
+    // hold before serve_once exits. It is a separate owner decision, not a
+    // repair receipt. Resolve it using the normal keep-held owner choice.
+    for inquiry in outbox.list().unwrap() {
+        if inquiry.task != task.id || inquiry.id == question {
+            continue;
+        }
+        let Some(decision) = &inquiry.decision else { continue };
+        if decision.status == magi::task_decision::Status::Resolved {
+            continue;
+        }
+        assert!(inquiry.source.starts_with("triage:"), "{inquiry:?}");
+        assert!(decision.request.is_none(), "{decision:?}");
+        let rejected = common::magi_cli(&magi::run::home())
+            .args(args).current_dir(&fx.repo)
+            .env_remove("MAGI_RUN").env_remove("MAGI_NODE")
+            .output().unwrap();
+        assert!(!rejected.status.success());
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("unresolved decision"));
+        let triage = Questions::open().get(&inquiry.id).unwrap();
+        assert_eq!(triage.node, magi::triage::NODE);
+        run_cli(&fx, &["answer", &inquiry.id, "--reply", &triage.choices[1]]);
+        serve_decision(&fx, &repaired).await;
+        assert_eq!(outbox.get(&inquiry.id).unwrap().decision.unwrap().status, magi::task_decision::Status::Resolved);
+    }
     run_cli(&fx, &args);
     run_cli(&fx, &args);
     let queued = queue.get(&task.id).unwrap();

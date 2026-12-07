@@ -140,6 +140,11 @@ pub(crate) fn ensure_owner_record(state: &RunState, disk: Option<&RunState>) -> 
     {
         bail!("empty attempt was retired; inspect recovery authority {next}");
     }
+    if state.closed_replacement.is_some() || disk.is_some_and(|s| s.closed_replacement.is_some()) {
+        bail!(
+            "this execution was retired for closed PR replacement; resume the current task instead"
+        );
+    }
     if state
         .merge_decision
         .as_ref()
