@@ -1825,7 +1825,7 @@ main:has(> #view-dependencies:not([hidden])) { max-width: 1240px; }
 }
 .task-admission-status {
   font-size: var(--t1); font-weight: 600; color: var(--ink-2);
-  padding: 2px 7px; border-radius: 999px; background: var(--sunk);
+  padding: 2px 7px; border-radius: var(--radius-sm); background: var(--sunk);
   border: 1px solid var(--line-2); max-width: 100%; overflow-wrap: anywhere;
 }
 .task-admission-status[data-state="next_poll"] {
