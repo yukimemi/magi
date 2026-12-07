@@ -53,10 +53,6 @@ const API = {
   reopenTask: (id) => `/api/queue/${encodeURIComponent(id)}/reopen`,
   decisions: "/api/decisions",
   questions: "/api/questions",
-  notifications: "/api/notifications",
-  notificationsReadAll: "/api/notifications/read-all",
-  notificationRead: (id) => `/api/notifications/${encodeURIComponent(id)}/read`,
-  notificationDismiss: (id) => `/api/notifications/${encodeURIComponent(id)}/dismiss`,
   answer: (id) => `/api/questions/${encodeURIComponent(id)}/answer`,
   questionSay: (id) => `/api/questions/${encodeURIComponent(id)}/say`,
   questionConsult: (id) => `/api/questions/${encodeURIComponent(id)}/consult`,
@@ -789,7 +785,7 @@ const state = {
      set by applyRoute() when the hash names one (a Backlog card's
      permalink, or an existing `#/queue/<id>` bookmark) and consumed once by consumeQueueFocus(), which renderQueue()
      calls on every pass. Stays set across calls until state.queue has
-     actually loaded, so a notification tapped before boot finishes still
+     actually loaded, so a permalink opened before boot finishes still
      lands on its card once loadQueue() comes back. */
   queueFocus: null,
   /* The task id of a `#/queue/<id>` link the loaded Backlog has no card for,
@@ -809,8 +805,6 @@ const state = {
   /* The task page's own subject: { id, task } while on #/tasks/<id>. */
   taskDetail: { id: null, task: null, error: null },
   questions: null,
-  /* The last /api/notifications answer: { unread, items }. */
-  notices: null,
   /* Whether a question's panel endpoint actually answers. A sandboxed frame
      is opaque, so a 404 inside it is indistinguishable from a rendered
      panel; this is the answer to that, asked once per question. */
@@ -846,7 +840,7 @@ const state = {
   /* Turn count from the previous renderTalk() call, used to detect new turns
      arriving while the conversation is already on screen. */
   prevTalkTurnCount: 0,
-  rev: { queue: null, runs: null, questions: null, notifications: null, talks: null, loop: null },
+  rev: { queue: null, runs: null, questions: null, decisions: null, talks: null, loop: null },
   streamOpen: false,
   wrap: false,
   /* Report tab: show the raw text instead of the cards. */
@@ -12011,13 +12005,8 @@ function loadQuestions() {
   });
 }
 
-/* ---- notification centre ------------------------------------------------
- * Not a question: nothing waits on these and there is nothing to answer. The
- * bell's badge is the unread count; before /api/notifications has answered it
- * falls back to health's own count. Every string from the API is rendered as
- * text, and the one URL goes through forgeUrl(). */
 /* ---- durable pending decisions ------------------------------------------ */
-const decisionState = { items: [], unreadable: 0, migrationErrors: [], loaded: false, loading: false, error: null, focus: null };
+const decisionState = { items: [], unreadable: 0, migrationErrors: [], loaded: false, loading: false, dirty: false, error: null, focus: null };
 const decisionLabels = {
   awaiting_owner: "Awaiting owner", queued: "Queued", in_progress: "In progress",
   retry_needed: "Needs retry or result check", resolved: "Resolved",
@@ -12160,8 +12149,10 @@ function renderDecisions() {
   show($("decisions-history"), resolved.length > 0);
 }
 async function loadDecisions() {
-  if (decisionState.loading) return;
+  if (decisionState.loading) { decisionState.dirty = true; return; }
   decisionState.loading = true;
+  decisionState.dirty = false;
+  const revision = state.rev.decisions;
   try {
     const result = await getJson(API.decisions);
     decisionState.items = result.items;
@@ -12169,8 +12160,16 @@ async function loadDecisions() {
     decisionState.migrationErrors = result.migration_errors || [];
     decisionState.loaded = true;
     decisionState.error = null;
-  } catch (error) { decisionState.error = error.message; }
-  finally { decisionState.loading = false; renderDecisions(); }
+  } catch (error) {
+    decisionState.error = error.message;
+    if (!decisionState.dirty && revision === state.rev.decisions) {
+      // Retry on the next snapshot even if nothing changed while disconnected.
+      state.rev.decisions = null;
+      return;
+    }
+  } finally { decisionState.loading = false; renderDecisions(); }
+  // A newer snapshot may have arrived while this request was in flight.
+  if (decisionState.dirty || revision !== state.rev.decisions) await loadDecisions();
 }
 async function loadInquiry(chat, id) {
   const key = `${chat}/${id || ""}`;
@@ -12194,115 +12193,6 @@ async function loadInquiry(chat, id) {
       el("button", { type: "button", class: "btn btn-quiet", text: "Retry loading", onclick: () => loadInquiry(chat, id) }));
   }
 }
-
-async function loadNotifications() {
-  if (!decisionState.loaded) loadDecisions();
-  try {
-    const out = await getJson(API.notifications);
-    state.notices = { unread: Number(out.unread) || 0, items: Array.isArray(out.items) ? out.items : [] };
-    renderNotifications();
-    renderBell();
-    ok();
-  } catch (error) {
-    failBackground(`Could not load notifications: ${error.message}`, error);
-  }
-}
-
-function unreadNotices() {
-  if (state.notices) return state.notices.unread;
-  return Number(state.health && state.health.notifications_unread) || 0;
-}
-
-function renderBell() {
-  const n = unreadNotices();
-  const badge = $("bell-badge");
-  setText(badge, n > 99 ? "99+" : n);
-  show(badge, n > 0);
-  setAttr($("bell"), "aria-label", n > 0 ? `Notifications, ${n} unread` : "Notifications");
-}
-
-function noticeCoveredBy(qid) {
-  if (!qid) return null;
-  const short = shortId(qid);
-  const q = state.questions?.find((item) => item.id === qid);
-  if (q && q.status !== "open") {
-    return el("span", { text: `Question ${short} (resolved)` });
-  }
-  if (state.questions && !q) {
-    return el("span", { text: `Question ${short} (closed)` });
-  }
-  // Only the server's answerable_question supplies a response action. A
-  // historical association must not solicit an answer during a refresh race.
-  return el("span", { text: `Associated question ${short}` });
-}
-
-function noticeLink(link) {
-  if (!link) return null;
-  if (link.kind === "run") return el("a", { href: `#/runs/${encodeURIComponent(link.id)}`, text: `Run ${shortId(link.id)}` });
-  if (link.kind === "task") return el("a", { href: `#/tasks/${encodeURIComponent(link.id)}`, text: `Task ${shortId(link.id)}` });
-  if (link.kind === "url") {
-    const href = forgeUrl(link.url);
-    return href ? el("a", { href, target: "_blank", rel: "noopener noreferrer", text: "Open link" }) : null;
-  }
-  return null;
-}
-
-async function noticeAction(url, failure) {
-  try {
-    await postJson(url);
-    await loadNotifications();
-  } catch (error) {
-    fail(`${failure}: ${error.message}`);
-  }
-}
-
-function renderNotifications() {
-  const list = $("notifications-list");
-  const data = state.notices;
-  if (!data) return;
-  const items = data.items;
-  setText($("notifications-count"), items.length === 0 ? "All clear." : `${plural(data.unread, "unread", "unread")} of ${items.length}`);
-  show($("notifications-empty"), items.length === 0);
-  show($("notifications-read-all"), data.unread > 0);
-  clear(list);
-  for (const n of items) {
-    const at = when(n.last_at);
-    const questionLink = n.answerable_question ? el("a", {
-      href: `#/questions/${encodeURIComponent(n.answerable_question)}`,
-      text: "Open question to respond",
-    }) : null;
-    const subjectLink = noticeLink(n.link);
-    const link = questionLink || subjectLink;
-    const unread = !n.read_at;
-    /* The link itself is the one reliable tap target on a phone, but it is a
-       small piece of text at the end of the meta row - a tap on the message,
-       the timestamp, or the card's own padding landed on nothing. Forward
-       such a tap to the link's own click rather than duplicating what it
-       does (hash route vs. a new tab), and get out of the way of the
-       actions row: `.closest("a, button")` lets Mark read / Dismiss and the
-       link's own click keep behaving exactly as before. */
-    const card = el("li", { class: "notice", "data-sev": n.severity, "data-read": unread ? "0" : "1",
-      onclick: link ? (event) => { if (!event.target.closest("a, button")) link.click(); } : null },
-      linkify(el("div", { class: "notice-msg" }), n.message),
-      el("div", { class: "notice-meta" },
-        el("span", { text: { info: "Information", warn: "Warning", error: "Error" }[n.severity] || "Notification" }),
-        el("time", { datetime: n.last_at, title: at.title, text: at.text }),
-        n.count > 1 ? el("span", { text: `\u00d7${n.count}` }) : null,
-        el("span", { text: questionLink ? "Related open question" : "Notification · no reply here" }),
-        link,
-        questionLink ? subjectLink : noticeCoveredBy(n.covered_by)),
-      el("div", { class: "notice-actions" },
-        unread ? el("button", { class: "btn btn-quiet", type: "button", text: "Mark read",
-          onclick: () => noticeAction(API.notificationRead(n.id), "Could not mark read") }) : null,
-        el("button", { class: "btn btn-quiet", type: "button", text: "Dismiss",
-          onclick: () => noticeAction(API.notificationDismiss(n.id), "Could not dismiss") })));
-    list.append(card);
-  }
-}
-
-$("notifications-read-all").addEventListener("click", () =>
-  noticeAction(API.notificationsReadAll, "Could not mark all read"));
-
 /* A restart hands the address from one process to the next, and the gap is
    meant to be sub-second (see `bind_waiting` server-side) - a fetch landing
    in it is not a fault. Reported as an error it used to read
@@ -12412,7 +12302,6 @@ async function loadHealthOnce({ applyRevisions = false, explicit = false } = {})
     if (gen !== unreachable.gen) return;
     state.health = health;
     state.healthError = null;
-    renderBell();
     /* Through applyLoop rather than a bare render, so a loop that went quiet
        between ticks is confirmed here too: with the stream up, this interval
        is the only thing that asks. */
@@ -12634,7 +12523,7 @@ async function applyRevisions_(source) {
   const runsRev = source.runs_rev;
   const questionsRev = source.questions_rev;
   const talksRev = source.talks_rev;
-  const notificationsRev = source.notifications_rev;
+  const decisionsRev = source.decisions_rev;
   const jobs = [];
   let runDetailStale = false;
   if (queueRev !== state.rev.queue || runsRev !== state.rev.runs
@@ -12651,17 +12540,17 @@ async function applyRevisions_(source) {
 
   /* Same reason, read before the revisions are overwritten. */
   const taskStale = queueRev !== state.rev.queue || runsRev !== state.rev.runs
-    || questionsRev !== state.rev.questions;
+    || questionsRev !== state.rev.questions || decisionsRev !== state.rev.decisions;
   const dependenciesStale = queueRev !== state.rev.queue || questionsRev !== state.rev.questions;
-  const talkStale = queueRev !== state.rev.queue || talksRev !== state.rev.talks;
+  const talkStale = queueRev !== state.rev.queue || talksRev !== state.rev.talks
+    || decisionsRev !== state.rev.decisions;
   /* Row status is derived from tasks, decisions and questions as well as the
      transcript, so those moving refreshes the list with no new message. */
   const talkStatusStale = queueRev !== state.rev.queue || questionsRev !== state.rev.questions
-    || notificationsRev !== state.rev.notifications || runsRev !== state.rev.runs;
+    || decisionsRev !== state.rev.decisions || runsRev !== state.rev.runs;
 
-  if (notificationsRev !== state.rev.notifications || questionsRev !== state.rev.questions) {
-    state.rev.notifications = notificationsRev;
-    jobs.push(loadNotifications());
+  if (decisionsRev !== state.rev.decisions) {
+    state.rev.decisions = decisionsRev;
     jobs.push(loadDecisions());
   }
 
@@ -12798,7 +12687,6 @@ function parseRoute() {
   if (parts[0] === "settings") return { name: "settings", id: null };
   if (parts[0] === "questions") return { name: "questions", id: parts[1] ? decodeURIComponent(parts[1]) : null };
   if (parts[0] === "decisions") return { name: "decisions", id: null };
-  if (parts[0] === "notifications") return { name: "notifications", id: null };
   if (parts[0] === "chat" && parts[1]) {
     const params = new URLSearchParams((parts[4] || "").split("?")[1] || "");
     const turn = Number(parts[3]), message = Number((parts[4] || "").split("?")[0]);
@@ -13003,7 +12891,6 @@ function applyRoute() {
   show($("view-settings"), route.name === "settings");
   show($("view-decisions"), route.name === "decisions");
   show($("view-questions"), route.name === "questions");
-  show($("view-notifications"), route.name === "notifications");
   show($("view-talks"), listShown("talks"));
   show($("view-talk"), detailShown("talk"));
   show($("split-empty"), Boolean(split) && !split.detail);
@@ -14548,13 +14435,12 @@ async function boot() {
      to pick up whichever of health/runs landed second. */
   subscribe();
   await Promise.allSettled([
-    loadHealth(), loadRuns(), loadQueue(), loadQuestions(), loadTalks(), loadNotifications(),
+    loadHealth(), loadRuns(), loadQueue(), loadQuestions(), loadTalks(), loadDecisions(),
   ]);
   if (state.health) {
     // The first stream event (or stream-down health poll) establishes list
     // revisions through successful reads, rather than an unrelated health read.
     state.rev.questions = state.health.questions_rev;
-    state.rev.notifications = state.health.notifications_rev;
     state.rev.loop = state.health.loop_rev;
     if (state.health.loop) state.loop = state.health.loop;
   }

@@ -287,7 +287,6 @@ a { color: inherit; text-decoration: none; }
   color: var(--ink-2); cursor: pointer; font: inherit;
 }
 .icon-btn { position: relative; }
-.bell .badge { position: absolute; top: 2px; right: 0; background: var(--rust); color: var(--badge-ink, #fff); }
 .icon-btn svg { width: 20px; height: 20px; }
 .icon-btn[aria-current="page"] { color: var(--ink); background: var(--sunk); }
 
@@ -2528,27 +2527,6 @@ details.panel > summary + * { margin-top: var(--s2); }
   .report { max-height: none; white-space: pre-wrap; }
 }
 
-/* ---- notification centre ------------------------------------------------ */
-.notice-tools { display: flex; justify-content: flex-end; }
-.notices { display: flex; flex-direction: column; gap: var(--s3); list-style: none; margin: 0; padding: 0; }
-.notice {
-  display: flex; flex-direction: column; gap: var(--s2);
-  padding: var(--s3) var(--s4);
-  background: var(--surface); border: 1px solid var(--edge); border-left: 4px solid var(--ink-3);
-  border-radius: var(--radius);
-}
-.notice[data-sev="warn"] { border-left-color: var(--gold); }
-.notice[data-sev="error"] { border-left-color: var(--rust); }
-/* Read is shown by a sunk ground and the lighter weight below, never by
-   opacity: dimming text drops it under AA on paper. */
-.notice[data-read="1"] { background: var(--sunk); }
-.notice-msg { font-size: var(--t3); overflow-wrap: anywhere; }
-.notice[data-read="0"] .notice-msg { font-weight: 600; }
-.notice-meta { display: flex; flex-wrap: wrap; gap: var(--s3); align-items: center; font-size: var(--t2); color: var(--ink-3); }
-.notice-meta a { color: var(--ink-2); display: inline-flex; align-items: center; min-height: var(--tap); }
-.notice-actions { display: flex; flex-wrap: wrap; gap: var(--s2); }
-.notice-actions .btn { flex: 1 1 8rem; }
-
 /* ---- task detail ------------------------------------------------------- */
 .task-flow { list-style: none; margin: 0 0 var(--s4); padding: 0; display: flex; flex-direction: column; align-items: stretch; }
 .task-flow .flow-node { display: flex; flex-direction: column; gap: var(--s1); padding: var(--s3); background: var(--surface); border: 1px solid var(--line-2); border-radius: var(--radius-sm); color: var(--ink); text-decoration: none; min-width: 0; overflow-wrap: anywhere; }
@@ -2954,7 +2932,6 @@ details.panel > summary + * { margin-top: var(--s2); }
  *   chips on-ink  / tint   10.0                       9.4
  *   --stamp-ink on tint-rust   5.4                    5.1
  *   provisional stamp (--ink-3 on tint-rust, no opacity)   -     5.5
- *   --badge-ink on --rust (bell badge)   6.3          6.9
  *   #241d05 on --fill #ff7a1a (every filled button)   6.4  6.4
  *   alarm banner #fff on #7a0a0a (same in both)       11.2
  * Non-text (>= 3:1):
@@ -3009,7 +2986,6 @@ html:root, html:root[data-theme="light"] {
 
   --nerv-alarm: #b3150d;
   --stamp-ink: #b3150d;
-  --badge-ink: #fff;
   --nerv-grid: rgba(20, 17, 12, .06);
   --nerv-hex: rgba(20, 17, 12, .05);
   --nerv-scan: rgba(20, 17, 12, .035);
@@ -3053,7 +3029,6 @@ html:root, html:root[data-theme="light"] {
 
     --nerv-alarm: #e0201a;
     --stamp-ink: #ff4a3d;
-    --badge-ink: #000;
     --nerv-grid: rgba(255, 122, 26, .05);
     --nerv-hex: rgba(255, 122, 26, .10);
     --nerv-scan: rgba(0, 0, 0, .18);
@@ -3095,7 +3070,6 @@ html:root[data-theme="dark"] {
 
   --nerv-alarm: #e0201a;
   --stamp-ink: #ff4a3d;
-  --badge-ink: #000;
   --nerv-grid: rgba(255, 122, 26, .05);
   --nerv-hex: rgba(255, 122, 26, .10);
   --nerv-scan: rgba(0, 0, 0, .18);

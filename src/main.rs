@@ -612,7 +612,7 @@ enum Command {
         /// A file the panel references, copied in beside it; repeat for more.
         #[arg(long = "asset", requires = "panel")]
         assets: Vec<PathBuf>,
-        /// Repository, for the config that supplies the notify command.
+        /// Repository whose config supplies the default answer timeout.
         #[arg(long, default_value = ".")]
         repo: PathBuf,
         /// Reply to an open question of this run's instead of asking a new
@@ -1486,7 +1486,6 @@ async fn async_main() -> Result<()> {
     let is_web = matches!(cli.command, Some(Command::Web { .. }));
     IS_WEB.store(is_web, std::sync::atomic::Ordering::Relaxed);
     init_logging(cli.verbose, is_web);
-    magi::notices::install_pager();
     let interactive = std::io::stdout().is_terminal();
     if cli.no_color || std::env::var_os("NO_COLOR").is_some() || !interactive {
         report::set_color(false);
@@ -3337,7 +3336,7 @@ async fn ask_cmd(args: AskArgs) -> Result<()> {
     } else {
         budget
     };
-    match ask::ask_and_wait(&mut q, &store, &cfg.notify, budget).await? {
+    match ask::ask_and_wait(&mut q, &store, budget).await? {
         ask::Wait::Answered(answer) => {
             ask::deliver_answer(&store, &mut q, &answer, &mut std::io::stdout())?;
             Ok(())
@@ -3411,9 +3410,8 @@ fn ask_settle_cmd(
 /// asked, with nothing new to say.
 ///
 /// Mirrors `--thread`'s ownership check for the same reason - the record on
-/// disk says which run may still act on this question - but files no reply
-/// and sends no notification, because nothing happened that the owner does
-/// not already know about: the previous wait's slice simply ran out.
+/// disk says which run may still act on this question - but files no reply:
+/// the previous wait's slice simply ran out.
 ///
 /// The deadline enforced here is anchored on [`ask::Question::asked_at`],
 /// never on when this call happens to start - see [`ask::resume_wait`] for

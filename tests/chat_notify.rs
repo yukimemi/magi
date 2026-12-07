@@ -1186,9 +1186,7 @@ async fn attention_reports_coalesce_reopen_and_retry_without_replaying_prose() {
         vec![w.talk_id.clone()]
     );
     let notice = store
-        .list()
-        .into_iter()
-        .find(|n| n.key == format!("task:{}", task.id))
+        .get(&magi::notices::id_of(&format!("task:{}", task.id)))
         .unwrap();
     assert_eq!(notice.delivered, notice.generation);
     // Simulate termination after the talk write but before the outbox receipt.
@@ -1371,7 +1369,7 @@ async fn attention_reports_cancel_parked_run_failures_before_delivery() {
             magi::notice_delivery::sweep(&w.queue, &w.talks, w.tmp.path(), w.tmp.path());
         }
         let saved = store.get(&n.id).unwrap();
-        assert!(!saved.unread());
+        assert!(!saved.pending());
         assert_eq!(saved.delivered, saved.generation);
         assert!(w.talks.get("notice-run-parked-run").is_err());
         assert!(drafts(&w).is_empty());
@@ -1396,7 +1394,7 @@ async fn attention_reports_defer_unknown_runs_and_cancel_resumed_legacy_failures
     let sweep = || magi::notice_delivery::sweep(&w.queue, &w.talks, w.tmp.path(), w.tmp.path());
     sweep();
     assert!(
-        store.get(&n.id).unwrap().unread(),
+        store.get(&n.id).unwrap().pending(),
         "lookup failure never proves clearance"
     );
     let dir = w.tmp.path().join("runs/run-unknown");
@@ -1411,29 +1409,26 @@ async fn attention_reports_defer_unknown_runs_and_cancel_resumed_legacy_failures
     legacy.as_object_mut().unwrap().remove("delivered");
     std::fs::write(path, serde_json::to_vec(&legacy).unwrap()).unwrap();
     sweep();
-    assert!(!store.get(&n.id).unwrap().unread());
+    assert!(!store.get(&n.id).unwrap().pending());
     assert!(w.talks.get("notice-run-run-unknown").is_err());
     assert!(drafts(&w).is_empty());
 }
 
 #[tokio::test]
-async fn attention_reports_preserve_pending_outbox_and_page_recurrences_once() {
+async fn attention_reports_preserve_pending_outbox_and_recurrent_causes() {
     let _home = common::home_lock().await;
     let w = world();
     let store = magi::notices::Notices::at(w.tmp.path().join("notifications"));
     let start = jiff::Timestamp::now();
-    let sent = std::cell::RefCell::new(Vec::new());
     let raise = |cause| {
-        magi::notices::raise_in_with(
+        magi::notices::raise_in(
             w.tmp.path(),
             magi::notices::Notice::warn("global:failure", "same cause").since(Some(cause)),
-            &|page| sent.borrow_mut().push(page),
         )
     };
     raise(start);
     raise(start);
     raise(start + std::time::Duration::from_secs(1));
-    assert_eq!(sent.borrow().len(), 2, "one notify decision per cause");
     for i in 0..magi::notices::CAP {
         store
             .raise(magi::notices::Notice::warn(
@@ -1442,11 +1437,13 @@ async fn attention_reports_preserve_pending_outbox_and_page_recurrences_once() {
             ))
             .unwrap();
     }
-    assert_eq!(
-        store.list().len(),
-        magi::notices::CAP + 1,
-        "pending deliveries cannot be evicted"
-    );
+    let first = store.get(&magi::notices::id_of("global:failure")).unwrap();
+    assert!(first.pending());
+    assert_eq!(first.generation, 2);
+    for i in 0..magi::notices::CAP {
+        let id = magi::notices::id_of(&format!("pending:{i}"));
+        assert!(store.get(&id).unwrap().pending());
+    }
 }
 
 #[tokio::test]
@@ -1491,7 +1488,7 @@ async fn attention_reports_keep_release_failures_after_merge_until_explicitly_cl
     std::fs::write(dir.join("run.json"), serde_json::to_vec(&record).unwrap()).unwrap();
     magi::notice_delivery::sweep(&w.queue, &w.talks, w.tmp.path(), w.tmp.path());
     assert_eq!(w.talks.get(&chat.id).unwrap().pending, pending);
-    assert!(!store.get(&notice.id).unwrap().unread());
+    assert!(!store.get(&notice.id).unwrap().pending());
 }
 
 #[tokio::test]
@@ -1524,8 +1521,7 @@ async fn retired_run_questions_do_not_hide_a_later_failure_in_the_same_pass() {
         .unwrap(),
     )
     .unwrap();
-    let pages = std::cell::RefCell::new(Vec::new());
-    magi::notices::raise_in_with(
+    magi::notices::raise_in(
         w.tmp.path(),
         magi::notices::Notice::error("run:run-later", "Later gate failure")
             .about(["run-later"])
@@ -1533,12 +1529,6 @@ async fn retired_run_questions_do_not_hide_a_later_failure_in_the_same_pass() {
             .link(magi::notices::Link::Run {
                 id: "run-later".into(),
             }),
-        &|page| pages.borrow_mut().push(page),
-    );
-    assert_eq!(
-        pages.borrow().len(),
-        1,
-        "a retired decision cannot suppress the later failure's notifier"
     );
     magi::notice_delivery::sweep(&w.queue, &w.talks, w.tmp.path(), w.tmp.path());
     assert!(
@@ -1567,18 +1557,14 @@ async fn attention_reports_deliver_new_holds_after_history_pruning() {
     let sweep = || magi::notice_delivery::sweep(&w.queue, &w.talks, w.tmp.path(), w.tmp.path());
     sweep();
     let first = store
-        .list()
-        .into_iter()
-        .find(|n| n.key == format!("task:{}", task.id))
+        .get(&magi::notices::id_of(&format!("task:{}", task.id)))
         .unwrap();
     let before = w.talks.get(&w.talk_id).unwrap().notified.len();
     for i in 0..=magi::notices::CAP {
-        store
-            .raise(magi::notices::Notice::info(
-                &format!("history:{i}"),
-                "history",
-            ))
-            .unwrap();
+        let mut history = magi::notices::Notice::info(&format!("history:{i}"), "history");
+        history.delivered = history.generation;
+        history.read_at = Some(history.last_at);
+        store.raise(history).unwrap();
     }
     assert!(
         store.get(&first.id).is_err(),
@@ -1591,10 +1577,6 @@ async fn attention_reports_deliver_new_holds_after_history_pruning() {
     let second = store.get(&first.id).unwrap();
     assert_eq!(second.generation, 1);
     assert_ne!(second.delivery_id, first.delivery_id);
-    // Isolate the task notice from the unrelated history drafts.
-    for n in store.list().into_iter().filter(|n| n.id != first.id) {
-        store.mark_read(&n.id).unwrap();
-    }
     sweep();
     assert!(drafts(&w).contains("second hold"));
     assert_eq!(w.talks.get(&w.talk_id).unwrap().notified.len(), before + 1);
@@ -1603,11 +1585,11 @@ async fn attention_reports_deliver_new_holds_after_history_pruning() {
     std::fs::write(path, serde_json::to_vec(&second).unwrap()).unwrap();
     sweep();
     assert_eq!(w.talks.get(&w.talk_id).unwrap().notified.len(), before + 1);
-    assert!(!store.get(&second.id).unwrap().unread());
+    assert!(!store.get(&second.id).unwrap().pending());
 }
 
 #[tokio::test]
-async fn attention_reports_page_new_run_passes_after_legacy_read_history() {
+async fn attention_reports_deliver_new_run_passes_after_legacy_read_history() {
     let _home = common::home_lock().await;
     for stopped in [false, true] {
         let w = world();
@@ -1643,8 +1625,8 @@ async fn attention_reports_page_new_run_passes_after_legacy_read_history() {
             serde_json::to_vec(&legacy).unwrap(),
         )
         .unwrap();
-        // The first producer replay after upgrade must not page old history.
-        assert!(!store.raise_paged(notice()).unwrap().1);
+        // The first producer replay after upgrade must not deliver old history.
+        assert!(!store.raise(notice()).unwrap().pending());
         // Restore the legacy fixture to exercise a new pass as the first raise.
         std::fs::write(
             store.root().join(format!("{id}.json")),
@@ -1669,12 +1651,12 @@ async fn attention_reports_page_new_run_passes_after_legacy_read_history() {
         task.chat = Some(w.talk_id.clone());
         task.start(run.id.clone());
         w.queue.put(&mut task).unwrap();
-        assert!(store.raise_paged(new_notice.clone()).unwrap().1);
-        assert!(!store.raise_paged(new_notice).unwrap().1);
+        assert_eq!(store.raise(new_notice.clone()).unwrap().generation, 2);
+        assert_eq!(store.raise(new_notice).unwrap().generation, 2);
         magi::notice_delivery::sweep(&w.queue, &w.talks, w.tmp.path(), w.tmp.path());
         assert!(drafts(&w).contains(&run.id));
         assert_eq!(w.talks.get(&w.talk_id).unwrap().notified.len(), 1);
-        assert!(!store.get(&id).unwrap().unread());
+        assert!(!store.get(&id).unwrap().pending());
     }
 }
 
@@ -1760,7 +1742,9 @@ async fn semantic_automatic_sources_share_receipts_without_settling_decisions() 
             "held, failed and completion are one failure"
         );
         assert!(w.queue.get(&task.id).unwrap().chat_notice.is_some());
-        assert!(notices.list().iter().all(|n| !n.unread()));
+        for key in [format!("task:{}", task.id), format!("run:{}", run.id)] {
+            assert!(!notices.get(&magi::notices::id_of(&key)).unwrap().pending());
+        }
         notices
             .raise(magi::notices::run_stopped(&run.id, &run))
             .unwrap();

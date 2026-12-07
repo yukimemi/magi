@@ -25,9 +25,8 @@ work session. Granting the common Git *directory* also permits other Git metadat
 writes, including refs and sibling worktree administration. Directory-level
 permission is broader than a single lock file and is deliberately documented.
 
-Only `questions` and `notifications` are added from the control plane. Queue,
-run and chat stores and the state root are not added. Notification webhooks
-remain best effort.
+Only `questions` and the chat outbox (`notifications`) are added from the
+control plane. Queue, run and chat stores and the state root are not added.
 Deputies and chats keep their existing explicit, purpose-specific
 grants and do not gain repository metadata access through this policy.
 

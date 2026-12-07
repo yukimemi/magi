@@ -813,12 +813,13 @@ fn reconcile_notices(home: &Path, tasks: &[Task]) {
                 .cause(crate::notices::id_of(&ids.join(","))),
         );
     }
-    for notice in store.list() {
+    for notice in store.all() {
         if notice.key.starts_with(NOTICE_PREFIX)
+            && notice.dismissed_at.is_none()
             && !live.contains(&notice.id)
-            && let Err(e) = store.dismiss(&notice.id)
+            && let Err(e) = store.retire(&notice.id)
         {
-            tracing::warn!("landing audit: dismiss {}: {e:#}", notice.id);
+            tracing::warn!("landing audit: retire {}: {e:#}", notice.id);
         }
     }
 }
@@ -1343,7 +1344,7 @@ mod tests {
         );
         assert!(current_note(&queue.get(&investigation.id).unwrap()).is_none());
 
-        let seen = notices.list();
+        let seen = notices.all();
         assert_eq!(seen.len(), 1);
         assert!(seen[0].message.contains(&empty.id));
         let generation = seen[0].generation;
@@ -1354,7 +1355,7 @@ mod tests {
             })
             .unwrap();
         audit_pass(&f.home, Limits::default(), MAX_PER_PASS).await;
-        assert_eq!(notices.list()[0].generation, generation);
+        assert_eq!(notices.get(&seen[0].id).unwrap().generation, generation);
 
         queue
             .modify(&empty.id, |task| {
@@ -1363,7 +1364,7 @@ mod tests {
             })
             .unwrap();
         audit_pass(&f.home, Limits::default(), MAX_PER_PASS).await;
-        assert!(notices.list().is_empty());
+        assert!(!notices.get(&seen[0].id).unwrap().pending());
     }
 
     #[tokio::test]
@@ -1375,7 +1376,7 @@ mod tests {
         let b = f.done_task(&queue, f.run(&sha), false);
         audit_pass(&f.home, Limits::default(), MAX_PER_PASS).await;
         let notices = Notices::at(f.home.join("notifications"));
-        let notice = notices.list().pop().unwrap();
+        let notice = notices.all().pop().unwrap();
         assert_eq!(notice.subjects.len(), 2);
         let talks = crate::talk::Talks::at(f.home.join("talks"));
         let id = format!("notice-{}", notice.id);
@@ -1385,7 +1386,7 @@ mod tests {
         crate::notice_delivery::sweep(&queue, &talks, &f.home, &f.repo);
         let saved = notices.get(&notice.id).unwrap();
         assert_eq!(saved.delivered, saved.generation);
-        assert!(!saved.unread());
+        assert!(!saved.pending());
         let pending = talks.get(&id).unwrap().pending;
         assert!(pending.contains(&a.id));
         assert!(pending.contains(&b.id));

@@ -125,9 +125,9 @@ async fn foreign_checkout_moved_during_review_is_held_with_fixes_preserved() {
     assert!(runner.state.events.iter().any(|e| e.node == "foreign-checkout"
         && e.message.contains("branch moved") && e.message.contains("merge --ff-only")
         && e.message.contains(&winner.branch)));
-    assert!(magi::notices::Notices::open().list().iter().any(|n|
-        n.key == format!("foreign-checkout:{}", runner.state.id)
-            && n.message.contains("merge --ff-only")));
+    let key = format!("foreign-checkout:{}", runner.state.id);
+    let notice = magi::notices::Notices::open().get(&magi::notices::id_of(&key)).unwrap();
+    assert!(notice.message.contains("merge --ff-only"));
 }
 }
 

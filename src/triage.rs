@@ -109,10 +109,7 @@ const SEAT: &str = "triage";
 /// How long a [`HoldSource::Manual`] hold sits untouched before triage asks
 /// whether it is still wanted.
 ///
-/// A judgement call, not a `magi.toml` setting - the same reasoning
-/// `ask::REPLY_QUIET_WINDOW` documents for itself: there is no operator
-/// preference for "how long is too long to ignore my own hold" that a
-/// per-repository config could be *right* about. Seven days is long enough
+/// A judgement call, not a `magi.toml` setting. Seven days is long enough
 /// that an ordinary multi-day hold (waiting on a dependency, waiting on the
 /// operator's own schedule) never gets nagged, and short enough that a hold
 /// nobody has looked at in a week surfaces again rather than aging into the
@@ -1626,22 +1623,17 @@ fn resume_disk_task(
     task.resume_disk_wait();
     queue.commit_disk_wait(task, &expected)?;
     let notices = crate::notices::Notices::at(home.join("notifications"));
-    let keys = [
-        format!("disk-recovered:{}", task.id),
-        format!("disk:{}", repo_for(task).display()),
-        format!("task:{}", task.id),
-    ];
+    let retire = |key: String| {
+        let _ = notices.retire(&crate::notices::id_of(&key));
+    };
+    retire(format!("disk-recovered:{}", task.id));
+    retire(format!("task:{}", task.id));
     let repo_waiting = queue
         .list()
         .iter()
         .any(|other| other.repo == task.repo && disk_wait_eligible(other));
-    for notice in notices.list() {
-        if notice.key == keys[0]
-            || notice.key == keys[2]
-            || (!repo_waiting && notice.key == keys[1])
-        {
-            let _ = notices.dismiss(&notice.id);
-        }
+    if !repo_waiting {
+        retire(format!("disk:{}", repo_for(task).display()));
     }
     Ok(candidate.is_some())
 }
@@ -2014,7 +2006,7 @@ mod tests {
         let mut t = disk_task(dir.path().to_owned());
         queue.put(&mut t).unwrap();
         let notices = crate::notices::Notices::at(dir.path().join("notifications"));
-        let before = serde_json::to_value(notices.list()).unwrap();
+        let before = serde_json::to_value(notices.all()).unwrap();
         let start = Timestamp::now();
         let probes = std::cell::Cell::new(0);
         for seconds in [0, 1, 10, 60, 61, 120] {
@@ -2038,7 +2030,7 @@ mod tests {
             "resource probes are bounded to one per minute"
         );
         assert!(questions.list().is_empty());
-        assert_eq!(serde_json::to_value(notices.list()).unwrap(), before);
+        assert_eq!(serde_json::to_value(notices.all()).unwrap(), before);
         let recovered = run_once_with_probe(
             &queue,
             &questions,
@@ -2430,7 +2422,9 @@ mod tests {
                 "Free some, then release it from the queue.",
             ))
             .unwrap();
-        notices.mark_read(&n.id).unwrap();
+        notices
+            .update(&n.id, crate::notices::Notice::acknowledge)
+            .unwrap();
         let before = notices.get(&n.id).unwrap();
         let report = run_once_with_probe(
             &queue,

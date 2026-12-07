@@ -94,8 +94,6 @@ pub async fn housekeep(
             }
             Err(e) => {
                 tracing::warn!("housekeep: fold due runs: {e:#}");
-                // Stable wording: the reason varies per pass, and a changed
-                // message would relight the bell on every retry.
                 crate::notices::raise_in(
                     home,
                     crate::notices::Notice::warn(
@@ -2339,7 +2337,7 @@ pub(crate) mod tests {
                 "{id} must be left exactly as it was found"
             );
         }
-        let notices = crate::notices::Notices::at(home.join("notifications")).list();
+        let notices = crate::notices::Notices::at(home.join("notifications")).all();
         let due_notice = notices
             .iter()
             .find(|n| n.key == format!("merged-unrecorded:{due_id}"))
@@ -2400,7 +2398,7 @@ pub(crate) mod tests {
         .await;
         assert_eq!(
             crate::notices::Notices::at(home.path().join("notifications"))
-                .list()
+                .all()
                 .len(),
             1
         );
@@ -2447,7 +2445,7 @@ pub(crate) mod tests {
             anyhow::bail!("injected forge authentication failure")
         })
         .await;
-        let after_first = notices.list().len();
+        let after_first = notices.all().len();
         assert_eq!(
             after_first, MAX_EXTERNAL_MERGE_CHECKS_PER_PASS,
             "the first pass checks exactly one cap's worth"
@@ -2457,7 +2455,7 @@ pub(crate) mod tests {
             anyhow::bail!("injected forge authentication failure")
         })
         .await;
-        let after_second = notices.list().len();
+        let after_second = notices.all().len();
         assert_eq!(
             after_second,
             ids.len(),

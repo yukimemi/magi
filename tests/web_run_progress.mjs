@@ -82,14 +82,14 @@ for (const [label, changes, expected] of [
   ['queue and question evidence', {queue_rev: 2, questions_rev: 2}, 1],
 ]) test(`revision delivery reconciles ${label}`, async () => {
   const reads = [];
-  const state = {rev: {runs: 1, queue: 1, questions: 1, talks: 1, notifications: 1}, stats: null,
-    route: {name: 'run'}, detail: {id: 'a'}, taskDetail: {}, talkDetail: {}};
+  const state = {rev: {runs: 1, queue: 1, questions: 1, talks: 1, decisions: 1}, stats: null,
+    talks: null, route: {name: 'run'}, detail: {id: 'a'}, taskDetail: {}, talkDetail: {}};
   const api = runInNewContext(`${revisionsCode}\n({applyRevisions_})`, {
     state, saidAt: 0, refreshReferences() {}, announce() {},
-    loadRuns() {}, loadQueue() {}, loadQuestions() {}, loadNotifications() {},
+    loadRuns() {}, loadQueue() {}, loadQuestions() {},
     loadRun: id => reads.push(id),
   });
-  await api.applyRevisions_({runs_rev: 2, queue_rev: 1, questions_rev: 1, talks_rev: 1, notifications_rev: 1, ...changes});
+  await api.applyRevisions_({runs_rev: 2, queue_rev: 1, questions_rev: 1, talks_rev: 1, decisions_rev: 1, ...changes});
   assert.equal(reads.length, expected);
 });
 test('stream reconnection observes liveness and failures keep a single fallback refresh', () => {

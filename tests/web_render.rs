@@ -2630,7 +2630,7 @@ async fn queue_row_click_previews_task_in_split_pane() {
 
 /// The Settings link is a `.rail-link` from 720px up; a phone reaches it
 /// through a gear in the header. It must be a real tap target that opens the
-/// view, not crowd the brand or bell, and never appear beside the rail link.
+/// view, not crowd the brand or theme toggle, and never appear beside the rail link.
 #[tokio::test]
 async fn settings_gear_is_reachable_on_a_phone_and_never_doubles_the_rail_link() {
     let Some(chrome) = cdp::find_chrome() else {
@@ -2779,7 +2779,7 @@ async fn settings_gear_is_reachable_on_a_phone_and_never_doubles_the_rail_link()
               const g = gear.getBoundingClientRect();
               if (g.width < 44 || g.height < 44) fails.push(`gear is ${g.width}x${g.height}, under 44px`);
               if (g.right > innerWidth + 1) fails.push("gear spills past the viewport");
-              for (const sel of [".brand", "#bell", "#theme-toggle"]) {
+              for (const sel of [".brand", "#theme-toggle"]) {
                 const e = document.querySelector(sel);
                 if (e && shown(e) && hit(g, e.getBoundingClientRect())) fails.push(`gear overlaps ${sel}`);
               }
@@ -2935,7 +2935,7 @@ async fn client_harness(browser: &mut cdp::Browser, page: &cdp::Page) {
     browser
         .wait_for(
             page,
-            "document.readyState !== 'loading' && !!document.getElementById('notifications-read-all')",
+            "document.readyState !== 'loading' && !!document.getElementById('decisions-list')",
             Duration::from_secs(30),
         )
         .await
@@ -8587,17 +8587,17 @@ async fn health_recovery_continues_while_revision_loader_is_pending() {
       const native = window.fetch;
       const snapshot = await (await native('/api/health')).json();
       for (const key of Object.keys(deck.state.rev)) deck.state.rev[key] = snapshot[key + '_rev'];
-      let calls = 0, notificationCalls = 0, release, notificationsHeld = true;
+      let calls = 0, decisionCalls = 0, release, decisionsHeld = true;
       const held = new Promise(resolve => { release = resolve; });
       window.fetch = async (url, init) => {
         if (String(url) === '/api/health') {
-          return new Response(JSON.stringify({...snapshot, notifications_rev: 'held-revision', recoveryMarker: ++calls}));
+          return new Response(JSON.stringify({...snapshot, decisions_rev: 'held-revision', recoveryMarker: ++calls}));
         }
-        if (String(url) === '/api/notifications') {
-          notificationCalls++;
+        if (String(url) === '/api/decisions') {
+          decisionCalls++;
           await held;
-          notificationsHeld = false;
-          return new Response(JSON.stringify({unread: 0, items: []}));
+          decisionsHeld = false;
+          return new Response(JSON.stringify({unreadable: 2, items: []}));
         }
         return native(url, init);
       };
@@ -8613,8 +8613,7 @@ async fn health_recovery_continues_while_revision_loader_is_pending() {
           const next = start(); requests.push(next);
           settled.push(await settledWithin(next));
         }
-        return {settled, calls, notificationCalls, notificationsHeld,
-          notificationsApplied: deck.state.notices !== null, marker: deck.state.health.recoveryMarker};
+        return {settled, calls, decisionCalls, decisionsHeld, marker: deck.state.health.recoveryMarker};
       } finally {
         release(); await Promise.allSettled(requests); window.fetch = native;
       }
@@ -8628,14 +8627,17 @@ async fn health_recovery_continues_while_revision_loader_is_pending() {
         result["calls"], 4,
         "poll, wake and Retry each read fresh health"
     );
-    assert_eq!(result["notificationCalls"], 1);
-    assert_eq!(result["notificationsHeld"], true);
-    assert_eq!(result["notificationsApplied"], false);
+    assert_eq!(result["decisionCalls"], 1);
+    assert_eq!(result["decisionsHeld"], true);
     assert_eq!(result["marker"], 4);
     browser
-        .wait_for(&page, "deck.state.notices !== null", Duration::from_secs(5))
+        .wait_for(
+            &page,
+            "document.getElementById('decisions-error').textContent.includes('2 records could not be read')",
+            Duration::from_secs(5),
+        )
         .await
-        .expect("held notifications still apply after release");
+        .expect("held decisions still apply after release");
     browser.close_page(&page).await;
 }
 

@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { test } from 'node:test';
 const source = readFileSync(new URL('../assets/ui/app.js', import.meta.url), 'utf8');
-const loaders = source.slice(source.indexOf('let questionOriginGeneration ='), source.indexOf('/* ---- notification centre'));
+const loaders = source.slice(source.indexOf('let questionOriginGeneration ='), source.indexOf('/* ---- durable pending decisions'));
 const flush = () => new Promise(resolve => setImmediate(resolve));
 function harness() {
   const requests = [], notices = [], renders = [];

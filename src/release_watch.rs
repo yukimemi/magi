@@ -444,15 +444,6 @@ pub(crate) fn quiet_effect_applied(home: &Path, q: &Question) -> Result<bool> {
     Ok(st.applied.contains(&q.id))
 }
 
-/// Resolve a release notification through its saved watch record, never its prose.
-pub(crate) fn question_for_notice(home: &Path, key: &str) -> Option<String> {
-    let pr = key.strip_prefix("release-pr:")?;
-    let state = Watcher::new(Box::new(GhForge), home.to_path_buf()).load(pr);
-    (pr_key(&state.url).as_deref() == Some(pr))
-        .then_some(state.question)
-        .flatten()
-}
-
 /// The task a release-watch question's answer could touch: the one that
 /// finished the run which opened the release pull request (`WatchState::run`).
 /// `None` when the record or the run is not known - then there is nothing to
@@ -519,7 +510,7 @@ pub(crate) fn deputy_brief(q: &Question, home: &Path) -> String {
             }
             HOLD => "stay quiet until a check or the head changes",
             LEAVE_IT => {
-                "stop watching this pull request and dismiss its notice. It does NOT \
+                "stop watching this pull request and cancel pending reports about it. It does NOT \
                  close the pull request"
             }
             RETRY => "run the failed release again from where it stopped",
@@ -1463,7 +1454,7 @@ impl Watcher {
                                 st.applied.push(q.id.clone());
                             }
                             let _ = Notices::at(self.home.join("notifications"))
-                                .dismiss(&notices::id_of(&notice_key(pr)));
+                                .retire(&notices::id_of(&notice_key(pr)));
                         }
                         // Abandoned or anything else: this failure stays held.
                         _ => st.held = Some(why),
@@ -1528,9 +1519,9 @@ impl Watcher {
             Some(Answer::Choice(c)) if c == LEAVE_IT => {
                 st.ignored = true;
                 if let Err(e) = Notices::at(self.home.join("notifications"))
-                    .dismiss(&notices::id_of(&notice_key(pr)))
+                    .retire(&notices::id_of(&notice_key(pr)))
                 {
-                    tracing::warn!("could not dismiss the notice for {pr}: {e:#}");
+                    tracing::warn!("could not retire the report for {pr}: {e:#}");
                 }
             }
             // `hold`, no answer, abandoned: quiet until something changes.
@@ -1546,7 +1537,7 @@ impl Watcher {
             return;
         }
         let _ =
-            Notices::at(self.home.join("notifications")).dismiss(&notices::id_of(&notice_key(pr)));
+            Notices::at(self.home.join("notifications")).retire(&notices::id_of(&notice_key(pr)));
         if let Some(id) = &st.question {
             let _ = self.questions().update(id, |q| {
                 q.abandon("the release pull request is no longer open");
@@ -1594,41 +1585,6 @@ mod tests {
             progress_at: progress,
             ..WatchState::default()
         }
-    }
-
-    #[test]
-    fn release_notice_uses_saved_question_and_checks_its_current_status() {
-        let dir = tempfile::tempdir().unwrap();
-        let watcher = Watcher::new(Box::new(GhForge), dir.path().to_path_buf());
-        let questions = Questions::at(dir.path().join("questions"));
-        let mut q = Question::new(
-            String::new(),
-            crate::bump::NOTICE_NODE.into(),
-            "release-watch".into(),
-            "Release?".into(),
-            String::new(),
-            Vec::new(),
-        );
-        questions.put(&mut q).unwrap();
-        let st = WatchState {
-            url: "https://example.invalid/o/r/pull/7".into(),
-            question: Some(q.id.clone()),
-            ..WatchState::default()
-        };
-        assert!(watcher.save("o/r#7", &st));
-        let n = Notice::warn("release-pr:o/r#7", "Release PR is waiting for approval.");
-        assert_eq!(
-            notices::answerable_question(&n, &questions),
-            Some(q.id.clone())
-        );
-        questions
-            .update(&q.id, |q| {
-                q.abandon("obsolete approval");
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(notices::answerable_question(&n, &questions), None);
-        assert_eq!(question_for_notice(dir.path(), "release-pr:o/r#8"), None);
     }
 
     #[test]
@@ -1891,7 +1847,7 @@ mod tests {
         assert_eq!(qs[0].node, crate::bump::NOTICE_NODE);
         assert!(qs[0].detail.contains("win") && qs[0].detail.contains(URL));
         assert_eq!(qs[0].choices, vec![RERUN_AGAIN, HOLD, LEAVE_IT]);
-        let ns = Notices::at(dir.path().join("notifications")).list();
+        let ns = Notices::at(dir.path().join("notifications")).all();
         assert_eq!(ns.len(), 1);
         assert_eq!(ns[0].key, "release-pr:o/r#7");
         assert_eq!(
@@ -2037,7 +1993,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hold_and_silence_do_not_reask_and_leave_it_dismisses() {
+    async fn hold_and_silence_do_not_reask_and_leave_it_retires_the_report() {
         let (d, fake, w, id) = escalated().await;
         answer(&w, &id, HOLD);
         let repo = PathBuf::from("/nowhere");
@@ -2051,8 +2007,9 @@ mod tests {
         let (d2, _f2, w2, id2) = escalated().await;
         answer(&w2, &id2, LEAVE_IT);
         w2.lap(std::slice::from_ref(&repo), 3600, 3000, &no).await;
-        let ns = Notices::at(d2.path().join("notifications")).list();
-        assert!(ns.is_empty(), "dismissed notices are hidden");
+        let store = Notices::at(d2.path().join("notifications"));
+        let notice = store.get(&notices::id_of("release-pr:o/r#7")).unwrap();
+        assert!(!notice.pending());
         drop(d);
     }
 
@@ -2112,9 +2069,10 @@ mod tests {
         assert!(st.ignored, "watching stopped");
         assert_eq!(st.applied, vec![id.clone()], "applied exactly once");
         assert!(
-            Notices::at(d.path().join("notifications"))
-                .list()
-                .is_empty()
+            !Notices::at(d.path().join("notifications"))
+                .get(&notices::id_of("release-pr:o/r#7"))
+                .unwrap()
+                .pending()
         );
         assert_eq!(fake.reruns.lock().unwrap().len(), 1, "no extra rerun");
         assert_eq!(w.questions().list().len(), 1, "no second question");
@@ -2153,9 +2111,10 @@ mod tests {
         let repo = PathBuf::from("/nowhere");
         w.lap(&[repo], 3600, 5000, &(|| false)).await;
         assert!(
-            Notices::at(d.path().join("notifications"))
-                .list()
-                .is_empty()
+            !Notices::at(d.path().join("notifications"))
+                .get(&notices::id_of("release-pr:o/r#7"))
+                .unwrap()
+                .pending()
         );
         assert!(w.questions().list().iter().all(|q| !q.status.open()));
         assert!(w.stored().is_empty());
@@ -2648,34 +2607,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_merge_failure_pages_after_the_approval_notice_was_delivered() {
+    async fn a_merge_failure_delivers_after_the_approval_notice_was_delivered() {
         let (dir, fake, w) = rig();
         *fake.local.lock().unwrap() = true;
         *fake.snap.lock().unwrap() = Some(open(vec![]));
         let repo = PathBuf::from("/nowhere");
         w.lap(std::slice::from_ref(&repo), 60, 1, &|| false).await;
         let store = Notices::at(dir.path().join("notifications"));
-        let approval = store.list().pop().unwrap();
+        let approval = store.get(&notices::id_of("release-pr:o/r#7")).unwrap();
         assert_eq!(approval.cause.as_deref(), Some("approval:h1"));
         // A chat receipt leaves the outbox read; the same key must relight
         // when the approved merge itself fails, despite identical severity.
-        store.mark_read(&approval.id).unwrap();
+        store.update(&approval.id, Notice::acknowledge).unwrap();
         let question = w.questions().list().pop().unwrap();
         answer(&w, &question.id, land::APPROVE);
         *fake.merge_fails.lock().unwrap() = true;
         w.lap(std::slice::from_ref(&repo), 60, 2, &|| false).await;
         let failure = store.get(&approval.id).unwrap();
-        assert!(failure.unread());
+        assert!(failure.pending());
         assert_eq!(failure.generation, approval.generation + 1);
         assert_eq!(failure.cause.as_deref(), Some("merge-failed:h1"));
         assert!(failure.message.contains("could not be merged"));
-        store.mark_read(&failure.id).unwrap();
+        store.update(&failure.id, Notice::acknowledge).unwrap();
         let restarted = Watcher::new(Box::new(fake.clone()), dir.path().to_path_buf());
         restarted
             .lap(std::slice::from_ref(&repo), 60, 3, &|| false)
             .await;
         assert_eq!(fake.merges.lock().unwrap().len(), 1);
-        assert!(!store.get(&approval.id).unwrap().unread());
+        assert!(!store.get(&approval.id).unwrap().pending());
         assert_eq!(
             store.get(&approval.id).unwrap().generation,
             failure.generation
@@ -2752,7 +2711,7 @@ mod tests {
         // Later laps change nothing: no retry, no second question.
         w.lap(std::slice::from_ref(&repo), 60, 2, &no).await;
         assert_eq!(w.questions().list().len(), 1);
-        let ns = Notices::at(d.path().join("notifications")).list();
+        let ns = Notices::at(d.path().join("notifications")).all();
         assert_eq!(ns.len(), 1);
         assert_eq!(
             ns[0].link,
@@ -2986,7 +2945,7 @@ mod tests {
         let (d, _fake, w) = rig();
         let job = Job::new("1.0.0", URL, "deadbeef");
         w.raise_released("o/r#7", URL, &job);
-        let ns = Notices::at(d.path().join("notifications")).list();
+        let ns = Notices::at(d.path().join("notifications")).all();
         assert_eq!(ns.len(), 1);
         assert_eq!(ns[0].key, "release-done:o/r#7");
         assert_eq!(

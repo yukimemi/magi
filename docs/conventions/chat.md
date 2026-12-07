@@ -123,7 +123,7 @@ state (`Owner` = owner, `Paused` = attention, `Runnable` = waiting); a bare or
   map lookup. No forge call, agent call or transcript read. The parsed row cache
   keeps only the goal counts.
 - **Refresh.** `app.js` reloads the Chat list whenever queue, question or
-  notification revisions move, not only `talks_rev`.
+  decision revisions move, not only `talks_rev`.
 - **Needs owner filter.** `page_ids` lists a chat owing a decision with the open
   ones even when closed, so the client filter over loaded rows never depends on
   walking closed history for decisions. Closed goal headers are bounded reads;
@@ -158,9 +158,8 @@ config continues to come from the remote base commit.
 
 `src/notices.rs` is a durable outbox for facts, never an owner decision.
 `notice_delivery::sweep` runs after task decision and completion reconciliation,
-before `chat_notify::start_turns` / `consult::drain_turns`. Producers record through
-`notices::raise` / `raise_in` / `raise_with`; explicit release-bump stores use
-`Notices::raise_with` for the same page decision, never an independent webhook.
+before `chat_notify::start_turns` / `consult::drain_turns`. Producers record
+facts in the outbox; they do not execute external commands.
 
 - Reuse `task_chat::destination`: reserve `Task::chat` under the task lock,
   release it before any talk operation, prefer the existing chat, reopen closed
@@ -169,7 +168,7 @@ before `chat_notify::start_turns` / `consult::drain_turns`. Producers record thr
   use `notice-operations`, one persistent conversation per home. Its first
   creation saves the daemon repo context; `begin_with_id` serializes creation.
 - Keys are kind + subject, never prose. `Notice::raise_again` alone decides
-  repeat paging for both chat delivery generations and `[notify]`: newer cause
+  whether to start another chat delivery generation: newer cause
   or severity rise, never wording changes. Stamp cause starts with `since`
   (task held_at, run pass started_at), rather than poll time. For legacy records
   without `since`, a cause starting after the saved `last_at` is new.
@@ -194,10 +193,9 @@ before `chat_notify::start_turns` / `consult::drain_turns`. Producers record thr
 - Automatic reports use a fixed English heading, scrubbed/defused/clipped facts,
   full task/run IDs, state and PR. The briefing permits investigation and summary;
   only an owner's request authorizes supported `magi task control` actions.
-- The bell/list remains as a compatibility view for deferred/unavailable
-  destinations and legacy records. Do not retire it while these remain visible.
-  `notifications_rev` is unchanged in the events tuple, HealthView and app.js
-  applyRevisions_/initial load; keep all three aligned if removing the UI later.
+- The historical `notifications` directory is internal. It has no list,
+  read or dismiss API. `decisions_rev` tracks task inquiries and their
+  migration records independently of attention report delivery.
 
 ## Telling the chat how a task it filed ended
 
@@ -532,8 +530,8 @@ untrusted text in an expandable element; links use the existing safe URL rendere
 turns) and `pending_messages_md` are transient Markdown ASTs for normalized MAGI
 sends. Parse `NoticeDisplay.facts`, never completion agent input or watched output.
 Other MAGI bodies may use Markdown unless they are an unrecognized completion
-template. Operator sends stay literal. Both notification surfaces use the shared
-Markdown DOM renderer, with literal fallback when an AST is absent.
+template. Operator sends stay literal. Chat uses the shared Markdown DOM
+renderer, with literal fallback when an AST is absent.
 
 Consultations also save `prompt::chat_consult_display` through
 `talk::queue_magi_display`: question facts and choices only, without the answer,

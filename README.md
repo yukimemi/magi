@@ -1210,26 +1210,15 @@ started on — the phone shows both turns stacked under the original summary —
 and it counts as one open question throughout, however many times you go back
 and forth. The one thing that changes: while your last word is waiting on the
 agent, the phone locks the answer buttons and says so, because there is
-nothing to decide until it replies. You won't be paged again for a reply that
-lands within five minutes of your own message — long enough to mean "still
-reading" — but a slower one still notifies, in case you stepped away.
+nothing to decide until it replies.
 
-Set `[notify] command` to be told out of band:
+### Where to find attention reports and decisions
 
-```toml
-[notify]
-command = ["ntfy", "publish", "magi", "{summary} — {url}"]
-```
-
-`{summary}`, `{run}` and `{url}` are substituted into the argv, never into a
-shell string, so a question containing `; rm -rf` stays one argument. `{url}`
-comes from `MAGI_WEB_URL`, which `magi web` prints at startup — a run cannot
-discover the address another process bound. Unless the configured URL already
-has a fragment, questions link to Questions and notices link to Notifications.
-Question notifications identify the question and how to answer it; a notice
-has no reply of its own. Related open questions have a separate response link
-in the notification centre. A notification that fails is logged
-and ignored: a broken webhook is not a reason to throw away an implementation.
+Open the task's chat for attention reports and **Pending decisions** for
+outstanding decisions. These replace the standalone Notifications center:
+there is no bell, notification list, or read/dismiss API. Magi no longer runs
+external paging commands or webhooks. Existing `[notify]` settings are ignored
+and can be removed; `[update] mode = "notify"` is unrelated.
 
 Attention reports (blocked/stopped runs, held tasks, disk holds, release bump
 failures and conductor updates) are delivered as free text to the related task's
@@ -1265,47 +1254,20 @@ To change course immediately, use `magi task release <id>` or `magi task rm <id>
 commands for holds whose reason contains `[triage:`. Do not answer the consumed
 question again.
 
-The notification store is a durable outbox. The daemon coalesces queued reports
-per chat, checks whether the cause cleared, and suppresses reports already
-covered by a related question or posted completion report. Read/dismissed legacy
-history does not replay; unread history is reconciled. Unavailable evidence or a
-failed delivery stays pending for retry. The bell/list remains a compatibility
-view for these pending and legacy records. Delivery marks reports read.
+No history migration is required. Magi keeps using its `notifications` store
+as a durable chat outbox. The daemon coalesces reports per chat and checks
+whether the cause cleared or a related question or completion report already
+covers it. Read or dismissed history does not replay. Pending actionable
+reports are delivered, and unavailable evidence or a failed delivery is retried.
 
 Every automatic delivery can spend a chat turn. Keys name kind + subject, never
 prose: repeated wording changes update evidence without another turn. A newer
-cause or severity escalation can page again. Legacy history without a cause
-timestamp pages when a new run pass starts after its saved last raise. Persisted
+cause or severity escalation can start a new delivery. Legacy history without a
+cause timestamp does so when a new run pass starts after its saved last raise. Persisted
 delivery identities distinguish recurrences after history pruning, while chat
 receipts make interrupted outbox acknowledgements safe to retry. Reports cannot start an unsent owner draft
 or count as owner approval. The chat investigates and summarizes; actions require
 an owner's request and the supported `magi task control` commands.
-
-The same page decision also fires `[notify]` once for a new cause or escalation,
-with the notice message as `{summary}` and its linked run as `{run}` (empty
-otherwise). A question covering that cause suppresses the second page. Release
-bump failures use this same decision rather than a separate webhook.
-
-A placeholder is replaced verbatim inside one argv element: nothing escapes it
-for JSON or anything else. For a Discord webhook, a naive
-`-d '{"content":"{summary}"}'` breaks on a summary containing a quote or a
-newline, so build the body in a wrapper that takes the summary as an argument:
-
-```sh
-#!/bin/sh
-# discord-notify.sh <summary> - Discord rejects content over 2000 characters
-body=$(jq -n --arg content "$1" '{content: $content}') || exit 1
-exec curl -sS -H 'Content-Type: application/json' -d "$body" "$DISCORD_WEBHOOK_URL"
-```
-
-```toml
-[notify]
-command = ["/path/to/discord-notify.sh", "{summary}"]
-```
-
-`curl --form-string "content={summary}"` also avoids hand-written JSON (unlike
-`-F`, it never reads a file for a value starting with `@` or `<`); that form
-has not been verified against Discord here.
 
 ## Landing it
 
@@ -1613,11 +1575,9 @@ Comments used to be the other one — since teravars 0.2.2 they are stripped
 before Tera renders, so a comment may quote `{{ ... }}` or `{% ... %}` freely.
 
 **Tables merge; arrays do not.** teravars appends arrays when it merges layers,
-which is wrong for every array magi has: `implementers` is an ordered list of
-seats, `verify.gate` is the commands to run, `notify.command` is an argv.
-Concatenating two of those produces something nobody wrote — three
-implementers from a machine's two and a repository's one, or an argv of
-`["ntfy", "publish", "curl", "-X"]`.
+which is wrong for an ordered list of seats or verification commands.
+Concatenating a machine's two implementers with a repository's one would
+start three implementers when neither configuration asked for that.
 
 So magi refuses it. Declare any given array in **exactly one layer**: either
 the machine states the roster and repositories override only scalars, or a
@@ -2383,8 +2343,8 @@ Delivery requires the daemon; pending outbox records survive a restart.
 
 ### Pending decisions in task chats
 
-The phone dock and desktop rail include **判断待ち** (Pending decisions), separate
-from notifications. Each actionable native inquiry retains its reason, task,
+The phone dock and desktop rail include **判断待ち** (Pending decisions).
+Each actionable native inquiry retains its reason, task,
 optional run, exact chat inquiry link, lifecycle status and outcome history.
 Delivery, opening or reading the chat, ordinary replies and newer messages never
 remove an unresolved decision. Informational deliveries do not create items.

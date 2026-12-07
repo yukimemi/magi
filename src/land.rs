@@ -1940,16 +1940,6 @@ async fn approval_gate(
                 format!("asking for merge approval ({})", fresh.short()),
             );
             state.save()?;
-            if let Err(e) = ask::notify(&state.config.notify, &fresh).await {
-                // A broken webhook is not a reason to lose the merge: the
-                // question is already on disk and the web UI already shows
-                // it, so the operator still has a way in.
-                tracing::warn!(
-                    "could not notify about merge approval question {}: {e:#} - \
-                     the web UI is the only surface for it now",
-                    fresh.short()
-                );
-            }
             fresh
         }
     };
@@ -3524,10 +3514,8 @@ fn red_merge_summary(repo_name: &str, pr: &PrState) -> Option<String> {
     })
 }
 
-/// After a merge that succeeded: record which checks were red and tell the
-/// operator. The decision to merge is already made; this only makes it audible.
-/// Best-effort - a broken notifier never fails the run.
-async fn announce_red_merge(state: &mut RunState, pr: &PrState) {
+/// Report red checks after a successful merge; this never changes the decision.
+fn announce_red_merge(state: &mut RunState, pr: &PrState) {
     let repo_name = repo_label(&state.repo, &pr.url);
     let Some(summary) = red_merge_summary(&repo_name, pr) else {
         return;
@@ -3536,12 +3524,7 @@ async fn announce_red_merge(state: &mut RunState, pr: &PrState) {
         rec.red_at_merge = pr.failing.clone();
     }
     state.event("land", summary.clone());
-    // The notice pages through `[notify]` itself, once, unless a question
-    // already carries the cause.
-    crate::notices::raise_with(
-        crate::notices::merged_red(&state.id, &summary),
-        &state.config.notify,
-    );
+    crate::notices::raise(crate::notices::merged_red(&state.id, &summary));
 }
 
 /// Run the loop against a real pull request until it merges or the budget runs
@@ -5174,7 +5157,7 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
                         // Only an arm left by an older build can get here.
                         // The wording is fixed so a repeat does not relight
                         // the notice.
-                        crate::notices::raise_with(
+                        crate::notices::raise(
                             crate::notices::Notice::warn(
                                 &format!("merged-unapproved-head:{}", state.id),
                                 "A pull request merged on a commit the owner did not approve; \
@@ -5183,7 +5166,6 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
                             .link(crate::notices::Link::Run {
                                 id: state.id.clone(),
                             }),
-                            &state.config.notify,
                         );
                     }
                 }
@@ -5409,7 +5391,7 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
                         pr_record.state = pr.state.as_str().to_owned();
                     }
                     state.event("land", format!("merged {} as `{subject}`", pr.url));
-                    announce_red_merge(state, &pr).await;
+                    announce_red_merge(state, &pr);
                     state.save()?;
                     write_pr_state_through(state, pr.state);
                     return Ok(pr);
@@ -5428,7 +5410,7 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
                         pr_record.state = pr.state.as_str().to_owned();
                     }
                     state.event("land", format!("merged {} as `{subject}`", pr.url));
-                    announce_red_merge(state, &pr).await;
+                    announce_red_merge(state, &pr);
                     state.save()?;
                     write_pr_state_through(state, pr.state);
                     return Ok(pr);
@@ -5873,9 +5855,6 @@ async fn hold_unrelated(state: &mut RunState, pr: &PrState, evidence: CiEvidence
     state.end_pass_parked(crate::run::ParkCause::Question);
     state.parked = true;
     state.save()?;
-    if let Err(e) = ask::notify(&state.config.notify, &q).await {
-        tracing::warn!("could not notify about CI hold: {e:#}");
-    }
     // A durable question and evidence are sufficient even if commenting fails.
     let body = stop_comment(
         &state.id,

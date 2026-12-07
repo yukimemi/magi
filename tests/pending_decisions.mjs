@@ -19,8 +19,8 @@ class Node {
 }
 const source = readFileSync(new URL('../assets/ui/app.js', import.meta.url), 'utf8');
 const html = readFileSync(new URL('../assets/ui/index.html', import.meta.url), 'utf8');
-const section = source.slice(source.indexOf('/* ---- durable pending decisions'), source.indexOf('async function loadNotifications()'));
-function fixture(getJson = async () => { throw new Error('offline'); }) {
+const section = source.slice(source.indexOf('/* ---- durable pending decisions'), source.indexOf('/* A restart hands'));
+function fixture(getJson = async () => { throw new Error('offline'); }, state = { rev: { decisions: 1 } }) {
   const nodes = new Map();
   const get = id => { if (!nodes.has(id)) nodes.set(id, new Node()); return nodes.get(id); };
   get('decisions-history').append(new Node('summary'));
@@ -33,7 +33,7 @@ function fixture(getJson = async () => { throw new Error('offline'); }) {
     $: get, show: (node, visible) => { node.hidden = !visible; },
     setText: (node, text) => { node.textContent = text; },
     renderNoticeDisplay: display => { const n = new Node(); n.textContent = display.facts; return n; },
-    getJson, API: { decisions: '/api/decisions' }, requestAnimationFrame: () => {},
+    state, getJson, API: { decisions: '/api/decisions' }, requestAnimationFrame: () => {},
   });
   return { ...api, get };
 }
@@ -108,6 +108,60 @@ test('partial loads and failed refreshes cannot claim complete current counts', 
   assert.match(fresh.get('talk-inquiry').textContent, /Retry loading/);
 });
 
+test('requests during a decision read coalesce into a fresh read even at the same revision', async () => {
+  let release;
+  const first = new Promise(resolve => { release = resolve; });
+  let reads = 0;
+  const f = fixture(async () => {
+    if (++reads === 1) return first;
+    return { items: [item('awaiting_owner')], unreadable: 0 };
+  });
+  const loading = f.loadDecisions();
+  await f.loadDecisions();
+  await f.loadDecisions();
+  release({ items: [], unreadable: 0 });
+  await loading;
+  assert.equal(reads, 2);
+  assert.equal(f.get('decision-badge-rail').textContent, '1');
+});
+
+test('a decision-only reconnect during the boot read updates the owner badge without opening Decisions', async () => {
+  let release;
+  const first = new Promise(resolve => { release = resolve; });
+  const next = { items: [item('awaiting_owner')], unreadable: 0 };
+  const state = { rev: { queue: 1, runs: 1, questions: 1, talks: 1, decisions: null },
+    stats: null, talks: null, route: { name: 'runs' }, taskDetail: {} };
+  let reads = 0;
+  const f = fixture(() => {
+    reads++;
+    if (reads === 1) return first;
+    if (reads === 2) throw new Error('offline');
+    return Promise.resolve(next);
+  }, state);
+  const live = source.slice(source.indexOf('async function applyRevisions_'), source.indexOf('/* ---- routing'));
+  const boot = source.slice(source.indexOf('async function boot()'), source.lastIndexOf('boot();'));
+  const events = {};
+  const noop = () => {};
+  const start = runInNewContext(`${live}\n${boot}\nboot`, {
+    state, API: { events: '/api/events' }, EventSource: class { addEventListener(k, fn) { events[k] = fn; } },
+    wirePressFeedback: noop, applyTheme: noop, currentTheme: noop, wire: noop, applyRoute: noop,
+    loadHealth: noop, loadRuns: noop, loadQueue: noop, loadQuestions: noop, loadTalks: noop,
+    loadDecisions: f.loadDecisions, renderRuns: noop, setInterval: noop, tickActive: noop,
+    HEALTH_MS: 1000, saidAt: 0, announce: noop,
+  });
+  const ready = start();
+  assert.equal(reads, 1);
+  const change = { data: JSON.stringify({ queue_rev: 1, runs_rev: 1, talks_rev: 1, questions_rev: 1, decisions_rev: 2 }) };
+  events.change(change);
+  release({ items: [], unreadable: 0 });
+  await ready;
+  assert.match(f.get('decisions-error').textContent, /offline/);
+  events.change(change);  // reconnect publishes the same revision
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.get('decision-badge-rail').textContent, '1');
+  assert.equal(f.get('decision-badge-rail').hidden, false);
+});
+
 test('navigation, title and decision product copy are English', () => {
   assert.doesNotMatch(section, /[\u3040-\u30ff\u3400-\u9fff]/u);
   assert.doesNotMatch(html.slice(html.indexOf('<section class="view" id="view-decisions"'), html.indexOf('<!-- QUESTIONS')), /[\u3040-\u30ff\u3400-\u9fff]/u);
@@ -131,13 +185,14 @@ test('dedicated pending list and stable inquiry link preserve encoded identities
   assert.equal(parse().inquiry, inquiry.id);
   assert.equal(link({ id: 'pending', chat: null }), null);
 });
-test('phone dock and rail point to pending decisions separately from notifications', () => {
-  const html = readFileSync(new URL('../assets/ui/index.html', import.meta.url), 'utf8');
+test('pending decisions stay reachable on phone and desktop without a legacy center', () => {
   assert.equal((html.match(/href="#\/decisions" data-nav="decisions"/g) || []).length, 2);
   assert.ok(html.includes('id="view-decisions"'));
   assert.ok(html.includes('id="decisions-history"'));
   assert.ok(html.includes('id="talk-inquiry"'));
-  assert.ok(html.includes('href="#/notifications"'));
+  assert.ok(!html.includes('href="#/notifications"'));
+  context.location.hash = '#/notifications';
+  assert.equal(parse().name, 'runs');
 });
 
 

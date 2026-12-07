@@ -26,10 +26,8 @@
 //! # Change notification
 //!
 //! A phone must not poll a full run list on a mobile link. `GET /api/events`
-//! is a server-sent stream carrying nothing but two revision numbers — the
-//! newest modification time in the queue and under the runs directory — so the
-//! client refetches only what moved. The browser's own SSE reconnection covers
-//! a sleeping phone; there is no session to lose.
+//! announces store revisions so clients refetch only what moved. Health carries
+//! the same revisions for clients without a working change stream.
 //!
 //! # Reading state must never take the server down
 //!
@@ -107,7 +105,6 @@ use crate::agent;
 use crate::ask::{self, Answer, Question, Questions};
 use crate::config::{AgentKind, Config, Update, UpdateMode};
 use crate::md;
-use crate::notices::{Notice, Notices};
 use crate::persona;
 use crate::persona_icon;
 use crate::proc::Quiet as _;
@@ -333,13 +330,24 @@ struct Delta {
     removed: Vec<String>,
 }
 
-fn notice_and_decision_stamps(ui: &Ui) -> std::io::Result<Stamps> {
-    let mut stamps = try_stamps(ui.notices.root(), false, true)?;
-    let inquiries = ui.home.join("notifications").join("task-inquiries");
-    for (id, stamp) in try_stamps(&inquiries, false, false)? {
-        stamps.insert(format!("decision:{id}"), stamp);
+/// Pending decisions come from native inquiries and the migration journal,
+/// not the attention outbox that shares their parent directory.
+fn decisions_revision(ui: &Ui) -> std::io::Result<u64> {
+    use std::hash::{Hash as _, Hasher as _};
+    let root = ui.home.join("notifications");
+    let inquiries = try_store_stamps(&root.join("task-inquiries"), false)?;
+    let mut hash = std::hash::DefaultHasher::new();
+    stamps_revision(&inquiries).hash(&mut hash);
+    let migration = root.join("task-chat-migration-v1");
+    for name in ["state.json", "last-error.txt"] {
+        let identity = match file_identity(&migration.join(name)) {
+            Ok(identity) => Some(identity),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        identity.hash(&mut hash);
     }
-    Ok(stamps)
+    Ok(hash.finish())
 }
 
 fn diff_stamps(previous: &Stamps, next: &Stamps, base: u64) -> Delta {
@@ -509,6 +517,17 @@ fn goal_identity(path: &FsPath) -> std::io::Result<GoalIdentity> {
 type Revisions = (u64, u64, u64, u64, u64, u64);
 type MonitorSnapshot = Option<(Revisions, [Stamps; 3])>;
 
+fn revision_payload(revisions: Revisions) -> serde_json::Value {
+    serde_json::json!({
+        "queue_rev": revisions.0,
+        "runs_rev": revisions.1,
+        "questions_rev": revisions.2,
+        "talks_rev": revisions.3,
+        "decisions_rev": revisions.4,
+        "loop_rev": revisions.5,
+    })
+}
+
 #[derive(Debug)]
 pub(crate) struct SharedMonitor {
     pub broadcaster: tokio::sync::broadcast::Sender<ChangeNotification>,
@@ -536,7 +555,6 @@ pub(crate) struct SharedMonitor {
 struct HealthIndex {
     runs: HashMap<String, (FileIdentity, bool)>,
     questions: Option<QuestionCounts>,
-    notices: Option<(u64, usize)>,
     #[cfg(test)]
     run_parses: usize,
 }
@@ -708,8 +726,8 @@ fn monitor_scan(ui: &Ui, previous: MonitorSnapshot) -> (Revisions, [Stamps; 3]) 
     } else {
         failed |= 1 << 3;
     }
-    if let Ok(next) = notice_and_decision_stamps(ui) {
-        rev.4 = stamps_revision(&next);
+    if let Ok(next) = decisions_revision(ui) {
+        rev.4 = next;
     } else {
         failed |= 1 << 4;
     }
@@ -849,14 +867,7 @@ impl SharedMonitor {
                     continue;
                 }
 
-                let mut payload = serde_json::json!({
-                    "queue_rev": revisions.0,
-                    "runs_rev": revisions.1,
-                    "questions_rev": revisions.2,
-                    "talks_rev": revisions.3,
-                    "notifications_rev": revisions.4,
-                    "loop_rev": revisions.5,
-                });
+                let mut payload = revision_payload(revisions);
 
                 if let (Some(base), Some(prev)) = (last_rev, prev_stamps.as_ref()) {
                     for (index, (key, rev)) in [
@@ -902,9 +913,6 @@ impl SharedMonitor {
 pub struct Ui {
     queue: Queue,
     questions: Questions,
-    /// `<home>/notifications`, the bell's own store. Derived from `home` in
-    /// [`Ui::new`] so no constructor signature had to grow.
-    notices: Notices,
     talks: Talks,
     runs: PathBuf,
     references: Arc<id_links::IndexCache>,
@@ -1016,7 +1024,6 @@ impl Ui {
         Self {
             queue,
             questions,
-            notices: Notices::at(home.join("notifications")),
             talks,
             runs,
             references: Arc::default(),
@@ -1780,13 +1787,6 @@ impl Ui {
             .route("/api/questions/{id}/panel/index.html", get(question_panel))
             .route("/api/questions/{id}/panel/{name}", get(question_asset))
             .route("/api/questions/{id}/asset/{name}", get(question_asset))
-            .route("/api/notifications", get(notifications_list))
-            .route("/api/notifications/read-all", post(notifications_read_all))
-            .route("/api/notifications/{id}/read", post(notification_read))
-            .route(
-                "/api/notifications/{id}/dismiss",
-                post(notification_dismiss),
-            )
             .route("/api/talks", get(talks_list).post(talk_post))
             .route("/api/talks/page", get(talks_page))
             .route("/api/talks/{id}", get(talk_detail).delete(talk_delete))
@@ -2601,11 +2601,8 @@ struct HealthView {
     questions_rev: u64,
     /// See [`HealthView::questions_rev`]. The standing chat's own store.
     talks_rev: u64,
-    /// See [`HealthView::questions_rev`]. The notification centre's store.
-    notifications_rev: u64,
-    /// Notifications nobody has read yet: the bell's badge before
-    /// `/api/notifications` has answered.
-    notifications_unread: usize,
+    /// Native inquiries and migration diagnostics, independent of chat delivery.
+    decisions_rev: u64,
     /// See [`HealthView::questions_rev`]. The loop's counter is the one that
     /// is not on disk anywhere, so a phone with no change stream has no other
     /// way to notice that the loop it is waiting on was started from another
@@ -3203,10 +3200,7 @@ fn refresh_health_config(ui: &Arc<Ui>) {
     });
 }
 
-fn health_counts(
-    ui: &Ui,
-    fallback_questions_rev: u64,
-) -> ApiResult<(usize, usize, usize, u64, usize)> {
+fn health_counts(ui: &Ui, fallback_questions_rev: u64) -> (usize, usize, usize) {
     let mut index = ui
         .monitor
         .health_index
@@ -3255,22 +3249,8 @@ fn health_counts(
                 .count(),
         });
     }
-    let notifications_rev =
-        stamps_revision(&notice_and_decision_stamps(ui).map_err(anyhow::Error::from)?);
-    if index
-        .notices
-        .is_none_or(|(rev, _)| rev != notifications_rev)
-    {
-        index.notices = Some((notifications_rev, ui.notices.count_unread()));
-    }
     let questions = index.questions.as_ref().unwrap();
-    Ok((
-        unreadable,
-        questions.open,
-        questions.owner,
-        notifications_rev,
-        index.notices.unwrap().1,
-    ))
+    (unreadable, questions.open, questions.owner)
 }
 
 async fn health(State(ui): State<Arc<Ui>>) -> ApiResult<Json<HealthView>> {
@@ -3285,13 +3265,9 @@ async fn health(State(ui): State<Arc<Ui>>) -> ApiResult<Json<HealthView>> {
         // is not reentrant, and a guard taken as a temporary there would still
         // be held when `loop_view` took it again.
         let loop_rev = ui.lock_loop().rev;
-        let (
-            runs_unreadable,
-            questions_open,
-            questions_needs_owner,
-            notifications_rev,
-            notifications_unread,
-        ) = health_counts(&ui, revisions.2)?;
+        let (runs_unreadable, questions_open, questions_needs_owner) =
+            health_counts(&ui, revisions.2);
+        let decisions_rev = decisions_revision(&ui).map_err(anyhow::Error::from)?;
         let ((cfg, config_observed, sizes, measured), update) = {
             let cache = ui
                 .monitor
@@ -3359,8 +3335,7 @@ async fn health(State(ui): State<Arc<Ui>>) -> ApiResult<Json<HealthView>> {
             runs_rev: revisions.1,
             questions_rev: revisions.2,
             talks_rev: revisions.3,
-            notifications_rev,
-            notifications_unread,
+            decisions_rev,
             loop_rev,
             runs_unreadable,
             questions_open,
@@ -8148,14 +8123,7 @@ async fn events(State(ui): State<Arc<Ui>>) -> impl IntoResponse {
             guard.as_ref().map(|(r, _)| *r)
         };
         if let Some(revisions) = initial_revisions {
-            let initial_payload = serde_json::json!({
-                "queue_rev": revisions.0,
-                "runs_rev": revisions.1,
-                "questions_rev": revisions.2,
-                "talks_rev": revisions.3,
-                "notifications_rev": revisions.4,
-                "loop_rev": revisions.5,
-            });
+            let initial_payload = revision_payload(revisions);
 
             if let Ok(event) = Event::default().event("change").json_data(initial_payload) {
                 if tx.send(event).await.is_err() {
@@ -8187,14 +8155,7 @@ async fn events(State(ui): State<Arc<Ui>>) -> impl IntoResponse {
                         guard.as_ref().map(|(r, _)| *r)
                     };
                     if let Some(revs) = revs {
-                        let payload = serde_json::json!({
-                            "queue_rev": revs.0,
-                            "runs_rev": revs.1,
-                            "questions_rev": revs.2,
-                            "talks_rev": revs.3,
-                            "notifications_rev": revs.4,
-                            "loop_rev": revs.5,
-                        });
+                        let payload = revision_payload(revs);
                         if let Ok(event) = Event::default().event("change").json_data(payload) {
                             if tx.send(event).await.is_err() {
                                 break;
@@ -8756,59 +8717,6 @@ fn question_origin_inputs(ui: &Ui, questions: &[Question]) -> ApiResult<Question
     let mut tasks: Vec<Task> = tasks.into_values().collect();
     tasks.sort_unstable_by(|a, b| b.priority.cmp(&a.priority).then_with(|| b.id.cmp(&a.id)));
     Ok((tasks, talks.into_values().collect(), watches))
-}
-
-/// `GET /api/notifications`: not dismissed, newest first, with the unread
-/// count so the badge and the list cannot disagree.
-async fn notifications_list(State(ui): State<Arc<Ui>>) -> ApiResult<Json<serde_json::Value>> {
-    blocking(move || {
-        let items = ui.notices.list();
-        let unread = items.iter().filter(|n| n.unread()).count();
-        let items: Vec<_> = items
-            .into_iter()
-            .map(|n| {
-                let question = crate::notices::answerable_question(&n, &ui.questions);
-                let mut item = serde_json::to_value(n)?;
-                item["answerable_question"] = serde_json::json!(question);
-                Ok(item)
-            })
-            .collect::<anyhow::Result<_>>()?;
-        Ok(Json(
-            serde_json::json!({ "unread": unread, "items": items }),
-        ))
-    })
-    .await
-}
-
-fn notice_error(e: anyhow::Error) -> ApiError {
-    // An unknown or malformed id and a vanished file are the same answer to
-    // the phone: that notification is gone.
-    ApiError::not_found(format!("{e:#}"))
-}
-
-/// `POST /api/notifications/{id}/read`.
-async fn notification_read(
-    State(ui): State<Arc<Ui>>,
-    Path(id): Path<String>,
-) -> ApiResult<Json<Notice>> {
-    blocking(move || ui.notices.mark_read(&id).map(Json).map_err(notice_error)).await
-}
-
-/// `POST /api/notifications/{id}/dismiss`.
-async fn notification_dismiss(
-    State(ui): State<Arc<Ui>>,
-    Path(id): Path<String>,
-) -> ApiResult<Json<Notice>> {
-    blocking(move || ui.notices.dismiss(&id).map(Json).map_err(notice_error)).await
-}
-
-/// `POST /api/notifications/read-all`.
-async fn notifications_read_all(State(ui): State<Arc<Ui>>) -> ApiResult<Json<serde_json::Value>> {
-    blocking(move || {
-        let changed = ui.notices.mark_all_read()?;
-        Ok(Json(serde_json::json!({ "marked": changed })))
-    })
-    .await
 }
 
 /// The body of `POST /api/questions/{id}/answer`.
@@ -12153,23 +12061,11 @@ mod tests {
             );
             task.id = format!("20261004-000000-{i:04x}");
             fx.queue().put(&mut task).unwrap();
-            // Notices has a production retention cap; seed up to that cap.
-            if i < crate::notices::CAP {
-                Notices::at(fx.home.path().join("notifications"))
-                    .raise(Notice::info(&format!("notice-{i}"), "notification"))
-                    .unwrap();
-            }
         }
         assert_eq!(fx.questions().list().len(), questions);
         assert_eq!(run_ids(&fx.runs()).len(), runs);
         assert_eq!(fx.talks().list().len(), items);
         assert_eq!(fx.queue().list().len(), items);
-        assert_eq!(
-            Notices::at(fx.home.path().join("notifications"))
-                .list()
-                .len(),
-            items.min(crate::notices::CAP)
-        );
     }
 
     #[tokio::test]
@@ -12302,7 +12198,7 @@ mod tests {
             previous = Some(costs);
         }
         // runs reads shared row inputs and probes process liveness; queue
-        // builds one blocker inventory; notifications reads its own store.
+        // builds one blocker inventory.
         // None discovers configuration or spawns git per item.
     }
 
@@ -12496,16 +12392,16 @@ mod tests {
     async fn list_request_cost_scopes_do_not_mix() {
         let (_tmp, repos, fx) = performance_fixture().await;
         seed_performance(&fx, &repos, 10, 0, 10);
-        let (questions, talks, notices) = tokio::join!(
+        let (questions, talks, decisions) = tokio::join!(
             fx.get("/api/questions"),
             fx.get("/api/talks"),
-            fx.get("/api/notifications")
+            fx.get("/api/decisions")
         );
         assert_eq!(request_counts(&questions).0, 1);
         // Cached summaries perform no config discovery or git work, even
         // alongside the questions request that still discovers config.
         assert_eq!(request_counts(&talks), (0, 0));
-        assert_eq!(request_counts(&notices), (0, 0));
+        assert_eq!(request_counts(&decisions), (0, 0));
     }
 
     #[tokio::test]
@@ -12533,7 +12429,7 @@ mod tests {
             "/api/runs?limit=300",
             "/api/queue",
             "/api/talks",
-            "/api/notifications",
+            "/api/decisions",
             "/api/health",
             "/api/stats",
             "/api/loop",
@@ -14531,41 +14427,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn notifications_resolve_live_questions_without_changing_saved_notices() {
-        let fx = Fixture::start().await;
-        let questions = Questions::at(fx.home.path().join("questions"));
-        let store = Notices::at(fx.home.path().join("notifications"));
-        let mut q = ask::Question::new(
-            "t1".into(),
-            "conduct".into(),
-            "conductor".into(),
-            "Continue?".into(),
-            String::new(),
-            Vec::new(),
-        );
-        questions.put(&mut q).unwrap();
-        let mut n = Notice::warn("task:t1", "Task t1 is held.");
-        n.covered_by = Some(q.id.clone());
-        let n = store.raise(n).unwrap();
-        let listed = fx.get("/api/notifications").await.json();
-        assert_eq!(listed["items"][0]["answerable_question"], q.id);
-        questions
-            .update(&q.id, |q| {
-                q.abandon("run gone");
-                Ok(())
-            })
-            .unwrap();
-        let listed = fx.get("/api/notifications").await.json();
-        assert!(listed["items"][0]["answerable_question"].is_null());
-        assert_eq!(store.get(&n.id).unwrap().covered_by, Some(q.id));
-        assert!(
-            !std::fs::read_to_string(store.root().join(format!("{}.json", n.id)))
-                .unwrap()
-                .contains("answerable_question")
-        );
-    }
-
-    #[tokio::test]
     async fn decisions_list_reports_unreadable_records_without_hiding_pending_items() {
         let fx = Fixture::start().await;
         let outbox = crate::task_inquiry::Outbox::at(fx.home.path());
@@ -14635,56 +14496,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn notifications_list_read_dismiss_and_health_agree() {
+    async fn legacy_notification_routes_are_absent_even_for_a_saved_delivery() {
         let fx = Fixture::start().await;
-        let store = Notices::at(fx.home.path().join("notifications"));
-        assert_eq!(fx.get("/api/notifications").await.json()["unread"], 0);
-        let rev0 = fx.get("/api/health").await.json()["notifications_rev"].clone();
-
-        let a = store.raise(Notice::warn("task:1", "held")).unwrap();
-        let b = store.raise(Notice::error("run:2", "blocked")).unwrap();
-
-        store
-            .raise(Notice::warn("deputy:deleted-question", "obsolete warning"))
+        let outbox = crate::notices::Notices::at(fx.home.path().join("notifications"));
+        let saved = outbox
+            .raise(crate::notices::Notice::warn("task:1", "held"))
             .unwrap();
-        let health = fx.get("/api/health").await.json();
-        assert_eq!(health["notifications_unread"], 2);
-        assert_ne!(
-            health["notifications_rev"], rev0,
-            "the badge must move live"
-        );
-
-        let listed = fx.get("/api/notifications").await.json();
-        assert_eq!(listed["unread"], 2);
-        assert_eq!(listed["items"].as_array().unwrap().len(), 2);
-        assert_eq!(listed["items"][0]["severity"], "error", "newest first");
-
-        let read = fx
-            .post(&format!("/api/notifications/{}/read", a.id), None)
-            .await;
-        assert_eq!(read.status, 200, "{}", read.body);
-        assert_eq!(fx.get("/api/notifications").await.json()["unread"], 1);
-
-        let gone = fx
-            .post(&format!("/api/notifications/{}/dismiss", b.id), None)
-            .await;
-        assert_eq!(gone.status, 200, "{}", gone.body);
-        let listed = fx.get("/api/notifications").await.json();
-        assert_eq!(listed["items"].as_array().unwrap().len(), 1);
-        assert_eq!(listed["unread"], 0);
-
-        store.raise(Notice::info("x", "again")).unwrap();
-        let all = fx.post("/api/notifications/read-all", None).await;
-        assert_eq!(all.status, 200, "{}", all.body);
-        assert_eq!(all.json()["marked"], 1);
+        assert_eq!(fx.get("/api/notifications").await.status, 404);
         assert_eq!(
-            fx.get("/api/health").await.json()["notifications_unread"],
-            0
+            fx.post("/api/notifications/read-all", None).await.status,
+            404
         );
-
-        let missing = fx.post("/api/notifications/nope/read", None).await;
-        assert_eq!(missing.status, 404, "{}", missing.body);
-        assert!(missing.json()["error"].is_string());
+        for action in ["read", "dismiss"] {
+            let path = format!("/api/notifications/{}/{action}", saved.id);
+            assert_eq!(fx.post(&path, None).await.status, 404);
+        }
+        let health = fx.get("/api/health").await.json();
+        assert!(health.get("notifications_rev").is_none());
+        assert!(health.get("notifications_unread").is_none());
     }
 
     /// New work reaches the queue through `magi task add`, a standing talk's
@@ -20386,9 +20215,7 @@ mod tests {
     fn plain_text_message_surfaces_go_through_linkify() {
         assert!(APP_JS.contains("function linkify("));
         assert!(!APP_JS.contains("class: \"event-msg\", text:"));
-        assert!(!APP_JS.contains("class: \"notice-msg\", text:"));
         assert!(APP_JS.contains("linkify(el(\"span\", { class: \"event-msg\" })"));
-        assert!(APP_JS.contains("linkify(el(\"div\", { class: \"notice-msg\" })"));
         assert!(!APP_JS.contains("innerHTML = text"));
     }
 
@@ -22645,21 +22472,7 @@ mod tests {
     }
 
     #[test]
-    fn a_task_notification_links_to_the_task_page() {
-        // A task notice opens the task detail page, not the Backlog card.
-        let start = APP_JS
-            .find("function noticeLink(")
-            .expect("noticeLink exists");
-        let body = &APP_JS[start..];
-        let body = &body[..body.find("\n}\n").expect("noticeLink ends")];
-        assert!(
-            body.contains("href: `#/tasks/${encodeURIComponent(link.id)}`"),
-            "a task notice's link must target the task page"
-        );
-        assert!(
-            !body.contains("#/queue/"),
-            "regression: the task link must not go back to the Backlog route"
-        );
+    fn task_and_backlog_permalinks_open_their_own_views() {
         assert!(
             APP_JS.contains(
                 "if (parts[0] === \"tasks\" && parts[1]) return { name: \"task\", id: decodeURIComponent(parts[1]) };"
@@ -22681,35 +22494,6 @@ mod tests {
         assert!(APP_JS.contains("state.queueFocus = route.id;"));
         assert!(APP_JS.contains("function consumeQueueFocus()"));
         assert!(APP_JS.contains("jumpToTask(id)"));
-    }
-
-    #[test]
-    fn notifications_distinguish_actionable_questions_from_informational_notices() {
-        let start = APP_JS
-            .find("function noticeCoveredBy(")
-            .expect("noticeCoveredBy exists");
-        let body = &APP_JS[start..];
-        let body = &body[..body.find("\n}\n").expect("noticeCoveredBy ends")];
-
-        // Historical associations are informational, even for open questions.
-        assert!(body.contains("Associated question ${short}"));
-        assert!(!body.contains("el(\"a\""));
-
-        // A resolved question displays status rather than an actionable link
-        assert!(body.contains("(resolved)"));
-        assert!(body.contains("(closed)"));
-
-        let start = APP_JS
-            .find("function renderNotifications()")
-            .expect("renderNotifications exists");
-        let body = &APP_JS[start..];
-        let body = &body[..body.find("\n}\n").expect("renderNotifications ends")];
-
-        // Only a server-resolved answerable question supplies a response link.
-        assert!(body.contains("const questionLink = n.answerable_question ? el(\"a\", {"));
-        assert!(body.contains("href: `#/questions/${encodeURIComponent(n.answerable_question)}`"));
-        assert!(body.contains("text: \"Open question to respond\",\n    }) : null;"));
-        assert!(body.contains("questionLink ? subjectLink : noticeCoveredBy(n.covered_by)"));
     }
 
     /// Chat rows are two lines at every width: the title alone, then the
@@ -22824,7 +22608,7 @@ mod tests {
         // search is showing), by recursing back into renderQueue(). The
         // fixer's first cut nulled state.queueFocus before that recursive
         // call, so the second pass saw nothing to jump to and the jump was
-        // silently dropped whenever a notification's link was opened with a
+        // silently dropped whenever a queue permalink was opened with a
         // stale search still active. state.queueFocus must only be cleared
         // right before jumpToTask() actually runs.
         assert!(
@@ -22845,23 +22629,6 @@ mod tests {
         assert!(APP_CSS.contains(".card-permalink"));
         assert!(APP_CSS.contains(".queue-focus-status"));
         assert!(APP_JS.contains("const section = route.name === \"run\" ? route.list || \"runs\""));
-    }
-
-    #[test]
-    fn a_notification_card_navigates_from_anywhere_on_it_not_just_its_link_text() {
-        // The task's own repro: only the link text inside .notice-meta was
-        // clickable, so a tap on the message, the timestamp, or the card's
-        // padding did nothing - on a phone that reads as "the card doesn't
-        // work" even though the tiny link inside it did. Mark read / Dismiss
-        // must keep working independently of this: `.closest("a, button")`
-        // is what lets a tap that actually lands on those elements fall
-        // through instead of being hijacked into a navigation.
-        assert!(
-            APP_JS.contains(
-                "onclick: link ? (event) => { if (!event.target.closest(\"a, button\")) link.click(); } : null"
-            ),
-            "the notice card itself must forward a tap outside its link/buttons to the link's own click"
-        );
     }
 
     #[test]
@@ -23071,7 +22838,7 @@ mod tests {
                 && payload["runs_rev"].is_u64()
                 && payload["questions_rev"].is_u64()
                 && payload["talks_rev"].is_u64()
-                && payload["notifications_rev"].is_u64()
+                && payload["decisions_rev"].is_u64()
                 && payload["loop_rev"].is_u64(),
             "the client needs one revision per store to know what to refetch, \
              and `talks_rev` is the only notification a standing talk gets - a \
@@ -23092,7 +22859,7 @@ mod tests {
             "runs_rev",
             "questions_rev",
             "talks_rev",
-            "notifications_rev",
+            "decisions_rev",
             "loop_rev",
         ] {
             assert!(
@@ -27883,15 +27650,75 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn health_notifications_revision_is_fresh_between_monitor_ticks() {
-        let home = tempfile::tempdir().unwrap();
+    async fn health_decisions_revision_is_fresh_between_monitor_ticks() {
+        let home = TempDir::new().unwrap();
         let ui = delta_test_ui(home.path());
-        *ui.monitor.latest.lock().unwrap() = Some(((0, 0, 0, 0, 0, 0), Default::default()));
+        let snapshot = monitor_scan(&ui, None);
+        let monitored = snapshot.0;
+        *ui.monitor.latest.lock().unwrap() = Some(snapshot);
+        ui.monitor
+            .worker_started
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let before = health(State(ui.clone())).await.unwrap().0;
-        ui.notices.raise(Notice::warn("task:1", "held")).unwrap();
-        let after = health(State(ui)).await.unwrap().0;
-        assert_ne!(before.notifications_rev, after.notifications_rev);
-        assert_eq!(after.notifications_unread, 1);
+        assert_eq!(before.decisions_rev, monitored.4);
+        let task = Task::new("work".into(), "work".into(), ui.repo.clone(), Source::Human);
+        crate::task_inquiry::Outbox::at(home.path())
+            .file(&task, None, "test".into(), "Choose a backend", "Which one?")
+            .unwrap();
+        let after = health(State(ui.clone())).await.unwrap().0;
+        assert_ne!(before.decisions_rev, after.decisions_rev);
+        assert_eq!(after.decisions_rev, decisions_revision(&ui).unwrap());
+        assert_eq!(
+            ui.monitor.latest.lock().unwrap().as_ref().unwrap().0,
+            monitored
+        );
+    }
+
+    #[test]
+    fn decision_changes_refresh_cached_chat_rows_without_transcript_or_queue_writes() {
+        let home = TempDir::new().unwrap();
+        let ui = delta_test_ui(home.path());
+        let chat = seed_talk_at(&ui.talks, "20260904-014455-ab12", "open");
+        let mut task = Task::new("work".into(), "work".into(), ui.repo.clone(), Source::Human);
+        task.chat = Some(chat.clone());
+        ui.queue.put(&mut task).unwrap();
+        let scan = || {
+            let mut latest = ui.monitor.latest.lock().unwrap();
+            let next = monitor_scan(&ui, latest.take());
+            let rev = next.0;
+            *latest = Some(next);
+            rev
+        };
+        let row = || talk_rows(&ui, vec![chat.clone()], &header::HeaderMap::new()).remove(0);
+        let before = scan();
+        assert_eq!(row().chat_status.owner_count, 0);
+        crate::task_inquiry::Outbox::at(home.path())
+            .file(&task, None, "test".into(), "Choose a backend", "Which one?")
+            .unwrap();
+        let after = scan();
+        assert_eq!(before.0, after.0);
+        assert_eq!(before.3, after.3);
+        assert_ne!(before.4, after.4);
+        assert_eq!(row().chat_status.owner_count, 1);
+    }
+
+    #[test]
+    fn decision_revision_tracks_migration_diagnostics_but_not_delivery_history() {
+        let home = TempDir::new().unwrap();
+        let ui = delta_test_ui(home.path());
+        let initial = decisions_revision(&ui).unwrap();
+        let root = home.path().join("notifications");
+        let journal = root.join("task-chat-migration-v1");
+        std::fs::create_dir_all(&journal).unwrap();
+        std::fs::write(root.join("legacy.json"), "{}").unwrap();
+        assert_eq!(decisions_revision(&ui).unwrap(), initial);
+        std::fs::write(journal.join("state.json"), r#"{"schema":1}"#).unwrap();
+        let saved = decisions_revision(&ui).unwrap();
+        assert_ne!(saved, initial);
+        std::fs::write(journal.join("last-error.txt"), "Needs reconciliation").unwrap();
+        assert_ne!(decisions_revision(&ui).unwrap(), saved);
+        std::fs::remove_file(journal.join("last-error.txt")).unwrap();
+        assert_eq!(decisions_revision(&ui).unwrap(), saved);
     }
 
     #[tokio::test]

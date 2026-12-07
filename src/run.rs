@@ -5488,6 +5488,16 @@ mod tests {
     }
 
     #[test]
+    fn old_run_config_with_a_notify_command_is_readable_but_not_rewritten() {
+        let mut record = serde_json::to_value(pass_state()).unwrap();
+        record["config"]["notify"] = serde_json::json!({"command": ["old-pager", "{summary}"]});
+        let restored: RunState = serde_json::from_value(record).unwrap();
+        let saved = serde_json::to_value(restored).unwrap();
+        assert!(saved["config"].get("notify").is_none());
+        assert_eq!(saved["config"]["update"]["mode"], "notify");
+    }
+
+    #[test]
     fn reserving_runs_retries_full_and_short_collisions_without_touching_the_first() {
         let home = tempfile::tempdir().unwrap();
         let first_id = "20260101-000000-abcd";
