@@ -383,11 +383,12 @@ async fn scheduler_restart_preserves_immediate_and_ordinary_lanes_without_duplic
     let magi_home = magi::run::home();
     let queue = Queue::open();
 
-    // Share scheduler state, not Git's worktree registry, between drivers.
+    // Share scheduler state, not Git's worktree registry, between scheduler and drivers.
+    let ordinary_repo = fx.clone_repo("ordinary");
     let imm_repo_1 = fx.clone_repo("immediate-1");
     let ordinary_after_repo = fx.clone_repo("ordinary-after");
     let imm_repo_2 = fx.clone_repo("immediate-2");
-    let ordinary = file_task(&queue, &fx.repo, &config_path, "ordinary-restart", false, false);
+    let ordinary = file_task(&queue, &ordinary_repo, &config_path, "ordinary-restart", false, false);
     let imm_1 = file_task(&queue, &imm_repo_1, &config_path, "immediate-restart-1", false, true);
 
     let mut old = spawn_scheduler(
