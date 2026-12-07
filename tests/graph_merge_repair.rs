@@ -21,6 +21,7 @@ pr_state=OPEN
 if test -f "$REPAIR_FORGE/closed"; then pr_state=CLOSED; fi
 sha=$(git ls-remote --refs origin "refs/heads/$REPAIR_BRANCH" 2>/dev/null | cut -f1)
 if test -f "$REPAIR_FORGE/close-after-head" && test "$sha" != "$(cat "$REPAIR_FORGE/close-after-head")"; then pr_state=CLOSED; fi
+if test -f "$REPAIR_FORGE/state-override"; then pr_state=$(cat "$REPAIR_FORGE/state-override"); fi
 case "$1 $2" in
  'repo view') echo '{"url":"https://github.com/example/repo"}' ;;
  'pr view') printf '{"url":"https://github.com/example/repo/pull/42","number":42,"state":"%s","title":"feat: existing work","reviews":[],"comments":[],"mergeStateStatus":"CLEAN","headRefOid":"%s","baseRefName":"main","autoMergeRequest":null,"headRefName":"%s","isCrossRepository":false,"mergedAt":null}\n' "$pr_state" "$sha" "$REPAIR_BRANCH" ;;
@@ -1052,6 +1053,21 @@ async fn closed_pr_replacement_after_real_repair_and_settlement() {
     let mut dispatch = repaired.clone();
     for agent in &mut dispatch.config.agents {
         if agent.id == "beta" { agent.env.insert("MOCK_QUOTA_SEAT".into(), "impl-A".into()); }
+    }
+    for lifecycle in ["OPEN", "MERGED", "UNKNOWN"] {
+        let override_path = fx.tmp.path().join("forge/state-override");
+        std::fs::write(&override_path, lifecycle).unwrap();
+        serve_decision(&fx, &dispatch).await;
+        let mut held = queue.get(&task.id).unwrap();
+        assert_eq!(held.status, TaskStatus::Held);
+        assert_eq!(held.runs, queued.runs);
+        assert_eq!(held.attempts, queued.attempts);
+        assert!(held.hold_reason.as_deref().unwrap().contains("revalidate retired PR"));
+        held.release_operator("retry after closure confirmed", None);
+        held.fresh_start = true;
+        held.attempts = queued.attempts;
+        queue.put(&mut held).unwrap();
+        std::fs::remove_file(override_path).unwrap();
     }
     serve_decision(&fx, &dispatch).await;
     let after = queue.get(&task.id).unwrap();

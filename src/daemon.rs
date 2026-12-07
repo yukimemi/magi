@@ -6094,7 +6094,8 @@ async fn attempt(
     };
     apply_task_implementers(&mut config, task);
     if let Some(replacement) = &task.replacement {
-        let safe = RunState::load(&replacement.run).is_ok_and(|old| {
+        let old = RunState::load(&replacement.run);
+        let safe = old.as_ref().is_ok_and(|old| {
             old.liveness(false) == Liveness::Dead
                 && (if let Some(receipt) = &old.closed_replacement {
                     old.id == replacement.run
@@ -6149,6 +6150,15 @@ async fn attempt(
         });
         if !safe {
             task.hold_manual(Some("Replacement ownership cannot be confirmed, or a replacement run was already minted before a crash. Inspect the task and its linked runs; no second replacement was started.".into()));
+            record(queue, task);
+            return Vec::new();
+        }
+        if let Ok(old) = &old
+            && let Some(receipt) = &old.closed_replacement
+            && let Err(error) =
+                crate::pr_recovery::observe_closed(old, &receipt.selection.pr, &receipt.head).await
+        {
+            task.hold_machine(Some(format!("Cannot revalidate retired PR before replacement dispatch: {error:#}; no attempt started.")));
             record(queue, task);
             return Vec::new();
         }

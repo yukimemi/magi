@@ -313,7 +313,8 @@ async fn replace_closed_with(
                     .is_none_or(|d| d.status == Status::Resolved
                         && d.error.is_none()
                         && !d.legacy_settled
-                        && d.closure != Some(crate::task_decision::Closure::Obsolete)),
+                        && (d.closure != Some(crate::task_decision::Closure::Obsolete)
+                            || d.request.is_none())),
             "unresolved decision {}",
             other.id
         );
@@ -329,7 +330,20 @@ async fn replace_closed_with(
         if other.run == run_id {
             ensure!(
                 !other.status.open()
-                    && (qid == question.id || !questions.held_reply(&qid))
+                    && (qid == question.id
+                        || !questions.held_reply(&qid)
+                        || outbox.get(&qid).is_ok_and(|record| {
+                            record.task == id
+                                && record.run.as_deref() == Some(run_id)
+                                && record.decision.is_some_and(|d| {
+                                    d.status == Status::Resolved
+                                        && d.error.is_none()
+                                        && !d.legacy_settled
+                                        && d.closure
+                                            == Some(crate::task_decision::Closure::Obsolete)
+                                        && d.request.is_none()
+                                })
+                        }))
                     && !pending.contains(&qid)
                     && !issues.iter().any(|i| i.id == qid),
                 "unsettled legacy question {qid}"
@@ -400,7 +414,11 @@ async fn replace_closed_with(
     Ok(())
 }
 
-async fn observe_closed(state: &crate::run::RunState, pr_url: &str, head: &str) -> Result<()> {
+pub(crate) async fn observe_closed(
+    state: &crate::run::RunState,
+    pr_url: &str,
+    head: &str,
+) -> Result<()> {
     land::ensure_same_repo(
         &land::repo_slug(&state.repo).await?,
         &land::slug_of_pr_url(pr_url).context("invalid PR URL")?,
@@ -1218,6 +1236,13 @@ mod tests {
         outbox
             .update_decision("uncertain-effect", |d| d.settle("no effect"))
             .unwrap();
+        let mut obsolete = settled.clone();
+        obsolete.id = "obsolete-history".into();
+        obsolete.key = "obsolete-history".into();
+        let mut decision = Decision::awaiting("obsolete history".into());
+        decision.retire("no accepted effect").unwrap();
+        obsolete.decision = Some(decision);
+        outbox.enqueue(obsolete).unwrap();
         let mut unresolved = RunState::load_under(&state.id, home.path()).unwrap();
         unresolved.driver_exited = false;
         unresolved.save_under(home.path()).unwrap();
