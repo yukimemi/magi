@@ -669,6 +669,7 @@ async fn backlog_admission_badges_fit_short_and_wrapped_messages() {
             fx.repo.clone(),
             Source::Human,
         );
+        task.urgent = waiting;
         task.start(run.id);
         queue.put(&mut task).unwrap();
         workers.push(magi::daemon::live_task_fixture(&home, &task.id).unwrap());
@@ -720,16 +721,54 @@ async fn backlog_admission_badges_fit_short_and_wrapped_messages() {
                           range.selectNodeContents(badge);
                           const lines = [...range.getClientRects()];
                           const style = getComputedStyle(badge);
+                          const colors = s => [s.backgroundColor, s.color,
+                            s.borderTopColor, s.borderRightColor, s.borderBottomColor, s.borderLeftColor];
+                          const probe = document.createElement('span');
+                          probe.style.cssText = 'position:fixed;visibility:hidden';
+                          card.appendChild(probe);
+                          const expectedColors = (bg, ink, border) => {{
+                            probe.style.backgroundColor = `var(${{bg}})`;
+                            probe.style.color = `var(${{ink}})`;
+                            probe.style.borderColor = `var(${{border}})`;
+                            return colors(getComputedStyle(probe));
+                          }};
+                          const blue = expectedColors('--tint-blue', '--on-blue', '--on-blue');
+                          const rust = expectedColors('--on-rust', '--tint-rust', '--on-rust');
+                          probe.remove();
+                          const urgent = card.querySelector('.tag-urgent');
+                          const cardBounds = card.getBoundingClientRect();
+                          const radii = s => [s.borderTopLeftRadius, s.borderTopRightRadius,
+                            s.borderBottomRightRadius, s.borderBottomLeftRadius];
+                          const radius = radii(style);
+                          const root = document.documentElement;
+                          const token = parseFloat(style.getPropertyValue('--radius-sm'));
+                          const oldStyle = root.getAttribute('style');
+                          const override = token === 5 ? '6px' : '5px';
+                          root.style.setProperty('--radius-sm', override);
+                          const follows = radii(style).every(r => r === override);
+                          const urgentUnchanged = urgent !== null &&
+                            urgent.getBoundingClientRect().height > 0 &&
+                            JSON.stringify(colors(getComputedStyle(urgent))) === JSON.stringify(rust) &&
+                            radii(getComputedStyle(urgent)).every(r => r === '0px');
+                          if (oldStyle === null) root.removeAttribute('style');
+                          else root.setAttribute('style', oldStyle);
                           return {{
                             text: badge.innerText,
                             state: badge.dataset.state,
-                            radius: parseFloat(style.borderTopLeftRadius),
-                            token: parseFloat(style.getPropertyValue('--radius-sm')),
+                            radiusMatches: radius.every(r => parseFloat(r) === token),
+                            follows,
+                            blueColors: JSON.stringify(colors(style)) === JSON.stringify(blue),
+                            urgentUnchanged,
                             lines: lines.length,
                             contained: lines.every(r => r.left >= bounds.left - 1 &&
                               r.right <= bounds.right + 1 && r.top >= bounds.top - 1 &&
                               r.bottom <= bounds.bottom + 1),
-                            overflow: [badge, card, pane].some(e => e.scrollWidth > e.clientWidth + 1)
+                            insideCard: bounds.left >= cardBounds.left - 1 &&
+                              bounds.right <= cardBounds.right + 1 && bounds.top >= cardBounds.top - 1 &&
+                              bounds.bottom <= cardBounds.bottom + 1,
+                            overflow: [badge, card, pane, document.documentElement].some(
+                              e => e.scrollWidth > e.clientWidth + 1) ||
+                              badge.scrollHeight > badge.clientHeight + 1
                           }};
                         }})"#
                     ),
@@ -742,12 +781,16 @@ async fn backlog_admission_badges_fit_short_and_wrapped_messages() {
             let lines = measurement["lines"].as_u64().unwrap();
             if *wrapped {
                 assert!(lines > 1);
+                assert_eq!(measurement["urgentUnchanged"], true);
             } else {
                 assert_eq!(lines, 1);
             }
             assert_eq!(measurement["contained"], true);
             assert_eq!(measurement["overflow"], false);
-            assert_eq!(measurement["radius"], measurement["token"]);
+            assert_eq!(measurement["insideCard"], true);
+            assert_eq!(measurement["radiusMatches"], true);
+            assert_eq!(measurement["follows"], true);
+            assert_eq!(measurement["blueColors"], true);
         }
         assert!(console_problems(&browser.take_events(&page.session)).is_empty());
         browser.close_page(&page).await;
