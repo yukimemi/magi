@@ -699,7 +699,9 @@ repository affiliation.
   pinned base, whose repository predates the run and whose administration
   predates the first successful preparation/review-only start event).
   Exact unpruned `<common>/worktrees/*/gitdir` path matches also provide
-  direct evidence. Recovery requires a persistable filesystem incarnation
+  direct evidence only if the registration and its `gitdir` file existed
+  by the chat's creation (or the run's creation for original run paths).
+  Recovery requires a persistable filesystem incarnation
   before reporting success. Legacy task destinations must
   match the exact task's chat and repository, have no reassignment history,
   and every recorded run must identify the same repository and task.

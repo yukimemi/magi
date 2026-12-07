@@ -265,7 +265,7 @@ pub(crate) async fn merge(
 pub(crate) struct Admission {
     _target: TargetLock,
     _request: TargetLock,
-    repo: std::path::PathBuf,
+    repo: Option<std::path::PathBuf>,
     path: std::path::PathBuf,
     receipt: Option<Receipt>,
 }
@@ -274,7 +274,7 @@ pub(crate) fn admit(home: &Path, talks: &Talks, talk: &str, action: &Request) ->
     action.validate()?;
     let target = target_lock(home, &action.url())?;
     let conversation = crate::chat_control::authorize(talks, talk, crate::queue::CHAT_NODE)?;
-    let repo = match crate::chat_goal::current_source() {
+    let explicit_repo = match crate::chat_goal::current_source() {
         crate::chat_goal::Source::Goal { id, generation } => {
             let goal = conversation
                 .goals
@@ -282,12 +282,9 @@ pub(crate) fn admit(home: &Path, talks: &Talks, talk: &str, action: &Request) ->
                 .find(|goal| goal.id == id)
                 .context("unknown goal")?;
             goal.admit(generation)?;
-            match &goal.repo {
-                Some(explicit) => explicit.clone(),
-                None => conversation.execution_cwd(Some(home))?,
-            }
+            goal.repo.clone()
         }
-        _ => conversation.execution_cwd(Some(home))?,
+        _ => None,
     };
     let dir = home.join("chat-controls").join(talk);
     std::fs::create_dir_all(&dir)?;
@@ -302,6 +299,17 @@ pub(crate) fn admit(home: &Path, talks: &Talks, talk: &str, action: &Request) ->
         Some(prior)
     } else {
         None
+    };
+    let repo = if receipt
+        .as_ref()
+        .is_some_and(|prior| prior.status == "merged")
+    {
+        None
+    } else {
+        Some(match explicit_repo {
+            Some(repo) => repo,
+            None => conversation.execution_cwd(Some(home))?,
+        })
     };
     Ok(Admission {
         _target: target,
@@ -339,15 +347,23 @@ async fn merge_admitted_with(
 ) -> Result<String> {
     let url = action.url();
     let path = &admission.path;
+    if admission
+        .receipt
+        .as_ref()
+        .is_some_and(|prior| prior.status == "merged")
+    {
+        return Ok(admission.receipt.take().expect("merged receipt").detail);
+    }
+    let repo = admission
+        .repo
+        .as_deref()
+        .context("missing admitted repository")?;
     let mut receipt = if let Some(prior) = admission.receipt.take() {
-        if prior.status == "merged" {
-            return Ok(prior.detail);
-        }
         prior
     } else {
         let seen = async {
             refuse_pending(home, &url)?;
-            let seen = forge.view(&admission.repo, &url).await?;
+            let seen = forge.view(repo, &url).await?;
             ensure!(
                 canonical(&seen.url) == canonical(&url),
                 "forge returned a different PR"
@@ -374,10 +390,7 @@ async fn merge_admitted_with(
             detail: "merge started; outcome unknown".into(),
         };
         save(path, &rec)?;
-        match forge
-            .merge(&admission.repo, &url, &rec.action.head, &seen.title)
-            .await
-        {
+        match forge.merge(repo, &url, &rec.action.head, &seen.title).await {
             Ok((true, _)) => {
                 // A zero exit can mean queued or auto-merge enabled. Persist
                 // acceptance, then require a forge-confirmed MERGED lifecycle.
@@ -392,7 +405,7 @@ async fn merge_admitted_with(
         }
         rec
     };
-    match forge.view(&admission.repo, &url).await {
+    match forge.view(repo, &url).await {
         Ok(after)
             if canonical(&after.url) == canonical(&url)
                 && after.state == "MERGED"
@@ -615,6 +628,11 @@ mod tests {
     #[tokio::test]
     async fn happy_path_records_receipt_and_retry_never_merges_twice() {
         let (home, talks) = fixture("マージして");
+        let checkout = home.path().join("checkout");
+        std::fs::create_dir(&checkout).unwrap();
+        let mut chat = talks.get("talk-a").unwrap();
+        chat.repo = checkout.clone();
+        talks.put(&mut chat).unwrap();
         let fake = Fake::new(
             home.path(),
             vec![Ok(snapshot()), Ok(merged_snapshot())],
@@ -628,6 +646,23 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&fake.receipt).unwrap()).unwrap();
         assert_eq!(receipt.action, request());
         assert_eq!(receipt.status, "merged");
+        std::fs::remove_dir(&checkout).unwrap();
+        assert_eq!(apply(home.path(), &talks, &fake).await.unwrap(), first);
+        assert_eq!(*fake.calls.lock().unwrap(), 1);
+        let mut other = request();
+        other.head = "b".repeat(40);
+        assert!(
+            merge_with(home.path(), &talks, "talk-a", other, &fake)
+                .await
+                .is_err()
+        );
+        let mut new_request = request();
+        new_request.request = "merge-2".into();
+        assert!(
+            merge_with(home.path(), &talks, "talk-a", new_request, &fake)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

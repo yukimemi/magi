@@ -942,16 +942,18 @@ fn retained_candidate_common_dir(
     let info = inspect_rev_parse(&cand.worktree).ok()??;
     if !paths_match(&info.toplevel, &cand.worktree)
         || paths_match(&info.git_dir, &info.git_common_dir)
-        || !unpruned_worktrees_match(&info.git_common_dir, &cand.worktree)
+        || !run.candidate_registration_deadline().is_some_and(|at| {
+            filesystem_entry_existed_at(&info.git_dir, at)
+                && filesystem_entry_existed_at(&info.git_dir.join("gitdir"), at)
+                && unpruned_worktrees_match(&info.git_common_dir, &cand.worktree, at)
+        })
     {
         return None;
     }
-    if !(unpruned_worktrees_match(&info.git_common_dir, original_worktree)
-        || (run.repository_predates_run(&info.git_common_dir)
-            && run.candidate_registration_deadline().is_some_and(|at| {
-                filesystem_entry_existed_at(&info.git_dir, at)
-                    && filesystem_entry_existed_at(&info.git_dir.join("gitdir"), at)
-            })))
+    if !(run
+        .created_at
+        .is_some_and(|at| unpruned_worktrees_match(&info.git_common_dir, original_worktree, at))
+        || run.repository_predates_run(&info.git_common_dir))
     {
         return None;
     }
@@ -1059,9 +1061,9 @@ fn verify_git_common_dir(dir: &Path) -> Result<PathBuf> {
     std::fs::canonicalize(parsed).context("canonicalize verified Git common directory")
 }
 
-/// Check whether `common_dir`'s unpruned `<common_dir>/worktrees/*/gitdir`
-/// entries explicitly register `target_worktree` by exact normalized path.
-fn unpruned_worktrees_match(common_dir: &Path, target_worktree: &Path) -> bool {
+/// Check for an exact Git registration that already existed at the historical
+/// cutoff; a newly registered worktree at a reused path is not evidence.
+fn unpruned_worktrees_match(common_dir: &Path, target_worktree: &Path, cutoff: Timestamp) -> bool {
     let worktrees_dir = common_dir.join("worktrees");
     let Ok(entries) = std::fs::read_dir(&worktrees_dir) else {
         return false;
@@ -1069,6 +1071,11 @@ fn unpruned_worktrees_match(common_dir: &Path, target_worktree: &Path) -> bool {
     for entry in entries.flatten() {
         let admin = entry.path();
         let gitdir_file = admin.join("gitdir");
+        if !filesystem_entry_existed_at(&admin, cutoff)
+            || !filesystem_entry_existed_at(&gitdir_file, cutoff)
+        {
+            continue;
+        }
         let Ok(raw) = std::fs::read_to_string(&gitdir_file) else {
             continue;
         };
@@ -1096,7 +1103,11 @@ fn unpruned_worktrees_match(common_dir: &Path, target_worktree: &Path) -> bool {
 
 /// Pure-filesystem check of `<checkout>/.git/worktrees/*/gitdir` before
 /// spawning `git` to verify the common directory.
-fn probe_unpruned_checkout(checkout: &Path, target_worktree: &Path) -> Option<PathBuf> {
+fn probe_unpruned_checkout(
+    checkout: &Path,
+    target_worktree: &Path,
+    cutoff: Timestamp,
+) -> Option<PathBuf> {
     if !checkout.is_dir() {
         return None;
     }
@@ -1122,7 +1133,7 @@ fn probe_unpruned_checkout(checkout: &Path, target_worktree: &Path) -> Option<Pa
     } else {
         return None;
     };
-    if !unpruned_worktrees_match(&candidate_common, target_worktree) {
+    if !unpruned_worktrees_match(&candidate_common, target_worktree, cutoff) {
         return None;
     }
     verify_git_common_dir(&candidate_common).ok()
@@ -1265,7 +1276,10 @@ fn recover_from_legacy_metadata(
             if ev.repo.is_dir()
                 && let Ok(Some(info)) = inspect_rev_parse(&ev.repo)
                 && ev.repository_predates_run(&info.git_common_dir)
-                && (found_fc_common || unpruned_worktrees_match(&info.git_common_dir, &talk.repo))
+                && (found_fc_common
+                    || ev.created_at.is_some_and(|at| {
+                        unpruned_worktrees_match(&info.git_common_dir, &talk.repo, at)
+                    }))
                 && repository_has_commit(&info.git_common_dir, &fc.synced_head)
             {
                 run_common_dirs.insert(info.git_common_dir);
@@ -1307,7 +1321,7 @@ fn recover_from_legacy_metadata(
         }
     }
     for repo in &unpruned_probe_repos {
-        if let Some(common) = probe_unpruned_checkout(repo, &talk.repo) {
+        if let Some(common) = probe_unpruned_checkout(repo, &talk.repo, talk.created_at) {
             proven_common_dirs.insert(common);
         }
     }
@@ -1598,6 +1612,7 @@ done
 
     fn write_legacy_talk_json(talks: &Talks, id: &str, repo: &Path, agent: &str, seat: SeatState) {
         std::fs::create_dir_all(talks.root()).unwrap();
+        let now = Timestamp::now();
         let json = serde_json::json!({
             "schema": talk::SCHEMA,
             "id": id,
@@ -1609,19 +1624,19 @@ done
                     "sender": "operator",
                     "who": "operator",
                     "body": "prior message in worktree",
-                    "at": "2026-12-06T14:56:20Z",
+                    "at": now,
                     "attachments": []
                 },
                 {
                     "sender": "persona",
                     "who": "agent",
                     "body": "prior reply in worktree",
-                    "at": "2026-12-06T14:56:25Z",
+                    "at": now,
                     "attachments": []
                 }
             ],
-            "created_at": "2026-12-06T14:56:20Z",
-            "updated_at": "2026-12-06T14:56:25Z",
+            "created_at": now,
+            "updated_at": now,
             "seat": seat,
         });
         std::fs::write(
@@ -2162,6 +2177,44 @@ done
         );
         assert!(repository_has_commit(&canonical.join(".git"), &head));
         assert!(resolve(&chat_fc, Some(&home), false).is_err());
+    }
+
+    #[test]
+    fn legacy_unpruned_registration_reused_by_another_repository_is_not_proof() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (original, _) = init_repo_with_origin(tmp.path(), "original", "");
+        let (other, _) = init_repo_with_origin(tmp.path(), "other", "");
+        let wt = add_worktree(&original, &tmp.path().join("wt/chat"), "chat");
+        let home = tmp.path().join("home");
+        let queue = Queue::at(home.join("queue"));
+        let talks = Talks::at(home.join("talks"));
+        for repo in [&original, &other] {
+            queue
+                .put(&mut Task::new(
+                    "known".into(),
+                    "known".into(),
+                    repo.clone(),
+                    Source::Human,
+                ))
+                .unwrap();
+        }
+        write_legacy_talk_json(
+            &talks,
+            "legacy-reused",
+            &wt,
+            "mock",
+            SeatState::new("talk", "mock", 1),
+        );
+        let chat = talks.get("legacy-reused").unwrap();
+        std::fs::remove_dir_all(&wt).unwrap();
+        assert!(paths_match(
+            &resolve(&chat, Some(&home), false).unwrap().cwd,
+            &original
+        ));
+        git_ok(&original, &["worktree", "prune"]);
+        let reused = add_worktree(&other, &wt, "chat");
+        std::fs::remove_dir_all(reused).unwrap();
+        assert!(resolve(&chat, Some(&home), false).is_err());
     }
 
     #[test]
