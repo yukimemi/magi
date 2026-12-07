@@ -6246,6 +6246,23 @@ pub async fn fix_round(
     // already moved by the time it returns and a later read would see no
     // progress (run 20261004-041622-5769 stopped on a fix that had landed).
     let before = git::rev_parse(&winner.worktree, "HEAD").await?;
+    // Write-ahead provenance: which repair is about to write, on which clean
+    // head. Its end is sealed below once the seat process is gone.
+    let provenance = match state
+        .merge_repairs
+        .last()
+        .filter(|r| r.phase == crate::run::MergeRepairPhase::Fixing)
+    {
+        Some(request) => crate::repair_checkpoint::Provenance::MergeRepair {
+            question: request.question.clone(),
+        },
+        None => crate::repair_checkpoint::Provenance::Land { round },
+    };
+    let first_seat = attempts
+        .first()
+        .map(|(_, key)| key.clone())
+        .unwrap_or_default();
+    crate::repair_checkpoint::begin(state, &winner.worktree, provenance, &first_seat).await?;
     // Each id at most once, forward only: the next one is asked only when the
     // call advances, and only the last attempt's result is judged below, so an
     // exhausted chain ends as a single failed fixer does.
@@ -6294,6 +6311,29 @@ pub async fn fix_round(
     }
     let (seat_key, out) = last.expect("the fixer chain always has an entry");
 
+    // The seat process has ended, whatever the outcome. One launcher lease
+    // covers sealing what it left and saving it, so nothing can slip between.
+    let wait = crate::repo_lock::WaitPolicy::new(
+        Duration::from_secs(state.config.graph.timeout_resource_wait),
+        || false,
+    );
+    let coordination = crate::repo_lock::SeatLease::operation_with(
+        &winner.worktree,
+        state.config.coordination.as_ref(),
+        &wait,
+    )
+    .await;
+    let sealed = match &coordination {
+        Ok(_) => crate::repair_checkpoint::seal(state, &winner.worktree).await,
+        Err(e) => Err(anyhow::anyhow!("{e:#}")),
+    };
+    if let Err(e) = sealed {
+        state.event(
+            "repair-checkpoint",
+            format!("could not seal the repair writer's changes: {e:#}"),
+        );
+    }
+
     match out {
         Ok(o) if o.quota_exhausted() => {
             let loss = crate::run::QuotaLoss::from_report(seat_key, "land", o.quota.as_ref());
@@ -6304,24 +6344,21 @@ pub async fn fix_round(
             // Keep partial edits reachable on the winner branch and leave a
             // clean tree for resume_landing_head. The resumed landing gates
             // this new commit before it can publish it; no push happens here.
-            let inherited = crate::repo_lock::WaitPolicy::current();
-            let wait = crate::repo_lock::WaitPolicy::new(
-                Duration::from_secs(state.config.graph.timeout_resource_wait),
-                move || inherited.cancelled(),
-            );
-            let _coordination = crate::repo_lock::SeatLease::operation_with(
-                &winner.worktree,
-                state.config.coordination.as_ref(),
-                &wait,
-            )
-            .await?;
-            let rescue = git::rescue_commit(
-                &winner.worktree,
-                &format!("magi: deferred land round {round} (uncommitted work)"),
-            )
-            .await?;
-            state.note_withheld("land", &rescue.withheld);
-            state.save()?;
+            let _coordination = coordination?;
+            let message = format!("magi: deferred land round {round} (uncommitted work)");
+            match crate::repair_checkpoint::save_sealed(state, &winner.worktree, &message).await? {
+                crate::repair_checkpoint::Saved::Committed(_) => {}
+                crate::repair_checkpoint::Saved::Failed(why) => return Ok(Fixed::Failed(why)),
+                crate::repair_checkpoint::Saved::NotSaveable
+                    if state.dirty_repair.pending() || !git::is_clean(&winner.worktree).await? =>
+                {
+                    return Ok(Fixed::Failed(
+                        "deferred repair snapshot cannot be saved exactly; retained untouched"
+                            .into(),
+                    ));
+                }
+                crate::repair_checkpoint::Saved::NotSaveable => {}
+            }
             return Ok(Fixed::Deferred);
         }
         Ok(o) if !o.usable() => {
@@ -6339,34 +6376,23 @@ pub async fn fix_round(
         return Ok(Fixed::Declined);
     }
 
-    // An agent that edited files but never committed would otherwise push
-    // nothing and look like a refusal.
-    let wait = crate::repo_lock::WaitPolicy::new(
-        Duration::from_secs(state.config.graph.timeout_resource_wait),
-        || false,
-    );
-    let coordination = crate::repo_lock::SeatLease::operation_with(
-        &winner.worktree,
-        state.config.coordination.as_ref(),
-        &wait,
-    )
-    .await?;
-    match git::rescue_commit(
-        &winner.worktree,
-        &format!("magi: land round {round} fixes (uncommitted work)"),
-    )
-    .await
-    {
-        Ok(r) => state.note_withheld("land", &r.withheld),
-        Err(e)
-            if state
-                .merge_repairs
-                .last()
-                .is_some_and(|r| r.phase == crate::run::MergeRepairPhase::Fixing) =>
-        {
-            return Ok(Fixed::Failed(format!("saving repair commit failed: {e:#}")));
+    // Preserve only the sealed tree. Unproven changes must remain untouched.
+    let coordination = coordination?;
+    let message = format!("magi: land round {round} fixes (uncommitted work)");
+    match crate::repair_checkpoint::save_sealed(state, &winner.worktree, &message).await? {
+        crate::repair_checkpoint::Saved::Committed(_) => {}
+        crate::repair_checkpoint::Saved::Failed(why) => {
+            return Ok(Fixed::Failed(format!("saving repair commit failed: {why}")));
         }
-        Err(_) => {}
+        crate::repair_checkpoint::Saved::NotSaveable
+            if state.dirty_repair.pending() || !git::is_clean(&winner.worktree).await? =>
+        {
+            return Ok(Fixed::Failed(
+                "saving repair commit failed: snapshot cannot be saved exactly; retained untouched"
+                    .into(),
+            ));
+        }
+        crate::repair_checkpoint::Saved::NotSaveable => {}
     }
     let after = git::rev_parse(&winner.worktree, "HEAD").await?;
     drop(coordination);

@@ -460,3 +460,40 @@ seconds, and were recorded as ordinary empty candidates.
   reason, so the existing handover may give the seat to the next roster agent
   and a pinned implementer holds as for any other failure. A quota on the retry
   stays a quota.
+
+## Uncommitted repair work is saved only when it is provably the repair's
+
+`src/repair_checkpoint.rs`, `src/repair_checkpoint_control.rs`.
+
+- **Write-ahead, then seal.** `land::fix_round` (land rounds and merge
+  repairs, instruction-revision repairs included) records the repair and the
+  clean `HEAD` before the writing seat starts (`begin`), and seals the exact
+  tree it left once the seat process has ended, whatever the outcome (`seal`),
+  under the same launcher lease as the save. `RunState::dirty_repair` is
+  `#[serde(default)]`; `run::SCHEMA` is unchanged.
+- **The snapshot is the save.** The tree is built from a copy of the real
+  index plus `add -A`, and the save commits that tree with `commit-tree`
+  (neutral identity, the snapshot's own date, so a retry yields the same
+  commit) and an `update-ref` compare-and-swap on the expected `HEAD`. The
+  record is cleared only after `HEAD`, its parent, its tree and a clean status
+  are all confirmed. Stray lockfiles, setup products, conflicts, a sequencer
+  or `index.lock` block the save instead of being left behind.
+- **Resume reconciles before anything else touches the winner.**
+  `Runner::run_land_inner` and `repair_merge_review` call
+  `repair_checkpoint::reconcile` whenever a record is pending or the winner is
+  dirty. A sealed snapshot that still matches, from a repair whose authority
+  still holds (the answered repair question, or the unfinished instruction
+  revision), is saved; land approval and armed merge are dropped and
+  `land_sync_pending` set, so publication gates and E2E-checks the new head
+  and asks a fresh merge decision; a merge repair re-enters its review.
+- **Everything else is held untouched**: no record (runs from before this
+  existed), an unobserved writer end, a changed tree or head, a void
+  authority, exhausted saves (`MAX_SAVES`). The hold names one next step:
+  `magi task control recover-repair <run> --request <id> --head <sha> --tree
+  <tree>`, which binds the owner's authorization to that exact snapshot and
+  published PR head and queues the same run through the ordinary pinned
+  resume. A binding that no longer matches is invalidated, never replayed.
+  Nothing is ever rolled back or discarded while the tree is dirty.
+- **Unchanged is not news.** A hold equal to the recorded one is not
+  reported again; `chat_goal_runtime` wakes on the record and the live
+  snapshot, not on prose.

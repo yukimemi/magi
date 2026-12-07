@@ -192,6 +192,17 @@ pub enum Operation {
         /// Durable idempotency key; reuse only for identical arguments.
         request: String,
     },
+    /// Authorize saving one exact dirty repair snapshot and queue the existing run.
+    RecoverRepair {
+        /// Exact retained run ID.
+        run: String,
+        /// Full 40-character retained worktree HEAD SHA from the hold.
+        head: String,
+        /// Full 40-character snapshot tree id from the hold.
+        tree: String,
+        /// Durable idempotency key; reuse only for identical arguments.
+        request: String,
+    },
     /// Adopt the task's revised instruction into its retained run and open PR,
     /// then queue one bounded repair and fresh review of that same PR.
     AdoptInstruction {
@@ -358,6 +369,7 @@ pub async fn dispatch(
         Operation::Reassign { .. }
             | Operation::RecoverBase { .. }
             | Operation::RecoverLandSync { .. }
+            | Operation::RecoverRepair { .. }
             | Operation::AdoptInstruction { .. }
             | Operation::SyncBaseOnly { .. }
             | Operation::Goal { .. }
@@ -742,6 +754,50 @@ async fn execute(
                 )
             }
         }
+        Operation::RecoverRepair {
+            run,
+            head,
+            tree,
+            request,
+        } => {
+            ensure!(
+                matches!(
+                    crate::chat_goal::current_source(),
+                    crate::chat_goal::Source::Input { .. }
+                ),
+                "recover-repair requires explicit owner input"
+            );
+            let result = Box::pin(crate::repair_checkpoint_control::recover(
+                queue,
+                home,
+                crate::repair_checkpoint_control::Request {
+                    run,
+                    head,
+                    tree,
+                    request,
+                    actor: talk.to_owned(),
+                },
+            ))
+            .await
+            .map_err(|error| {
+                if error.is::<crate::repair_checkpoint_control::BeforeWrite>() {
+                    anyhow::Error::new(BeforeEffect(error))
+                } else {
+                    error
+                }
+            })?;
+            if result.repeated {
+                format!(
+                    "This repair recovery request was already applied to task {}; inspect its current status before continuing",
+                    result.task.id
+                )
+            } else {
+                format!(
+                    "{}; saving the exact dirty repair snapshot is authorized; the daemon resumes the exact run under its execution lease, then fresh review, E2E, gate and merge approval follow",
+                    describe(&result.task, "repair recovery queued for")
+                )
+            }
+        }
         Operation::AdoptInstruction { run, head, request } => {
             ensure!(
                 matches!(
@@ -1025,6 +1081,11 @@ fn admit_goal_operation(
         Operation::RecoverLandSync { .. } => {
             bail!(
                 "automatic goal turns cannot authorize landing base-sync recovery; explicit owner input is required"
+            )
+        }
+        Operation::RecoverRepair { .. } => {
+            bail!(
+                "automatic goal turns cannot authorize saving dirty repair changes; explicit owner input is required"
             )
         }
         Operation::Resume { run }
