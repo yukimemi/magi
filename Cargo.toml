@@ -81,9 +81,6 @@ sysinfo = { version = "0.40.5", default-features = false, features = ["system"] 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
 
-[target.'cfg(windows)'.dependencies]
-tempfile = "3.27.0"
-
 [dev-dependencies]
 pretty_assertions = "1.4.1"
 tempfile = "3.27.0"
