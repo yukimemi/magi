@@ -686,8 +686,10 @@ repository affiliation.
   saved identity is present, config discovery takes a zero-subprocess fast
   path; list endpoints (`talk_rows`) never probe Git or scan legacy metadata.
 - **Single resolver (`talk_cwd::resolve`).** When `talk.repo` exists and is a
-  directory, a saved `repo_identity` still verifies the same `git_common_dir`
-  and refuses replaced checkouts. When `talk.repo` is missing (`NotFound`),
+  directory, a saved `repo_identity` verifies the same `git_common_dir`
+  and original linked-worktree registration (admin path, creation times and
+  symbolic branch). A recreated registration or changed branch requires a new
+  conversation rather than silently resuming an old session. When `talk.repo` is missing (`NotFound`),
   saved identity or unambiguous legacy metadata resolves only the repository's
   verified main non-bare checkout (`absolute-git-dir == git-common-dir`,
   non-bare, non-prunable, not `repo_clone::acquisition_incomplete`).
@@ -732,5 +734,7 @@ repository affiliation.
   observation and PR evidence lookups) use the resolved cwd. Both print-mode
   and RPC spawn failures surface executable, resolved path, seat, cwd and the
   underlying OS error chain (`{e:#}`).
-  Direct `/apply` changes in a recovered checkout require a new chat;
-  automatic goal filing retains the original repository scope.
+  Direct `/apply` changes in a recovered checkout require a new chat.
+  Under operator confirmation mode, ordinary recovered turns remain explicitly
+  read-only rather than acquiring a write grant or being rejected.
+  Automatic goal filing retains the original repository scope.

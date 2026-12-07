@@ -3225,6 +3225,7 @@ enum WriteGate {
     Disabled,
     ConfirmedApply,
     ConfirmedOperator,
+    RecoveredReadOnly,
 }
 
 impl WriteGate {
@@ -3260,6 +3261,12 @@ impl WriteGate {
     fn instruction(self, confirmation: crate::config::WriteConfirmation) -> &'static str {
         use crate::config::WriteConfirmation;
         match (self, confirmation) {
+            (Self::RecoveredReadOnly, _) => {
+                "Read-only: the original checkout was removed. Inspect and discuss without \
+                 editing files or running side-effecting commands. Direct changes require \
+                 a new chat in the intended checkout. Existing magi task controls keep \
+                 their own rules."
+            }
             (Self::Discussion, WriteConfirmation::PerApply) => {
                 "Unconfirmed: inspect and discuss without editing files or running \
                  side-effecting commands. To authorize an action, ask for /apply <action> \
@@ -3512,17 +3519,21 @@ async fn turn(
         .iter()
         .flat_map(|home| [home.join("questions"), home.join("queue")])
         .collect();
-    let write_gate = WriteGate::for_input(
+    let mut write_gate = WriteGate::for_input(
         cfg.talk.allow_write,
         cfg.talk.write_confirmation,
         &source,
         input,
     );
+    let recovered = resolved.recovered.is_some();
+    if recovered {
+        anyhow::ensure!(
+            write_gate != WriteGate::ConfirmedApply,
+            "the original chat checkout was removed; direct changes require a new chat in the intended checkout"
+        );
+        write_gate = WriteGate::RecoveredReadOnly;
+    }
     let allow_write = write_gate.is_confirmed();
-    anyhow::ensure!(
-        !allow_write || resolved.recovered.is_none(),
-        "the original chat checkout was removed; direct changes require a new chat in the intended checkout"
-    );
 
     let artifacts = store.artifacts_of(&talk.id);
     // From the transcript, not the seat: a switched agent's seat restarts at
@@ -3653,7 +3664,10 @@ async fn turn(
                 Arc::clone(&steered),
                 live_source.clone(),
                 cfg.talk.standing_authorization,
-                (cfg.talk.allow_write, cfg.talk.write_confirmation),
+                (
+                    cfg.talk.allow_write && !recovered,
+                    cfg.talk.write_confirmation,
+                ),
                 exec_cwd.clone(),
             )
         },
@@ -3714,7 +3728,7 @@ async fn turn(
                 briefing_for_policy(
                     &exec_cwd,
                     &cfg.graph.language,
-                    cfg.talk.allow_write,
+                    cfg.talk.allow_write && !recovered,
                     cfg.talk.write_confirmation,
                     persona.as_ref(),
                     operator_name,
@@ -3738,7 +3752,7 @@ async fn turn(
                 briefing_for_policy(
                     &exec_cwd,
                     &cfg.graph.language,
-                    cfg.talk.allow_write,
+                    cfg.talk.allow_write && !recovered,
                     cfg.talk.write_confirmation,
                     persona.as_ref(),
                     operator_name,
@@ -3754,7 +3768,7 @@ async fn turn(
                 briefing_for_policy(
                     &exec_cwd,
                     &cfg.graph.language,
-                    cfg.talk.allow_write,
+                    cfg.talk.allow_write && !recovered,
                     cfg.talk.write_confirmation,
                     persona.as_ref(),
                     operator_name,
@@ -3934,7 +3948,7 @@ async fn turn(
                 WriteGate::ConfirmedOperator => {
                     "check what was executed before sending another attempt"
                 }
-                WriteGate::Discussion | WriteGate::Disabled => {
+                WriteGate::Discussion | WriteGate::Disabled | WriteGate::RecoveredReadOnly => {
                     "say it again when the window reopens"
                 }
             };

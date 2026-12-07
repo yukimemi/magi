@@ -37,6 +37,40 @@ pub struct RepoIdentity {
     /// Unlike commit IDs, these identify the local repository incarnation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incarnation: Option<[std::time::SystemTime; 2]>,
+    /// Original linked worktree registration, independent of the shared repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worktree: Option<WorktreeIdentity>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct WorktreeIdentity {
+    git_dir: PathBuf,
+    created: Option<[std::time::SystemTime; 2]>,
+    #[serde(default)]
+    branch: Option<String>,
+}
+
+impl WorktreeIdentity {
+    fn inspect(info: &RevParseInfo) -> Option<Self> {
+        if paths_match(&info.git_dir, &info.git_common_dir) {
+            return None;
+        }
+        Some(Self {
+            git_dir: info.git_dir.clone(),
+            branch: std::fs::read_to_string(info.git_dir.join("HEAD"))
+                .ok()
+                .and_then(|head| head.trim().strip_prefix("ref: ").map(str::to_owned)),
+            created: (|| {
+                Some([
+                    std::fs::metadata(&info.git_dir).ok()?.created().ok()?,
+                    std::fs::metadata(info.git_dir.join("gitdir"))
+                        .ok()?
+                        .created()
+                        .ok()?,
+                ])
+            })(),
+        })
+    }
 }
 
 /// How a deleted worktree's repository identity was proven.
@@ -584,6 +618,7 @@ pub(crate) fn inspect_checkout(dir: &Path) -> Result<Option<RepoIdentity>> {
     let canonical_checkout = find_canonical_checkout(&info.git_common_dir).ok();
     let root_commit = inspect_root_commit(&info.git_common_dir);
     Ok(Some(RepoIdentity {
+        worktree: WorktreeIdentity::inspect(&info),
         incarnation: incarnation(&info.git_common_dir),
         git_common_dir: info.git_common_dir,
         canonical_checkout,
@@ -641,6 +676,26 @@ pub(crate) fn resolve(talk: &Talk, home: Option<&Path>, inspect_live: bool) -> R
                     verify_root_commit(&info.git_common_dir, expected_root)?;
                 }
                 verify_incarnation(&info.git_common_dir, saved, false)?;
+                let worktree = WorktreeIdentity::inspect(&info);
+                let compatible = match (&saved.worktree, &worktree) {
+                    (Some(old), Some(now)) => {
+                        paths_match(&old.git_dir, &now.git_dir)
+                            && old.created == now.created
+                            && old.branch == now.branch
+                    }
+                    (Some(_), None) => false,
+                    (None, Some(now)) => now.created.is_none_or(|times| {
+                        times.into_iter().all(|time| {
+                            Timestamp::try_from(time).is_ok_and(|birth| birth <= talk.created_at)
+                        })
+                    }),
+                    (None, None) => true,
+                };
+                ensure!(
+                    compatible && talk.cwd_recovery.is_none(),
+                    "saved working directory `{}` was recreated or its worktree registration changed; refusing to resume an incompatible session. Start a new conversation in the intended checkout.",
+                    talk.repo.display()
+                );
                 let canonical_checkout = find_canonical_checkout(&info.git_common_dir)
                     .ok()
                     .or_else(|| saved.canonical_checkout.clone());
@@ -651,6 +706,7 @@ pub(crate) fn resolve(talk: &Talk, home: Option<&Path>, inspect_live: bool) -> R
                 return Ok(ResolvedCwd {
                     cwd: talk.repo.clone(),
                     identity: Some(RepoIdentity {
+                        worktree,
                         incarnation: saved
                             .incarnation
                             .or_else(|| incarnation(&info.git_common_dir)),
@@ -666,6 +722,20 @@ pub(crate) fn resolve(talk: &Talk, home: Option<&Path>, inspect_live: bool) -> R
             } else {
                 None
             };
+            if let Some(worktree) = identity
+                .as_ref()
+                .and_then(|identity| identity.worktree.as_ref())
+            {
+                ensure!(
+                    worktree
+                        .created
+                        .is_none_or(|times| times.into_iter().all(|time| {
+                            Timestamp::try_from(time).is_ok_and(|birth| birth <= talk.created_at)
+                        })),
+                    "saved working directory `{}` was recreated after this chat opened; start a new conversation in the intended checkout",
+                    talk.repo.display()
+                );
+            }
             Ok(ResolvedCwd {
                 cwd: talk.repo.clone(),
                 identity,
@@ -842,6 +912,7 @@ fn recover_from_saved_identity(talk: &Talk, saved: &RepoIdentity) -> Result<Reso
     Ok(ResolvedCwd {
         cwd: canonical_checkout.clone(),
         identity: Some(RepoIdentity {
+            worktree: saved.worktree.clone(),
             incarnation: saved.incarnation,
             git_common_dir: common_dir.clone(),
             canonical_checkout: Some(canonical_checkout.clone()),
@@ -1352,6 +1423,7 @@ fn recover_from_legacy_metadata(
             Ok(ResolvedCwd {
                 cwd: canonical_checkout.clone(),
                 identity: Some(RepoIdentity {
+                    worktree: None,
                     incarnation: Some(incarnation),
                     git_common_dir: common_dir.clone(),
                     canonical_checkout: Some(canonical_checkout.clone()),
@@ -1684,6 +1756,13 @@ done
         );
         assert!(chat.cwd_recovery.is_none());
         assert!(paths_match(&chat.repo, &wt));
+        remove_worktree(&canonical, &wt, true);
+        let recreated = add_worktree(&canonical, &wt, "different-branch");
+        let saved = talks.get(&chat.id).unwrap();
+        assert!(paths_match(&recreated, &saved.repo));
+        assert!(!resident_cwd_compatible(&recreated, &saved, Some(&home)));
+        let err = resolve(&saved, Some(&home), true).unwrap_err().to_string();
+        assert!(err.contains("worktree registration changed"), "{err}");
     }
 
     #[tokio::test]
@@ -1876,7 +1955,8 @@ done
         assert!(discovered.talk.allow_write);
 
         let trace = tmp.path().join("trace");
-        let cfg = cfg_with(trace_agent(tmp.path(), "mock", &trace, "recovered reply"));
+        let mut cfg = cfg_with(trace_agent(tmp.path(), "mock", &trace, "recovered reply"));
+        cfg.talk.write_confirmation = crate::config::WriteConfirmation::Operator;
         let lease = talks.claim_turn(&chat.id).unwrap().unwrap();
         talk::say(
             &lease,
@@ -1888,6 +1968,7 @@ done
         )
         .await
         .unwrap();
+        assert_eq!(std::fs::read_to_string(trace.join("0.write")).unwrap(), "0");
 
         assert!(!wt.exists(), "deleted worktree must not be recreated");
         let ran_cwd = std::fs::read_to_string(trace.join("0.cwd")).unwrap();
@@ -1901,6 +1982,7 @@ done
         assert!(prompt.contains("do not replay"));
         assert!(prompt.contains("prior message in worktree"));
         assert!(prompt.contains("please inspect the PR status"));
+        assert!(prompt.contains("Read-only: the original checkout was removed"));
 
         let saved = talks.get(&talk_id).unwrap();
         assert_eq!(saved.id, talk_id);
@@ -2623,7 +2705,7 @@ done
         let prompt = std::fs::read_to_string(trace.join("1.prompt")).unwrap();
         assert!(prompt.contains("# Session continuity notice"));
         assert!(prompt.contains("do not replay"));
-        assert!(prompt.contains("Unconfirmed: inspect and discuss without editing"));
+        assert!(prompt.contains("Read-only: the original checkout was removed"));
     }
 
     #[tokio::test]
@@ -2652,7 +2734,7 @@ done
         unsafe {
             std::env::set_var("PATH", &spec.env["PATH"]);
         }
-        let cfg = cfg_with(spec);
+        let mut cfg = cfg_with(spec);
 
         let mut chat = talk::begin(&talks, &cfg, wt.clone(), Some("sol")).unwrap();
         let talk_id = chat.id.clone();
@@ -2701,6 +2783,7 @@ done
 
         // Now remove the worktree and verify resident compatibility rejects the deleted cwd.
         let mut after_1 = talks.get(&talk_id).unwrap();
+        cfg.talk.write_confirmation = crate::config::WriteConfirmation::Operator;
         assert!(resident_cwd_compatible(&wt, &after_1, Some(&home)));
         remove_worktree(&canonical, &wt, true);
         assert!(!wt.exists(), "worktree was removed");
@@ -2747,6 +2830,7 @@ done
         let cwd1 = std::fs::read_to_string(trace.join("1.cwd")).unwrap();
         assert!(paths_match(Path::new(cwd1.trim()), &canonical));
         let args1 = std::fs::read_to_string(trace.join("1.args")).unwrap();
+        assert_eq!(std::fs::read_to_string(trace.join("1.write")).unwrap(), "0");
         assert!(
             !args1.contains("--resume"),
             "migrated omp session must start fresh without resuming deleted-worktree session: {args1}"
