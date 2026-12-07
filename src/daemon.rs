@@ -6255,7 +6255,7 @@ async fn attempt(
         && task.resumption.is_some()
         && !task.fresh_start
         && previous.as_ref().is_some_and(|run| {
-            run.replaces.is_some()
+            run.replaces.as_ref() == task.replacement.as_ref()
                 && ((run.status == RunStatus::Failed && run.viable().is_empty())
                     || (run.status == RunStatus::Blocked && run.tally.is_none()))
         });
@@ -6369,7 +6369,9 @@ async fn attempt(
         return Vec::new();
     }
     if task.replacement.is_some()
-        && previous.as_ref().is_some_and(|run| run.replaces.is_some())
+        && previous
+            .as_ref()
+            .is_some_and(|run| run.replaces.as_ref() == task.replacement.as_ref())
         && starter != Starter::Resume(previous.as_ref().unwrap().id.clone())
     {
         task.hold_manual(Some("The selected replacement already has an attempt. It cannot be resumed safely; inspect its saved pin and restore the existing run. No additional replacement was started.".into()));

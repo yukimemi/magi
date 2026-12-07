@@ -200,7 +200,11 @@ async fn replace_closed_with(
     ensure!(
         task.execution_runs().last().is_some_and(|r| r == run_id)
             && (task.status.runnable() || task.status == TaskStatus::Held)
-            && task.replacement.is_none()
+            && task
+                .replacement
+                .as_ref()
+                .is_none_or(|pin| state.replaces.as_ref() == Some(pin))
+            && task.review_branch.is_none()
             && task.pr_recovery.is_none()
             && task.blocked_by.is_empty()
             && task.resume_override.is_none()
@@ -228,6 +232,8 @@ async fn replace_closed_with(
             })
             && state.land_armed_head.is_none()
             && !state.land_sync_pending
+            && !state.has_unconsumed_land_sync_authorization()
+            && state.github_text.as_ref().is_none_or(|g| g.resolved)
             && state.land_rebase_from.is_none()
             && state.land_sync_target.is_none()
             && state.land_sync_checkpoint.is_none()
@@ -286,6 +292,8 @@ async fn replace_closed_with(
             && question.resolution().as_deref() == Some(land::REPAIR)
             && decision.status == Status::Resolved
             && decision.error.is_none()
+            && !decision.legacy_settled
+            && decision.closure != Some(crate::task_decision::Closure::Obsolete)
             && decision.request.as_deref() == Some(format!("decision: {}", land::REPAIR).as_str())
             && decision.source_answer_at.is_some()
             && decision.source_answer_at == question.answered_at
@@ -302,7 +310,10 @@ async fn replace_closed_with(
                 || other
                     .decision
                     .as_ref()
-                    .is_none_or(|d| d.status == Status::Resolved && d.error.is_none()),
+                    .is_none_or(|d| d.status == Status::Resolved
+                        && d.error.is_none()
+                        && !d.legacy_settled
+                        && d.closure != Some(crate::task_decision::Closure::Obsolete)),
             "unresolved decision {}",
             other.id
         );
@@ -325,7 +336,16 @@ async fn replace_closed_with(
             );
         }
     }
-    state.config.agent(agent)?;
+    let explicit = task.overrides.as_ref().and_then(|o| o.config.as_deref());
+    let (mut config, _) = Config::discover(&task.repo, explicit)?;
+    if let Some(overrides) = &task.overrides {
+        overrides.apply(&mut config);
+    }
+    config.agent(agent)?;
+    ensure!(
+        !git::checked_rebase_in_progress(&home.join("runs").join(run_id).join("rebase")).await?,
+        "landing rebase is in progress in scratch worktree"
+    );
     observe(&state, pr_url, head).await?;
     retain_sources(&task, home)?;
     if state.closed_replacement.is_none() {
@@ -367,6 +387,7 @@ async fn replace_closed_with(
                 return false;
             }
             let attempts = current.attempts;
+            current.release_operator("retire-closed-pr", Some(inquiry_id));
             current.requeue();
             current.attempts = attempts;
             current.review_of = None;
@@ -491,7 +512,7 @@ async fn retire_closed_with(
     let selected = task
         .pr_recovery
         .clone()
-        .context("no saved replacement selection")?;
+        .with_context(|| format!("no saved replacement selection; for a deliberately closed PR after settled repair use `magi task control retire-closed-pr {id} --run {run_id} --pr <url> --head <full-sha> --decision-id <inquiry-id> --agent <id>`"))?;
     selected.check_retained_task(&task, home)?;
     ensure!(
         selected.disposition == Some(Disposition::Land),
@@ -1064,6 +1085,12 @@ mod tests {
             repo.path().into(),
             Source::Human,
         );
+        let explicit = home.path().join("selected.toml");
+        std::fs::write(&explicit, "[[agents]]\nid = 'selected'\nkind = 'command'\n").unwrap();
+        task.overrides = Some(crate::queue::RunOverrides {
+            config: Some(explicit),
+            ..Default::default()
+        });
         let head = "a".repeat(40);
         let pr = "https://github.com/example/repo/pull/1";
         let mut config = Config::default();
