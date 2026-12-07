@@ -589,7 +589,8 @@ fn main() -> Result<()> {
                 blocking: Blocking::No,
             };
             let commits: Vec<String> = c.commits.iter().map(|s| (*s).to_owned()).collect();
-            let html = land::approval_panel(&run, &pr, NUMSTAT, DIFF, &commits, c.subject);
+            let html =
+                land::approval_panel(&run, &pr, "e07a4d2", NUMSTAT, DIFF, &commits, c.subject);
             let mut q = magi::ask::Question::new(
                 id.clone(),
                 land::APPROVAL_NODE.to_owned(),

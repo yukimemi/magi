@@ -686,6 +686,34 @@ pub fn approval_reasons(state: &RunState) -> Vec<ApprovalReason> {
     reasons
 }
 
+/// Whether the last review round examined the pull request head being approved.
+/// Findings and votes from a round that reviewed another head are history, not
+/// evidence about the head the owner is asked to merge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReviewCurrency {
+    /// The last round reviewed (and verified) exactly this head.
+    Current,
+    /// The last round reviewed another head, or the PR head is unknown.
+    Moved { reviewed: String, pr_head: String },
+    /// No review round was recorded.
+    NoReview,
+}
+
+fn review_currency(state: &RunState, head: &str) -> ReviewCurrency {
+    let Some(round) = state.reviews.last() else {
+        return ReviewCurrency::NoReview;
+    };
+    let same = |h: &str| !head.is_empty() && h.eq_ignore_ascii_case(head);
+    if same(&round.head) && round.verified_head.as_deref().is_none_or(same) {
+        ReviewCurrency::Current
+    } else {
+        ReviewCurrency::Moved {
+            reviewed: round.head.clone(),
+            pr_head: head.to_owned(),
+        }
+    }
+}
+
 /// Bound free-form approval evidence by characters, including an explicit
 /// ellipsis when abbreviated. Keep UTF-8 text intact in questions and panels.
 fn approval_excerpt(text: &str, max_chars: usize) -> String {
@@ -701,7 +729,9 @@ fn approval_excerpt(text: &str, max_chars: usize) -> String {
 /// Persisted verbatim in the question and panel at creation. Deputies and
 /// resumed questions use that snapshot, never reconstruct past policy from
 /// today's settings. Fixer claims and successful gates are not resolutions.
-fn approval_evidence(state: &RunState) -> String {
+fn approval_evidence(state: &RunState, head: &str) -> String {
+    let currency = review_currency(state, head);
+    let current = currency == ReviewCurrency::Current;
     const TITLE_CHARS: usize = 100;
     const REASON_CHARS: usize = 300;
     let reason = |text: &str| approval_excerpt(text, REASON_CHARS);
@@ -719,6 +749,18 @@ fn approval_evidence(state: &RunState) -> String {
             }
             (ApprovalReason::EveryMerge, true) => {
                 "land_approval=true: すべてのマージに所有者の承認が必要"
+            }
+            (ApprovalReason::OpenBlockingFindings, false) if !current => {
+                "hold_contested_merge=true: the earlier review round recorded Major-or-above findings; they are not re-checked against the PR head below"
+            }
+            (ApprovalReason::OpenBlockingFindings, true) if !current => {
+                "hold_contested_merge=true: 以前のレビューラウンドに Major 以上の指摘がありました（下記の PR head では再レビューされていません）"
+            }
+            (ApprovalReason::FinalReject, false) if !current => {
+                "hold_contested_merge=true: the earlier review round ended with a reject vote; the PR head below was not re-reviewed"
+            }
+            (ApprovalReason::FinalReject, true) if !current => {
+                "hold_contested_merge=true: 以前のレビューラウンドの最終票が reject でした（下記の PR head は再レビューされていません）"
             }
             (ApprovalReason::OpenBlockingFindings, false) => {
                 "hold_contested_merge=true: open Major-or-above internal findings"
@@ -782,10 +824,57 @@ fn approval_evidence(state: &RunState) -> String {
         }
         let _ = writeln!(s, "- {label}");
     }
-    s.push_str(if ja {
-        "\n再考後の各レビュアーの最終票:\n"
-    } else {
-        "\nFinal reviewer votes after reconsideration:\n"
+    match &currency {
+        ReviewCurrency::Current => {
+            let _ = writeln!(
+                s,
+                "\n{}: {head}",
+                if ja {
+                    "承認対象の PR head（直近のレビュー対象と一致）"
+                } else {
+                    "PR head being approved (matches the last reviewed head)"
+                }
+            );
+        }
+        ReviewCurrency::Moved { reviewed, pr_head } => {
+            let pr_head = if pr_head.is_empty() {
+                if ja { "不明" } else { "unknown" }
+            } else {
+                pr_head.as_str()
+            };
+            let _ = writeln!(
+                s,
+                "\n{}",
+                if ja {
+                    format!(
+                        "以下の指摘と票は head {reviewed} のレビュー結果です。PR head は {pr_head} で、再レビューされていません（現在の head の状態を示すものではありません）。"
+                    )
+                } else {
+                    format!(
+                        "The findings and votes below are from head {reviewed}; the PR head is {pr_head}; not re-reviewed. They do not describe the current head."
+                    )
+                }
+            );
+        }
+        ReviewCurrency::NoReview => {
+            let _ = writeln!(
+                s,
+                "\n{}: {head}",
+                if ja {
+                    "承認対象の PR head（レビュー記録なし）"
+                } else {
+                    "PR head being approved (no review recorded)"
+                }
+            );
+        }
+    }
+    s.push_str(match (current, ja) {
+        (true, true) => "\n再考後の各レビュアーの最終票:\n",
+        (true, false) => "\nFinal reviewer votes after reconsideration:\n",
+        (false, true) => "\n過去のレビューラウンドでの最終票（再レビュー前の履歴）:\n",
+        (false, false) => {
+            "\nFinal votes from the earlier review round (history, not re-reviewed):\n"
+        }
     });
     if let Some(round) = state.reviews.last() {
         let votes = round.final_votes();
@@ -865,7 +954,12 @@ fn approval_evidence(state: &RunState) -> String {
             "No review recorded\n"
         });
     }
-    s.push_str(if ja { "\n内部レビュー指摘（最終ラウンド）: 採用申告や gate 成功だけでは個別指摘の解決確認にはなりません。\n" } else { "\nInternal review findings (last round): adoption claims or a passing gate alone do not confirm individual resolution.\n" });
+    s.push_str(match (current, ja) {
+        (true, true) => "\n内部レビュー指摘（最終ラウンド）: 採用申告や gate 成功だけでは個別指摘の解決確認にはなりません。\n",
+        (true, false) => "\nInternal review findings (last round): adoption claims or a passing gate alone do not confirm individual resolution.\n",
+        (false, true) => "\n内部レビュー指摘（過去のラウンド・現在の head では未再レビュー）: 現在の head に当てはまるとは限りません。\n",
+        (false, false) => "\nInternal review findings (earlier round, not re-reviewed on the PR head): they may not apply to the current head.\n",
+    });
     let findings = state.last_round_findings();
     for f in &findings {
         let _ = writeln!(
@@ -1362,6 +1456,7 @@ fn words(language: &str) -> &'static Words {
 pub fn approval_panel(
     state: &RunState,
     pr: &PrState,
+    head: &str,
     diffstat: &str,
     diff: &str,
     commits: &[String],
@@ -1408,7 +1503,7 @@ pub fn approval_panel(
     let _ = writeln!(
         h,
         "<section style=\"padding:12px;background:#fff8c5;border:1px solid #9a6700;border-radius:6px;white-space:pre-wrap\">{}</section>",
-        esc(&approval_evidence(state))
+        esc(&approval_evidence(state, head))
     );
 
     // The task, verbatim: the operator's own words for what was asked, so the
@@ -1444,6 +1539,22 @@ pub fn approval_panel(
             "<h2 style=\"margin:16px 0 6px;font-size:15px\">{}</h2>",
             w.review_verdict
         );
+        if review_currency(state, head) != ReviewCurrency::Current {
+            let _ = writeln!(
+                h,
+                "<p style=\"margin:0 0 8px;font-size:13px;color:#9a6700\">{}</p>",
+                esc(&format!(
+                    "{} {} / PR head {}",
+                    if w.html_lang == "ja" {
+                        "以下は過去のレビュー（再レビュー前）です。レビュー対象 head:"
+                    } else {
+                        "The reviews below are from an earlier round, not re-reviewed. Reviewed head:"
+                    },
+                    round.head,
+                    if head.is_empty() { "?" } else { head }
+                ))
+            );
+        }
         for r in &round.reviews {
             // A seat the review loop counted as answered has real prose in
             // `summary`; one it counted against `incomplete` (see
@@ -1646,8 +1757,10 @@ pub fn approval_panel(
 
 /// Historical contested hand-off evidence for the question detail. Approval
 /// itself is decided by `approval_reasons`, including reject-only cases.
-fn contested_to_ask(state: &RunState) -> Option<ContestedHandoff> {
-    if state.owner_hold(crate::config::OwnerHold::HoldContestedMerge) {
+fn contested_to_ask(state: &RunState, head: &str) -> Option<ContestedHandoff> {
+    if review_currency(state, head) == ReviewCurrency::Current
+        && state.owner_hold(crate::config::OwnerHold::HoldContestedMerge)
+    {
         state.contested_handoff.clone()
     } else {
         None
@@ -1830,6 +1943,7 @@ async fn approval_gate(
             };
             // The diff is built from the commit being approved, not from the
             // branch name, which may already point somewhere else.
+            let seen_head = head;
             let head = if head.is_empty() {
                 state
                     .winner()
@@ -1885,7 +1999,7 @@ async fn approval_gate(
             };
 
             let w = words(&state.config.graph.language);
-            let html = approval_panel(state, pr, &numstat, &diff, &commits, subject);
+            let html = approval_panel(state, pr, seen_head, &numstat, &diff, &commits, subject);
             let mut fresh = ask::Question::new(
                 state.id.clone(),
                 APPROVAL_NODE.to_owned(),
@@ -1893,7 +2007,7 @@ async fn approval_gate(
                 w.approval_summary(pr.number, subject),
                 format!(
                     "{}\n\n{}",
-                    approval_evidence(state),
+                    approval_evidence(state, seen_head),
                     w.approval_detail(&pr.url, &state.base_branch, subject, contested)
                 ),
                 approval_choices(state),
@@ -4790,7 +4904,7 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
                 crate::graph::landing_title(state, &seen.title),
                 &crate::graph::landing_subject_source(state),
             );
-            let contested = contested_to_ask(state);
+            let contested = contested_to_ask(state, &seen.head);
             if let Err(error) =
                 approval_gate(state, &pr, &subject, contested.as_ref(), &seen.head).await
             {
@@ -4879,7 +4993,7 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
                     crate::graph::landing_title(state, &seen.title),
                     &crate::graph::landing_subject_source(state),
                 );
-                let contested = contested_to_ask(state);
+                let contested = contested_to_ask(state, &seen.head);
                 if matches!(
                     approval_gate(state, &pr, &subject, contested.as_ref(), &seen.head).await?,
                     ApprovalGate::Repair
@@ -5208,7 +5322,7 @@ async fn land_with<F: Forge>(state: &mut RunState, pr_url: &str, forge: &F) -> R
                 //
                 // The dedicated policy includes existing consent and post-repair
                 // decisions; repair choice availability never grants merge authority.
-                let contested = contested_to_ask(state);
+                let contested = contested_to_ask(state, &seen.head);
                 if !approval_reasons(state).is_empty() {
                     match approval_gate(state, &pr, &subject, contested.as_ref(), &seen.head)
                         .await?
@@ -7998,6 +8112,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         approval_panel(
             &run_state(),
             &green_pr(),
+            "abc1234",
             NUMSTAT,
             "diff --git a/src/land.rs b/src/land.rs\n@@ -1,2 +1,2 @@\n-old line\n+new line\n context",
             &[
@@ -9516,7 +9631,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
 
         let mut state = run_state();
         state.config.graph.language = "ja".to_owned();
-        let ja = approval_panel(&state, &green_pr(), NUMSTAT, "", &[], "feat: x");
+        let ja = approval_panel(&state, &green_pr(), "abc1234", NUMSTAT, "", &[], "feat: x");
         assert!(ja.contains("タスク"), "{ja}");
         assert!(
             ja.contains("add retries to the uploader"),
@@ -9539,7 +9654,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         let mut state = run_state();
         state.candidates = vec![winning_candidate("")];
         state.tally = Some(uncontested_tally());
-        let html = approval_panel(&state, &green_pr(), NUMSTAT, "", &[], "feat: x");
+        let html = approval_panel(&state, &green_pr(), "abc1234", NUMSTAT, "", &[], "feat: x");
         assert!(
             !html.contains("What changed"),
             "an empty summary must not render an empty box: {html}"
@@ -9553,7 +9668,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
             "Added a retry loop around the uploader PUT call.",
         )];
         state.tally = Some(uncontested_tally());
-        let en = approval_panel(&state, &green_pr(), NUMSTAT, "", &[], "feat: x");
+        let en = approval_panel(&state, &green_pr(), "abc1234", NUMSTAT, "", &[], "feat: x");
         assert!(en.contains("What changed"), "{en}");
         assert!(
             en.contains("Added a retry loop around the uploader PUT call."),
@@ -9561,7 +9676,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         );
 
         state.config.graph.language = "ja".to_owned();
-        let ja = approval_panel(&state, &green_pr(), NUMSTAT, "", &[], "feat: x");
+        let ja = approval_panel(&state, &green_pr(), "abc1234", NUMSTAT, "", &[], "feat: x");
         assert!(ja.contains("変更内容"), "{ja}");
         assert!(
             ja.contains("Added a retry loop around the uploader PUT call."),
@@ -9579,7 +9694,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
             ),
             review_round(2, vec![review_record(1, "alpha", "race is fixed, clean")]),
         ];
-        let en = approval_panel(&state, &green_pr(), NUMSTAT, "", &[], "feat: x");
+        let en = approval_panel(&state, &green_pr(), "abc1234", NUMSTAT, "", &[], "feat: x");
         assert!(en.contains("Review verdict"), "{en}");
         assert!(en.contains("race is fixed, clean"), "{en}");
         assert!(
@@ -9588,7 +9703,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         );
 
         state.config.graph.language = "ja".to_owned();
-        let ja = approval_panel(&state, &green_pr(), NUMSTAT, "", &[], "feat: x");
+        let ja = approval_panel(&state, &green_pr(), "abc1234", NUMSTAT, "", &[], "feat: x");
         assert!(ja.contains("レビューの結論"), "{ja}");
         assert!(ja.contains("レビュアー"), "{ja}");
         assert!(ja.contains("race is fixed, clean"), "{ja}");
@@ -9622,7 +9737,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
                 unanswered_review_record(2, "beta", "timed out"),
             ],
         )];
-        let en = approval_panel(&state, &green_pr(), NUMSTAT, "", &[], "feat: x");
+        let en = approval_panel(&state, &green_pr(), "abc1234", NUMSTAT, "", &[], "feat: x");
         assert!(en.contains("clean, nothing to add"), "{en}");
         assert!(
             en.contains("produced no answer: timed out"),
@@ -9634,7 +9749,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         );
 
         state.config.graph.language = "ja".to_owned();
-        let ja = approval_panel(&state, &green_pr(), NUMSTAT, "", &[], "feat: x");
+        let ja = approval_panel(&state, &green_pr(), "abc1234", NUMSTAT, "", &[], "feat: x");
         assert!(ja.contains("回答なし: timed out"), "{ja}");
     }
 
@@ -9683,6 +9798,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         let html = approval_panel(
             &run_state(),
             &green_pr(),
+            "abc1234",
             NUMSTAT,
             &diff,
             &[],
@@ -9708,6 +9824,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         let html = approval_panel(
             &run_state(),
             &green_pr(),
+            "abc1234",
             "1\t2\tsrc/<b>&\"x\"'.rs",
             "",
             &[],
@@ -9820,10 +9937,10 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
             );
             for language in ["en", "ja"] {
                 state.config.graph.language = language.into();
-                let evidence = approval_evidence(&state);
+                let evidence = approval_evidence(&state, "abc1234");
                 assert!(evidence.contains(&format!("→ {}", final_vote.label())));
                 assert!(evidence.contains("changed after reading the panel <evidence>"));
-                let html = approval_panel(&state, &green_pr(), "", "", &[], "subject");
+                let html = approval_panel(&state, &green_pr(), "abc1234", "", "", &[], "subject");
                 assert!(html.contains("changed after reading the panel &lt;evidence&gt;"));
                 assert!(!html.contains("<evidence>"));
             }
@@ -9833,7 +9950,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
                 approval_reasons(&state).contains(&ApprovalReason::FinalReject),
                 initial_reject
             );
-            assert!(approval_evidence(&state).contains("timed out"));
+            assert!(approval_evidence(&state, "abc1234").contains("timed out"));
         }
     }
 
@@ -9995,7 +10112,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         pr.review_comments.clear();
         for language in ["en", "ja"] {
             state.config.graph.language = language.into();
-            let html = approval_panel(&state, &pr, "", "", &[], "subject");
+            let html = approval_panel(&state, &pr, "abc1234", "", "", &[], "subject");
             assert!(html.contains("[R3-1-1] minor"));
             assert!(html.contains(if language == "ja" {
                 "内部指摘の解決を意味するものではありません"
@@ -10013,9 +10130,9 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
             );
         }
         state.config.graph.language = "en".into();
-        let observed = seen("abc", Checks::Green, "CLEAN", false);
+        let observed = seen("abc1234", Checks::Green, "CLEAN", false);
         assert_eq!(
-            approval_gate(&mut state, &observed.pr, "subject", None, "abc")
+            approval_gate(&mut state, &observed.pr, "subject", None, "abc1234")
                 .await
                 .unwrap(),
             ApprovalGate::Pending
@@ -10109,7 +10226,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
                             failed: None,
                         });
                 }
-                let evidence = approval_evidence(&state);
+                let evidence = approval_evidence(&state, "abc1234");
                 let final_vote = revote.unwrap_or(crate::verdict::ReviewVote::Reject);
                 assert!(evidence.contains(&format!("#1 (alpha): {}", final_vote.label())));
                 assert!(approval_reasons(&state).contains(&ApprovalReason::OpenBlockingFindings));
@@ -10152,10 +10269,10 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
                 } else {
                     "declined"
                 }));
-                let html = approval_panel(&state, &green_pr(), "", "", &[], "subject");
+                let html = approval_panel(&state, &green_pr(), "abc1234", "", "", &[], "subject");
                 assert!(html.contains(&esc(&evidence)));
                 assert_eq!(
-                    approval_gate(&mut state, &green_pr(), "subject", None, "abc")
+                    approval_gate(&mut state, &green_pr(), "subject", None, "abc1234")
                         .await
                         .unwrap(),
                     ApprovalGate::Pending
@@ -10549,15 +10666,23 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
     #[test]
     fn the_contested_record_is_asked_about_only_when_the_switch_is_on() {
         let mut state = run_state();
+        state.reviews.push(review_round(1, Vec::new()));
         state.contested_handoff = Some(contested());
         assert!(
-            contested_to_ask(&state).is_none(),
+            contested_to_ask(&state, "abc1234").is_none(),
             "off by default: evidence, not a stop"
         );
         state.config.graph.hold_contested_merge = true;
-        assert!(contested_to_ask(&state).is_some());
+        assert!(contested_to_ask(&state, "abc1234").is_some());
+        assert!(
+            contested_to_ask(&state, "def5678").is_none(),
+            "the head moved after the review"
+        );
         state.contested_handoff = None;
-        assert!(contested_to_ask(&state).is_none(), "nothing recorded");
+        assert!(
+            contested_to_ask(&state, "abc1234").is_none(),
+            "nothing recorded"
+        );
     }
 
     #[test]
@@ -10627,7 +10752,8 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         state.config.graph.hold_contested_merge = true;
         state.contested_handoff = Some(contested());
         let pr = green_pr();
-        let c = contested_to_ask(&state);
+        state.reviews.push(review_round(1, Vec::new()));
+        let c = contested_to_ask(&state, "abc1234");
         assert_eq!(
             approval_gate(&mut state, &pr, "feat: x", c.as_ref(), "abc")
                 .await
@@ -10667,6 +10793,65 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
     }
 
     #[test]
+    fn findings_from_an_older_head_are_not_presented_as_current() {
+        let pr = green_pr();
+        for language in ["en", "ja"] {
+            let mut state = repair_state(true, true);
+            state.config.graph.language = language.into();
+            state.config.graph.hold_contested_merge = true;
+            let current = approval_evidence(&state, "abc1234");
+            assert!(current.contains("abc1234"), "{current}");
+            assert!(
+                current.contains(if language == "ja" {
+                    "Major 以上の内部指摘が未解決"
+                } else {
+                    "open Major-or-above internal findings"
+                }),
+                "{current}"
+            );
+            assert!(!current.contains("not re-reviewed"), "{current}");
+
+            // A fixer commit followed by a catch-up verify names the new
+            // head as verified, but nobody re-reviewed it.
+            state.reviews[0].verified_head = Some("def5678".into());
+            for evidence in [
+                approval_evidence(&state, "def5678"),
+                approval_evidence(&state, ""),
+            ] {
+                assert!(evidence.contains("abc1234"), "{evidence}");
+                assert!(
+                    !evidence.contains("open Major-or-above internal findings")
+                        && !evidence.contains("Major 以上の内部指摘が未解決"),
+                    "{evidence}"
+                );
+                assert!(evidence.contains("R3-1-1"), "history is kept: {evidence}");
+            }
+            let moved = approval_evidence(&state, "def5678");
+            assert!(moved.contains("def5678"), "{moved}");
+            assert!(
+                moved.contains(if language == "ja" {
+                    "再レビューされていません"
+                } else {
+                    "not re-reviewed"
+                }),
+                "{moved}"
+            );
+            let html = approval_panel(&state, &pr, "def5678", "", "", &[], "subject");
+            assert!(
+                html.contains("def5678") && html.contains("abc1234"),
+                "{html}"
+            );
+            assert!(!html.contains("open Major-or-above internal findings"));
+            // The approval requirement itself is unchanged by the head moving.
+            assert!(
+                approval_reasons(&state).contains(&ApprovalReason::OpenBlockingFindings),
+                "authority rules stay as they were"
+            );
+            assert!(contested_to_ask(&state, "def5678").is_none());
+        }
+    }
+
+    #[test]
     fn the_diffstat_table_is_ordered_by_churn_with_binaries_last() {
         let rows = parse_numstat(NUMSTAT);
         assert_eq!(
@@ -10685,7 +10870,15 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         let pr = green_pr();
         let commits = ["c1".to_owned()];
 
-        let ja = approval_panel(&state, &pr, "3\t1\tsrc/a.rs", "+ x", &commits, "feat: x");
+        let ja = approval_panel(
+            &state,
+            &pr,
+            "abc1234",
+            "3\t1\tsrc/a.rs",
+            "+ x",
+            &commits,
+            "feat: x",
+        );
         assert!(ja.contains("lang=\"ja\""), "the document must declare it");
         assert!(ja.contains("squash されるコミット"), "{ja}");
         assert!(ja.contains("レビューコメント"), "{ja}");
@@ -10709,7 +10902,15 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         // English stays the default, and a language magi cannot check falls
         // back to it rather than shipping a guess.
         state.config.graph.language = "en".to_owned();
-        let en = approval_panel(&state, &pr, "3\t1\tsrc/a.rs", "+ x", &commits, "feat: x");
+        let en = approval_panel(
+            &state,
+            &pr,
+            "abc1234",
+            "3\t1\tsrc/a.rs",
+            "+ x",
+            &commits,
+            "feat: x",
+        );
         assert!(en.contains("Commits being squashed"), "{en}");
         assert_eq!(words("Klingon").html_lang, "en");
     }
