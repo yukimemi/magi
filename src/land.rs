@@ -10831,7 +10831,10 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
                     "{evidence}"
                 );
                 assert!(evidence.contains("R3-1-1"), "history is kept: {evidence}");
-                assert!(!evidence.contains("hold_contested_merge=true"), "{evidence}");
+                assert!(
+                    !evidence.contains("hold_contested_merge=true"),
+                    "{evidence}"
+                );
                 let carried = if language == "ja" {
                     "以前の head で発生した承認要件は引き続き有効です"
                 } else {
