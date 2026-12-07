@@ -2593,7 +2593,13 @@ done
         let wt = add_worktree(&canonical, &tmp.path().join("wt/rpc-wt"), "rpc-wt");
         let talks = Talks::at(home.join("talks"));
         let trace = tmp.path().join("trace");
-        let cfg = cfg_with(mock_omp_spec(tmp.path(), "sol", &trace));
+        let spec = mock_omp_spec(tmp.path(), "sol", &trace);
+        // Agent selection checks the process PATH before launching with spec.env.
+        // This test is already isolated in a standalone child process.
+        unsafe {
+            std::env::set_var("PATH", &spec.env["PATH"]);
+        }
+        let cfg = cfg_with(spec);
 
         let mut chat = talk::begin(&talks, &cfg, wt.clone(), Some("sol")).unwrap();
         let talk_id = chat.id.clone();
