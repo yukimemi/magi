@@ -840,10 +840,12 @@ repository control scope and safely continues in the same repository's verified
 canonical non-bare checkout. New conversations persist durable Git repository
 identity at creation (and existing ones backfill it on their next live turn),
 including local Git directory creation times to distinguish replacement clones.
-Older chats recover only when retained task/run Git administration metadata
-proves a single repository unambiguously; a surviving candidate path, branch
-and shared commit history alone are insufficient. Missing or conflicting
-identity evidence fails with an explicit diagnostic, never guessing by name,
+Older chats recover only when retained task/run metadata and Git administration
+prove a single repository unambiguously. A retained review worktree can prove
+this even after pruning, when its registration predates the run's first
+successful setup event and its repository predates the run itself.
+Missing or conflicting identity evidence (including unavailable filesystem
+creation times) fails with an explicit diagnostic, never guessing by name,
 never recreating deleted worktrees, and never switching to an unrelated or
 replaced repository. When the working directory changes, magi starts a fresh
 session for the same agent with a one-time notice and passes prior turns as

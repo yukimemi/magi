@@ -693,11 +693,14 @@ repository affiliation.
   non-bare, non-prunable, not `repo_clone::acquisition_incomplete`).
 - **Legacy recovery is strictly evidence-based.** When `repo_identity` is
   absent, recovery collects `git_common_dir` proofs from associated tasks and
-  runs (exact `ForeignCheckout.path` and recorded Git administration path
-  plus `synced_head` commit match, or exact unpruned
-  `<common>/worktrees/*/gitdir` path match). A surviving candidate's path,
-  branch and base commit alone cannot distinguish a reused worktree path
-  in a related clone. Legacy task destinations must
+  runs (exact `ForeignCheckout.path` and recorded Git administration path,
+  `synced_head` commit match, and repository creation predating the run;
+  alternatively, a retained candidate with exact Git registration, branch and
+  pinned base, whose repository predates the run and whose administration
+  predates the first successful preparation/review-only start event).
+  Exact unpruned `<common>/worktrees/*/gitdir` path matches also provide
+  direct evidence. Recovery requires a persistable filesystem incarnation
+  before reporting success. Legacy task destinations must
   match the exact task's chat and repository, have no reassignment history,
   and every recorded run must identify the same repository and task.
   Only the pre-reservation completion policy lookup may use an unlinked task's

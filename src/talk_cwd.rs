@@ -864,11 +864,50 @@ struct LegacyRunEvidence {
     #[serde(default)]
     base_commit: String,
     #[serde(default)]
+    created_at: Option<Timestamp>,
+    #[serde(default)]
+    events: Vec<crate::run::Event>,
+    #[serde(default)]
     origin: Option<LegacyRunOrigin>,
     #[serde(default)]
     foreign_checkout: Option<LegacyForeignCheckout>,
     #[serde(default)]
     candidates: Vec<LegacyCandidate>,
+}
+
+impl LegacyRunEvidence {
+    fn repository_predates_run(&self, common: &Path) -> bool {
+        self.created_at.is_some_and(|at| {
+            incarnation(common).is_some_and(|times| {
+                times
+                    .into_iter()
+                    .all(|time| Timestamp::try_from(time).is_ok_and(|birth| birth <= at))
+            })
+        })
+    }
+
+    // The initial successful preparation event is emitted only after candidate
+    // worktree registration. Later run saves are not evidence of its lifetime.
+    fn candidate_registration_deadline(&self) -> Option<Timestamp> {
+        self.events
+            .iter()
+            .filter(|event| {
+                (event.node == "start" && event.message.starts_with("review-only run "))
+                    || (event.node == "prep"
+                        && event.message.contains(" candidates, ")
+                        && event.message.contains(" judges, base "))
+            })
+            .map(|event| event.at)
+            .min()
+    }
+}
+
+fn filesystem_entry_existed_at(path: &Path, at: Timestamp) -> bool {
+    std::fs::metadata(path)
+        .and_then(|meta| meta.created())
+        .ok()
+        .and_then(|birth| Timestamp::try_from(birth).ok())
+        .is_some_and(|birth| birth <= at)
 }
 
 #[derive(Debug, Deserialize)]
@@ -893,18 +932,26 @@ struct LegacyCandidate {
 
 fn retained_candidate_common_dir(
     cand: &LegacyCandidate,
-    base_commit: &str,
+    run: &LegacyRunEvidence,
     original_worktree: &Path,
 ) -> Option<PathBuf> {
     // A pathname alone is not evidence: it may have been reused since the run.
-    if cand.branch.is_empty() || !valid_commit_id(base_commit) {
+    if cand.branch.is_empty() || !valid_commit_id(&run.base_commit) {
         return None;
     }
     let info = inspect_rev_parse(&cand.worktree).ok()??;
     if !paths_match(&info.toplevel, &cand.worktree)
         || paths_match(&info.git_dir, &info.git_common_dir)
         || !unpruned_worktrees_match(&info.git_common_dir, &cand.worktree)
-        || !unpruned_worktrees_match(&info.git_common_dir, original_worktree)
+    {
+        return None;
+    }
+    if !(unpruned_worktrees_match(&info.git_common_dir, original_worktree)
+        || (run.repository_predates_run(&info.git_common_dir)
+            && run.candidate_registration_deadline().is_some_and(|at| {
+                filesystem_entry_existed_at(&info.git_dir, at)
+                    && filesystem_entry_existed_at(&info.git_dir.join("gitdir"), at)
+            })))
     {
         return None;
     }
@@ -914,7 +961,7 @@ fn retained_candidate_common_dir(
     {
         return None;
     }
-    repository_has_commit(&info.git_common_dir, base_commit).then_some(info.git_common_dir)
+    repository_has_commit(&info.git_common_dir, &run.base_commit).then_some(info.git_common_dir)
 }
 
 fn valid_commit_id(commit: &str) -> bool {
@@ -1209,6 +1256,7 @@ fn recover_from_legacy_metadata(
         if let Some(fc) = fc_match {
             let mut found_fc_common = false;
             if let Some(common) = common_dir_from_worktree_git_dir(&fc.git_dir)
+                && ev.repository_predates_run(&common)
                 && repository_has_commit(&common, &fc.synced_head)
             {
                 run_common_dirs.insert(common);
@@ -1216,14 +1264,14 @@ fn recover_from_legacy_metadata(
             }
             if ev.repo.is_dir()
                 && let Ok(Some(info)) = inspect_rev_parse(&ev.repo)
+                && ev.repository_predates_run(&info.git_common_dir)
                 && (found_fc_common || unpruned_worktrees_match(&info.git_common_dir, &talk.repo))
                 && repository_has_commit(&info.git_common_dir, &fc.synced_head)
             {
                 run_common_dirs.insert(info.git_common_dir);
             }
             for cand in &ev.candidates {
-                if let Some(common) =
-                    retained_candidate_common_dir(cand, &ev.base_commit, &talk.repo)
+                if let Some(common) = retained_candidate_common_dir(cand, &ev, &talk.repo)
                     && repository_has_commit(&common, &fc.synced_head)
                 {
                     run_common_dirs.insert(common);
@@ -1234,9 +1282,7 @@ fn recover_from_legacy_metadata(
         // Evidence B: exact `run.repo` match with `talk.repo` + retained candidate worktree.
         if fc_match.is_none() && paths_match(&ev.repo, &talk.repo) {
             for cand in &ev.candidates {
-                if let Some(common) =
-                    retained_candidate_common_dir(cand, &ev.base_commit, &talk.repo)
-                {
+                if let Some(common) = retained_candidate_common_dir(cand, &ev, &talk.repo) {
                     run_common_dirs.insert(common);
                 }
             }
@@ -1285,10 +1331,14 @@ fn recover_from_legacy_metadata(
                 )
             })?;
             let root_commit = inspect_root_commit(&common_dir);
+            let incarnation = incarnation(&common_dir).with_context(|| format!(
+                "repository `{}` has no usable filesystem identity; restore the original checkout or start a new conversation",
+                common_dir.display()
+            ))?;
             Ok(ResolvedCwd {
                 cwd: canonical_checkout.clone(),
                 identity: Some(RepoIdentity {
-                    incarnation: incarnation(&common_dir),
+                    incarnation: Some(incarnation),
                     git_common_dir: common_dir.clone(),
                     canonical_checkout: Some(canonical_checkout.clone()),
                     root_commit,
@@ -1764,12 +1814,13 @@ done
         let run_json = serde_json::json!({
             "schema": crate::run::SCHEMA,
             "id": run_id,
+            "created_at": Timestamp::now(),
+            "events": [{"at": Timestamp::now(), "node": "start", "message": "review-only run fixture"}],
             "repo": wt,
             "origin": {"task": task_id},
             "base_branch": "main",
             "base_commit": git_ok(&canonical, &["rev-parse", "HEAD"]),
             "pr_head": "fix-switch-from-prompt",
-            "foreign_checkout": {"path": wt, "git_dir": git_ok(&wt, &["rev-parse", "--absolute-git-dir"]), "synced_head": git_ok(&wt, &["rev-parse", "HEAD"])},
             "pr_pushed_head": "1111111111111111111111111111111111111111",
             "candidates": [{
                 "index": 0,
@@ -1801,34 +1852,6 @@ done
         std::fs::write(&run_path, wrong_owner.to_string()).unwrap();
         assert!(resolve(&chat, Some(&home), false).is_err());
         std::fs::remove_file(&run_path).unwrap();
-        assert!(resolve(&chat, Some(&home), false).is_err());
-        let mut candidate_only = run_json.clone();
-        candidate_only
-            .as_object_mut()
-            .unwrap()
-            .remove("foreign_checkout");
-        std::fs::write(&run_path, candidate_only.to_string()).unwrap();
-        remove_worktree(&canonical, &review_wt, true);
-        let (unrelated, _) =
-            init_repo_with_origin(tmp.path(), "unrelated", "[graph]\nlanguage = \"ja\"\n");
-        std::fs::create_dir_all(&review_wt).unwrap();
-        git_ok(&review_wt, &["init", "-b", "main"]);
-        assert!(resolve(&chat, Some(&home), false).is_err());
-        std::fs::remove_dir_all(&review_wt).unwrap();
-        add_worktree(&unrelated, &review_wt, "magi/ad64/review");
-        assert!(resolve(&chat, Some(&home), false).is_err());
-        remove_worktree(&unrelated, &review_wt, true);
-        git_ok(
-            &canonical,
-            &[
-                "worktree",
-                "add",
-                &crate::git::path_arg(&review_wt),
-                "magi/ad64/review",
-            ],
-        );
-        // Even the original candidate is insufficient once the original
-        // worktree registration is gone. Restore the independent run evidence.
         assert!(resolve(&chat, Some(&home), false).is_err());
         std::fs::write(&run_path, &run_before).unwrap();
         let discovered = chat
@@ -1935,10 +1958,11 @@ done
             run_dir.join("run.json"),
             serde_json::json!({
                 "id": "run-1",
+                "created_at": Timestamp::now(),
+                "events": [{"at": Timestamp::now(), "node": "prep", "message": "1 candidates, 0 judges, base fixture"}],
                 "origin": {"task": task.id},
                 "repo": wt,
                 "base_commit": git_ok(&repo, &["rev-parse", "HEAD"]),
-                "foreign_checkout": {"path": wt, "git_dir": git_ok(&wt, &["rev-parse", "--absolute-git-dir"]), "synced_head": git_ok(&wt, &["rev-parse", "HEAD"])},
                 "candidates": [{"worktree": review, "branch": "review-branch"}]
             })
             .to_string(),
@@ -2027,7 +2051,7 @@ done
     #[test]
     fn legacy_chat_recovers_from_foreign_checkout_and_unpruned_git_admin() {
         let tmp = tempfile::tempdir().unwrap();
-        let (canonical, _) =
+        let (canonical, origin) =
             init_repo_with_origin(tmp.path(), "repo-fc", "[graph]\nlanguage = \"en\"\n");
         let wt_fc = add_worktree(&canonical, &tmp.path().join("wt/fc"), "fc-branch");
         let wt_unpruned = add_worktree(
@@ -2055,6 +2079,7 @@ done
             run_dir.join("run.json"),
             serde_json::to_string_pretty(&serde_json::json!({
                 "id": "20261206-000002-bbbb",
+                "created_at": Timestamp::now(),
                 "origin": {"task": task_fc.id},
                 "repo": canonical,
                 "foreign_checkout": {
@@ -2083,6 +2108,21 @@ done
             res_fc.recovered.unwrap().source,
             CwdRecoverySource::LegacyMetadata
         );
+        let mut saved_chat = chat_fc.clone();
+        saved_chat.repo_identity = res_fc.identity;
+        let mut saved_chat: Talk =
+            serde_json::from_str(&serde_json::to_string(&saved_chat).unwrap()).unwrap();
+        let next = resolve(&saved_chat, Some(&home), false).unwrap();
+        assert!(paths_match(&next.cwd, &canonical));
+        assert_eq!(
+            next.recovered.unwrap().source,
+            CwdRecoverySource::SavedIdentity
+        );
+        saved_chat.repo_identity.as_mut().unwrap().incarnation = None;
+        let err = resolve(&saved_chat, Some(&home), false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no recorded filesystem identity"), "{err}");
 
         // Case 2: Unpruned Git worktree admin exact path match (no runs, only another task in canonical).
         let mut canonical_task = Task::new(
@@ -2108,17 +2148,19 @@ done
             .expect("recover via unpruned .git/worktrees/*/gitdir exact path");
         assert!(paths_match(&res_unpruned.cwd, &canonical));
 
-        // Even a canonical checkout at the recorded administration path
-        // is not evidence after replacement by an unrelated repository.
-        std::fs::remove_dir_all(&canonical).unwrap();
-        std::fs::create_dir_all(&canonical).unwrap();
-        git_ok(&canonical, &["init", "-b", "main"]);
-        git_ok(&canonical, &["config", "user.name", "Other"]);
+        // A replacement clone at the recorded administration path shares
+        // every commit, but did not exist when the original run started.
+        let head = git_ok(&canonical, &["rev-parse", "HEAD"]);
+        std::fs::rename(&canonical, tmp.path().join("old-canonical")).unwrap();
         git_ok(
-            &canonical,
-            &["config", "user.email", "other@example.invalid"],
+            tmp.path(),
+            &[
+                "clone",
+                &crate::git::path_arg(&origin),
+                &crate::git::path_arg(&canonical),
+            ],
         );
-        git_ok(&canonical, &["commit", "--allow-empty", "-m", "unrelated"]);
+        assert!(repository_has_commit(&canonical.join(".git"), &head));
         assert!(resolve(&chat_fc, Some(&home), false).is_err());
     }
 
@@ -2206,6 +2248,7 @@ done
                 dir.join("run.json"),
                 serde_json::to_string(&serde_json::json!({
                     "id": id,
+                    "created_at": Timestamp::now(),
                     "origin": {"task": ambig_task.id},
                     "repo": wt_ambig,
                     "foreign_checkout": {
@@ -2377,8 +2420,6 @@ done
         let wt = add_worktree(&repo, &tmp.path().join("wt/task"), "task");
         let candidate = add_worktree(&repo, &tmp.path().join("wt/review"), "review");
         let base = git_ok(&repo, &["rev-parse", "HEAD"]);
-        remove_worktree(&repo, &wt, true);
-        remove_worktree(&repo, &candidate, true);
         let other = tmp.path().join("other");
         git_ok(
             tmp.path(),
@@ -2388,6 +2429,9 @@ done
                 &crate::git::path_arg(&other),
             ],
         );
+        let recorded_at = Timestamp::now();
+        remove_worktree(&repo, &wt, true);
+        remove_worktree(&repo, &candidate, true);
         let reused = add_worktree(&other, &candidate, "review");
         assert_eq!(git_ok(&reused, &["rev-parse", "HEAD"]), base);
         let home = tmp.path().join("home");
@@ -2397,6 +2441,8 @@ done
             run.join("run.json"),
             serde_json::json!({
                 "id": "run-1", "repo": wt, "base_commit": base,
+                "created_at": recorded_at,
+                "events": [{"at": recorded_at, "node": "start", "message": "review-only run fixture"}],
                 "candidates": [{"worktree": reused, "branch": "review"}]
             })
             .to_string(),
