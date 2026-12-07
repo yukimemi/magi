@@ -383,8 +383,12 @@ async fn scheduler_restart_preserves_immediate_and_ordinary_lanes_without_duplic
     let magi_home = magi::run::home();
     let queue = Queue::open();
 
+    // Share scheduler state, not Git's worktree registry, between drivers.
+    let imm_repo_1 = fx.clone_repo("immediate-1");
+    let ordinary_after_repo = fx.clone_repo("ordinary-after");
+    let imm_repo_2 = fx.clone_repo("immediate-2");
     let ordinary = file_task(&queue, &fx.repo, &config_path, "ordinary-restart", false, false);
-    let imm_1 = file_task(&queue, &fx.repo, &config_path, "immediate-restart-1", false, true);
+    let imm_1 = file_task(&queue, &imm_repo_1, &config_path, "immediate-restart-1", false, true);
 
     let mut old = spawn_scheduler(
         &magi_home,
@@ -423,8 +427,8 @@ async fn scheduler_restart_preserves_immediate_and_ordinary_lanes_without_duplic
     let _ = std::fs::remove_file(magi_home.join("daemon.json"));
 
     // File another ordinary task (must wait) and another immediate task (must dispatch after restart).
-    let ordinary_after = file_task(&queue, &fx.repo, &config_path, "ordinary-after", false, false);
-    let imm_2 = file_task(&queue, &fx.repo, &config_path, "immediate-restart-2", false, true);
+    let ordinary_after = file_task(&queue, &ordinary_after_repo, &config_path, "ordinary-after", false, false);
+    let imm_2 = file_task(&queue, &imm_repo_2, &config_path, "immediate-restart-2", false, true);
 
     let mut new = spawn_scheduler(
         &magi_home,

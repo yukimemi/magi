@@ -567,16 +567,17 @@ fn parse_worktree_holder(listing: &str, branch: &str) -> Option<PathBuf> {
 /// Candidate work must use [`worktree_remove_clean`] instead.
 /// Returns `Ok(false)` on refusal; callers must retain their ownership record.
 pub async fn worktree_remove(repo: &Path, path: &Path) -> Result<bool> {
+    Ok(worktree_remove_raw(repo, path).await?.ok())
+}
+
+pub(crate) async fn worktree_remove_raw(repo: &Path, path: &Path) -> Result<GitOut> {
     let path_s = path_arg(path);
     let out = git_raw(repo, &["worktree", "remove", "--force", &path_s]).await?;
-    if out.ok() {
-        return Ok(true);
-    }
     // Do not prune metadata for an existing tree after any refusal.
-    if !path.exists() {
+    if !out.ok() && !path.exists() {
         git_raw(repo, &["worktree", "prune"]).await?;
     }
-    Ok(false)
+    Ok(out)
 }
 
 /// Remove a worktree only if git finds it clean: no `--force`, so a change
