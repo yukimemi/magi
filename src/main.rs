@@ -845,6 +845,20 @@ enum ControlCmd {
         #[arg(long)]
         replacement: Option<String>,
     },
+    /// Explicitly retire a closed unmerged PR after a settled repair and select a new implementer.
+    RetireClosedPr {
+        id: String,
+        #[arg(long)]
+        run: String,
+        #[arg(long)]
+        pr: String,
+        #[arg(long)]
+        head: String,
+        #[arg(long)]
+        decision_id: String,
+        #[arg(long)]
+        agent: String,
+    },
     /// Merge a PR at the head read from the forge when the owner asks.
     MergePr {
         repo: String,
@@ -4518,6 +4532,44 @@ async fn task_cmd_inner(command: TaskCmd, q: Queue) -> Result<()> {
                 decision.is_none() || standing.standing_task.is_none(),
                 "standing authorization cannot settle an owner decision"
             );
+            ensure!(
+                !matches!(&op, ControlCmd::RetireClosedPr { .. }) || decision.is_none(),
+                "retire-closed-pr is an independent owner operation, not an inquiry effect"
+            );
+            if let ControlCmd::RetireClosedPr {
+                id,
+                run,
+                pr,
+                head,
+                decision_id,
+                agent,
+            } = &op
+                && std::env::var("MAGI_NODE").as_deref() != Ok("chat")
+            {
+                ensure!(
+                    decision.is_none()
+                        && standing.standing_task.is_none()
+                        && std::env::var_os("MAGI_RUN").is_none()
+                        && std::env::var_os("MAGI_NODE").is_none(),
+                    "retire-closed-pr requires the owner terminal"
+                );
+                magi::pr_recovery::replace_closed(
+                    &q,
+                    &magi::run::home(),
+                    magi::pr_recovery::ClosedRequest {
+                        task: id,
+                        run,
+                        pr,
+                        head,
+                        inquiry: decision_id,
+                        agent,
+                        actor: "cli",
+                    },
+                )
+                .await?;
+                println!("closed PR retirement recorded for {run}");
+                return Ok(());
+            }
             // Reopening is also a supported terminal operation. Other controls
             // retain their existing standing-chat authorization.
             if let ControlCmd::RecoverLandSync { run, request, head } = &op
@@ -4622,6 +4674,21 @@ async fn task_cmd_inner(command: TaskCmd, q: Queue) -> Result<()> {
             let talk_id = talk.id.as_str();
             use magi::chat_control as cc;
             let operation = match op {
+                ControlCmd::RetireClosedPr {
+                    id,
+                    run,
+                    pr,
+                    head,
+                    decision_id,
+                    agent,
+                } => cc::Operation::RetireClosedPr {
+                    task: id,
+                    run,
+                    pr,
+                    head,
+                    inquiry: decision_id,
+                    agent,
+                },
                 ControlCmd::Goal { command } => cc::Operation::Goal { command },
                 ControlCmd::Reopen { id, reason } => cc::Operation::Reopen { task: id, reason },
                 ControlCmd::Reassign { id, repo } => cc::Operation::Reassign { task: id, repo },

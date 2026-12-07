@@ -2765,7 +2765,7 @@ pub(crate) fn ensure_same_repo(run_repo_slug: &str, pr_repo_slug: &str) -> Resul
 /// both sides. Reads `url` rather than `nameWithOwner` so the host is part of
 /// the answer too - `nameWithOwner` alone cannot tell a `github.com` repo from
 /// a same-named one on a GitHub Enterprise host.
-async fn repo_slug(repo: &Path) -> Result<String> {
+pub(crate) async fn repo_slug(repo: &Path) -> Result<String> {
     let out = gh(
         repo,
         &[

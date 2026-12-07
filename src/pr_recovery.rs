@@ -73,6 +73,397 @@ pub struct ClosedRetirement {
     pub at: jiff::Timestamp,
 }
 
+/// Independent authority for a new implementation, not an existing-PR selection.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClosedReplacement {
+    /// Exact implementer selection dispatched by the daemon.
+    pub selection: crate::merge_decision::Replacement,
+    /// Native inquiry proving the old repair was settled.
+    pub inquiry: String,
+    /// Full public head observed on the closed PR.
+    pub head: String,
+    /// Repository assignment generation.
+    pub assignment: usize,
+    /// Instruction generation authorized by the owner.
+    pub instruction_rev: u64,
+    /// Exact instruction authorized by the owner.
+    pub instruction: String,
+    /// Original retirement time.
+    pub at: jiff::Timestamp,
+    /// Single successor execution, recorded before agent dispatch.
+    pub successor: Option<String>,
+    /// Successor PR once published.
+    pub successor_pr: Option<String>,
+    /// Authenticated owner channel that authorized retirement.
+    pub actor: String,
+}
+
+/// Explicit owner selection for replacing a closed PR.
+pub struct ClosedRequest<'a> {
+    /// Task ID.
+    pub task: &'a str,
+    /// Full historical run ID.
+    pub run: &'a str,
+    /// Closed PR URL.
+    pub pr: &'a str,
+    /// Full public head SHA.
+    pub head: &'a str,
+    /// Settled native repair inquiry ID.
+    pub inquiry: &'a str,
+    /// Exact implementer ID.
+    pub agent: &'a str,
+    /// Terminal or authenticated owner chat identity.
+    pub actor: &'a str,
+}
+
+/// Select and retire a deliberately closed PR after a completed repair.
+pub async fn replace_closed(
+    queue: &crate::queue::Queue,
+    home: &Path,
+    request: ClosedRequest<'_>,
+) -> Result<()> {
+    replace_closed_with(queue, home, request, observe_closed).await
+}
+
+async fn replace_closed_with(
+    queue: &crate::queue::Queue,
+    home: &Path,
+    request: ClosedRequest<'_>,
+    observe: impl AsyncFnOnce(&crate::run::RunState, &str, &str) -> Result<()>,
+) -> Result<()> {
+    let ClosedRequest {
+        task: task_id,
+        run: run_id,
+        pr: pr_url,
+        head,
+        inquiry: inquiry_id,
+        agent,
+        actor,
+    } = request;
+    use crate::{
+        ask::Questions,
+        queue::TaskStatus,
+        run::{Liveness, RunState, RunStatus},
+        task_decision::Status,
+    };
+    ensure!(
+        crate::run::is_run_id(run_id)
+            && head.len() == 40
+            && head.bytes().all(|b| b.is_ascii_hexdigit()),
+        "full run ID and head SHA required"
+    );
+    let id = queue.resolve_id(task_id)?;
+    let _claim = queue.claim(&id)?;
+    let task = queue.get(&id)?;
+    let outbox = crate::task_inquiry::Outbox::at(home);
+    let _effect = outbox.execution_claim(inquiry_id)?;
+    let mut other_effects = Vec::new();
+    for other in outbox.list()? {
+        if other.id != inquiry_id
+            && (other.task == id || other.run.as_deref() == Some(run_id))
+            && other.decision.is_some()
+        {
+            other_effects.push(outbox.execution_claim(&other.id)?);
+        }
+    }
+    let _owner = crate::pr_head::owner_lock(home, run_id)?;
+    let _execution = crate::driver::maintenance(home, run_id)?;
+    let mut state = RunState::load_under(run_id, home)?;
+    state.ensure_directory(run_id)?;
+    let repo = git::toplevel(&task.repo).await?.canonicalize()?;
+    ensure!(
+        state.origin.as_ref().and_then(|o| o.task.as_deref()) == Some(id.as_str())
+            && state.task_assignment == task.reassignments.len()
+            && git::toplevel(&state.repo).await?.canonicalize()? == repo,
+        "run does not own the current repository assignment"
+    );
+    if let Some(saved) = &state.closed_replacement {
+        ensure!(
+            saved.inquiry == inquiry_id
+                && saved.head == head
+                && saved.selection.pr == pr_url
+                && saved.selection.agent == agent
+                && saved.assignment == task.reassignments.len()
+                && saved.instruction_rev == task.instruction_rev
+                && saved.instruction == task.instruction,
+            "different or stale retirement selection"
+        );
+        if task.replacement.as_ref() == Some(&saved.selection) {
+            return Ok(());
+        }
+        ensure!(saved.successor.is_none(), "replacement already dispatched");
+        ensure!(
+            task.operator_decided_at.is_none_or(|at| at <= saved.at),
+            "a later owner decision superseded the partial retirement"
+        );
+    }
+    ensure!(
+        task.execution_runs().last().is_some_and(|r| r == run_id)
+            && (task.status.runnable() || task.status == TaskStatus::Held)
+            && task
+                .replacement
+                .as_ref()
+                .is_none_or(|pin| state.replaces.as_ref() == Some(pin))
+            && task.review_branch.is_none()
+            && task.pr_recovery.is_none()
+            && task.blocked_by.is_empty()
+            && task.resume_override.is_none()
+            && task.disk_resume_run.is_none()
+            && task.sync_only.is_none(),
+        "task is not stopped at the selected execution or has competing recovery"
+    );
+    ensure!(
+        state.liveness_under(
+            home,
+            crate::daemon::is_working_on_other(home, run_id, jiff::Timestamp::now())?
+        ) == Liveness::Dead,
+        "obsolete execution is live or unknown"
+    );
+    ensure!(
+        !state.released()
+            && state.retired_to.is_none()
+            && state.pr_taken_over_by.is_none()
+            && state.closed_pr_retirement.is_none()
+            && !state.pr_publication_pending
+            && state.pr_publication.as_ref().is_none_or(|p| {
+                p.head == head
+                    && state.pr_branch() == Some(p.branch.as_str())
+                    && state.pr_pushed_head.as_deref() == Some(head)
+            })
+            && state.land_armed_head.is_none()
+            && (!state.land_sync_pending
+                // Every landing resume sets this flag before observing the PR.
+                // A completed repair can publish and then observe closure before
+                // the ordinary synchronization path consumes the flag.
+                || ((matches!(state.status, RunStatus::Ready | RunStatus::Blocked)
+                    || (state.status == RunStatus::Superseded && state.closed_replacement.is_some()))
+                    && state.pr.as_ref().is_some_and(|pr| pr.state == "closed")
+                    && state.pr_publication.is_some()
+                    && state.merge_repairs.iter().any(|r| r.phase == crate::run::MergeRepairPhase::Complete)))
+            && !state.has_unconsumed_land_sync_authorization()
+            && state.github_text.as_ref().is_none_or(|g| g.resolved)
+            && state.land_rebase_from.is_none()
+            && state.land_sync_target.is_none()
+            && state.land_sync_checkpoint.is_none()
+            && state.pending_sync_only().is_none()
+            && state.sequencer_stop.is_none()
+            && state.merge_decision.is_none()
+            && state.pr_merged_head.is_none()
+            && state.unfinished_instruction_revision().is_none()
+            && state
+                .repair_grants
+                .iter()
+                .all(|r| r.phase == crate::repair_budget::Phase::Complete)
+            && state
+                .merge_repairs
+                .iter()
+                .all(|r| r.phase == crate::run::MergeRepairPhase::Complete)
+            && (((state.status.resumable()
+                || (state.status == RunStatus::Ready
+                    && state.pr.as_ref().is_some_and(|pr| pr.state == "closed")))
+                && state.config.graph.land
+                && state
+                    .pr
+                    .as_ref()
+                    .is_some_and(|pr| matches!(pr.state.as_str(), "open" | "closed"))
+                && state
+                    .merge
+                    .as_ref()
+                    .is_some_and(|m| m.mode == MergeMode::Pr && !m.empty))
+                || (state.closed_replacement.is_some() && state.status == RunStatus::Superseded)),
+        "execution has competing ownership or unresolved effects"
+    );
+    let pr = state.pr.as_ref().context("missing old PR")?;
+    ensure!(
+        pr.url == pr_url && state.pr_pushed_head.as_deref() == Some(head),
+        "recorded PR or head differs"
+    );
+    let inquiry = outbox.get(inquiry_id)?;
+    let question_id = inquiry
+        .key
+        .strip_prefix("question:")
+        .context("not a repair decision")?;
+    let questions = Questions::at(home.join("questions"));
+    let question = questions.read_history(question_id)?;
+    let decision = inquiry.decision.as_ref().context("missing decision")?;
+    ensure!(
+        inquiry.task == id
+            && inquiry.run.as_deref() == Some(run_id)
+            && git::toplevel(&inquiry.repo).await?.canonicalize()? == repo
+            && question.id == question_id
+            && question.run == run_id
+            && question.node == land::APPROVAL_NODE
+            && question
+                .merge_target
+                .as_ref()
+                .is_some_and(|target| target.pr == pr_url)
+            && question.resolution().as_deref() == Some(land::REPAIR)
+            && decision.status == Status::Resolved
+            && decision.error.is_none()
+            && !decision.legacy_settled
+            && decision.closure != Some(crate::task_decision::Closure::Obsolete)
+            && question.answered_at.is_some()
+            && ((decision.request.as_deref()
+                == Some(format!("decision: {}", land::REPAIR).as_str())
+                && decision.source_answer_at == question.answered_at)
+                || (decision.closure == Some(crate::task_decision::Closure::Applied)
+                    && decision.request.is_none()
+                    && decision.source_answer_at.is_none()))
+            && state
+                .merge_repairs
+                .iter()
+                .any(|r| r.question == question.id && r.pr == pr_url)
+            && crate::task_chat::effect_receipt(home, queue, &question, Some(&id))?.is_some(),
+        "repair decision lacks a settled complete effect receipt"
+    );
+    for other in outbox.list()? {
+        ensure!(
+            (other.task != id && other.run.as_deref() != Some(run_id))
+                || other
+                    .decision
+                    .as_ref()
+                    .is_none_or(|d| d.status == Status::Resolved
+                        && d.error.is_none()
+                        && !d.legacy_settled
+                        && (d.closure != Some(crate::task_decision::Closure::Obsolete)
+                            || d.request.is_none())),
+            "unresolved decision {}",
+            other.id
+        );
+    }
+    let pending = crate::task_chat::migration_pending(home)?;
+    let issues = crate::task_chat::migration_issues(home);
+    ensure!(
+        !issues.iter().any(|i| i.id == "migration"),
+        "inquiry migration requires reconciliation"
+    );
+    for qid in crate::queue::record_ids(&home.join("questions"), "json")? {
+        let other = questions.read_history(&qid)?;
+        if other.run == run_id {
+            ensure!(
+                !other.status.open()
+                    && (qid == question.id
+                        || !questions.held_reply(&qid)
+                        || outbox.get(&qid).is_ok_and(|record| {
+                            record.task == id
+                                && record.run.as_deref() == Some(run_id)
+                                && record.decision.is_some_and(|d| {
+                                    d.status == Status::Resolved
+                                        && d.error.is_none()
+                                        && !d.legacy_settled
+                                        && d.closure
+                                            == Some(crate::task_decision::Closure::Obsolete)
+                                        && d.request.is_none()
+                                })
+                        }))
+                    && !pending.contains(&qid)
+                    && !issues.iter().any(|i| i.id == qid),
+                "unsettled legacy question {qid}"
+            );
+        }
+    }
+    let explicit = task.overrides.as_ref().and_then(|o| o.config.as_deref());
+    let (mut config, _) = Config::discover(&task.repo, explicit)?;
+    if let Some(overrides) = &task.overrides {
+        overrides.apply(&mut config);
+    }
+    config.agent(agent)?;
+    ensure!(
+        !git::checked_rebase_in_progress(&home.join("runs").join(run_id).join("rebase")).await?,
+        "landing rebase is in progress in scratch worktree"
+    );
+    observe(&state, pr_url, head).await?;
+    retain_sources(&task, home)?;
+    if state.closed_replacement.is_none() {
+        state.closed_replacement = Some(ClosedReplacement {
+            selection: crate::merge_decision::Replacement {
+                question: question.id,
+                run: run_id.into(),
+                pr: pr_url.into(),
+                agent: agent.into(),
+                context: format!(
+                    "Previous PR {pr_url} was closed unmerged. Owner explicitly selected a new implementation.\nReview evidence:\n{}",
+                    serde_json::to_string(&state.reviews)?
+                ),
+            },
+            inquiry: inquiry_id.into(),
+            head: head.into(),
+            assignment: task.reassignments.len(),
+            instruction_rev: task.instruction_rev,
+            instruction: task.instruction.clone(),
+            at: jiff::Timestamp::now(),
+            successor: None,
+            successor_pr: None,
+            actor: actor.into(),
+        });
+        state.status = RunStatus::Superseded;
+        state.pr.as_mut().unwrap().state = "closed".into();
+        state.event(
+            "recovery",
+            "Owner explicitly retired closed PR for replacement",
+        );
+        state.save_under(home)?;
+    }
+    let receipt = state.closed_replacement.as_ref().unwrap();
+    let selected = receipt.selection.clone();
+    let snapshot = serde_json::to_value(&task)?;
+    ensure!(
+        queue.modify(&id, |current| {
+            if serde_json::to_value(&*current).ok().as_ref() != Some(&snapshot) {
+                return false;
+            }
+            let attempts = current.attempts;
+            current.release_operator("retire-closed-pr", Some(inquiry_id));
+            current.requeue();
+            current.attempts = attempts;
+            current.review_of = None;
+            current.replacement = Some(selected);
+            current.operator_decided_at = Some(receipt.at);
+            true
+        })?,
+        "task changed during retirement; repeat the exact request"
+    );
+    Ok(())
+}
+
+pub(crate) async fn observe_closed(
+    state: &crate::run::RunState,
+    pr_url: &str,
+    head: &str,
+) -> Result<()> {
+    land::ensure_same_repo(
+        &land::repo_slug(&state.repo).await?,
+        &land::slug_of_pr_url(pr_url).context("invalid PR URL")?,
+    )?;
+    let view = land::gh(&state.repo, &[
+        "pr".into(), "view".into(), pr_url.into(), "--json".into(),
+        "url,state,headRefOid,headRefName,baseRefName,isCrossRepository,autoMergeRequest,mergedAt".into(),
+    ]).await?;
+    ensure!(view.ok, "cannot observe closed PR: {}", view.combined());
+    verify_closed(state, pr_url, head, &serde_json::from_str(&view.stdout)?)
+}
+
+fn verify_closed(
+    state: &crate::run::RunState,
+    pr_url: &str,
+    head: &str,
+    live: &serde_json::Value,
+) -> Result<()> {
+    ensure!(
+        live["url"] == pr_url
+            && live["state"] == "CLOSED"
+            && live["headRefOid"] == head
+            && state.pr_branch().is_some()
+            && live["headRefName"].as_str() == state.pr_branch()
+            && live["baseRefName"] == state.base_branch
+            && live["isCrossRepository"] == false
+            && live.get("autoMergeRequest").is_some_and(|v| v.is_null())
+            && live.get("mergedAt").is_some_and(|v| v.is_null()),
+        "PR is not provably closed unmerged at the recorded head"
+    );
+    Ok(())
+}
+
 /// Explicit terminal-only reconciliation of a cancelled legacy approval.
 pub async fn retire_closed(
     queue: &crate::queue::Queue,
@@ -151,7 +542,7 @@ async fn retire_closed_with(
     let selected = task
         .pr_recovery
         .clone()
-        .context("no saved replacement selection")?;
+        .with_context(|| format!("no saved replacement selection; for a deliberately closed PR after settled repair use `magi task control retire-closed-pr {id} --run {run_id} --pr <url> --head <full-sha> --decision-id <inquiry-id> --agent <id>`"))?;
     selected.check_retained_task(&task, home)?;
     ensure!(
         selected.disposition == Some(Disposition::Land),
@@ -705,6 +1096,277 @@ fn validate_view(raw: &str, branch: &str, base: &str, lease: &str) -> Result<()>
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn settled_repair_closed_pr_requires_explicit_replacement() {
+        settled_repair_closed_pr(false).await;
+    }
+
+    #[tokio::test]
+    async fn migrated_applied_repair_can_authorize_closed_pr_retirement() {
+        settled_repair_closed_pr(true).await;
+    }
+
+    async fn settled_repair_closed_pr(migrated: bool) {
+        use crate::{
+            ask::{Answer, Question, Questions},
+            queue::{Queue, Source, Task, TaskStatus},
+            run::{MergeOutcome, Origin, PrRecord, RunState, RunStatus},
+            task_decision::Decision,
+            task_inquiry::{Inquiry, Outbox},
+        };
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        git::git(repo.path(), &["init"]).await.unwrap();
+        let queue = Queue::at(home.path().join("queue"));
+        let mut task = Task::new(
+            "recover".into(),
+            "criteria".into(),
+            repo.path().into(),
+            Source::Human,
+        );
+        let explicit = home.path().join("selected.toml");
+        std::fs::write(&explicit, "[[agents]]\nid = 'selected'\nkind = 'command'\n").unwrap();
+        task.overrides = Some(crate::queue::RunOverrides {
+            config: Some(explicit),
+            ..Default::default()
+        });
+        let head = "a".repeat(40);
+        let pr = "https://github.com/example/repo/pull/1";
+        let mut config = Config::default();
+        config
+            .agents
+            .push(toml::from_str("id = 'selected'\nkind = 'command'").unwrap());
+        config.graph.land = true;
+        let mut state = RunState::new(
+            repo.path().into(),
+            "main".into(),
+            head.clone(),
+            task.instruction.clone(),
+            config,
+        );
+        state.origin = Some(Origin::queue(&task.id));
+        state.status = RunStatus::Blocked;
+        state.driver_exited = true;
+        state.merge = Some(MergeOutcome {
+            mode: MergeMode::Pr,
+            ok: false,
+            empty: false,
+            detail: "held".into(),
+        });
+        state.pr = Some(PrRecord {
+            url: pr.into(),
+            number: 1,
+            state: "open".into(),
+            checks: "green".into(),
+            round: 1,
+            rounds: 1,
+            red_at_merge: vec![],
+        });
+        state.pr_head = Some("public".into());
+        state.pr_pushed_head = Some(head.clone());
+        let mut question = Question::new(
+            state.id.clone(),
+            land::APPROVAL_NODE.into(),
+            "land".into(),
+            "repair?".into(),
+            "approval".into(),
+            vec![land::REPAIR.into()],
+        );
+        question.merge_target = Some(crate::merge_decision::Target {
+            pr: pr.into(),
+            head: head.clone(),
+            language: "en".into(),
+        });
+        question
+            .answer(Answer::Choice(land::REPAIR.into()))
+            .unwrap();
+        let questions = Questions::at(home.path().join("questions"));
+        questions.put(&mut question).unwrap();
+        state.merge_repairs.push(crate::run::MergeRepair {
+            question: question.id.clone(),
+            head: head.clone(),
+            pr: pr.into(),
+            reviews: vec![],
+            gate: vec![],
+            gate_head: None,
+            gate_fixes: vec![],
+            pre_gate: vec![],
+            phase: crate::run::MergeRepairPhase::Complete,
+            failure: None,
+        });
+        state.save_under(home.path()).unwrap();
+        task.start(state.id.clone());
+        task.hold_machine(Some(format!("Existing PR belongs to run {};", state.id)));
+        task.fresh_start = true;
+        queue.put(&mut task).unwrap();
+        let outbox = Outbox::at(home.path());
+        if !migrated {
+            let mut decision = Decision::awaiting("repair?".into());
+            decision
+                .accept(&format!("decision: {}", land::REPAIR))
+                .unwrap();
+            decision.source_answer_at = question.answered_at;
+            outbox
+                .enqueue(Inquiry {
+                    schema: 1,
+                    id: question.id.clone(),
+                    task: task.id.clone(),
+                    run: Some(state.id.clone()),
+                    repo: task.repo.clone(),
+                    source: land::APPROVAL_NODE.into(),
+                    occurrence: None,
+                    text: "repair".into(),
+                    display: "repair".into(),
+                    key: format!("question:{}", question.id),
+                    evidence: None,
+                    created_at: question.asked_at,
+                    delivered_to: None,
+                    decision: Some(decision),
+                    delivery_error: None,
+                    archived: false,
+                })
+                .unwrap();
+        }
+        let retire = async |lifecycle: &str, observed_head: &str| {
+            replace_closed_with(&queue, home.path(), ClosedRequest { task: &task.id, run: &state.id, pr, head: &head, inquiry: &question.id, agent: "selected", actor: "cli" },
+                async |state, pr, head| {
+                    verify_closed(state, pr, head, &serde_json::json!({
+                        "url": pr, "state": lifecycle, "headRefOid": observed_head, "headRefName": "public",
+                        "baseRefName": "main", "isCrossRepository": false, "autoMergeRequest": null, "mergedAt": null,
+                    }))
+                }).await
+        };
+        if migrated {
+            crate::task_chat::sweep(
+                &queue,
+                &crate::talk::Talks::at(home.path().join("talks")),
+                &questions,
+                home.path(),
+            );
+            let imported = outbox.get(&question.id).unwrap().decision.unwrap();
+            assert_eq!(
+                imported.closure,
+                Some(crate::task_decision::Closure::Applied)
+            );
+            assert!(imported.request.is_none());
+            assert!(imported.source_answer_at.is_none());
+        } else {
+            assert!(retire("CLOSED", &head).await.is_err());
+            crate::task_chat::sync_effect_receipt(home.path(), &queue, &question);
+        }
+        let settled = outbox.get(&question.id).unwrap();
+        assert_eq!(
+            settled.decision.as_ref().unwrap().status,
+            crate::task_decision::Status::Resolved
+        );
+        for lifecycle in ["OPEN", "MERGED", "UNKNOWN"] {
+            assert!(retire(lifecycle, &head).await.is_err());
+        }
+        assert!(retire("CLOSED", "different").await.is_err());
+        let execution = crate::driver::maintenance(home.path(), &state.id).unwrap();
+        assert!(retire("CLOSED", &head).await.is_err());
+        drop(execution);
+        let mut uncertain = settled.clone();
+        uncertain.id = "uncertain-effect".into();
+        uncertain.key = "uncertain-effect".into();
+        uncertain.decision = Some(Decision::awaiting("uncertain effect".into()));
+        outbox.enqueue(uncertain).unwrap();
+        assert!(retire("CLOSED", &head).await.is_err());
+        outbox
+            .update_decision("uncertain-effect", |d| d.settle("no effect"))
+            .unwrap();
+        let mut obsolete = settled.clone();
+        obsolete.id = "obsolete-history".into();
+        obsolete.key = "obsolete-history".into();
+        let mut decision = Decision::awaiting("obsolete history".into());
+        decision.retire("no accepted effect").unwrap();
+        obsolete.decision = Some(decision);
+        outbox.enqueue(obsolete).unwrap();
+        let mut unresolved = RunState::load_under(&state.id, home.path()).unwrap();
+        unresolved.driver_exited = false;
+        unresolved.save_under(home.path()).unwrap();
+        assert!(retire("CLOSED", &head).await.is_err());
+        unresolved.driver_exited = true;
+        unresolved.pr_publication_pending = true;
+        unresolved.save_under(home.path()).unwrap();
+        assert!(retire("CLOSED", &head).await.is_err());
+        unresolved.pr_publication_pending = false;
+        unresolved.pr_publication = Some(crate::run::PrPublication {
+            previous: head.clone(),
+            head: "b".repeat(40),
+            branch: "public".into(),
+        });
+        unresolved.save_under(home.path()).unwrap();
+        assert!(retire("CLOSED", &head).await.is_err());
+        unresolved.pr_publication = None;
+        // Match the actual landing-resume closure: the repair push succeeded,
+        // but the subsequent closed PR observation bypassed synchronization.
+        unresolved.status = if migrated {
+            RunStatus::Ready
+        } else {
+            RunStatus::Blocked
+        };
+        unresolved.pr.as_mut().unwrap().state = "closed".into();
+        unresolved.land_sync_pending = true;
+        unresolved.pr_publication = Some(crate::run::PrPublication {
+            previous: "b".repeat(40),
+            head: head.clone(),
+            branch: "public".into(),
+        });
+        unresolved.land_sync_target = Some("c".repeat(40));
+        unresolved.save_under(home.path()).unwrap();
+        assert!(retire("CLOSED", &head).await.is_err());
+        unresolved.land_sync_target = None;
+        unresolved.save_under(home.path()).unwrap();
+        assert!(queue.get(&task.id).unwrap().replacement.is_none());
+        retire("CLOSED", &head).await.unwrap();
+        let queued = queue.get(&task.id).unwrap();
+        let retired = RunState::load_under(&state.id, home.path()).unwrap();
+        assert_eq!(queued.status, TaskStatus::Queued);
+        assert_eq!(queued.attempts, task.attempts);
+        assert_eq!(queued.instruction, task.instruction);
+        assert_eq!(retired.status, RunStatus::Superseded);
+        assert!(crate::pr_head::ensure_owner_record(&retired, None).is_err());
+        assert!(crate::pr_head::ensure_owner_record(&state, Some(&retired)).is_err());
+        assert_eq!(
+            queued.replacement,
+            retired.closed_replacement.map(|r| r.selection)
+        );
+        assert_eq!(outbox.get(&question.id).unwrap(), settled);
+        retire("CLOSED", &head).await.unwrap();
+        assert_eq!(queue.get(&task.id).unwrap().replacement, queued.replacement);
+        // Simulate the run-save/task-save interruption. An identical request
+        // can complete it; a different implementation selection cannot.
+        queue
+            .modify(&task.id, |current| {
+                current.replacement = None;
+                current.hold_machine(Some("interrupted retirement".into()));
+                true
+            })
+            .unwrap();
+        assert!(
+            replace_closed_with(
+                &queue,
+                home.path(),
+                ClosedRequest {
+                    task: &task.id,
+                    run: &state.id,
+                    pr,
+                    head: &head,
+                    inquiry: &question.id,
+                    agent: "other",
+                    actor: "cli"
+                },
+                async |_, _, _| panic!("stale selection reached forge")
+            )
+            .await
+            .is_err()
+        );
+        retire("CLOSED", &head).await.unwrap();
+        assert_eq!(queue.get(&task.id).unwrap().replacement, queued.replacement);
+        assert_eq!(outbox.get(&question.id).unwrap(), settled);
+    }
+
     use super::*;
 
     #[test]

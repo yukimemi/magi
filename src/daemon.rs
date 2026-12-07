@@ -5894,7 +5894,7 @@ async fn attempt(
     if let Some(owner) = &public_owner
         && (task.fresh_start || !may_resume_run(owner, task))
     {
-        task.hold_machine(Some(format!("Existing PR belongs to run {}; resume its authorized instructions or explicitly resolve its owner decision before starting a successor. For a closed unmerged PR with a cancelled approval and selected replacement, use magi task recover-pr {} --retire-closed-run {} --cancelled-decision <inquiry-id>. No attempt started.", owner.id, task.id, owner.id)));
+        task.hold_machine(Some(format!("Existing PR belongs to run {}; resume its authorized instructions or explicitly resolve its owner decision before starting a successor. For a closed unmerged PR after settled repair, use magi task control retire-closed-pr {} --run {} --pr <url> --head <full-sha> --decision-id <inquiry-id> --agent <id>. For a cancelled approval with a selected existing replacement PR, use magi task recover-pr {} --retire-closed-run {} --cancelled-decision <inquiry-id>. No attempt started.", owner.id, task.id, owner.id, task.id, owner.id)));
         record(queue, task);
         return Vec::new();
     }
@@ -5981,6 +5981,15 @@ async fn attempt(
         .flatten()
         .filter(|id| RunState::load(id).is_ok_and(|run| may_resume_run(&run, task)));
     let previous = resume_runs.last().and_then(|id| RunState::load(id).ok());
+    if let Some(receipt) = previous
+        .as_ref()
+        .and_then(|run| run.closed_replacement.as_ref())
+        && task.replacement.as_ref() != Some(&receipt.selection)
+    {
+        task.hold_machine(Some("Closed PR retirement has no matching task selection. Repeat the exact retire-closed-pr request; no new competition was started.".into()));
+        record(queue, task);
+        return Vec::new();
+    }
     if task.repair_grants.last().is_some_and(|receipt| {
         task.execution_runs().last() == Some(&receipt.request.run)
             && task.operator_decided_at == receipt.decision
@@ -6085,24 +6094,71 @@ async fn attempt(
     };
     apply_task_implementers(&mut config, task);
     if let Some(replacement) = &task.replacement {
-        let safe = RunState::load(&replacement.run).is_ok_and(|old| {
+        let old = RunState::load(&replacement.run);
+        let safe = old.as_ref().is_ok_and(|old| {
             old.liveness(false) == Liveness::Dead
-                && old.merge_decision.as_ref().is_some_and(|d| {
-                    d.closed
-                        && d.question == replacement.question
-                        && d.replacement_run.as_ref().is_none_or(|run| {
-                            task.execution_runs().last() == Some(run)
-                                && RunState::load(run).is_ok_and(|current| {
-                                    current.replaces.as_ref().is_some_and(|pin| {
-                                        pin.question == replacement.question
-                                            && pin.agent == replacement.agent
-                                    })
-                                })
+                && (if let Some(receipt) = &old.closed_replacement {
+                    old.id == replacement.run
+                        && old.status == RunStatus::Superseded
+                        && is_working_on_other(&home, &old.id, jiff::Timestamp::now())
+                            .is_ok_and(|working| !working)
+                        && old
+                            .origin
+                            .as_ref()
+                            .and_then(|origin| origin.task.as_deref())
+                            == Some(task.id.as_str())
+                        && old.task_assignment == receipt.assignment
+                        && old.pr.as_ref().is_some_and(|pr| {
+                            pr.url == receipt.selection.pr && pr.state == "closed"
                         })
+                        && old.pr_pushed_head.as_deref() == Some(receipt.head.as_str())
+                        && receipt.selection == *replacement
+                        && receipt.assignment == task.reassignments.len()
+                        && receipt.instruction_rev == task.instruction_rev
+                        && receipt.instruction == task.instruction
+                        && match &receipt.successor {
+                            None => task.execution_runs().last() == Some(&replacement.run),
+                            Some(run) => {
+                                task.execution_runs().last() == Some(run)
+                                    && RunState::load(run).is_ok_and(|current| {
+                                        current.id == *run
+                                            && current.task_assignment == receipt.assignment
+                                            && current
+                                                .origin
+                                                .as_ref()
+                                                .and_then(|o| o.task.as_deref())
+                                                == Some(task.id.as_str())
+                                            && current.replaces.as_ref() == Some(replacement)
+                                    })
+                            }
+                        }
+                } else {
+                    old.merge_decision.as_ref().is_some_and(|d| {
+                        d.closed
+                            && d.question == replacement.question
+                            && d.replacement_run.as_ref().is_none_or(|run| {
+                                task.execution_runs().last() == Some(run)
+                                    && RunState::load(run).is_ok_and(|current| {
+                                        current.replaces.as_ref().is_some_and(|pin| {
+                                            pin.question == replacement.question
+                                                && pin.agent == replacement.agent
+                                        })
+                                    })
+                            })
+                    })
                 })
         });
         if !safe {
             task.hold_manual(Some("Replacement ownership cannot be confirmed, or a replacement run was already minted before a crash. Inspect the task and its linked runs; no second replacement was started.".into()));
+            record(queue, task);
+            return Vec::new();
+        }
+        if let Ok(old) = &old
+            && let Some(receipt) = &old.closed_replacement
+            && let Err(error) =
+                crate::pr_recovery::observe_closed(old, &receipt.selection.pr, &receipt.head).await
+        {
+            task.hold_machine(Some(format!("Cannot revalidate retired PR before replacement dispatch: {error:#}; no attempt started.")));
             record(queue, task);
             return Vec::new();
         }
@@ -6115,6 +6171,7 @@ async fn attempt(
             }
         }
         config.graph.implementers = 1;
+        config.graph.land = true;
         config.graph.land_approval = true;
         config.merge.mode = MergeMode::Pr;
         config.graph.selected_implementer = Some(replacement.agent.clone());
@@ -6208,7 +6265,7 @@ async fn attempt(
         && task.resumption.is_some()
         && !task.fresh_start
         && previous.as_ref().is_some_and(|run| {
-            run.replaces.is_some()
+            run.replaces.as_ref() == task.replacement.as_ref()
                 && ((run.status == RunStatus::Failed && run.viable().is_empty())
                     || (run.status == RunStatus::Blocked && run.tally.is_none()))
         });
@@ -6322,7 +6379,9 @@ async fn attempt(
         return Vec::new();
     }
     if task.replacement.is_some()
-        && previous.as_ref().is_some_and(|run| run.replaces.is_some())
+        && previous
+            .as_ref()
+            .is_some_and(|run| run.replaces.as_ref() == task.replacement.as_ref())
         && starter != Starter::Resume(previous.as_ref().unwrap().id.clone())
     {
         task.hold_manual(Some("The selected replacement already has an attempt. It cannot be resumed safely; inspect its saved pin and restore the existing run. No additional replacement was started.".into()));
@@ -6639,10 +6698,28 @@ async fn attempt(
         }
         runner.state.replaces = Some(replacement.clone());
         runner.state.config.graph.selected_implementer = Some(replacement.agent.clone());
-        if let Ok(mut old) = RunState::load(&replacement.run)
-            && let Some(d) = &mut old.merge_decision
-        {
-            d.replacement_run = Some(runner.state.id.clone());
+        let linked = (|| -> Result<()> {
+            let _owner = crate::pr_head::owner_lock(&home, &replacement.run)?;
+            let mut old = RunState::load(&replacement.run)?;
+            old.ensure_directory(&replacement.run)?;
+            if let Some(receipt) = &mut old.closed_replacement {
+                anyhow::ensure!(
+                    receipt.selection == *replacement
+                        && receipt
+                            .successor
+                            .as_ref()
+                            .is_none_or(|run| run == &runner.state.id),
+                    "replacement ownership changed"
+                );
+                if receipt.successor.is_some() {
+                    return Ok(());
+                }
+                receipt.successor = Some(runner.state.id.clone());
+            } else if let Some(d) = &mut old.merge_decision {
+                d.replacement_run = Some(runner.state.id.clone());
+            } else {
+                anyhow::bail!("replacement authority missing");
+            }
             old.event(
                 "replacement",
                 format!(
@@ -6650,17 +6727,18 @@ async fn attempt(
                     runner.state.id
                 ),
             );
-            if let Err(e) = old.save() {
-                let error = runner.fail_startup("replacement-history", e);
-                if let Some(failure) = error.downcast_ref::<crate::run::StartupFailure>() {
-                    task.record_startup_failure(failure.clone());
-                }
-                task.hold_manual(Some(format!(
-                    "Could not link replacement history: {error:#}; no agents dispatched"
-                )));
-                record(queue, task);
-                return Vec::new();
+            old.save()
+        })();
+        if let Err(e) = linked {
+            let error = runner.fail_startup("replacement-history", e);
+            if let Some(failure) = error.downcast_ref::<crate::run::StartupFailure>() {
+                task.record_startup_failure(failure.clone());
             }
+            task.hold_manual(Some(format!(
+                "Could not link replacement history: {error:#}; no agents dispatched"
+            )));
+            record(queue, task);
+            return Vec::new();
         }
     }
     runner.state.task_instruction = Some(task.instruction.clone());
@@ -6830,11 +6908,21 @@ pub fn finish_attempt(
     };
     if let Some(replacement) = &state.replaces
         && let Some(pr) = &state.pr
+        && let Ok(_owner) = crate::pr_head::owner_lock(&crate::run::home(), &replacement.run)
         && let Ok(mut old) = RunState::load(&replacement.run)
-        && let Some(d) = &mut old.merge_decision
     {
-        d.replacement_pr = Some(pr.url.clone());
-        let _ = old.save();
+        if let Some(receipt) = &mut old.closed_replacement {
+            if receipt.selection == *replacement
+                && receipt.successor.as_deref() == Some(state.id.as_str())
+                && receipt.successor_pr.is_none()
+            {
+                receipt.successor_pr = Some(pr.url.clone());
+                let _ = old.save();
+            }
+        } else if let Some(d) = &mut old.merge_decision {
+            d.replacement_pr = Some(pr.url.clone());
+            let _ = old.save();
+        }
     }
     settle_and_diagnose(task, verdict, &detail, max_attempts, state);
     if state.status == RunStatus::Blocked && state.prep_failure.is_some() {

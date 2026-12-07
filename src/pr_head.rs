@@ -140,6 +140,11 @@ pub(crate) fn ensure_owner_record(state: &RunState, disk: Option<&RunState>) -> 
     {
         bail!("empty attempt was retired; inspect recovery authority {next}");
     }
+    if state.closed_replacement.is_some() || disk.is_some_and(|s| s.closed_replacement.is_some()) {
+        bail!(
+            "this execution was retired for closed PR replacement; resume the current task instead"
+        );
+    }
     if state
         .merge_decision
         .as_ref()
@@ -524,26 +529,50 @@ pub(crate) async fn publish(
         }
     }
     if let Some(previous) = &state.replaces {
-        if let Ok(mut old) = RunState::load(&previous.run)
-            && let Some(decision) = &mut old.merge_decision
-        {
-            decision.replacement_pr = Some(url.clone());
-            old.save()?;
-        }
-        let comment = format!(
-            "Replacement attempt `{}` opened {url}, following owner decision `{}`. This PR remains closed; its approvals do not authorize the replacement.",
-            state.id, previous.question
-        );
-        if let Err(e) = checked_gh(
-            &winner.worktree,
-            &["pr", "comment", &previous.pr, "--body", &comment],
-        )
-        .await
-        {
-            state.event(
-                "replacement",
-                format!("could not link the old PR to {url}: {e:#}"),
+        let _owner = owner_lock(&home, &previous.run)?;
+        let mut old = RunState::load_under(&previous.run, &home)?;
+        old.ensure_directory(&previous.run)?;
+        let comment = if let Some(receipt) = &mut old.closed_replacement {
+            ensure!(
+                receipt.selection == *previous
+                    && receipt.successor.as_deref() == Some(state.id.as_str()),
+                "replacement publication ownership differs"
             );
+            ensure!(
+                receipt.successor_pr.as_ref().is_none_or(|pr| pr == &url),
+                "replacement already published another PR"
+            );
+            if receipt.successor_pr.is_some() {
+                None
+            } else {
+                receipt.successor_pr = Some(url.clone());
+                Some(format!(
+                    "Replacement attempt `{}` opened {url} after explicit closed-PR retirement (settled repair inquiry `{}`). The old PR remains closed; its approvals do not authorize the replacement.",
+                    state.id, receipt.inquiry
+                ))
+            }
+        } else if let Some(decision) = &mut old.merge_decision {
+            decision.replacement_pr = Some(url.clone());
+            Some(format!(
+                "Replacement attempt `{}` opened {url}, following owner decision `{}`. This PR remains closed; its approvals do not authorize the replacement.",
+                state.id, previous.question
+            ))
+        } else {
+            bail!("replacement authority missing");
+        };
+        if let Some(comment) = comment {
+            old.save_under(&home)?;
+            if let Err(e) = checked_gh(
+                &winner.worktree,
+                &["pr", "comment", &previous.pr, "--body", &comment],
+            )
+            .await
+            {
+                state.event(
+                    "replacement",
+                    format!("could not link the old PR to {url}: {e:#}"),
+                );
+            }
         }
     }
     state.event("merge", format!("published task head {head}: {url}"));
