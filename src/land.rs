@@ -742,25 +742,23 @@ fn approval_evidence(state: &RunState, head: &str) -> String {
         "Approval required because:\n"
     }
     .to_owned();
+    let mut carried_approval = false;
     for reason in approval_reasons(state) {
+        if !current
+            && matches!(
+                reason,
+                ApprovalReason::OpenBlockingFindings | ApprovalReason::FinalReject
+            )
+        {
+            carried_approval = true;
+            continue;
+        }
         let label = match (reason, ja) {
             (ApprovalReason::EveryMerge, false) => {
                 "land_approval=true: owner approval for every merge"
             }
             (ApprovalReason::EveryMerge, true) => {
                 "land_approval=true: すべてのマージに所有者の承認が必要"
-            }
-            (ApprovalReason::OpenBlockingFindings, false) if !current => {
-                "hold_contested_merge=true: the earlier review round recorded Major-or-above findings; they are not re-checked against the PR head below"
-            }
-            (ApprovalReason::OpenBlockingFindings, true) if !current => {
-                "hold_contested_merge=true: 以前のレビューラウンドに Major 以上の指摘がありました（下記の PR head では再レビューされていません）"
-            }
-            (ApprovalReason::FinalReject, false) if !current => {
-                "hold_contested_merge=true: the earlier review round ended with a reject vote; the PR head below was not re-reviewed"
-            }
-            (ApprovalReason::FinalReject, true) if !current => {
-                "hold_contested_merge=true: 以前のレビューラウンドの最終票が reject でした（下記の PR head は再レビューされていません）"
             }
             (ApprovalReason::OpenBlockingFindings, false) => {
                 "hold_contested_merge=true: open Major-or-above internal findings"
@@ -822,6 +820,14 @@ fn approval_evidence(state: &RunState, head: &str) -> String {
                 );
             }
         }
+        let _ = writeln!(s, "- {label}");
+    }
+    if carried_approval {
+        let label = if ja {
+            "以前の head で発生した承認要件は引き続き有効です。現在の head に対するレビュー判定ではありません。"
+        } else {
+            "An approval requirement carried over from the earlier head remains in effect; this is not a review judgment on the current head."
+        };
         let _ = writeln!(s, "- {label}");
     }
     match &currency {
@@ -10825,6 +10831,13 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
                     "{evidence}"
                 );
                 assert!(evidence.contains("R3-1-1"), "history is kept: {evidence}");
+                assert!(!evidence.contains("hold_contested_merge=true"), "{evidence}");
+                let carried = if language == "ja" {
+                    "以前の head で発生した承認要件は引き続き有効です"
+                } else {
+                    "An approval requirement carried over from the earlier head remains in effect"
+                };
+                assert_eq!(evidence.matches(carried).count(), 1, "{evidence}");
             }
             let moved = approval_evidence(&state, "def5678");
             assert!(moved.contains("def5678"), "{moved}");
@@ -10842,11 +10855,13 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
                 "{html}"
             );
             assert!(!html.contains("open Major-or-above internal findings"));
+            assert!(!html.contains("hold_contested_merge=true"), "{html}");
             // The approval requirement itself is unchanged by the head moving.
             assert!(
                 approval_reasons(&state).contains(&ApprovalReason::OpenBlockingFindings),
                 "authority rules stay as they were"
             );
+            assert!(approval_reasons(&state).contains(&ApprovalReason::FinalReject));
             assert!(contested_to_ask(&state, "def5678").is_none());
         }
     }
