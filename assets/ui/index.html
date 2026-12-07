@@ -680,21 +680,22 @@
           <details id="talk-summary-details">
             <summary>
               <strong id="talk-goal-purpose"></strong>
-              <span class="talk-goal-state" id="talk-goal-state"></span>
-              <span class="talk-goal-freshness" id="talk-goal-freshness"></span>
-              <span class="talk-goal-step" id="talk-goal-step"></span>
             </summary>
             <div class="talk-summary-expanded">
               <p id="talk-summary-purpose"></p>
-              <p id="talk-summary-step"></p>
+              <p class="talk-goal-step" id="talk-goal-step"></p>
               <p class="panel-note" id="talk-task-progress-note" hidden>Other unresolved matters in this conversation still need your review before closing it.</p>
             </div>
           </details>
-          <a id="talk-goal-open" hidden></a>
         </div>
-        <div class="talk-task-counts">
-          <span id="talk-task-progress-text">Linked tasks: not loaded yet.</span>
-          <button type="button" class="btn btn-quiet" id="talk-task-progress-open" aria-controls="talk-tasks-panel" hidden></button>
+        <div class="talk-goal-meta">
+          <span class="talk-goal-state" id="talk-goal-state"></span>
+          <span class="talk-goal-freshness" id="talk-goal-freshness"></span>
+          <a id="talk-goal-open" hidden></a>
+          <div class="talk-task-counts">
+            <span id="talk-task-progress-text">Linked tasks: not loaded yet.</span>
+            <button type="button" class="talk-task-progress-link" id="talk-task-progress-open" aria-controls="talk-tasks-panel" hidden></button>
+          </div>
         </div>
       </div>
       <div class="talk-selectors">

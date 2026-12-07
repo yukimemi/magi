@@ -8114,10 +8114,13 @@ function renderTalkGoal(talk) {
           || facts.decisions?.unavailable) step.push("Evidence unavailable");
     } catch { step.push("Evidence unavailable"); }
   }
-  setText($("talk-goal-freshness"), step.filter(text => text.startsWith("Evidence")).join(" · "));
-  setText($("talk-goal-step"), step.filter(text => !text.startsWith("Evidence")).join(" · "));
-  setText($("talk-summary-step"), step.join(" · "));
-  show($("talk-goal-step"), Boolean(repoName || goal?.step));
+  const freshness = step.filter(text => text.startsWith("Evidence")).join(" · ");
+  setText($("talk-goal-freshness"), talk ? freshness : "");
+  setAttr($("talk-goal-freshness"), "title", freshness || null);
+  show($("talk-goal-state"), Boolean(talk));
+  setAttr($("talk-goal-state"), "title", $("talk-goal-state").textContent);
+  setText($("talk-goal-step"), step.join(" · "));
+  show($("talk-goal-step"), step.length > 0);
   if (!goal) return;
   const target = talk.goal_link;
   // References arrive separately from the transcript. Never retain a link
@@ -8126,8 +8129,7 @@ function renderTalkGoal(talk) {
       || !["run", "task"].includes(target.kind) || typeof target.id !== "string"
       || !target.id || target.id === "." || target.id === ".." || /[/\\]/.test(target.id)) {
     step.push((goal.tasks?.length || goal.runs?.length) ? "Run details unavailable" : "No run yet");
-    setText($("talk-goal-step"), step.filter(text => !text.startsWith("Evidence")).join(" · "));
-    setText($("talk-summary-step"), step.join(" · "));
+    setText($("talk-goal-step"), step.join(" · "));
     show($("talk-goal-step"), true);
     return;
   }
@@ -8147,15 +8149,19 @@ function renderTalkTasks(talk) {
   show(status, true);
   show(link, Boolean(progress && progress.state === "incomplete"));
   show($("talk-task-progress-note"), Boolean(progress && progress.state === "complete"));
+  setAttr(text, "title", null);
   if (!progress) {
     setText(text, "Linked tasks: not loaded yet.");
   } else if (progress.state === "none") {
     setText(text, "No linked tasks.");
   } else if (progress.state === "complete") {
-    setText(text, `Linked tasks: all ${progress.total} complete.`);
+    setText(text, `Tasks ${progress.done}/${progress.total}`);
+    setAttr(text, "title", `Linked tasks: all ${progress.total} complete`);
   } else {
-    setText(text, "Linked tasks: ");
-    setText(link, `${progress.total - progress.done} of ${progress.total} unfinished`);
+    setText(text, "");
+    setText(link, `Tasks ${progress.done}/${progress.total}`);
+    setAttr(link, "aria-label", `${progress.total - progress.done} of ${progress.total} unfinished linked tasks`);
+    setAttr(link, "title", `${progress.total - progress.done} of ${progress.total} unfinished linked tasks`);
     link.onclick = () => {
       panel.open = true;
       const first = $("talk-tasks").querySelector("a");

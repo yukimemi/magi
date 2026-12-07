@@ -6611,10 +6611,7 @@ async fn chat_task_progress_refreshes_and_survives_operation_races() {
             out.summary = document.getElementById('talk-tasks-count').textContent;
             return out;
         })()"#).await.expect("measure progress");
-        assert!(
-            got["text"].as_str().unwrap().contains("6 of 7 unfinished"),
-            "{got}"
-        );
+        assert!(got["text"].as_str().unwrap().contains("Tasks 1/7"), "{got}");
         for key in ["folded", "fits", "open", "focused", "reachable"] {
             assert_eq!(got[key], true, "@{width} {key}: {got}");
         }
@@ -6644,7 +6641,7 @@ async fn chat_task_progress_refreshes_and_survives_operation_races() {
                 r#"(async () => {
                     const health = await (await fetch('/api/health')).json();
                     await deck.applyRevisions_(health);
-                    return document.getElementById('talk-task-progress').textContent.includes('all 7 complete');
+                    return document.getElementById('talk-task-progress').textContent.includes('Tasks 7/7');
                 })()"#,
                 Duration::from_secs(10),
             )
@@ -6657,12 +6654,7 @@ async fn chat_task_progress_refreshes_and_survives_operation_races() {
             )
             .await
             .expect("completed text");
-        assert!(
-            got.as_str()
-                .unwrap()
-                .contains("Linked tasks: all 7 complete"),
-            "{got}"
-        );
+        assert!(got.as_str().unwrap().contains("Tasks 7/7"), "{got}");
         assert!(
             got.as_str().unwrap().contains("Other unresolved matters"),
             "{got}"
@@ -6698,10 +6690,7 @@ async fn chat_task_progress_refreshes_and_survives_operation_races() {
             .await
             .expect("requeue refresh");
         assert_eq!(got["details"], 1, "{got}");
-        assert!(
-            got["text"].as_str().unwrap().contains("1 of 7 unfinished"),
-            "{got}"
-        );
+        assert!(got["text"].as_str().unwrap().contains("Tasks 6/7"), "{got}");
         let got = browser.eval(&page, r#"(async () => {
             const native = window.fetch, id = deck.state.talkDetail.id;
             const snapshot = structuredClone(deck.state.talkDetail.talk);
@@ -7265,16 +7254,20 @@ printf 'Registered the cross-repository goal.\n'
           check(!goal.querySelector('img'), 'goal text cannot create HTML');
           check(document.getElementById('talk-goal-state').textContent === 'Ready to continue', 'runnable is not proof of working');
           const step = document.getElementById('talk-goal-step');
-          check(step.innerText.includes('Wait for a worker') && step.getBoundingClientRect().height > 0, 'current step visible while compact');
+          check(step.getBoundingClientRect().height === 0, 'step hidden while compact');
           check(step.title === {repo_path:?} && step.textContent.includes('Repo: '), 'target checkout, not chat directory');
           check(link.getAttribute('href') === '#/tasks/' + {task_id:?}, 'owned pre-run task link');
           check(!document.getElementById('talk-tasks-panel').open, 'task panel stays folded');
-          check(strip.textContent.includes('1 of 1 unfinished'), 'task progress retained');
+          check(strip.textContent.includes('Tasks 0/1'), 'task progress retained');
           check(strip.parentElement.id === 'talk-composer', 'summary travels with composer, not header');
           check(document.querySelectorAll('#talk-task-progress').length === 1, 'no duplicate header panel');
           check(document.getElementById('talk-goal-freshness').textContent.includes('Evidence not checked'), 'freshness visible while compact');
           const rect = strip.getBoundingClientRect();
-          check(rect.height < 260, `compact summary, not a second dashboard (${{innerWidth}}px: ${{rect.height}}px)`);
+          check(rect.height <= 72, `two-line summary (${{innerWidth}}px: ${{rect.height}}px)`);
+          const details = document.getElementById('talk-summary-details');
+          details.querySelector('summary').click();
+          check(step.innerText.includes('Wait for a worker') && step.getBoundingClientRect().height > 0, 'expanded step visible');
+          details.querySelector('summary').click();
           check(rect.left >= 0 && rect.right <= innerWidth && strip.scrollWidth <= strip.clientWidth, 'phone wrapping');
           const input = document.getElementById('f-talk-say');
           input.value = 'Keep this unsent draft';
@@ -7692,7 +7685,7 @@ printf 'Registered the cross-repository goal.\n'
         browser
             .wait_for(
                 &page,
-                "document.getElementById('talk-task-progress-text').textContent.includes('all 1 complete')",
+                "document.getElementById('talk-task-progress-text').textContent.includes('Tasks 1/1')",
                 Duration::from_secs(30),
             )
             .await
@@ -7703,7 +7696,7 @@ printf 'Registered the cross-repository goal.\n'
             owner: document.getElementById('talk-goal-state').textContent === 'Needs your input',
             step: document.getElementById('talk-goal-step').textContent.includes('Review the result'),
             safe: link.hidden && !link.hasAttribute('href'),
-            completeTasks: document.getElementById('talk-task-progress-text').textContent.includes('all 1 complete'),
+            completeTasks: document.getElementById('talk-task-progress-text').textContent.includes('Tasks 1/1'),
             reviewNote: !document.getElementById('talk-task-progress-note').hidden,
             draft: document.getElementById('f-talk-say').value === 'Keep this unsent draft'
           };
