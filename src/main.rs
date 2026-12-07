@@ -290,14 +290,8 @@ enum Command {
         /// Uses the saved build-cache mode; --build-cache cannot override it.
         #[arg(long, value_name = "RUN_ID", conflicts_with_all = ["instruction", "file", "issue", "build_cache"])]
         resume: Option<String>,
-        /// Authorize a new bounded base synchronization interval after movement exhaustion.
-        #[arg(long, requires = "resume", conflicts_with = "dry_run")]
-        recover_base: bool,
-        /// Evidence digest from inspect-base-stop for a preparation failure.
-        #[arg(long, requires = "recover_base")]
-        evidence_digest: Option<String>,
         /// Synchronize the retained winner to the fetched base, then hold without verification.
-        #[arg(long, requires = "resume", conflicts_with_all = ["recover_base", "dry_run"])]
+        #[arg(long, requires = "resume", conflicts_with = "dry_run")]
         sync_base_only: bool,
         #[command(flatten)]
         opts: RunOpts,
@@ -867,31 +861,6 @@ enum ControlCmd {
         head: String,
         #[arg(long)]
         request: String,
-    },
-    /// Explicitly authorize bounded recovery of exhausted base movement and queue this run.
-    RecoverBase {
-        /// Full retained run ID; must still be its task's latest execution.
-        run: String,
-        /// Unique request ID; repeat the same ID and arguments after interruption.
-        #[arg(long)]
-        request: String,
-        /// Retained HEAD inspected for the owner's request (full SHA or 7+ hex digits).
-        #[arg(long)]
-        head: String,
-        /// Evidence digest from inspect-base-stop for a preparation failure.
-        #[arg(long)]
-        evidence_digest: Option<String>,
-    },
-    /// Explicitly authorize 1 bounded recovery attempt for exhausted landing base synchronization and queue this run.
-    RecoverLandSync {
-        /// Full retained run ID; must still be its task's latest execution.
-        run: String,
-        /// Unique request ID; repeat the same ID and arguments after interruption.
-        #[arg(long)]
-        request: String,
-        /// Full 40-character retained worktree HEAD SHA; the published PR head is bound separately.
-        #[arg(long)]
-        head: String,
     },
     /// Adopt the task's revised instruction into its retained run and open PR, then queue one bounded repair and fresh review.
     AdoptInstruction {
@@ -1859,8 +1828,6 @@ async fn dispatch(command: Command) -> Result<()> {
             file,
             issue,
             resume,
-            recover_base,
-            evidence_digest,
             sync_base_only,
             opts,
         } => {
@@ -1901,14 +1868,7 @@ async fn dispatch(command: Command) -> Result<()> {
                 );
             }
             if let Some(id) = resume {
-                return resume_run(
-                    &id,
-                    opts.dry_run,
-                    recover_base,
-                    evidence_digest.as_deref(),
-                    sync_base_only,
-                )
-                .await;
+                return resume_run(&id, opts.dry_run, sync_base_only).await;
             }
             let queue = Queue::open();
             if let Some(task_id) = opts.task.as_deref() {
@@ -4572,43 +4532,6 @@ async fn task_cmd_inner(command: TaskCmd, q: Queue) -> Result<()> {
             }
             // Reopening is also a supported terminal operation. Other controls
             // retain their existing standing-chat authorization.
-            if let ControlCmd::RecoverLandSync { run, request, head } = &op
-                && std::env::var("MAGI_NODE").as_deref() != Ok("chat")
-            {
-                ensure!(
-                    decision.is_none() && standing.standing_task.is_none(),
-                    "--decision and standing authorization require a chat"
-                );
-                ensure!(
-                    std::env::var_os("MAGI_RUN").is_none()
-                        && std::env::var_os("MAGI_NODE").is_none(),
-                    "recover-land-sync requires the operator terminal or authenticated chat control channel"
-                );
-                let result = magi::land_sync_recovery_control::recover(
-                    &q,
-                    &magi::run::home(),
-                    magi::land_sync_recovery_control::Request {
-                        run: run.clone(),
-                        head: head.clone(),
-                        actor: "cli".into(),
-                        request: request.clone(),
-                    },
-                )
-                .await?;
-                if result.repeated {
-                    println!(
-                        "This landing base-sync recovery request was already applied to task {}; inspect its current status before continuing",
-                        result.task.id
-                    );
-                } else {
-                    println!(
-                        "landing sync recovery queued for {} {}; bounded landing base-sync recovery authorized (1 attempt)",
-                        result.task.short(),
-                        result.task.title
-                    );
-                }
-                return Ok(());
-            }
             if let ControlCmd::AdoptInstruction { run, request, head } = &op
                 && std::env::var("MAGI_NODE").as_deref() != Ok("chat")
             {
@@ -4728,20 +4651,6 @@ async fn task_cmd_inner(command: TaskCmd, q: Queue) -> Result<()> {
                     } else {
                         cc::Operation::Resume { run }
                     }
-                }
-                ControlCmd::RecoverBase {
-                    run,
-                    head,
-                    request,
-                    evidence_digest,
-                } => cc::Operation::RecoverBase {
-                    run,
-                    head,
-                    request,
-                    evidence_digest,
-                },
-                ControlCmd::RecoverLandSync { run, head, request } => {
-                    cc::Operation::RecoverLandSync { run, head, request }
                 }
                 ControlCmd::AdoptInstruction { run, head, request } => {
                     cc::Operation::AdoptInstruction { run, head, request }
@@ -5842,13 +5751,7 @@ async fn run_existing_task(
 /// `magi run --resume <run>`: the run's owning task is claimed for the
 /// duration (so no loop resumes it too), and filed first when the run never
 /// had one. A live loop that would resume the run itself is handed the task.
-async fn resume_run(
-    id: &str,
-    dry_run: bool,
-    recover_base: bool,
-    evidence_digest: Option<&str>,
-    sync_base_only: bool,
-) -> Result<()> {
+async fn resume_run(id: &str, dry_run: bool, sync_base_only: bool) -> Result<()> {
     let runner = Runner::resume(id)?;
     println!(
         "{}",
@@ -5904,13 +5807,6 @@ async fn resume_run(
         sync_base_only || task.sync_only.is_none() || task.status == TaskStatus::Running,
         "the task has a pending base-only pass"
     );
-    if recover_base {
-        if let Some(digest) = evidence_digest {
-            Runner::authorize_base_preparation_recovery(&home, &run_id, &task.id, digest).await?;
-        } else {
-            Runner::authorize_base_recovery(&home, &run_id, &task.id).await?;
-        }
-    }
     // The loop picks `task.execution_runs().last()`, so it only resumes *this* run when it
     // is that one and nothing else steers the attempt elsewhere.
     let loop_resumes = task.execution_runs().last() == Some(&run_id)

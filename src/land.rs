@@ -4622,7 +4622,7 @@ async fn prepare_land_sync_recovery<F: Forge>(
     }
     if !has_unconsumed && !unstarted {
         bail!(
-            "{}; explicit recover-land-sync authorization required",
+            "{}; no landing base-sync grant is pending",
             crate::land_sync_recovery::EXHAUSTED_DETAIL
         );
     }
@@ -4660,9 +4660,8 @@ async fn prepare_land_sync_recovery<F: Forge>(
             state.event(
                 "land-sync-recovery",
                 format!(
-                    "consumed recovery grant {}/{}: authorized {} landing sync attempt ({}/{}); prior verification archived, fresh E2E and gate required",
+                    "consumed recovery grant {}: authorized {} landing sync attempt ({}/{}); prior verification archived, fresh E2E and gate required",
                     state.land_sync_recovery.extra_attempts,
-                    crate::land_sync_recovery::MAX_GRANTS,
                     crate::land_sync_recovery::GRANT_ATTEMPTS,
                     state.land_sync_attempts,
                     state.land_sync_budget()
@@ -4673,6 +4672,13 @@ async fn prepare_land_sync_recovery<F: Forge>(
         }
         Err(failure) => {
             let reason = failure.reason;
+            // The revalidation fetched the base; a restored stop starts from it.
+            let tip = git::rev_parse(
+                &state.repo,
+                &format!("{}/{}", state.config.merge.remote, state.base_branch),
+            )
+            .await
+            .ok();
             if !failure.observation_failed
                 && let Some(auth) = state
                     .land_sync_recovery
@@ -4685,6 +4691,7 @@ async fn prepare_land_sync_recovery<F: Forge>(
                     })
             {
                 auth.refuse(&reason);
+                state.restore_refused_land_sync_stop(tip.as_deref());
             }
             state.status = RunStatus::Blocked;
             state.event("land-sync-recovery", format!("refused: {reason}"));
@@ -9797,6 +9804,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         use crate::verdict::ReviewVote::{Approve, Reject};
         for (initial_reject, final_vote) in [(true, Approve), (false, Reject)] {
             let mut state = repair_state(false, initial_reject);
+            state.config.graph.hold_contested_merge = true;
             state.reviews[0]
                 .reconsideration
                 .push(crate::run::ReviewRevoteRecord {
@@ -9977,6 +9985,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
     #[tokio::test]
     async fn approval_snapshot_exposes_minor_findings_and_survives_disabled_controls() {
         let mut state = repair_state(false, true);
+        state.config.graph.hold_contested_merge = true;
         state.reviews[0].clean = true;
         let mut finding = contested().findings.remove(0);
         finding.severity = crate::verdict::Severity::Minor;
@@ -10037,6 +10046,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
     async fn approval_evidence_keeps_all_findings_and_bounds_unicode_prose() {
         let mut state = repair_state(false, true);
         state.config.graph.land_approval = false;
+        state.config.graph.hold_contested_merge = true;
         let long_reason = format!("{}REASON_TAIL", "拒否🦀".repeat(200));
         let long_detail = format!("{}DETAIL_TAIL", "詳細🦀".repeat(200));
         let long_title = format!("{}TITLE_TAIL", "題🦀".repeat(100));
@@ -10537,16 +10547,17 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
     }
 
     #[test]
-    fn the_contested_record_is_asked_about_unless_the_switch_is_off() {
+    fn the_contested_record_is_asked_about_only_when_the_switch_is_on() {
         let mut state = run_state();
-        assert!(contested_to_ask(&state).is_none(), "nothing recorded");
         state.contested_handoff = Some(contested());
-        assert!(contested_to_ask(&state).is_some());
-        state.config.graph.hold_contested_merge = false;
         assert!(
             contested_to_ask(&state).is_none(),
-            "the switch restores today"
+            "off by default: evidence, not a stop"
         );
+        state.config.graph.hold_contested_merge = true;
+        assert!(contested_to_ask(&state).is_some());
+        state.contested_handoff = None;
+        assert!(contested_to_ask(&state).is_none(), "nothing recorded");
     }
 
     #[test]
@@ -10613,6 +10624,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         crate::run::pin_test_home();
         let mut state = run_state();
         state.config.graph.land_approval = false;
+        state.config.graph.hold_contested_merge = true;
         state.contested_handoff = Some(contested());
         let pr = green_pr();
         let c = contested_to_ask(&state);
@@ -12823,7 +12835,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         assert!(list_err.contains("HTTP 404 Not Found"), "{list_err}");
     }
 
-    struct StaticPrObserver(crate::land_sync_recovery::ObservedPr);
+    pub(crate) struct StaticPrObserver(pub(crate) crate::land_sync_recovery::ObservedPr);
 
     impl crate::land_sync_recovery::PrObserver for StaticPrObserver {
         async fn observe_pr(
@@ -12832,6 +12844,19 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
             _pr_url: &str,
         ) -> Result<crate::land_sync_recovery::ObservedPr> {
             Ok(self.0.clone())
+        }
+    }
+
+    /// A forge that cannot be reached: every observation fails.
+    struct UnavailablePrObserver;
+
+    impl crate::land_sync_recovery::PrObserver for UnavailablePrObserver {
+        async fn observe_pr(
+            &self,
+            _repo: &Path,
+            _pr_url: &str,
+        ) -> Result<crate::land_sync_recovery::ObservedPr> {
+            anyhow::bail!("gh: connection reset by peer")
         }
     }
 
@@ -12845,7 +12870,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
 
     /// Build a real-shaped legacy landing base-sync exhaustion fixture backed by
     /// an isolated temp Git repo, bare origin, queue task, and open PR metadata.
-    async fn legacy_exhausted_landing_fixture() -> (
+    pub(crate) async fn legacy_exhausted_landing_fixture() -> (
         tempfile::TempDir,
         PathBuf,
         crate::queue::Queue,
@@ -12929,6 +12954,27 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         state.origin = Some(crate::run::Origin::queue(&task.id));
         state.save_under(&home).unwrap();
         (tmp, home, queue, task, state, old)
+    }
+
+    /// magi's automatic landing grant for the fixture's exhausted stop, as a
+    /// dispatch makes it. The legacy fixture has no stop snapshot, so the
+    /// structured stop a current exhaustion records is recorded first.
+    async fn grant_automatic_attempt(home: &Path, queue: &crate::queue::Queue, run: &str) {
+        let mut state = RunState::load_under(run, home).unwrap();
+        let head = git::rev_parse(&state.winner().unwrap().worktree, "HEAD")
+            .await
+            .unwrap();
+        let tip = git::rev_parse(&state.repo, "origin/main").await.unwrap();
+        let published = state.pr_pushed_head.clone().unwrap();
+        state.record_land_sync_exhausted_stop(&head, &published, &tip);
+        state.save_under(home).unwrap();
+        let mut task = queue
+            .list()
+            .into_iter()
+            .find(|t| t.execution_runs().last().map(String::as_str) == Some(run))
+            .unwrap();
+        crate::land_sync_recovery::authorize_automatic(home, &mut task).unwrap();
+        queue.put(&mut task).unwrap();
     }
 
     #[tokio::test]
@@ -13084,13 +13130,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         });
         state.config.verify.gate = vec!["git rev-parse HEAD".into()];
         state.save_under(&home).unwrap();
-        let request = crate::land_sync_recovery_control::Request {
-            run: state.id.clone(),
-            head: retained.clone(),
-            actor: "cli".into(),
-            request: format!("unpublished-{}", state.id),
-        };
-        // Missing or altered provenance cannot authorize a divergent retained head.
+        // Missing or altered provenance cannot admit a divergent retained head.
         let mut invalid = RunState::load_under(&state.id, &home).unwrap();
         invalid.land_sync_checkpoint = None;
         assert!(
@@ -13115,36 +13155,18 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
                 "{field}"
             );
         }
-        let mut stale = request.clone();
-        stale.head = old.clone();
-        let wrong_remote = StaticPrObserver(crate::land_sync_recovery::ObservedPr {
-            head: retained.clone(),
-            ..observer.0.clone()
-        });
-        for (request, observer) in [(stale, &observer), (request.clone(), &wrong_remote)] {
-            let error =
-                crate::land_sync_recovery_control::recover_with(&queue, &home, request, observer)
-                    .await
-                    .unwrap_err();
-            assert!(
-                error.is::<crate::land_sync_recovery_control::BeforeWrite>(),
-                "{error:#}"
-            );
-        }
-        let accepted = crate::land_sync_recovery_control::recover_with(
-            &queue,
-            &home,
-            request.clone(),
-            &observer,
-        )
-        .await
-        .unwrap();
-        assert!(!accepted.repeated);
-        let repeated =
-            crate::land_sync_recovery_control::recover_with(&queue, &home, request, &observer)
-                .await
-                .unwrap();
-        assert!(repeated.repeated);
+        grant_automatic_attempt(&home, &queue, &state.id).await;
+        // A restart before the attempt starts reuses the saved grant.
+        let mut again = queue.get(&task.id).unwrap();
+        crate::land_sync_recovery::authorize_automatic(&home, &mut again).unwrap();
+        assert_eq!(
+            RunState::load_under(&state.id, &home)
+                .unwrap()
+                .land_sync_recovery
+                .authorizations
+                .len(),
+            1
+        );
         let task = queue.get(&task.id).unwrap();
         assert!(matches!(
             crate::land_sync_recovery::dispatch_check_with(&queue, &home, &task, &observer).await,
@@ -13187,7 +13209,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
     }
 
     #[tokio::test]
-    async fn land_sync_recovery_continues_legacy_real_shaped_stop_on_existing_pr() {
+    async fn land_sync_recovery_continues_real_shaped_stop_on_existing_pr() {
         let (_tmp, home, queue, task, mut state, old) = legacy_exhausted_landing_fixture().await;
         let home = home.as_path();
 
@@ -13209,7 +13231,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         let pre_gate = serde_json::to_value(&state.pre_gate).unwrap();
         state.save_under(home).unwrap();
 
-        // Pre-recovery: legacy shape recognized, recover-base refused, ordinary resume/release refused.
+        // Pre-recovery: legacy shape recognized, base recovery refused, release admitted.
         assert!(state.land_sync_exhausted());
         assert!(!state.base_sync_blocked());
         assert!(crate::land_sync_recovery::held_task(&queue, &task));
@@ -13221,7 +13243,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
             "{base_err:#}"
         );
         assert!(crate::handover::resume_refusal_under(&state, Some(home)).is_none());
-        assert!(crate::base_sync_recovery::ensure_generic_release(&queue, &task).is_err());
+        assert!(crate::base_sync_recovery::ensure_generic_release(&queue, &task).is_ok());
 
         // Ordinary land_with without authorization refuses without refilling budget.
         let pr_url = state.pr.as_ref().unwrap().url.clone();
@@ -13254,7 +13276,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         });
         state.save_under(home).unwrap();
 
-        // Admit explicit recover-land-sync via two-phase control.
+        // magi grants its automatic attempt.
         let observer = StaticPrObserver(crate::land_sync_recovery::ObservedPr {
             url: pr_url.clone(),
             number: 42,
@@ -13262,28 +13284,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
             head: old.clone(),
             base_branch: Some("main".to_owned()),
         });
-        let outcome = crate::land_sync_recovery_control::recover_with(
-            &queue,
-            home,
-            crate::land_sync_recovery_control::Request {
-                run: state.id.clone(),
-                head: old.clone(),
-                actor: "cli".into(),
-                request: "req-legacy-1".into(),
-            },
-            &observer,
-        )
-        .await
-        .unwrap();
-        assert!(!outcome.repeated);
-        assert_eq!(
-            outcome
-                .task
-                .resume_override
-                .as_ref()
-                .and_then(|pin| pin.pinned_run.as_deref()),
-            Some(state.id.as_str())
-        );
+        grant_automatic_attempt(home, &queue, &state.id).await;
 
         // Ordinary fast-forward of origin/main between admission and dispatch is allowed.
         git::git(&state.repo, &["checkout", "main"]).await.unwrap();
@@ -13451,26 +13452,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
         state.save_under(home).unwrap();
 
         let pr_url = state.pr.as_ref().unwrap().url.clone();
-        let observer = StaticPrObserver(crate::land_sync_recovery::ObservedPr {
-            url: pr_url.clone(),
-            number: 42,
-            open: true,
-            head: old.clone(),
-            base_branch: Some("main".to_owned()),
-        });
-        crate::land_sync_recovery_control::recover_with(
-            &queue,
-            home,
-            crate::land_sync_recovery_control::Request {
-                run: state.id.clone(),
-                head: old.clone(),
-                actor: "cli".into(),
-                request: "req-same-head".into(),
-            },
-            &observer,
-        )
-        .await
-        .unwrap();
+        grant_automatic_attempt(home, &queue, &state.id).await;
 
         let mut run = RunState::load_under(&state.id, home).unwrap();
         let mut forge = Scripted::for_pr(
@@ -13510,26 +13492,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
             vec!["grep -q fixed change || { echo 'change needs repair'; exit 1; }".into()];
         state.save_under(&home).unwrap();
         let pr_url = state.pr.as_ref().unwrap().url.clone();
-        let observer = StaticPrObserver(crate::land_sync_recovery::ObservedPr {
-            url: pr_url.clone(),
-            number: 42,
-            open: true,
-            head: old.clone(),
-            base_branch: Some("main".into()),
-        });
-        crate::land_sync_recovery_control::recover_with(
-            &queue,
-            &home,
-            crate::land_sync_recovery_control::Request {
-                run: state.id.clone(),
-                head: old.clone(),
-                actor: "cli".into(),
-                request: "req-interrupted-gate-repair".into(),
-            },
-            &observer,
-        )
-        .await
-        .unwrap();
+        grant_automatic_attempt(&home, &queue, &state.id).await;
         let mut run = RunState::load_under(&state.id, &home).unwrap();
         let forge = Scripted::for_pr(&pr_url, vec![seen(&old, Checks::Green, "CLEAN", false)]);
         assert!(matches!(
@@ -13597,7 +13560,9 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
     }
 
     #[tokio::test]
-    async fn land_sync_recovery_repeated_exhaustion_is_bounded_by_lifetime_cap() {
+    async fn land_sync_recovery_repeated_exhaustion_has_no_lifetime_grant_cap() {
+        // Automatic grants continue past the old four-grant cap; the triage
+        // streak, not a grant count, is what stops a loop.
         let (_tmp, home, queue, task, mut state, mut head) =
             legacy_exhausted_landing_fixture().await;
         let home = home.as_path();
@@ -13616,29 +13581,10 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
             git::git(&repo, &["push", "origin", "main"]).await.unwrap();
             git::git(&repo, &["checkout", "winner"]).await.unwrap();
         };
-        for grant_num in 1..=crate::land_sync_recovery::MAX_GRANTS {
+        for grant_num in 1..=5 {
             base_step += 1;
             advance_step(state.repo.clone(), base_step).await;
-            let observer = StaticPrObserver(crate::land_sync_recovery::ObservedPr {
-                url: pr_url.clone(),
-                number: 42,
-                open: true,
-                head: head.clone(),
-                base_branch: Some("main".to_owned()),
-            });
-            crate::land_sync_recovery_control::recover_with(
-                &queue,
-                home,
-                crate::land_sync_recovery_control::Request {
-                    run: state.id.clone(),
-                    head: head.clone(),
-                    actor: "cli".into(),
-                    request: format!("req-cap-{grant_num}"),
-                },
-                &observer,
-            )
-            .await
-            .unwrap();
+            grant_automatic_attempt(home, &queue, &state.id).await;
 
             // Simulate execution consuming grant, spending the 1 attempt, and hitting exhaustion again.
             state = RunState::load_under(&state.id, home).unwrap();
@@ -13672,41 +13618,22 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
             state.save_under(home).unwrap();
             assert!(state.land_sync_exhausted());
 
-            // Put task back to Held so the next explicit authorization can queue it.
+            // Put task back to Held so the next authorization can queue it.
             let mut t = queue.get(&task.id).unwrap();
             t.hold_machine(Some("re-exhausted".into()));
             queue.put(&mut t).unwrap();
         }
 
+        assert_eq!(state.land_sync_attempts, 4 + 5);
+        assert_eq!(state.land_sync_recovery.extra_attempts, 5);
+        let t = queue.get(&task.id).unwrap();
         assert_eq!(
-            state.land_sync_attempts,
-            4 + crate::land_sync_recovery::MAX_GRANTS
-        );
-        assert_eq!(state.land_sync_grants_remaining(), 0);
-        let observer = StaticPrObserver(crate::land_sync_recovery::ObservedPr {
-            url: pr_url,
-            number: 42,
-            open: true,
-            head: head.clone(),
-            base_branch: Some("main".to_owned()),
-        });
-        let err = crate::land_sync_recovery_control::recover_with(
-            &queue,
-            home,
-            crate::land_sync_recovery_control::Request {
-                run: state.id.clone(),
-                head,
-                actor: "cli".into(),
-                request: "req-cap-overflow".into(),
-            },
-            &observer,
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("lifetime landing base-sync recovery limit reached"),
-            "{err:#}"
+            t.land_sync_recovery_requests
+                .iter()
+                .filter(|r| r.starts_with("auto/"))
+                .count(),
+            5,
+            "each automatic grant is recorded once"
         );
     }
 
@@ -13718,26 +13645,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
             let pr_url = state.pr.as_ref().unwrap().url.clone();
             let home = home.as_path();
             advance_landing_base(&state).await;
-            let observer = StaticPrObserver(crate::land_sync_recovery::ObservedPr {
-                url: pr_url.clone(),
-                number: 42,
-                open: true,
-                head: old.clone(),
-                base_branch: Some("main".to_owned()),
-            });
-            crate::land_sync_recovery_control::recover_with(
-                &queue,
-                home,
-                crate::land_sync_recovery_control::Request {
-                    run: state.id.clone(),
-                    head: old.clone(),
-                    actor: "cli".into(),
-                    request: "req-stale-pr".into(),
-                },
-                &observer,
-            )
-            .await
-            .unwrap();
+            grant_automatic_attempt(home, &queue, &state.id).await;
 
             let mut run = RunState::load_under(&state.id, home).unwrap();
             let foreign_head = "f".repeat(40);
@@ -13767,26 +13675,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
             let pr_url = state.pr.as_ref().unwrap().url.clone();
             let home = home.as_path();
             advance_landing_base(&state).await;
-            let observer = StaticPrObserver(crate::land_sync_recovery::ObservedPr {
-                url: pr_url.clone(),
-                number: 42,
-                open: true,
-                head: old.clone(),
-                base_branch: Some("main".to_owned()),
-            });
-            crate::land_sync_recovery_control::recover_with(
-                &queue,
-                home,
-                crate::land_sync_recovery_control::Request {
-                    run: state.id.clone(),
-                    head: old.clone(),
-                    actor: "cli".into(),
-                    request: "req-rewritten-base".into(),
-                },
-                &observer,
-            )
-            .await
-            .unwrap();
+            grant_automatic_attempt(home, &queue, &state.id).await;
 
             // Persist consumption before the rewrite, as if the driver crashed
             // between granting the attempt and starting the rebase.
@@ -13839,19 +13728,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
                 .unwrap();
             held.hold_machine(Some("recovery scope changed".into()));
             queue.put(&mut held).unwrap();
-            crate::land_sync_recovery_control::recover_with(
-                &queue,
-                home,
-                crate::land_sync_recovery_control::Request {
-                    run: run.id.clone(),
-                    head: old.clone(),
-                    actor: "cli".into(),
-                    request: "req-rewritten-base-new-approval".into(),
-                },
-                &observer,
-            )
-            .await
-            .unwrap();
+            grant_automatic_attempt(home, &queue, &run.id).await;
             let mut resumed = RunState::load_under(&run.id, home).unwrap();
             let forge = Scripted::for_pr(&pr_url, vec![seen(&old, Checks::Green, "BEHIND", false)]);
             assert!(matches!(
@@ -13884,19 +13761,7 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
             head: old.clone(),
             base_branch: Some("main".to_owned()),
         });
-        crate::land_sync_recovery_control::recover_with(
-            &queue,
-            home,
-            crate::land_sync_recovery_control::Request {
-                run: state.id.clone(),
-                head: old.clone(),
-                actor: "cli".into(),
-                request: "req-crash-after-consume".into(),
-            },
-            &observer,
-        )
-        .await
-        .unwrap();
+        grant_automatic_attempt(home, &queue, &state.id).await;
 
         // Simulate consuming the authorization and crashing right before rebase starts.
         let mut crashed = RunState::load_under(&state.id, home).unwrap();
@@ -13988,20 +13853,8 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
             crate::land_sync_recovery::DispatchDecision::Hold { .. }
         ));
 
-        // 2. Admit authorization, then supersede with a newer owner decision before dispatch.
-        crate::land_sync_recovery_control::recover_with(
-            &queue,
-            home,
-            crate::land_sync_recovery_control::Request {
-                run: state.id.clone(),
-                head: old.clone(),
-                actor: "cli".into(),
-                request: "req-dispatch-superseded".into(),
-            },
-            &observer,
-        )
-        .await
-        .unwrap();
+        // 2. Grant the automatic attempt, then supersede with a newer owner decision before dispatch.
+        grant_automatic_attempt(home, &queue, &state.id).await;
         let mut t = queue.get(&task.id).unwrap();
         t.operator_decided_at = Some(
             t.operator_decided_at.unwrap_or_else(jiff::Timestamp::now)
@@ -14028,5 +13881,156 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
                 panic!("superseded authorization must be refused at dispatch");
             }
         }
+    }
+
+    /// A refused handover keeps the task's `review_branch` across the owner's
+    /// release; magi's automatic landing grant drops it so dispatch resumes
+    /// the same run instead of refusing the grant.
+    #[tokio::test]
+    async fn land_sync_recovery_automatic_grant_resumes_a_task_with_a_retained_review_branch() {
+        let (_tmp, home, queue, task, state, old) = legacy_exhausted_landing_fixture().await;
+        let home = home.as_path();
+        advance_landing_base(&state).await;
+        let mut held = queue.get(&task.id).unwrap();
+        held.hold_for_handover(
+            Some("magi/e6c5/A".into()),
+            crate::land_sync_recovery::EXHAUSTED_DETAIL.into(),
+        );
+        queue.put(&mut held).unwrap();
+        crate::chat_control::release(&queue, &task.id).unwrap();
+        assert!(queue.get(&task.id).unwrap().review_branch.is_some());
+
+        grant_automatic_attempt(home, &queue, &state.id).await;
+        let granted = queue.get(&task.id).unwrap();
+        assert!(granted.review_branch.is_none());
+        assert!(granted.review_instruction.is_none());
+        let observer = StaticPrObserver(crate::land_sync_recovery::ObservedPr {
+            url: state.pr.as_ref().unwrap().url.clone(),
+            number: 42,
+            open: true,
+            head: old,
+            base_branch: Some("main".to_owned()),
+        });
+        if let crate::land_sync_recovery::DispatchDecision::Hold { reason, .. } =
+            crate::land_sync_recovery::dispatch_check_with(&queue, home, &granted, &observer).await
+        {
+            panic!("dispatch refused the automatic grant: {reason}");
+        }
+    }
+
+    /// An unavailable forge at dispatch keeps the automatic grant pending; the
+    /// triage streak retries it with backoff, reusing that one grant, and stops
+    /// at the loop limit without an owner question. The owner's release then
+    /// dispatches it once the forge answers again.
+    #[tokio::test]
+    async fn land_sync_recovery_unobservable_dispatch_is_retried_by_the_streak_on_one_grant() {
+        use crate::queue::{Queue, TaskStatus};
+        use jiff::{SignedDuration, Timestamp};
+
+        async fn dispatch_unobservable(queue: &Queue, home: &Path, id: &str) {
+            let mut task = queue.get(id).unwrap();
+            crate::land_sync_recovery::authorize_automatic(home, &mut task).unwrap();
+            match crate::land_sync_recovery::dispatch_check_with(
+                queue,
+                home,
+                &task,
+                &UnavailablePrObserver,
+            )
+            .await
+            {
+                crate::land_sync_recovery::DispatchDecision::Hold { reason, state } => {
+                    assert!(
+                        reason.contains("could not verify open pull request state"),
+                        "{reason}"
+                    );
+                    // As the daemon's dispatch holds it.
+                    task.hold_machine(Some(reason));
+                    task.land_sync_notice(&state);
+                    task.resume_override = None;
+                    queue.put(&mut task).unwrap();
+                }
+                crate::land_sync_recovery::DispatchDecision::Proceed => {
+                    panic!("an unobservable pull request must hold the task")
+                }
+            }
+        }
+
+        let (_tmp, _shared, _shared_queue, task, mut state, old) =
+            legacy_exhausted_landing_fixture().await;
+        // An isolated home: triage walks every task in its queue.
+        let isolated = tempfile::tempdir().unwrap();
+        let home = isolated.path();
+        let tip = git::rev_parse(&state.repo, "origin/main").await.unwrap();
+        state.record_land_sync_exhausted_stop(&old, &old, &tip);
+        state.save_under(home).unwrap();
+        let queue = Queue::at(home.join("queue"));
+        let questions = ask::Questions::at(home.join("questions"));
+        queue.put(&mut task.clone()).unwrap();
+        let t0 = Timestamp::now();
+        let at = |secs: i64| t0 + SignedDuration::from_secs(secs);
+
+        dispatch_unobservable(&queue, home, &task.id).await;
+        assert!(
+            crate::triage::run_once(&queue, &questions, None, t0)
+                .asked
+                .is_empty()
+        );
+        assert!(
+            queue
+                .get(&task.id)
+                .unwrap()
+                .hold_reason
+                .unwrap()
+                .contains("retries automatically (1/3)")
+        );
+        assert_eq!(
+            crate::triage::run_once(&queue, &questions, None, at(121)).resumed,
+            std::slice::from_ref(&task.id)
+        );
+        dispatch_unobservable(&queue, home, &task.id).await;
+        crate::triage::run_once(&queue, &questions, None, at(130));
+        assert_eq!(
+            queue.get(&task.id).unwrap().auto_recovery.unwrap().streak,
+            2
+        );
+        assert_eq!(
+            crate::triage::run_once(&queue, &questions, None, at(731)).resumed,
+            std::slice::from_ref(&task.id)
+        );
+        dispatch_unobservable(&queue, home, &task.id).await;
+        let looped = crate::triage::run_once(&queue, &questions, None, at(740));
+        assert!(looped.asked.is_empty() && looped.resumed.is_empty());
+        let held = queue.get(&task.id).unwrap();
+        assert_eq!(held.status, TaskStatus::Held);
+        assert!(held.hold_reason.unwrap().contains("stopped retrying"));
+        assert!(
+            crate::triage::run_once(&queue, &questions, None, at(99_999))
+                .resumed
+                .is_empty()
+        );
+        assert!(questions.list().is_empty());
+        let run = RunState::load_under(&state.id, home).unwrap();
+        assert_eq!(run.land_sync_recovery.authorizations.len(), 1);
+        assert!(run.land_sync_recovery_pending());
+        assert_eq!(held.land_sync_recovery_requests.len(), 1);
+
+        crate::chat_control::release(&queue, &task.id).unwrap();
+        let mut released = queue.get(&task.id).unwrap();
+        crate::land_sync_recovery::authorize_automatic(home, &mut released).unwrap();
+        let observer = StaticPrObserver(crate::land_sync_recovery::ObservedPr {
+            url: state.pr.as_ref().unwrap().url.clone(),
+            number: 42,
+            open: true,
+            head: old,
+            base_branch: Some("main".to_owned()),
+        });
+        if let crate::land_sync_recovery::DispatchDecision::Hold { reason, .. } =
+            crate::land_sync_recovery::dispatch_check_with(&queue, home, &released, &observer).await
+        {
+            panic!("the released task must dispatch: {reason}");
+        }
+        let run = RunState::load_under(&state.id, home).unwrap();
+        assert!(run.land_sync_recovery_pending());
+        assert_eq!(run.land_sync_recovery.extra_attempts, 0);
     }
 }

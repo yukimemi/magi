@@ -1,11 +1,13 @@
-//! Explicit, bounded same-run recovery for exhausted landing base synchronization.
+//! Bounded same-run recovery for exhausted landing base synchronization.
 //!
 //! Landing base synchronization (`land.rs::rebase_landing_worktree`) uses its own
 //! `land_sync_attempts` counter against `config.graph.land_rounds`, separate from
-//! pre-publication `base_sync_recovery`. Recovery grants at most one extra landing
-//! sync attempt per explicit owner approval, capped over the run's lifetime, without
-//! resetting `land_sync_attempts` or bypassing fresh head-bound verification or merge
-//! approval.
+//! pre-publication `base_sync_recovery`. Each grant adds one extra landing sync
+//! attempt for magi's own retry of the stop ([`authorize_automatic`]), without
+//! resetting `land_sync_attempts` or bypassing fresh head-bound verification or
+//! merge approval. No grant count bounds a run: the triage streak stops
+//! automatic retries once the same stop recurs without progress, and an owner
+//! release after that hands the stop back to the automatic retry.
 use std::path::Path;
 
 use anyhow::Result;
@@ -20,11 +22,11 @@ use crate::{
     },
 };
 
-/// Single-attempt allowance granted per explicit owner recovery approval.
+/// Single-attempt allowance granted per recovery authorization.
 pub const GRANT_ATTEMPTS: usize = 1;
 
-/// Maximum lifetime extra landing base-sync attempts granted to one run.
-pub const MAX_GRANTS: usize = 4;
+/// Request-key prefix of authorizations magi granted for its own retry.
+pub const AUTO_REQUEST: &str = "auto";
 
 /// Canonical diagnostic written when landing base synchronization exhausts its budget.
 pub const EXHAUSTED_DETAIL: &str = "landing base synchronization budget exhausted";
@@ -140,7 +142,7 @@ pub struct Stop {
 /// Admission bindings revalidated at dispatch and execution time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Scope {
-    /// Fetched base tip observed at owner authorization; ordinary fast-forward is allowed.
+    /// Base tip the grant was bound to; ordinary fast-forward is allowed.
     pub tip: String,
     /// Owning task instruction at authorization time.
     pub instruction: String,
@@ -184,7 +186,7 @@ pub struct ArchivedVerification {
     pub review_verified_heads: Vec<(usize, Option<String>)>,
 }
 
-/// One explicit owner recovery authorization, consumed durably before any Git mutation.
+/// One grant of an extra landing sync attempt, consumed durably before any Git mutation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Authorization {
     /// Durable request key (`<actor>/<request>`).
@@ -240,10 +242,10 @@ pub struct Recovery {
     /// Append-only history of landing sync exhaustion stops.
     #[serde(default)]
     pub stops: Vec<Stop>,
-    /// Active exhaustion stop awaiting explicit owner recovery, if any.
+    /// Active exhaustion stop awaiting its automatic retry, if any.
     #[serde(default)]
     pub stop: Option<Stop>,
-    /// Append-only history of explicit owner recovery authorizations.
+    /// Append-only history of grants, including those of older owner requests.
     #[serde(default)]
     pub authorizations: Vec<Authorization>,
 }
@@ -333,9 +335,39 @@ impl RunState {
             )
     }
 
-    /// Remaining lifetime recovery grants available for this run.
-    pub fn land_sync_grants_remaining(&self) -> usize {
-        MAX_GRANTS.saturating_sub(self.land_sync_recovery.extra_attempts)
+    /// The structured exhaustion stop magi retries by itself. A legacy stop
+    /// without a snapshot, or a retained HEAD that differs from the published
+    /// one without launcher provenance, is not retried automatically.
+    pub(crate) fn auto_retry_land_stop(&self) -> Option<&Stop> {
+        self.land_sync_recovery
+            .stop
+            .as_ref()
+            .filter(|stop| self.land_sync_exhausted() && !self.unproven_divergence(stop))
+    }
+
+    /// The stop the triage streak counts a held landing synchronization
+    /// against: the retryable stop (also while its grant is pending), or the
+    /// one a saved grant was consumed for before its attempt started.
+    pub(crate) fn land_retry_stop(&self) -> Option<&Stop> {
+        self.auto_retry_land_stop().or_else(|| {
+            self.land_sync_unstarted_grant()
+                .then(|| {
+                    self.land_sync_recovery
+                        .authorizations
+                        .last()
+                        .map(|a| &a.stop)
+                })
+                .flatten()
+        })
+    }
+
+    /// The retained and published heads differ without the matching launcher checkpoint.
+    fn unproven_divergence(&self, stop: &Stop) -> bool {
+        stop.head != stop.pr_head
+            && (stop.checkpoint != self.land_sync_checkpoint
+                || stop.checkpoint.as_ref().is_none_or(|c| {
+                    c.head != stop.head || c.published != stop.pr_head || c.attempt != stop.attempts
+                }))
     }
 
     /// Centralized predicate recognizing both structured and legacy landing
@@ -437,6 +469,28 @@ impl RunState {
                 })
     }
 
+    /// A grant refused after its consumption cleared the stop leaves that same
+    /// stop in place again: no attempt was spent, so magi's automatic retry
+    /// can grant a new one. `tip` is the base tip fetched by the refused
+    /// revalidation; a rewritten base would otherwise refuse every later grant.
+    pub(crate) fn restore_refused_land_sync_stop(&mut self, tip: Option<&str>) {
+        if self.land_sync_recovery.stop.is_none()
+            && let Some(auth) = self.land_sync_recovery.authorizations.last()
+            && auth.invalidated.is_some()
+            && auth.archived_verification.is_some()
+            && auth.stop.attempts == self.land_sync_attempts
+        {
+            let mut stop = auth.stop.clone();
+            if let Some(tip) = tip {
+                stop.tip = tip.to_ascii_lowercase();
+            }
+            if !self.land_sync_recovery.stops.contains(&stop) {
+                self.land_sync_recovery.stops.push(stop.clone());
+            }
+            self.land_sync_recovery.stop = Some(stop);
+        }
+    }
+
     /// A grant was saved but its synchronization attempt has not been charged.
     /// A refused grant no longer contributes to the effective attempt budget.
     pub(crate) fn land_sync_unstarted_grant(&self) -> bool {
@@ -460,53 +514,43 @@ impl RunState {
         let attempts = self.land_sync_attempts;
         let limit = self.land_sync_budget();
         let grants = self.land_sync_recovery.extra_attempts;
-        let head = self
-            .land_sync_recovery
-            .stop
-            .as_ref()
-            .map(|s| s.head.as_str())
-            .or(self.pr_pushed_head.as_deref())
-            .unwrap_or("<full-head-sha>");
         if let Some(stop) = &self.land_sync_recovery.stop
-            && stop.head != stop.pr_head
-            && (stop.checkpoint != self.land_sync_checkpoint
-                || stop.checkpoint.as_ref().is_none_or(|c| {
-                    c.head != stop.head || c.published != stop.pr_head || c.attempt != stop.attempts
-                }))
+            && self.unproven_divergence(stop)
         {
             return "Retained HEAD differs from the published PR head without matching launcher checkpoint provenance; inspect the retained branch and PR".into();
         }
-        if let Some(reason) = self
+        let counts = format!("{attempts}/{limit} attempts, {grants} recovery grants used");
+        if self.land_sync_recovery_pending() || self.land_sync_unstarted_grant() {
+            return format!(
+                "Landing base-sync attempt granted; resuming the retained run spends it ({counts})"
+            );
+        }
+        let retry = if self.land_sync_recovery.stop.is_none() {
+            format!(
+                "No stop snapshot is recorded, so magi cannot retry this landing synchronization by itself; inspect the retained branch and PR ({counts})"
+            )
+        } else {
+            let task = self
+                .origin
+                .as_ref()
+                .and_then(|o| o.task.as_deref())
+                .unwrap_or("<task>");
+            format!(
+                "magi retries with {GRANT_ATTEMPTS} more landing base-sync attempt automatically while synchronization makes progress; after {} identical stops, `magi task release {task}` grants one more ({counts})",
+                crate::queue::LOOP_LIMIT
+            )
+        };
+        match self
             .land_sync_recovery
             .authorizations
             .last()
             .and_then(|a| a.invalidated.as_ref())
-            && !self.land_sync_recovery_pending()
         {
-            if self.land_sync_grants_remaining() == 0 {
-                return format!(
-                    "Landing base-sync recovery approval invalidated: {reason}; lifetime grant limit reached ({grants}/{MAX_GRANTS})"
-                );
+            Some(reason) => {
+                format!("Landing base-sync grant invalidated: {reason}. {retry}")
             }
-            return format!(
-                "Landing base-sync recovery approval invalidated: {reason}. Authorize a new bounded attempt with `magi task control recover-land-sync {} --request <unique-id> --head {head}` ({attempts}/{limit} attempts, {grants}/{MAX_GRANTS} grants used)",
-                self.id
-            );
+            None => retry,
         }
-        if self.land_sync_recovery_pending() || self.land_sync_unstarted_grant() {
-            return format!(
-                "Landing base-sync recovery approval recorded; resume the retained run to spend {GRANT_ATTEMPTS} approved synchronization attempt ({attempts}/{limit} attempts, {grants}/{MAX_GRANTS} recovery grants used)"
-            );
-        }
-        if self.land_sync_grants_remaining() == 0 {
-            return format!(
-                "Lifetime landing base-sync recovery limit reached ({grants}/{MAX_GRANTS} grants used, {attempts}/{limit} attempts); inspect the retained branch and PR before manual intervention"
-            );
-        }
-        format!(
-            "Authorize {GRANT_ATTEMPTS} bounded landing base-sync attempt with `magi task control recover-land-sync {} --request <unique-id> --head {head}` ({attempts}/{limit} attempts, {grants}/{MAX_GRANTS} recovery grants used)",
-            self.id
-        )
     }
 
     /// Persist a stable structured stop snapshot on landing sync exhaustion.
@@ -563,24 +607,11 @@ impl RunState {
             return Err("no matching pending landing base-sync recovery authorization".into());
         }
         let now = Timestamp::now();
-        let granted = self
+        // `land_sync_recovery_pending` admits only single-attempt grants.
+        let next_extra = self
             .land_sync_recovery
-            .authorizations
-            .last()
-            .map(|a| a.granted_attempts)
-            .unwrap_or(0);
-        let Some(next_extra) = self.land_sync_recovery.extra_attempts.checked_add(granted) else {
-            return Err("landing base-sync grant counter overflow".into());
-        };
-        if granted != GRANT_ATTEMPTS || next_extra > MAX_GRANTS {
-            if let Some(auth) = self.land_sync_recovery.authorizations.last_mut() {
-                auth.refuse(format!(
-                    "lifetime landing base-sync recovery limit reached ({}/{MAX_GRANTS})",
-                    self.land_sync_recovery.extra_attempts
-                ));
-            }
-            return Err("lifetime landing base-sync recovery limit reached".into());
-        }
+            .extra_attempts
+            .saturating_add(GRANT_ATTEMPTS);
         let head_mismatch = self
             .land_sync_recovery
             .authorizations
@@ -699,16 +730,10 @@ pub(crate) fn queue_existing_authorization(queue: &Queue, task: &mut Task, run: 
     true
 }
 
-/// Whether `task`'s latest run is held by landing base-sync exhaustion without
-/// an active pending recovery authorization.
+/// Whether `task`'s latest run is in landing base-sync exhaustion, including a
+/// saved grant whose attempt has not started: magi's automatic retry owns it.
 pub(crate) fn held_task(queue: &Queue, task: &Task) -> bool {
-    held_run(queue, task).is_some()
-}
-
-/// Load `task`'s latest run when it is blocked on landing base-sync exhaustion
-/// without an active pending recovery authorization.
-pub(crate) fn held_run(queue: &Queue, task: &Task) -> Option<RunState> {
-    latest_exhausted_run(queue, task).filter(|state| !state.land_sync_recovery_pending())
+    latest_exhausted_run(queue, task).is_some()
 }
 
 /// Load `task`'s latest run whenever it is currently in landing base-sync exhaustion
@@ -723,6 +748,118 @@ pub(crate) fn latest_exhausted_run(queue: &Queue, task: &Task) -> Option<RunStat
                 || state.has_unconsumed_land_sync_authorization()
                 || state.land_sync_unstarted_grant()
         })
+}
+
+/// Grant one more landing synchronization attempt for magi's own retry of an
+/// exhausted stop, as the daemon requester. Only the structured stop with
+/// launcher provenance qualifies. The grant is revalidated at dispatch and
+/// execution; the triage streak, not a grant count, bounds how often this
+/// happens. A pending grant still bound to the task's current decision is
+/// reused (one saved before a crash, before its task save, or before an
+/// observation failure held the task), so a retry never grants twice; one a
+/// newer owner decision superseded is refused and replaced. A retained
+/// `review_branch` is dropped: the retry resumes this same run.
+pub(crate) fn authorize_automatic(home: &Path, task: &mut Task) -> Result<()> {
+    let id = task
+        .execution_runs()
+        .last()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("task has no execution run"))?;
+    let _owner = crate::pr_head::owner_lock(home, &id)?;
+    let mut state = RunState::load_under(&id, home)?;
+    crate::pr_head::ensure_owner(&state)?;
+    anyhow::ensure!(
+        task.assignment_accepts(&state),
+        "task repository assignment changed"
+    );
+    let claimed = crate::daemon::is_working_on_other(home, &id, Timestamp::now())?;
+    anyhow::ensure!(
+        state.liveness_under(home, claimed) == crate::run::Liveness::Dead,
+        "run is live or its ownership is unknown"
+    );
+    let _execution = crate::driver::maintenance(home, &id)?;
+    let pending = state.land_sync_recovery_pending().then(|| {
+        state
+            .land_sync_recovery
+            .authorizations
+            .last_mut()
+            .expect("pending authorization exists")
+    });
+    let reused = match pending {
+        Some(auth) => {
+            anyhow::ensure!(
+                auth.task == task.id,
+                "a pending landing base-sync grant belongs to another task"
+            );
+            if auth.decision == task.operator_decided_at
+                && auth
+                    .generation
+                    .is_none_or(|g| task.resumption.as_ref().map(|r| r.generation) == Some(g))
+                && auth.scope.instruction == task.instruction
+                && auth.scope.assignment == task.reassignments.len()
+            {
+                Some(auth.request.clone())
+            } else {
+                auth.refuse("superseded by a newer owner decision before dispatch");
+                None
+            }
+        }
+        None => None,
+    };
+    let key = if let Some(key) = reused {
+        key
+    } else {
+        let stop = state
+            .auto_retry_land_stop()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("no exhaustion stop magi can retry by itself"))?;
+        let pr_head = state
+            .pr_pushed_head
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("missing saved pr_pushed_head"))?;
+        let key = format!(
+            "{AUTO_REQUEST}/{id}/{}",
+            state.land_sync_recovery.authorizations.len()
+        );
+        let scope = Scope {
+            tip: stop.tip.clone(),
+            instruction: task.instruction.clone(),
+            assignment: task.reassignments.len(),
+            pr_head,
+            pr_url: stop.pr_url.clone(),
+            pr_number: stop.pr_number,
+            grant_index: state.land_sync_recovery.extra_attempts,
+        };
+        state.land_sync_recovery.authorizations.push(Authorization {
+            request: key.clone(),
+            task: task.id.clone(),
+            run: id.clone(),
+            stop,
+            scope,
+            decision: task.operator_decided_at,
+            generation: task.resumption.as_ref().map(|r| r.generation),
+            granted_attempts: GRANT_ATTEMPTS,
+            at: Timestamp::now(),
+            consumed: false,
+            consumed_at: None,
+            invalidated: None,
+            archived_verification: None,
+        });
+        state.event(
+            "land-sync-recovery",
+            format!(
+                "magi granted {GRANT_ATTEMPTS} landing base-sync attempt for its automatic retry; fresh E2E and gate required before publication"
+            ),
+        );
+        state.save_under(home)?;
+        key
+    };
+    if !task.land_sync_recovery_requests.contains(&key) {
+        task.land_sync_recovery_requests.push(key);
+    }
+    task.review_branch = None;
+    task.review_instruction = None;
+    Ok(())
 }
 
 /// Revalidate all ownership, task, HEAD, open-PR, and base-lineage invariants
@@ -783,14 +920,10 @@ pub(crate) async fn validate_pending_authorization<O: PrObserver>(
     if auth.invalidated.is_some() {
         return Err("landing base-sync recovery authorization was invalidated".into());
     }
-    if auth.granted_attempts != GRANT_ATTEMPTS
-        || (!unstarted && state.land_sync_grants_remaining() < auth.granted_attempts)
-    {
-        return Err(format!(
-            "lifetime landing base-sync recovery limit reached ({}/{MAX_GRANTS})",
-            state.land_sync_recovery.extra_attempts
-        )
-        .into());
+    if auth.granted_attempts != GRANT_ATTEMPTS {
+        return Err(
+            "landing base-sync recovery authorization grants an unexpected attempt count".into(),
+        );
     }
 
     if !auth.task.is_empty() {
@@ -1045,7 +1178,7 @@ pub(crate) async fn dispatch_check_with<O: PrObserver>(
     if !state.has_unconsumed_land_sync_authorization() && !state.land_sync_unstarted_grant() {
         return DispatchDecision::Hold {
             reason: format!(
-                "Landing base synchronization remains stopped. {} Ordinary resume or release grants no additional synchronization budget and starts no replacement competition.",
+                "Landing base synchronization remains stopped. {}",
                 state.land_sync_next_action()
             ),
             state: Box::new(state),
@@ -1056,6 +1189,13 @@ pub(crate) async fn dispatch_check_with<O: PrObserver>(
         Err(failure) => {
             let reason = failure.reason;
             let mut updated = state;
+            // The revalidation fetched the base; a restored stop starts from it.
+            let tip = git::rev_parse(
+                &updated.repo,
+                &format!("{}/{}", updated.config.merge.remote, updated.base_branch),
+            )
+            .await
+            .ok();
             if !failure.observation_failed
                 && let Ok(_owner) = crate::pr_head::owner_lock(home, &updated.id)
                 && let Ok(mut reloaded) = RunState::load_under(&updated.id, home)
@@ -1073,6 +1213,7 @@ pub(crate) async fn dispatch_check_with<O: PrObserver>(
                     .is_some_and(|prior| prior.request == auth.request)
             {
                 auth.refuse(&reason);
+                reloaded.restore_refused_land_sync_stop(tip.as_deref());
                 reloaded.event(
                     "land-sync-recovery",
                     format!("dispatch revalidation refused: {reason}"),

@@ -16,8 +16,11 @@
 //! - [`HoldSource::Machine`]: if [`machine_cause_resolved`] can tell the
 //!   disk cause is gone, the same task returns to `queued`, preserving attempts
 //!   and retained execution evidence. Known disk waits remain monitored without
-//!   questions while pressure or measurement failure persists. Unknown causes
-//!   get one [`Question`] and remain held until answered.
+//!   questions while pressure or measurement failure persists. A stop magi
+//!   caused itself (resource block, startup failure, exhausted base or landing
+//!   synchronization) is retried with backoff by [`retry_machine_stop`] until
+//!   the same stop recurs [`crate::queue::LOOP_LIMIT`] times in a row. Unknown
+//!   causes, and such a loop, get one [`Question`] and remain held until answered.
 //! - `None` (a legacy record, or a hold nobody explained): always a question,
 //!   exactly once - the whole point being that "protected forever" must not
 //!   mean "never shown to anyone" either.
@@ -89,7 +92,7 @@ use jiff::Timestamp;
 
 use crate::ask::{Question, QuestionStatus, Questions};
 use crate::config::Config;
-use crate::queue::{HoldSource, OperatorResume, Queue, Task, TaskStatus};
+use crate::queue::{AutoStep, HoldSource, OperatorResume, Queue, Task, TaskStatus};
 
 /// Node recorded on every question this module files - `crate::conduct::NODE`
 /// for the same idea applied to a `crate::conduct` decision instead.
@@ -491,6 +494,178 @@ fn known_isolated_cache_wait(task: &Task, home: &Path) -> bool {
         return false;
     };
     crate::build_target::check_prune(home, &target).is_ok_and(|owned| owned)
+}
+
+/// Opens the note [`retry_machine_stop`] appends to a hold reason.
+const RETRY_NOTE: &str = " [magi ";
+
+fn strip_retry_note(reason: &str) -> &str {
+    reason.rfind(RETRY_NOTE).map_or(reason, |at| &reason[..at])
+}
+
+/// Volatile numbers (byte counts, durations, timestamps) do not make a stop new.
+fn normalize_cause(reason: &str) -> String {
+    let mut out = String::with_capacity(reason.len());
+    let mut digits = false;
+    for c in strip_retry_note(reason).chars() {
+        if c.is_ascii_digit() {
+            if !digits {
+                out.push('#');
+            }
+            digits = true;
+        } else {
+            digits = false;
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn fingerprint(parts: &[&str]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(parts.join("\0"))
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// A machine stop magi retries by itself.
+struct MachineStop {
+    /// Execution run, retained head and normalized cause, digested.
+    fingerprint: String,
+    /// The execution the retry must resume, if the stop left one.
+    retained: Option<crate::run::RunState>,
+}
+
+/// Is `task` held by the machine with no other recovery owning the hold?
+fn plain_machine_hold(task: &Task) -> bool {
+    task.status == TaskStatus::Held
+        && task.hold_source == Some(HoldSource::Machine)
+        && task.machine_hold_cause.is_none()
+        && !task
+            .resume_override
+            .as_ref()
+            .is_some_and(|o| o.conductor_rehold.is_some())
+}
+
+/// An exhausted base or landing synchronization stop magi retries on the same
+/// run; the dispatch grants the next interval as the daemon requester. A
+/// landing grant that dispatch could not revalidate (an unavailable
+/// observation) stays pending and counts as the same stop.
+fn exhaustion_stop(task: &Task, state: crate::run::RunState) -> Option<MachineStop> {
+    if !plain_machine_hold(task) {
+        return None;
+    }
+    let fingerprint = if let Some((head, tip)) = state.auto_retry_base_stop() {
+        fingerprint(&[&state.id, head, tip, "base-sync-exhausted"])
+    } else {
+        let stop = state.land_retry_stop()?;
+        fingerprint(&[
+            &state.id,
+            &stop.head,
+            &stop.pr_head,
+            &stop.tip,
+            "land-sync-exhausted",
+        ])
+    };
+    Some(MachineStop {
+        fingerprint,
+        retained: Some(state),
+    })
+}
+
+/// A resource-blocked or startup-failed hold magi retries by itself.
+fn general_stop(task: &Task, home: &Path) -> Option<MachineStop> {
+    if !plain_machine_hold(task) {
+        return None;
+    }
+    let reason = task.hold_reason.as_deref()?;
+    let resource = reason.starts_with(crate::cache::RESOURCE_HOLD);
+    if !resource && !reason.starts_with(crate::daemon::STARTUP_RETRY) {
+        return None;
+    }
+    let run = task.execution_runs().last().map_or("", String::as_str);
+    let latest = (!run.is_empty())
+        .then(|| crate::run::RunState::load_under(run, home).ok())
+        .flatten()
+        .filter(|state| state.id == run);
+    let heads = latest.as_ref().map_or((None, None), |state| {
+        (state.gate_head.clone(), state.pr_pushed_head.clone())
+    });
+    let fingerprint = fingerprint(&[
+        run,
+        heads.0.as_deref().unwrap_or(""),
+        heads.1.as_deref().unwrap_or(""),
+        &normalize_cause(reason),
+    ]);
+    // Only a stop that left a resource-blocked execution resumes it; a
+    // startup failure starts over from the task's own settings.
+    let retained = latest
+        .filter(|state| resource && state.resource_block.is_some() && state.status.resumable());
+    Some(MachineStop {
+        fingerprint,
+        retained,
+    })
+}
+
+/// Is an earlier triage question about `task` still waiting on the owner?
+fn awaiting_owner(recovery: &RecoveryIndex, task: &Task) -> bool {
+    recovery
+        .latest(NODE, &task.id)
+        .is_some_and(|q| !consumed(task, &q) && (q.status.open() || awaiting_task_chat(&q, task)))
+}
+
+/// Count one machine stop and act on it: back off, requeue once the backoff
+/// elapsed (keeping attempts and the retained execution), or report the loop.
+/// Returns `false` only at the loop limit, where the caller falls back to the
+/// owner. Writes go through the snapshot commit, so a concurrent owner hold or
+/// release wins; a live or unknown driver is waited for, never replayed over.
+fn retry_machine_stop(
+    queue: &Queue,
+    task: &mut Task,
+    stop: MachineStop,
+    now: Timestamp,
+    report: &mut Report,
+) -> bool {
+    let home = queue.root().parent().unwrap_or(Path::new(""));
+    let expected = task.clone();
+    let step = task.note_machine_stop(stop.fingerprint, now);
+    if step == AutoStep::Retry {
+        if let Some(run) = &stop.retained
+            && run.liveness_under(home, crate::daemon::is_working_on(home, &run.id, now))
+                != crate::run::Liveness::Dead
+        {
+            return true;
+        }
+        task.resume_machine_stop(stop.retained.map(|run| run.id));
+        if queue.commit_disk_wait(task, &expected).is_ok() {
+            let notices = crate::notices::Notices::at(home.join("notifications"));
+            let _ = notices.retire(&crate::notices::id_of(&format!("task:{}", task.id)));
+            report.resumed.push(task.id.clone());
+        }
+        return true;
+    }
+    let record = task.auto_recovery.clone().expect("noted above");
+    let note = if step == AutoStep::Loop {
+        format!(
+            "{RETRY_NOTE}stopped retrying: the same stop recurred {} times with nothing changed; `magi task release {}` retries it once more]",
+            crate::queue::LOOP_LIMIT,
+            task.id
+        )
+    } else {
+        format!(
+            "{RETRY_NOTE}retries automatically ({}/{}) after {}]",
+            record.streak,
+            crate::queue::LOOP_LIMIT,
+            record.next_at.strftime("%Y-%m-%d %H:%M UTC")
+        )
+    };
+    let base = strip_retry_note(task.hold_reason.as_deref().unwrap_or_default()).to_owned();
+    task.hold_reason = Some(format!("{base}{note}"));
+    if task.hold_reason != expected.hold_reason || task.auto_recovery != expected.auto_recovery {
+        let _ = queue.commit_disk_wait(task, &expected);
+    }
+    step != AutoStep::Loop
 }
 
 fn machine_cause_resolved_with_admission(
@@ -1734,9 +1909,18 @@ fn run_once_with_probe(
         if task.status != TaskStatus::Held {
             continue;
         }
-        if crate::base_sync_recovery::held_task(queue, &task)
-            || crate::land_sync_recovery::held_task(queue, &task)
+        // Exhausted base/landing synchronization is retried on its own run
+        // while it makes progress; any other synchronization stop keeps its
+        // own workflow, and a loop waits for the owner's release. Neither gets
+        // a generic question.
+        if let Some(state) = crate::base_sync_recovery::held_run(queue, &task)
+            .or_else(|| crate::land_sync_recovery::latest_exhausted_run(queue, &task))
         {
+            if !awaiting_owner(&recovery, &task)
+                && let Some(stop) = exhaustion_stop(&task, state)
+            {
+                retry_machine_stop(queue, &mut task, stop, now, &mut report);
+            }
             continue;
         }
         if task.has_awaiting_landing_cause() {
@@ -1825,7 +2009,16 @@ fn run_once_with_probe(
             }
             continue;
         }
+        let home = queue.root().parent().unwrap_or(Path::new(""));
         if disk_only {
+            // Backoffs elapse while other repositories run; the loop limit's
+            // question is left to the full pass below.
+            if !awaiting_owner(&recovery, &task)
+                && !known_isolated_cache_wait(&task, home)
+                && let Some(stop) = general_stop(&task, home)
+            {
+                retry_machine_stop(queue, &mut task, stop, now, &mut report);
+            }
             continue;
         }
 
@@ -1865,9 +2058,21 @@ fn run_once_with_probe(
                     if queue.put(&mut task).is_ok() {
                         report.resumed.push(task.id.clone());
                     }
-                } else if !known_isolated_cache_wait(&task, &crate::run::home())
-                    && file_question(questions, &ownership, &task, Bucket::MachineUnknown, w, now)
-                        .is_some()
+                } else if known_isolated_cache_wait(&task, &crate::run::home()) {
+                    // Monitored until the isolated cache is free; see above.
+                } else if let Some(stop) = general_stop(&task, home)
+                    && retry_machine_stop(queue, &mut task, stop, now, &mut report)
+                {
+                    // magi retries this stop by itself; no owner question yet.
+                } else if file_question(
+                    questions,
+                    &ownership,
+                    &task,
+                    Bucket::MachineUnknown,
+                    w,
+                    now,
+                )
+                .is_some()
                 {
                     report.asked.push(task.id.clone());
                 }
@@ -3970,5 +4175,304 @@ mod tests {
             assert!(!pending_for(&questions, &t));
             assert!(!deps_pending_in(&RecoveryIndex::load(&questions), &t));
         }
+    }
+
+    fn resource_reason(holder: u32) -> String {
+        format!(
+            "{}output ownership blocked at gate: lease held by pid {holder}; no attempt was spent",
+            crate::cache::RESOURCE_HOLD
+        )
+    }
+
+    /// A task held on a resource block of a retained, resumable run.
+    fn resource_held(dir: &Path, queue: &Queue) -> (Task, crate::run::RunState) {
+        use crate::run::{ResourceBlock, ResourceBlockCause, RunState, RunStatus};
+        let mut state = RunState::new(
+            dir.into(),
+            "main".into(),
+            "base".into(),
+            "verify".into(),
+            Config::default(),
+        );
+        state.status = RunStatus::Blocked;
+        state.resource_block = Some(ResourceBlock {
+            node: "gate".into(),
+            kind: "output ownership".into(),
+            detail: "output lease held by another run".into(),
+            cause: ResourceBlockCause::Other,
+            at: Timestamp::now(),
+        });
+        state.save_under(dir).unwrap();
+        let mut t = task("verify", dir.join("repo"));
+        t.runs = vec![state.id.clone()];
+        t.attempts = 2;
+        t.hold_machine(Some(resource_reason(4242)));
+        queue.put(&mut t).unwrap();
+        (t, state)
+    }
+
+    fn rehold(queue: &Queue, id: &str, reason: String) {
+        let mut t = queue.get(id).unwrap();
+        assert_eq!(
+            t.status,
+            TaskStatus::Queued,
+            "only a requeued task stops again"
+        );
+        t.hold_machine(Some(reason));
+        queue.put(&mut t).unwrap();
+    }
+
+    fn open_questions(questions: &Questions) -> usize {
+        questions.list().iter().filter(|q| q.status.open()).count()
+    }
+
+    #[test]
+    fn a_resource_stop_retries_with_backoff_and_asks_only_on_the_third_identical_stop() {
+        let (dir, queue, questions) = store();
+        let (t, state) = resource_held(dir.path(), &queue);
+        let t0 = Timestamp::now();
+        let at = |secs: i64| t0 + SignedDuration::from_secs(secs);
+
+        let first = run_once(&queue, &questions, None, t0);
+        assert!(first.asked.is_empty() && first.resumed.is_empty());
+        let held = queue.get(&t.id).unwrap();
+        assert_eq!(held.status, TaskStatus::Held);
+        assert!(
+            held.hold_reason
+                .as_deref()
+                .unwrap()
+                .contains("retries automatically (1/3)")
+        );
+        assert!(
+            run_once(&queue, &questions, None, at(60))
+                .resumed
+                .is_empty()
+        );
+
+        let due = run_once(&queue, &questions, None, at(121));
+        assert_eq!(due.resumed, std::slice::from_ref(&t.id));
+        let queued = queue.get(&t.id).unwrap();
+        assert_eq!(queued.status, TaskStatus::Queued);
+        assert_eq!(queued.attempts, 2, "an automatic retry keeps attempts");
+        assert_eq!(queued.disk_resume_run.as_deref(), Some(state.id.as_str()));
+
+        // Only the holder's number changed: still the same stop.
+        rehold(&queue, &t.id, resource_reason(9999));
+        assert!(run_once(&queue, &questions, None, at(130)).asked.is_empty());
+        let second = queue.get(&t.id).unwrap();
+        assert_eq!(second.auto_recovery.as_ref().unwrap().streak, 2);
+        assert!(second.hold_reason.as_deref().unwrap().contains("(2/3)"));
+        assert!(
+            run_once(&queue, &questions, None, at(400))
+                .resumed
+                .is_empty()
+        );
+        assert_eq!(
+            run_once(&queue, &questions, None, at(731)).resumed,
+            std::slice::from_ref(&t.id)
+        );
+
+        rehold(&queue, &t.id, resource_reason(4242));
+        let third = run_once(&queue, &questions, None, at(740));
+        assert_eq!(third.asked, std::slice::from_ref(&t.id));
+        let stopped = queue.get(&t.id).unwrap();
+        assert_eq!(stopped.status, TaskStatus::Held);
+        assert!(
+            stopped
+                .hold_reason
+                .as_deref()
+                .unwrap()
+                .contains("stopped retrying: the same stop recurred 3 times")
+        );
+        assert_eq!(open_questions(&questions), 1);
+        let later = run_once(&queue, &questions, None, at(99_999));
+        assert!(later.asked.is_empty() && later.resumed.is_empty());
+        assert_eq!(open_questions(&questions), 1);
+    }
+
+    #[test]
+    fn a_changed_cause_after_a_retry_restarts_the_streak() {
+        let (dir, queue, questions) = store();
+        let (t, _) = resource_held(dir.path(), &queue);
+        let t0 = Timestamp::now();
+        run_once(&queue, &questions, None, t0);
+        run_once(
+            &queue,
+            &questions,
+            None,
+            t0 + SignedDuration::from_secs(121),
+        );
+        rehold(
+            &queue,
+            &t.id,
+            format!(
+                "{}repository coordination blocked at land; no attempt was spent",
+                crate::cache::RESOURCE_HOLD
+            ),
+        );
+        run_once(
+            &queue,
+            &questions,
+            None,
+            t0 + SignedDuration::from_secs(130),
+        );
+        let progressed = queue.get(&t.id).unwrap();
+        assert_eq!(progressed.auto_recovery.as_ref().unwrap().streak, 1);
+        assert!(questions.list().is_empty());
+    }
+
+    #[test]
+    fn an_owner_hold_during_the_backoff_wins_over_the_automatic_retry() {
+        let (dir, queue, questions) = store();
+        let (t, _) = resource_held(dir.path(), &queue);
+        let t0 = Timestamp::now();
+        run_once(&queue, &questions, None, t0);
+        let mut owner = queue.get(&t.id).unwrap();
+        owner.hold_manual(Some("owner wants this parked".into()));
+        queue.put(&mut owner).unwrap();
+        let report = run_once(
+            &queue,
+            &questions,
+            None,
+            t0 + SignedDuration::from_secs(600),
+        );
+        assert!(report.resumed.is_empty() && report.asked.is_empty());
+        let after = queue.get(&t.id).unwrap();
+        assert_eq!(after.status, TaskStatus::Held);
+        assert_eq!(after.hold_source, Some(HoldSource::Manual));
+        assert!(after.auto_recovery.is_none());
+        assert_eq!(
+            after.hold_reason.as_deref(),
+            Some("owner wants this parked")
+        );
+    }
+
+    #[test]
+    fn a_retained_run_with_a_live_or_unknown_driver_is_not_requeued() {
+        let (dir, queue, questions) = store();
+        let (t, mut state) = resource_held(dir.path(), &queue);
+        state.driver_pid = Some(std::process::id());
+        state.save_under(dir.path()).unwrap();
+        let t0 = Timestamp::now();
+        for secs in [0, 200, 900] {
+            let report = run_once(
+                &queue,
+                &questions,
+                None,
+                t0 + SignedDuration::from_secs(secs),
+            );
+            assert!(report.resumed.is_empty() && report.asked.is_empty());
+        }
+        assert_eq!(queue.get(&t.id).unwrap().status, TaskStatus::Held);
+        state.driver_pid = None;
+        state.save_under(dir.path()).unwrap();
+        let report = run_once(
+            &queue,
+            &questions,
+            None,
+            t0 + SignedDuration::from_secs(960),
+        );
+        assert_eq!(report.resumed, std::slice::from_ref(&t.id));
+    }
+
+    #[test]
+    fn a_startup_failure_is_retried_from_the_task_not_a_retained_run() {
+        let (dir, queue, questions) = store();
+        let mut t = task("start", dir.path().join("repo"));
+        t.hold_machine(Some(format!(
+            "{}Startup failed: could not fetch origin. magi retries automatically while startup makes progress.",
+            crate::daemon::STARTUP_RETRY
+        )));
+        queue.put(&mut t).unwrap();
+        let t0 = Timestamp::now();
+        // The maintenance monitor alone runs the backoff while others work.
+        assert!(run_once_inner(&queue, &questions, None, t0, true).is_empty());
+        let report = run_once_inner(
+            &queue,
+            &questions,
+            None,
+            t0 + SignedDuration::from_secs(121),
+            true,
+        );
+        assert_eq!(report.resumed, [t.id.clone()]);
+        let queued = queue.get(&t.id).unwrap();
+        assert_eq!(queued.status, TaskStatus::Queued);
+        assert!(queued.disk_resume_run.is_none());
+        assert!(questions.list().is_empty());
+    }
+
+    #[test]
+    fn an_exhausted_base_sync_is_requeued_on_its_run_and_progress_restarts_the_streak() {
+        use crate::base_sync_recovery::{Stop, StopKind};
+        use crate::run::{BaseSync, RunState, RunStatus};
+        let (dir, queue, questions) = store();
+        let mut state = RunState::new(
+            dir.path().into(),
+            "main".into(),
+            "base".into(),
+            "retained implementation".into(),
+            Config::default(),
+        );
+        state.status = RunStatus::Blocked;
+        let stop_at = |state: &mut RunState, head: &str, tip: &str| {
+            state.base_sync = Some(BaseSync {
+                tip: tip.into(),
+                behind: 2,
+                attempts: 4,
+                conflict: Some("main moved ahead".into()),
+                already_in: None,
+            });
+            state.base_sync_recovery.stop = Some(Stop {
+                kind: StopKind::Exhausted,
+                head: head.into(),
+                tip: tip.into(),
+                attempts: 4,
+                detail: "main moved ahead".into(),
+                at: Timestamp::now(),
+                unverified_sync: false,
+            });
+            state.save_under(dir.path()).unwrap();
+        };
+        stop_at(&mut state, "head-1", "tip-1");
+        let mut t = task("base stop", dir.path().to_path_buf());
+        t.link_run(&state.id);
+        t.hold_machine(Some("base stop".into()));
+        queue.put(&mut t).unwrap();
+        let t0 = Timestamp::now();
+        let at = |secs: i64| t0 + SignedDuration::from_secs(secs);
+
+        assert!(run_once(&queue, &questions, None, t0).asked.is_empty());
+        assert_eq!(
+            run_once(&queue, &questions, None, at(121)).resumed,
+            [t.id.clone()]
+        );
+        let queued = queue.get(&t.id).unwrap();
+        assert_eq!(queued.disk_resume_run.as_deref(), Some(state.id.as_str()));
+
+        // The next interval synchronized to a new head before the base moved
+        // again: progress, so the streak starts over.
+        stop_at(&mut state, "head-2", "tip-2");
+        rehold(&queue, &t.id, "base stop".into());
+        run_once(&queue, &questions, None, at(130));
+        assert_eq!(queue.get(&t.id).unwrap().auto_recovery.unwrap().streak, 1);
+
+        // The same stop again, twice more: a loop waits for the owner's release.
+        run_once(&queue, &questions, None, at(260));
+        rehold(&queue, &t.id, "base stop".into());
+        run_once(&queue, &questions, None, at(270));
+        assert_eq!(queue.get(&t.id).unwrap().auto_recovery.unwrap().streak, 2);
+        run_once(&queue, &questions, None, at(900));
+        rehold(&queue, &t.id, "base stop".into());
+        let looped = run_once(&queue, &questions, None, at(910));
+        assert!(looped.asked.is_empty() && looped.resumed.is_empty());
+        let held = queue.get(&t.id).unwrap();
+        assert_eq!(held.status, TaskStatus::Held);
+        assert!(held.hold_reason.unwrap().contains("stopped retrying"));
+        assert!(
+            run_once(&queue, &questions, None, at(99_999))
+                .resumed
+                .is_empty()
+        );
+        assert!(questions.list().is_empty());
     }
 }

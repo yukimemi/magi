@@ -26,7 +26,6 @@ pub mod agent;
 pub mod already;
 pub mod ask;
 mod base_conflict;
-mod base_recovery_control;
 #[doc(hidden)]
 pub mod base_sync_only;
 mod base_sync_recovery;
@@ -74,7 +73,6 @@ pub mod incremental;
 pub mod instruction_revision_control;
 pub mod land;
 pub mod land_sync_recovery;
-pub mod land_sync_recovery_control;
 pub mod landing;
 pub mod lang;
 mod lock_file;

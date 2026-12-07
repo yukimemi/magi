@@ -225,15 +225,6 @@ pub enum ChoiceAction {
         /// The run to continue. Must still be the task's latest run.
         run: String,
     },
-    /// Authorize exhausted base movement on this exact stop and queue its owner.
-    RecoverBase {
-        /// Full retained execution ID.
-        run: String,
-        /// Immutable stop including the retained HEAD and stop kind.
-        stop: crate::chat_control::BaseRecoveryStop,
-        /// Active synchronization interval observed when offering the choice.
-        episode: usize,
-    },
     /// Resume a named execution through the shared driver service.
     ResumeRun {
         /// Exact run ID; never a prefix resolved at application time.
@@ -270,6 +261,10 @@ pub enum ChoiceAction {
     Hold,
     /// Close the task as done.
     Done,
+    /// A stored action this magi no longer performs (such as the retired
+    /// owner base-recovery choice); answering it applies nothing.
+    #[serde(other)]
+    Withdrawn,
 }
 
 impl ChoiceAction {
@@ -277,8 +272,7 @@ impl ChoiceAction {
     pub fn maintenance(&self) -> bool {
         matches!(
             self,
-            Self::RecoverBase { .. }
-                | Self::ResumeRun { .. }
+            Self::ResumeRun { .. }
                 | Self::ReleaseTask { .. }
                 | Self::RerunChecks { .. }
                 | Self::AbandonRun { .. }
@@ -303,7 +297,10 @@ impl ChoiceAction {
         }
         let verb = verb.trim();
         if verb.starts_with('{') {
-            let action = serde_json::from_str(verb).context("parse typed choice action")?;
+            let action: Self = serde_json::from_str(verb).context("parse typed choice action")?;
+            if action == Self::Withdrawn {
+                bail!("unknown typed action in `--action {spec}`");
+            }
             return Ok((label.to_owned(), action));
         }
         let action = match verb.split_once(':') {
@@ -373,10 +370,7 @@ impl ChoiceAction {
     pub fn describe(&self) -> String {
         match self {
             Self::Resume { run } => format!("resume run {}", short(run)),
-            Self::RecoverBase { run, .. } => format!(
-                "authorize bounded base recovery and queue run {}",
-                short(run)
-            ),
+            Self::Withdrawn => "nothing; this action is no longer offered".to_owned(),
             Self::ResumeRun { run } => format!("resume run {}", short(run)),
             Self::ReleaseTask { task, .. } => format!("release held task {}", short(task)),
             Self::RerunChecks { pr, .. } => format!("rerun failed checks of {pr} once"),

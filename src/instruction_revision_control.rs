@@ -20,18 +20,21 @@
 //! at a fresh head-bound approval question.
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::{
     git,
     land_sync_recovery::{GhPrObserver, PrObserver},
-    queue::{OperatorResume, Queue, Task},
+    queue::{OperatorResume, Queue, Task, TaskStatus},
     run::{LandApproval, Liveness, MergeRepair, MergeRepairPhase, RunState, RunStatus},
 };
 
-pub use crate::land_sync_recovery_control::BeforeWrite;
+/// Error returned when admission refused before writing any durable state or receipt.
+#[derive(Debug, thiserror::Error)]
+#[error("{0:#}")]
+pub struct BeforeWrite(pub anyhow::Error);
 
 fn before_write<T>(result: Result<T>) -> Result<T> {
     result.map_err(|error| {
@@ -41,6 +44,76 @@ fn before_write<T>(result: Result<T>) -> Result<T> {
             anyhow::Error::new(BeforeWrite(error))
         }
     })
+}
+
+/// Verify that `state` is still `task`'s latest execution run.
+fn check_latest_execution_run(task: &Task, state: &RunState) -> Result<()> {
+    match task.execution_runs().last() {
+        Some(latest) if latest == &state.id => Ok(()),
+        Some(latest) => bail!(
+            "run {} is not task {}'s latest execution run (latest is {latest}); target the latest retained run instead",
+            state.id,
+            task.id,
+        ),
+        None => bail!(
+            "run {} is not task {}'s latest execution run (task has no execution runs); target a task whose latest execution run is {}",
+            state.id,
+            task.id,
+            state.id,
+        ),
+    }
+}
+
+/// Verify that `task` is neither currently running nor already done.
+fn check_task_not_running_or_done(task: &Task) -> Result<()> {
+    match task.status {
+        TaskStatus::Running => bail!(
+            "task {} is currently running; wait for the active attempt to stop so the task is no longer running",
+            task.id,
+        ),
+        TaskStatus::Done => bail!(
+            "task {} is already done; this control requires a task that is not done",
+            task.id,
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// Verify task ownership and queue eligibility, reporting the exact failing condition.
+fn check_task_ownership(task: &Task, state: &RunState) -> Result<()> {
+    check_latest_execution_run(task, state)?;
+    ensure!(
+        task.assignment_accepts(state),
+        "run {} (assignment {}) is not accepted by task {}'s current repository assignment (assignment {}); target a run belonging to the current assignment, in the same repository and created after the last reassignment",
+        state.id,
+        state.task_assignment,
+        task.id,
+        task.reassignments.len(),
+    );
+    check_task_not_running_or_done(task)?;
+    ensure!(
+        !task.fresh_start,
+        "task {} is marked fresh_start for a new competition; clear fresh_start or let the new competition run instead of targeting run {}",
+        task.id,
+        state.id,
+    );
+    if let Some(branch) = task.review_branch.as_deref() {
+        bail!(
+            "task {} has a saved review_branch ({branch}) from a hold; clear the saved review_branch hold before targeting run {}",
+            task.id,
+            state.id,
+        );
+    }
+    if let Some(selection) = &task.pr_recovery {
+        bail!(
+            "task {} has an active pr_recovery selection ({} on branch {}); finish or clear pr_recovery before targeting run {}",
+            task.id,
+            selection.url,
+            selection.branch,
+            state.id,
+        );
+    }
+    Ok(())
 }
 
 /// Validated instruction-adoption request.
@@ -389,8 +462,8 @@ pub async fn adopt_with<O: PrObserver>(
         verify(home, &request, &task, &state, observer, &wrap).await?;
     } else {
         // The run was adopted before the interruption; only the queue pin is left.
-        crate::land_sync_recovery_control::check_latest_execution_run(&task, &state)?;
-        crate::land_sync_recovery_control::check_task_not_running_or_done(&task)?;
+        check_latest_execution_run(&task, &state)?;
+        check_task_not_running_or_done(&task)?;
         let claimed = crate::daemon::is_working_on_other(home, &state.id, Timestamp::now())?;
         ensure!(
             state.liveness_under(home, claimed) == Liveness::Dead,
@@ -524,7 +597,7 @@ async fn verify<O: PrObserver>(
     wrap: &impl Fn(anyhow::Error) -> anyhow::Error,
 ) -> Result<()> {
     (|| -> Result<()> {
-        crate::land_sync_recovery_control::check_task_ownership(task, state, false)?;
+        check_task_ownership(task, state)?;
         ensure!(
             state
                 .origin

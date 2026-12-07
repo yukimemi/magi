@@ -102,8 +102,10 @@ the agent CLIs' quota, not local CPU.
 
 - Every attempt is counted, and a task that burns its attempts is `held` for a
   human rather than retried until the money runs out.
-- A setup error that never minted a run still spends an attempt. Otherwise a
-  task naming a nonexistent repository is retried at every poll, forever.
+- A startup failure spends no attempt; it is a machine stop and retries under
+  "Machine stops retry while they make progress" below. A task naming a
+  nonexistent repository fails the same way each time, so it reaches the loop
+  limit and the owner instead of being retried at every poll.
 - A crash mid-run leaves the task `Running` with its run id recorded. That is
   deliberate legibility: the operator can see what was in flight. Do not add a
   startup sweep that "cleans" those into `Queued` without also proving the run
@@ -121,6 +123,49 @@ the agent CLIs' quota, not local CPU.
 - Ctrl-C does not abandon a run in flight. Killing the graph mid-node leaves
   worktrees, branches and agent sessions behind, and throws away agent calls
   already paid for.
+
+## Machine stops retry while they make progress
+
+A stop magi caused itself is retried by magi, not handed to the owner. The
+recoverable kinds: every resource-blocked hold (`[resource] …`, any
+`ResourceBlockCause`, output ownership included), startup failures
+(`daemon::STARTUP_RETRY`, `[startup] …`), exhausted pre-PR base
+synchronization and exhausted landing base synchronization. Disk-capacity
+waits keep their own monitor; head E2E, awaiting-landing and conductor holds
+keep their own policy.
+
+- **One streak record, no budgets.** `Task::auto_recovery` holds a fingerprint
+  of the stop (latest execution run, retained head, hold cause with digits
+  normalized away; for synchronization, the stop's head/PR head/base tip), the
+  streak and the backoff deadline. A different fingerprint starts the streak at
+  1; the same one after an automatic requeue adds 1. `queue::LOOP_LIMIT` (3)
+  identical stops in a row is a loop. There are no grant counts or one-shot
+  reservations besides this record: the landing-sync lifetime grant cap is gone.
+- **Backoff, then requeue keeping evidence.** `triage::retry_machine_stop`
+  waits 2 min, then 10 min (`queue::auto_recovery_backoff`), notes
+  `[magi retries automatically (n/3) after …]` on the hold reason, and requeues
+  with `Task::resume_machine_stop`: attempts are kept and the retained run is
+  pinned through `disk_resume_run`, the same transition family as the disk
+  wait. Writes use `Queue::commit_disk_wait`, so an owner hold or release that
+  lands meanwhile wins. A live or unknown driver is waited for (Unknown is not
+  Dead). Both the idle triage pass and the maintenance monitor run it.
+- **Synchronization grants come from the daemon requester.** Every dispatch of
+  a task whose latest run holds an exhausted base or landing synchronization
+  stop (`daemon::grant_base_retry` / `grant_land_retry`) calls
+  `Runner::authorize_base_recovery` (a new bounded interval) or
+  `land_sync_recovery::authorize_automatic` (one landing attempt, request key
+  `auto/<run>/<n>`) under the owner lock, execution lease and liveness checks,
+  with the existing dispatch/execution revalidation. A grant saved before a
+  crash is reused, never doubled; a consumed grant is never replayed. There is
+  no owner grant command: only triage's requeue or an owner's release reaches
+  that dispatch.
+- **At the limit, report or ask as before.** The third identical stop notes
+  ``[magi stopped retrying: the same stop recurred 3 times with nothing
+  changed; `magi task release <task>` retries it once more]`` and falls back:
+  resource and startup holds get today's single triage question,
+  synchronization stops stay held for the owner's release, whose dispatch
+  grants one new interval and starts the streak over. Completion, an owner
+  hold and an owner release clear the record.
 
 ## Duplicate-work claims are gathered from several places
 

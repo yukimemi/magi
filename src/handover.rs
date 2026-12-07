@@ -508,7 +508,7 @@ impl ResumeRefusal {
 
     pub(crate) fn diagnostic(&self, state: &RunState) -> String {
         let reason = match self {
-            Self::BaseSyncStop => "base synchronization is stopped; inspect the retained work. For movement exhaustion only, use `magi run --resume <run> --recover-base` (standing chat: `magi task control recover-base <run> --request <id> --head <retained-sha>`, full SHA or 7+ hex digits) to authorize a new bounded synchronization interval and fresh verification".into(),
+            Self::BaseSyncStop => "base synchronization is stopped; inspect the retained work. For movement exhaustion, `magi task release <task>` queues the task and its next dispatch grants a new bounded synchronization interval with fresh verification".into(),
             Self::Status(status) => format!("status `{}` is final; there is nothing left to resume", status.as_str()),
             Self::Released(_) => "execution was released".into(),
             Self::Retired(_) => "execution was retired".into(),

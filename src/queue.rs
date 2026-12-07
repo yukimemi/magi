@@ -214,6 +214,44 @@ pub enum MachineHoldCause {
     },
 }
 
+/// Identical machine stops in a row that make a loop. Until then a stop magi
+/// caused itself is retried automatically; at the limit the task falls back to
+/// the owner (`docs/conventions/queue-daemon.md`, "Machine stops retry while
+/// they make progress").
+pub const LOOP_LIMIT: u32 = 3;
+
+/// Wait before the automatic retry of the `streak`-th identical stop.
+pub(crate) fn auto_recovery_backoff(streak: u32) -> jiff::SignedDuration {
+    const MINUTES: [i64; 3] = [2, 10, 30];
+    let index = (streak.max(1) as usize - 1).min(MINUTES.len() - 1);
+    jiff::SignedDuration::from_mins(MINUTES[index])
+}
+
+/// The one streak record behind automatic machine-stop retries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoRecovery {
+    /// Digest of the stop: execution run, retained head, normalized cause.
+    pub fingerprint: String,
+    /// Consecutive stops with this fingerprint, the current one included.
+    pub streak: u32,
+    /// Earliest time the automatic retry may requeue the task.
+    pub next_at: Timestamp,
+    /// The retry for this stop was queued, so the next stop is a new occurrence.
+    #[serde(default)]
+    pub requeued: bool,
+}
+
+/// What [`Task::note_machine_stop`] decided for the current machine stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AutoStep {
+    /// Back off; the retry is not due yet.
+    Wait,
+    /// The backoff elapsed: requeue now.
+    Retry,
+    /// The same stop recurred [`LOOP_LIMIT`] times: stop retrying.
+    Loop,
+}
+
 /// Non-empty investigation findings bound to the instruction generation they
 /// answered, so editing an investigation invalidates older results even if the
 /// text is later reverted.
@@ -690,6 +728,10 @@ pub struct Task {
     /// Last bounded disk-monitor pass; persisted across scheduler replacement.
     #[serde(default)]
     pub disk_checked_at: Option<Timestamp>,
+    /// Consecutive identical machine stops magi retried by itself; see
+    /// [`Task::note_machine_stop`]. Cleared by completion and owner holds/releases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_recovery: Option<AutoRecovery>,
     /// Diagnostic detail excerpted from the run that led to a hold - what a
     /// human would have found opening `artifacts/` by hand, not the one-line
     /// reason in [`Task::last_error`]. Set only when a run's own attempts are
@@ -774,10 +816,8 @@ pub struct Task {
     /// Retained across recovery and stale writers until that pass can consume it.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub dispatched_resumes: std::collections::BTreeMap<String, String>,
-    /// Durable base-recovery request keys saved atomically with the exact-run pin.
-    #[serde(default)]
-    pub base_recovery_requests: Vec<String>,
-    /// Durable land-sync-recovery request keys saved atomically with the exact-run pin.
+    /// Durable land-sync grant request keys, recorded with the grant so a
+    /// restart reuses it instead of granting twice.
     #[serde(default)]
     pub land_sync_recovery_requests: Vec<String>,
     /// Durable instruction-revision request keys saved atomically with the exact-run pin.
@@ -1384,6 +1424,7 @@ impl Task {
             machine_hold_cause: None,
             disk_resume_run: None,
             disk_checked_at: None,
+            auto_recovery: None,
             diagnostic: None,
             blocked_by: Vec::new(),
             block_reason: None,
@@ -1395,7 +1436,6 @@ impl Task {
             decision_effects: Default::default(),
             superseded_resumes: Default::default(),
             dispatched_resumes: Default::default(),
-            base_recovery_requests: Vec::new(),
             land_sync_recovery_requests: Vec::new(),
             instruction_revision_requests: Vec::new(),
             resume_override: None,
@@ -1890,6 +1930,7 @@ impl Task {
         self.machine_hold_cause = None;
         self.disk_resume_run = None;
         self.disk_checked_at = None;
+        self.auto_recovery = None;
         self.diagnostic = None;
         self.blocked_by.clear();
         self.block_reason = None;
@@ -2220,6 +2261,7 @@ impl Task {
     pub fn hold_manual(&mut self, reason: Option<String>) {
         // A later explicit hold supersedes outstanding triage answers.
         self.operator_decided_at = Some(Timestamp::now());
+        self.auto_recovery = None;
         if self.status != TaskStatus::Running && self.sync_only.take().is_some() {
             self.resume_override = None;
         }
@@ -2312,6 +2354,49 @@ impl Task {
     /// Admission waits preserve all execution and approval evidence on recovery.
     pub(crate) fn resume_disk_wait(&mut self) {
         let retained = self.disk_wait_run().cloned();
+        self.requeue_retained(retained);
+    }
+
+    /// Count the current machine stop, identified by `fingerprint`, against the
+    /// streak and decide. The same fingerprint after an automatic requeue is
+    /// the next identical stop; a different one starts over at 1.
+    pub(crate) fn note_machine_stop(&mut self, fingerprint: String, now: Timestamp) -> AutoStep {
+        let streak = match &self.auto_recovery {
+            Some(r) if r.fingerprint == fingerprint && !r.requeued => {
+                return if r.streak >= LOOP_LIMIT {
+                    AutoStep::Loop
+                } else if now >= r.next_at {
+                    AutoStep::Retry
+                } else {
+                    AutoStep::Wait
+                };
+            }
+            Some(r) if r.fingerprint == fingerprint => r.streak.saturating_add(1),
+            _ => 1,
+        };
+        self.auto_recovery = Some(AutoRecovery {
+            fingerprint,
+            streak,
+            next_at: now + auto_recovery_backoff(streak),
+            requeued: false,
+        });
+        if streak >= LOOP_LIMIT {
+            AutoStep::Loop
+        } else {
+            AutoStep::Wait
+        }
+    }
+
+    /// Requeue a machine stop magi retries by itself, keeping attempts and
+    /// evidence; `retained` is the execution the retry must resume, if any.
+    pub(crate) fn resume_machine_stop(&mut self, retained: Option<String>) {
+        self.requeue_retained(retained);
+        if let Some(record) = &mut self.auto_recovery {
+            record.requeued = true;
+        }
+    }
+
+    fn requeue_retained(&mut self, retained: Option<String>) {
         self.status = TaskStatus::Queued;
         self.held_at = None;
         self.hold_source = None;
@@ -3193,6 +3278,7 @@ impl Task {
         self.machine_hold_cause = None;
         self.disk_resume_run = None;
         self.disk_checked_at = None;
+        self.auto_recovery = None;
         self.diagnostic = None;
         // A release also un-blocks: the dependency or question `blocked_by`
         // named may still be unresolved, but a human (or `crate::conduct`)
@@ -3855,35 +3941,6 @@ impl Queue {
         self.write_record(task)
     }
 
-    /// Save an exact-run recovery pin only if its admitted owner snapshot is current.
-    pub(crate) fn commit_base_recovery(
-        &self,
-        task: &mut Task,
-        expected: &serde_json::Value,
-    ) -> Result<()> {
-        let _lock = self.lock_task(&task.id)?;
-        anyhow::ensure!(
-            serde_json::to_value(self.get(&task.id)?)? == *expected,
-            "task changed during base recovery; inspect the pending authorization"
-        );
-        // Retain the ordinary merge evidence when replacing an earlier decision pin.
-        self.put_unlocked(task)
-    }
-
-    /// Save an exact-run landing base-sync recovery pin only if its admitted owner snapshot is current.
-    pub(crate) fn commit_land_sync_recovery(
-        &self,
-        task: &mut Task,
-        expected: &serde_json::Value,
-    ) -> Result<()> {
-        let _lock = self.lock_task(&task.id)?;
-        anyhow::ensure!(
-            serde_json::to_value(self.get(&task.id)?)? == *expected,
-            "task changed during landing base-sync recovery; inspect the pending authorization"
-        );
-        self.put_unlocked(task)
-    }
-
     /// Save an exact-run instruction-revision pin only if its admitted owner snapshot is current.
     pub(crate) fn commit_instruction_revision(
         &self,
@@ -3997,10 +4054,6 @@ impl Queue {
                 append_missing(&mut task.triage_applied, stale.triage_applied);
                 append_missing(&mut task.chat_notices, stale.chat_notices);
                 append_missing(
-                    &mut task.base_recovery_requests,
-                    stale.base_recovery_requests,
-                );
-                append_missing(
                     &mut task.land_sync_recovery_requests,
                     stale.land_sync_recovery_requests,
                 );
@@ -4093,10 +4146,6 @@ impl Queue {
             }
             task.completion_history = history;
             append_missing(
-                &mut task.base_recovery_requests,
-                stored.base_recovery_requests,
-            );
-            append_missing(
                 &mut task.land_sync_recovery_requests,
                 stored.land_sync_recovery_requests,
             );
@@ -4127,6 +4176,7 @@ impl Queue {
                     task.machine_hold_cause = stored.machine_hold_cause.clone();
                     task.disk_resume_run = stored.disk_resume_run.clone();
                     task.disk_checked_at = stored.disk_checked_at;
+                    task.auto_recovery = stored.auto_recovery.clone();
                     task.hold_reason = stored.hold_reason.clone();
                     task.held_at = stored.held_at;
                 }
@@ -5448,7 +5498,9 @@ mod tests {
         stale.repair_reconciliations.push(reconciliation.clone());
         stale.triage_applied.push("triage-question".into());
         stale.actions_applied.push("choice".into());
-        stale.base_recovery_requests.push("base-request".into());
+        stale
+            .land_sync_recovery_requests
+            .push("land-request".into());
         stale.chat_notices.push("delivery".into());
         stale.chat_notice = Some(ChatNotice {
             key: "other-delivery".into(),
@@ -5495,7 +5547,7 @@ mod tests {
             );
             assert_eq!(saved.triage_applied, ["triage-question"]);
             assert_eq!(saved.actions_applied, ["choice"]);
-            assert_eq!(saved.base_recovery_requests, ["base-request"]);
+            assert_eq!(saved.land_sync_recovery_requests, ["land-request"]);
             assert_eq!(saved.chat_notices, ["delivery", "other-delivery"]);
             assert_eq!(saved.repair_grants, [grant.clone(), latest_grant.clone()]);
             assert_eq!(
@@ -5692,49 +5744,6 @@ mod tests {
     }
 
     #[test]
-    fn base_recovery_commit_retains_decision_and_superseded_resume_evidence() {
-        let (_dir, q) = queue();
-        let mut original = task("base recovery");
-        original
-            .decision_effects
-            .insert("old-effect".into(), "receipt".into());
-        original
-            .dispatched_resumes
-            .insert("dispatched".into(), "prior-run".into());
-        original.resume_override = Some(OperatorResume {
-            question_id: "prior-decision".into(),
-            at: Timestamp::now(),
-            conductor_rehold: None,
-            forced: true,
-            pinned_run: Some("retained-run".into()),
-        });
-        q.put(&mut original).unwrap();
-        let expected = serde_json::to_value(&original).unwrap();
-        let mut recovered = original.clone();
-        recovered.base_recovery_requests.push("chat/request".into());
-        recovered
-            .resume_override
-            .as_mut()
-            .unwrap()
-            .question_id
-            .clear();
-        q.commit_base_recovery(&mut recovered, &expected).unwrap();
-        let saved = q.get(&original.id).unwrap();
-        assert_eq!(saved.decision_effects, original.decision_effects);
-        assert_eq!(saved.dispatched_resumes, original.dispatched_resumes);
-        assert_eq!(
-            saved
-                .superseded_resumes
-                .get("prior-decision")
-                .map(String::as_str),
-            Some("retained-run")
-        );
-        assert_eq!(saved.base_recovery_requests, ["chat/request"]);
-        assert!(saved.resume_override.unwrap().question_id.is_empty());
-        assert!(q.commit_base_recovery(&mut recovered, &expected).is_err());
-    }
-
-    #[test]
     fn a_stale_write_does_not_drop_the_recorded_task_chat() {
         let (_dir, q) = queue();
         let mut stale = task("chat");
@@ -5771,6 +5780,40 @@ mod tests {
         t.disk_resume_run = Some("run-1".into());
         t.start("run-1".into());
         assert!(t.disk_resume_run.is_none());
+    }
+
+    #[test]
+    fn machine_stop_streak_backs_off_resets_on_progress_and_stops_at_the_loop_limit() {
+        let mut t = task("streak");
+        let t0 = Timestamp::now();
+        let at = |secs: i64| t0 + jiff::SignedDuration::from_secs(secs);
+        assert_eq!(t.note_machine_stop("a".into(), t0), AutoStep::Wait);
+        assert_eq!(t.note_machine_stop("a".into(), at(119)), AutoStep::Wait);
+        assert_eq!(t.note_machine_stop("a".into(), at(120)), AutoStep::Retry);
+        t.resume_machine_stop(None);
+        // The same stop after the retry is the second in a row, with a longer wait.
+        assert_eq!(t.note_machine_stop("a".into(), at(200)), AutoStep::Wait);
+        assert_eq!(t.auto_recovery.as_ref().unwrap().streak, 2);
+        assert_eq!(t.note_machine_stop("a".into(), at(799)), AutoStep::Wait);
+        assert_eq!(t.note_machine_stop("a".into(), at(800)), AutoStep::Retry);
+        t.resume_machine_stop(None);
+        // Progress: a different stop starts over instead of completing the loop.
+        assert_eq!(t.note_machine_stop("b".into(), at(900)), AutoStep::Wait);
+        assert_eq!(t.auto_recovery.as_ref().unwrap().streak, 1);
+        for streak in 2..=LOOP_LIMIT {
+            let due = t.auto_recovery.as_ref().unwrap().next_at;
+            assert_eq!(t.note_machine_stop("b".into(), due), AutoStep::Retry);
+            t.resume_machine_stop(None);
+            let step = t.note_machine_stop("b".into(), due);
+            assert_eq!(t.auto_recovery.as_ref().unwrap().streak, streak);
+            if streak == LOOP_LIMIT {
+                assert_eq!(step, AutoStep::Loop);
+            }
+        }
+        // A loop stays a loop however long it waits, until an owner acts.
+        assert_eq!(t.note_machine_stop("b".into(), at(99_999)), AutoStep::Loop);
+        t.hold_manual(None);
+        assert!(t.auto_recovery.is_none());
     }
 
     fn task(title: &str) -> Task {

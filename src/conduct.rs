@@ -780,7 +780,8 @@ fn apply_one(
         return Ok(());
     }
 
-    if crate::base_sync_recovery::held_task(queue, &task)
+    if (crate::base_sync_recovery::held_task(queue, &task)
+        || crate::land_sync_recovery::held_task(queue, &task))
         && (d.recovery == Some(Recovery::Requeue)
             || d.question_decision
                 .as_ref()
@@ -789,7 +790,8 @@ fn apply_one(
                 .values()
                 .any(|a| matches!(a, ChoiceAction::Resume { .. })))
     {
-        // Additional base rebases require their own explicit authorization.
+        // Only triage's bounded retry or the owner's release requeues a
+        // synchronization stop, since its dispatch grants a new interval.
         return Ok(());
     }
 

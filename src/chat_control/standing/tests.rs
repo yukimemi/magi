@@ -108,7 +108,7 @@ fn release(task: &Task) -> Operation {
 }
 
 #[tokio::test]
-async fn standing_automatic_release_is_opt_in_audited_and_once_per_cause() {
+async fn standing_recovery_repeats_on_new_occurrences_until_a_no_progress_loop() {
     let fx = Fixture::new();
     let mut task = fx.task(true);
     let err = fx
@@ -118,6 +118,7 @@ async fn standing_automatic_release_is_opt_in_audited_and_once_per_cause() {
     assert!(err.to_string().contains("disabled"));
     assert_eq!(fx.queue.get(&task.id).unwrap().status, TaskStatus::Held);
 
+    let first = task.clone();
     fx.execute(fx.source(true, &task), &task, release(&task))
         .await
         .unwrap();
@@ -135,15 +136,100 @@ async fn standing_automatic_release_is_opt_in_audited_and_once_per_cause() {
             && body.contains("Applied:")
     );
 
+    // The exact same occurrence is never acted on twice.
+    let mut replay = first;
+    fx.queue.put(&mut replay).unwrap();
+    let replay = fx.queue.get(&task.id).unwrap();
+    let source = fx.source(true, &replay);
+    assert!(briefing(&source).contains("Standing recovery refuses for"));
+    let err = fx
+        .execute(source, &replay, release(&replay))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("exact stop occurrence"), "{err}");
+    assert_eq!(fx.queue.get(&task.id).unwrap().status, TaskStatus::Held);
+
+    // A new occurrence of the same cause is recovered again.
+    let mut task = replay;
     task.hold_machine(Some("Cache unavailable again".into()));
     task.notice_cause("resource:cache:gate", None, Some(2));
     fx.queue.put(&mut task).unwrap();
     assert!(recurrence_key(fx.temp.path(), &task).is_some());
+    assert!(!looping(fx.temp.path(), &task));
     let source = fx.source(true, &task);
-    assert!(briefing(&source).contains("Already acted on this cause"));
+    assert!(!briefing(&source).contains("refuses for"));
+    fx.execute(source, &task, release(&task)).await.unwrap();
+    let mut task = fx.queue.get(&task.id).unwrap();
+    assert_eq!(task.status, TaskStatus::Queued);
+
+    // The third stop in a row with no new run or retained head is a loop.
+    task.hold_machine(Some("Cache unavailable a third time".into()));
+    task.notice_cause("resource:cache:gate", None, Some(3));
+    fx.queue.put(&mut task).unwrap();
+    assert!(recurrence_key(fx.temp.path(), &task).is_some());
+    assert!(looping(fx.temp.path(), &task));
+    let source = fx.source(true, &task);
+    assert!(briefing(&source).contains("Report the loop and ask the owner"));
     let err = fx.execute(source, &task, release(&task)).await.unwrap_err();
-    assert!(err.to_string().contains("already acted on this stop cause"));
+    assert!(err.to_string().contains("which is a loop"), "{err}");
     assert_eq!(fx.queue.get(&task.id).unwrap().status, TaskStatus::Held);
+    assert_eq!(fx.talks.get(&fx.talk.id).unwrap().standing_actions.len(), 2);
+}
+
+#[test]
+fn standing_streak_resets_on_progress_and_stops_at_the_loop_limit() {
+    let fx = Fixture::new();
+    let task = fx.task(true);
+    let first = Stop::of(&task).unwrap();
+    let next = |stop: &Stop| {
+        let mut stop = stop.clone();
+        stop.attempts += 1;
+        stop
+    };
+    let head = |sha: &str| Some(sha.to_owned());
+    let one = advance(None, &first, head("a")).unwrap();
+    assert_eq!(one.count, 1);
+    let err = advance(Some(one.clone()), &first, head("a")).unwrap_err();
+    assert!(err.to_string().contains("exact stop occurrence"));
+    let second = next(&first);
+    let two = advance(Some(one), &second, head("a")).unwrap();
+    assert_eq!(two.count, 2);
+
+    let third = next(&second);
+    assert!(advance(Some(two.clone()), &third, head("a")).is_err());
+    // An unreadable head proves nothing moved.
+    assert!(advance(Some(two.clone()), &third, None).is_err());
+    // A moved retained head, or a new latest run, restarts the count.
+    assert_eq!(
+        advance(Some(two.clone()), &third, head("b")).unwrap().count,
+        1
+    );
+    let mut rerun = third;
+    rerun.run = Some("20261207-000000-bbbb".into());
+    assert_eq!(advance(Some(two), &rerun, head("a")).unwrap().count, 1);
+}
+
+#[tokio::test]
+async fn standing_never_replays_an_occurrence_reserved_before_an_unconfirmed_dispatch() {
+    let fx = Fixture::new();
+    let task = fx.task(true);
+    let stop = Stop::of(&task).unwrap();
+    // A dispatch interrupted after its write-ahead reservation leaves only
+    // the occurrence directory behind, with no streak update.
+    let dir = cause_dir(fx.temp.path(), &task.id, &cause(&task, &stop).unwrap());
+    std::fs::create_dir_all(occurrence_dir(&dir, &stop).unwrap()).unwrap();
+    let source = fx.source(true, &task);
+    assert!(briefing(&source).contains("Standing recovery refuses for"));
+    let err = fx.execute(source, &task, release(&task)).await.unwrap_err();
+    assert!(err.to_string().contains("exact stop occurrence"), "{err}");
+    assert_eq!(fx.queue.get(&task.id).unwrap().status, TaskStatus::Held);
+    assert!(
+        fx.talks
+            .get(&fx.talk.id)
+            .unwrap()
+            .standing_actions
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -312,7 +398,7 @@ async fn standing_goal_registration_does_not_spend_the_recovery_action() {
     fx.execute(source.clone(), &task, establish(&task))
         .await
         .unwrap();
-    // The cause is still unspent: the recovery itself goes through, once.
+    // Registering the goal did not advance the cause's streak.
     fx.execute(source, &task, release(&task)).await.unwrap();
     assert_eq!(fx.queue.get(&task.id).unwrap().status, TaskStatus::Queued);
     let saved = fx.talks.get(&fx.talk.id).unwrap();

@@ -1125,7 +1125,7 @@ pub fn run_with_liveness(state: &RunState, liveness: Option<&LivenessAssessment>
         let _ = writeln!(s, "\n{}", bold("landing base sync"));
         let status = if state.land_sync_exhausted() {
             if state.land_sync_recovery_pending() {
-                yellow("exhausted (recovery authorized, pending execution)")
+                yellow("exhausted (attempt granted, pending execution)")
             } else {
                 red("exhausted")
             }
@@ -1136,11 +1136,10 @@ pub fn run_with_liveness(state: &RunState, liveness: Option<&LivenessAssessment>
         };
         let _ = writeln!(
             s,
-            "  attempts {}/{}  grants {}/{}  {status}",
+            "  attempts {}/{}  grants {}  {status}",
             state.land_sync_attempts,
             state.land_sync_budget(),
-            state.land_sync_recovery.extra_attempts,
-            crate::land_sync_recovery::MAX_GRANTS
+            state.land_sync_recovery.extra_attempts
         );
         if let Some(stop) = &state.land_sync_recovery.stop {
             let _ = writeln!(

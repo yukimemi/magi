@@ -1109,11 +1109,11 @@ where
     }
     match action {
         a if a.maintenance() => ActionDecision::Skip,
-        ask::ChoiceAction::RecoverBase { .. }
-        | ask::ChoiceAction::ResumeRun { .. }
+        ask::ChoiceAction::ResumeRun { .. }
         | ask::ChoiceAction::ReleaseTask { .. }
         | ask::ChoiceAction::RerunChecks { .. }
         | ask::ChoiceAction::AbandonRun { .. } => unreachable!(),
+        ask::ChoiceAction::Withdrawn => ActionDecision::Stale,
         ask::ChoiceAction::Requeue => ActionDecision::Requeue,
         ask::ChoiceAction::Hold => ActionDecision::Hold,
         ask::ChoiceAction::Done => ActionDecision::Done,
@@ -1413,38 +1413,6 @@ async fn apply_maintenance_choices(queue: &Queue, questions: &Questions, home: &
                 || q.routed_task.as_deref() == Some(&task.id))
                 && task.stale_question(&q)
         }) {
-            continue;
-        }
-        if let ask::ChoiceAction::RecoverBase { run, stop, episode } = action {
-            let tasks = queue.list();
-            let owner = crate::task_chat::task_of(&q, &tasks);
-            if let Some(owner) = owner
-                && q.routed_task
-                    .as_deref()
-                    .is_none_or(|routed| routed == owner)
-            {
-                let result = crate::base_recovery_control::recover(
-                    queue,
-                    home,
-                    crate::base_recovery_control::Request {
-                        run: run.clone(),
-                        head: stop.head.clone(),
-                        actor: "decisions".into(),
-                        request: q.id.clone(),
-                        decision: Some((owner, q.answered_at.unwrap_or(q.asked_at))),
-                        expected_stop: Some((stop.clone(), *episode)),
-                        evidence_digest: None,
-                    },
-                )
-                .await;
-                if let Err(error) = result {
-                    tracing::warn!(question = %q.id, %error, "base recovery decision refused");
-                    notices::raise_in(home, Notice::warn(
-                        &format!("base-recovery:{}", q.id),
-                        format!("Base recovery decision {} was refused: {error:#}. Inspect the existing run and request; no replacement run was started.", q.id),
-                    ).link(Link::Run { id: run.clone() }));
-                }
-            }
             continue;
         }
         let dir = home.join("choice-actions");
@@ -2093,6 +2061,12 @@ fn settle_in(
                 }
             } else if state.is_some_and(crate::landing::run_landed_for_settle) {
                 task.succeed(completion(task));
+            } else if task.review_of.is_some()
+                && state.is_some_and(|s| s.config.merge.mode == crate::config::MergeMode::None)
+            {
+                // `magi review <branch> --merge none` asked for a review, not a
+                // landing: the branch is the operator's to turn into a PR.
+                task.succeed(completion(task));
             } else {
                 // `Ready` means mergeable, not merged: `[merge] mode = "none"`,
                 // an empty winner, or an unmerged PR all stop here. Keep the
@@ -2258,6 +2232,11 @@ fn resweep_superseded_attempts(queue: &Queue, home: &Path) {
     }
 }
 
+/// Hold-reason prefix of a startup failure. `crate::triage` retries it like
+/// any other machine stop: a transient hiccup recovers, a deterministic error
+/// reaches the loop limit and only then asks the owner.
+pub(crate) const STARTUP_RETRY: &str = "[startup] ";
+
 /// [`settle`], plus attaching the run's own [`diagnostic`] excerpt once the
 /// task ends up held.
 ///
@@ -2418,7 +2397,7 @@ fn settle_and_diagnose(
             )));
         } else {
             task.hold_machine(Some(format!(
-                "{}{}; no attempt was spent; resume to retry the affected operation",
+                "{}{}; no attempt was spent; magi retries automatically while the operation makes progress",
                 crate::cache::RESOURCE_HOLD,
                 block.description()
             )));
@@ -2479,7 +2458,8 @@ fn settle_and_diagnose(
         .filter(|_| !verdict.parked && !verdict.quota_hit && task.pr_recovery.is_none());
     let mut reconsumed_head_e2e = false;
     if state.base_sync_blocked() {
-        // No automatic retry may turn a retained sync stop into a new competition.
+        // No retry may turn a retained sync stop into a new competition; an
+        // exhausted stop is retried on the same run by `crate::triage`.
         task.hold_machine(Some(detail.to_owned()));
         task.last_error = Some(detail.to_owned());
     } else if state.land_sync_exhausted() {
@@ -5766,6 +5746,32 @@ pub(crate) async fn public_resume_owner(
     Ok(owner)
 }
 
+/// The next interval of an exhausted base synchronization, granted as the
+/// daemon requester on every requeue that reaches dispatch: `crate::triage`'s
+/// retry below the loop limit, or the owner's release after it. The grant
+/// takes the owner lock and execution lease and rechecks liveness, retained
+/// HEAD and ownership. `None`: the stop is not one magi retries by itself.
+async fn grant_base_retry(queue: &Queue, task: &Task, held: &RunState) -> Option<Result<()>> {
+    if held.auto_retry_base_stop().is_none() || !compatible_run_instruction(held, task) {
+        return None;
+    }
+    let home = queue.root().parent().expect("queue has a home");
+    Some(Runner::authorize_base_recovery(home, &held.id, &task.id).await)
+}
+
+/// The landing counterpart of [`grant_base_retry`]: one more landing
+/// synchronization attempt. A refusal leaves the stop to the dispatch hold,
+/// which the triage streak counts; a pending grant (saved before a crash,
+/// even when the task save was lost) is reused rather than granted twice.
+fn grant_land_retry(queue: &Queue, home: &Path, task: &mut Task) {
+    if let Some(held) = crate::land_sync_recovery::latest_exhausted_run(queue, task)
+        && held.auto_retry_land_stop().is_some()
+        && let Err(error) = crate::land_sync_recovery::authorize_automatic(home, task)
+    {
+        tracing::debug!(run = %held.id, %error, "automatic landing base-sync grant refused");
+    }
+}
+
 /// Run one claimed task to a terminal status and record the outcome.
 ///
 /// Every transition is flushed to the queue as it happens, so the state on disk
@@ -5924,34 +5930,31 @@ async fn attempt(
                 .resume_override
                 .as_ref()
                 .is_some_and(|pin| pin.pinned_run.as_ref() == Some(&held.id));
-        // Exhaustion authorization still takes the owner lock and execution
-        // lease and rechecks liveness, retained HEAD and ownership.
-        let authorized = if sequencer_resume || crate::repair_budget::conflict_pending(task, &held)
-        {
-            true
-        } else if task.resumption.is_some() && compatible_run_instruction(&held, task) {
-            let home = queue.root().parent().expect("queue has a home");
-            match Runner::authorize_base_recovery_from_resumption(home, &held.id, &task.id).await {
-                Ok(()) => true,
-                Err(error) => {
-                    tracing::debug!(run = %held.id, %error, "base recovery resumption refused");
-                    false
-                }
+        if !(sequencer_resume || crate::repair_budget::conflict_pending(task, &held)) {
+            let reason = match grant_base_retry(queue, task, &held).await {
+                Some(Ok(())) => None,
+                Some(Err(error)) => Some(format!(
+                    "Base synchronization remains stopped: magi's automatic interval was refused ({error:#}). {}",
+                    held.base_sync_next_action()
+                )),
+                None => Some(format!(
+                    "Base synchronization remains stopped. {}",
+                    held.base_sync_next_action()
+                )),
+            };
+            if let Some(reason) = reason {
+                task.hold_machine(Some(reason));
+                // Retain the existing stop identity across requeues.
+                task.base_sync_notice(&held);
+                task.resume_override = None;
+                record(queue, task);
+                return Vec::new();
             }
-        } else {
-            false
-        };
-        if !authorized {
-            task.hold_machine(Some(format!("Base synchronization remains stopped. {} A release without a new owner approval grants no additional synchronization budget and starts no replacement competition.", held.base_sync_next_action())));
-            // Retain the existing stop identity when an old release reached the queue.
-            task.base_sync_notice(&held);
-            task.resume_override = None;
-            record(queue, task);
-            return Vec::new();
         }
     }
     if !task.fresh_start && task.pr_recovery.is_none() {
         let home = queue.root().parent().expect("queue has a home");
+        grant_land_retry(queue, home, task);
         if let crate::land_sync_recovery::DispatchDecision::Hold { reason, state } =
             crate::land_sync_recovery::dispatch_check(queue, home, task).await
         {
@@ -6006,7 +6009,7 @@ async fn attempt(
     if let Some(id) = &task.disk_resume_run
         && unfinished.as_ref() != Some(id)
     {
-        task.hold_manual(Some("Automatic disk recovery cannot resume the retained execution safely. Inspect its state and recovery approvals; no replacement competition was started.".into()));
+        task.hold_manual(Some("Automatic recovery cannot resume the retained execution safely. Inspect its state and recovery approvals; no replacement competition was started.".into()));
         record(queue, task);
         return Vec::new();
     }
@@ -6374,7 +6377,7 @@ async fn attempt(
     if let Some(run) = &task.disk_resume_run
         && starter != Starter::Resume(run.clone())
     {
-        task.hold_manual(Some("Automatic disk recovery cannot resume the retained execution safely: the task's current settings would start a different run. Inspect its state and recovery approvals; no replacement competition was started.".into()));
+        task.hold_manual(Some("Automatic recovery cannot resume the retained execution safely: the task's current settings would start a different run. Inspect its state and recovery approvals; no replacement competition was started.".into()));
         record(queue, task);
         return Vec::new();
     }
@@ -6578,15 +6581,14 @@ async fn attempt(
             record(queue, task);
             return Vec::new();
         }
-        // A branch an earlier attempt still holds and magi will not release
-        // by itself is the operator's call, not a failed attempt: hold the
-        // task with the reason, spend nothing, and report it in chat.
+        // A selected public-head recovery that could not start is a machine
+        // stop like any other startup failure: retried on its own selection
+        // while it makes progress, no attempt spent.
         Err(e) if task.pr_recovery.is_some() => {
             task.startup_notice_cause("startup-public-head");
-            task.attempts += 1;
             task.last_error = Some(format!("{start_failed}{e:#}"));
-            task.hold_unrequested_retry(Some(format!(
-                "Selected public-head recovery could not start: {e:#}. Correct the cause and use `magi task recover-pr` with the approved public head; automatic recovery is stopped."
+            task.hold_machine(Some(format!(
+                "{STARTUP_RETRY}Selected public-head recovery could not start: {e:#}. magi retries automatically while startup makes progress."
             )));
             record(queue, task);
             return Vec::new();
@@ -6669,11 +6671,16 @@ async fn attempt(
                 record(queue, task);
                 return Vec::new();
             }
-            task.attempts += 1;
+            // A startup failure is retried by `crate::triage` without spending
+            // an attempt; the same failure three times in a row reaches the owner.
+            if let Starter::Review(branch) = &starter {
+                task.review_branch = Some(branch.clone());
+                task.review_instruction = Some(task.instruction.clone());
+            }
             task.last_error = Some(format!("{start_failed}{e:#}"));
             task.startup_notice_cause("startup-source");
-            task.hold_unrequested_retry(Some(format!(
-                "Startup failed: {e:#}. Correct the startup source or configuration, then explicitly release the task; automatic recovery is stopped."
+            task.hold_machine(Some(format!(
+                "{STARTUP_RETRY}Startup failed: {e:#}. magi retries automatically while startup makes progress."
             )));
             record(queue, task);
             return Vec::new();
@@ -10963,6 +10970,30 @@ mod tests {
         );
         assert_eq!(t.status, TaskStatus::Done);
         assert_eq!(t.attempts, 0);
+    }
+
+    #[test]
+    fn a_ready_review_with_merge_none_is_done_but_an_ordinary_ready_run_is_held() {
+        let mut state = run_state(RunStatus::Ready);
+        state.config.merge.mode = crate::config::MergeMode::None;
+        let settled = |review_of: Option<&str>, state: &RunState| {
+            let mut t = task();
+            t.review_of = review_of.map(str::to_owned);
+            t.start(state.id.clone());
+            settle_in(
+                &mut t,
+                unstarted_verdict(RunStatus::Ready),
+                "ready",
+                2,
+                phrases("en"),
+                Some(state),
+            );
+            t.status
+        };
+        assert_eq!(settled(Some("fix/x"), &state), TaskStatus::Done);
+        assert_eq!(settled(None, &state), TaskStatus::Held);
+        state.config.merge.mode = crate::config::MergeMode::Pr;
+        assert_eq!(settled(Some("fix/x"), &state), TaskStatus::Held);
     }
 
     #[test]
@@ -17432,5 +17463,134 @@ mod tests {
             RunState::load_under(id, home)
         });
         assert_eq!(decision, ActionDecision::Refuse(pid_err));
+    }
+
+    /// After the loop limit an exhausted base or landing synchronization stays
+    /// held; the owner's release hands it back, and the next dispatch grants
+    /// one new interval. A restart before the run starts never grants twice.
+    #[tokio::test]
+    async fn an_owner_release_after_the_loop_limit_gets_one_automatic_sync_grant() {
+        let looped = |task: &mut Task| {
+            task.hold_machine(Some("synchronization stopped".into()));
+            task.auto_recovery = Some(crate::queue::AutoRecovery {
+                fingerprint: "same stop".into(),
+                streak: crate::queue::LOOP_LIMIT,
+                next_at: jiff::Timestamp::now(),
+                requeued: false,
+            });
+        };
+
+        // Base synchronization.
+        let (_base_tmp, mut runner, _head, id) =
+            crate::graph::tests::exhausted_base_fixture().await;
+        let queue = Queue::open();
+        let mut task = queue.get(&id).unwrap();
+        looped(&mut task);
+        queue.put(&mut task).unwrap();
+        runner.state.driver_exited = true;
+        runner.state.task_instruction = Some(task.instruction.clone());
+        runner.state.save().unwrap();
+        crate::chat_control::release(&queue, &id).unwrap();
+        let task = queue.get(&id).unwrap();
+        assert_eq!(task.status, TaskStatus::Queued);
+        assert!(task.auto_recovery.is_none());
+        let held = crate::base_sync_recovery::held_run(&queue, &task).unwrap();
+        {
+            let _claim = queue.claim(&id).unwrap();
+            grant_base_retry(&queue, &task, &held)
+                .await
+                .expect("an exhausted stop is retried")
+                .unwrap();
+            // The restarted dispatch finds the saved grant, not a stop to grant.
+            let task = queue.get(&id).unwrap();
+            assert!(crate::base_sync_recovery::held_run(&queue, &task).is_none());
+            assert!(
+                grant_base_retry(&queue, &task, &held)
+                    .await
+                    .unwrap()
+                    .is_err()
+            );
+        }
+        let run = RunState::load(&runner.state.id).unwrap();
+        assert!(run.base_recovery_pending());
+        assert_eq!(run.base_sync_recovery.authorizations.len(), 1);
+
+        // Landing synchronization.
+        let (_land_tmp, home, queue, task, mut state, old) =
+            crate::land::tests::legacy_exhausted_landing_fixture().await;
+        let tip = crate::git::rev_parse(&state.repo, "origin/main")
+            .await
+            .unwrap();
+        state.record_land_sync_exhausted_stop(&old, &old, &tip);
+        state.save_under(&home).unwrap();
+        let mut held = queue.get(&task.id).unwrap();
+        looped(&mut held);
+        queue.put(&mut held).unwrap();
+        crate::chat_control::release(&queue, &task.id).unwrap();
+        for _restart in 0..2 {
+            let mut dispatched = queue.get(&task.id).unwrap();
+            assert_eq!(dispatched.status, TaskStatus::Queued);
+            grant_land_retry(&queue, &home, &mut dispatched);
+            queue.put(&mut dispatched).unwrap();
+        }
+        let run = RunState::load_under(&state.id, &home).unwrap();
+        assert!(run.land_sync_recovery_pending());
+        assert_eq!(run.land_sync_recovery.authorizations.len(), 1);
+        assert_eq!(
+            queue
+                .get(&task.id)
+                .unwrap()
+                .land_sync_recovery_requests
+                .len(),
+            1
+        );
+    }
+
+    /// A crash after the automatic landing grant saved the run but before the
+    /// task saved its request key: the next dispatch reuses that grant and
+    /// restores the key, so revalidation proceeds and nothing is granted twice.
+    #[tokio::test]
+    async fn a_landing_grant_whose_task_save_was_lost_is_reused_at_the_next_dispatch() {
+        let (_tmp, home, queue, task, mut state, old) =
+            crate::land::tests::legacy_exhausted_landing_fixture().await;
+        let tip = crate::git::rev_parse(&state.repo, "origin/main")
+            .await
+            .unwrap();
+        state.record_land_sync_exhausted_stop(&old, &old, &tip);
+        state.save_under(&home).unwrap();
+        crate::chat_control::release(&queue, &task.id).unwrap();
+        let mut dispatched = queue.get(&task.id).unwrap();
+        let mut lost = dispatched.clone();
+        crate::land_sync_recovery::authorize_automatic(&home, &mut lost).unwrap();
+        assert!(
+            queue
+                .get(&task.id)
+                .unwrap()
+                .land_sync_recovery_requests
+                .is_empty()
+        );
+
+        grant_land_retry(&queue, &home, &mut dispatched);
+        assert_eq!(
+            dispatched.land_sync_recovery_requests,
+            lost.land_sync_recovery_requests
+        );
+        let run = RunState::load_under(&state.id, &home).unwrap();
+        assert!(run.land_sync_recovery_pending());
+        assert_eq!(run.land_sync_recovery.authorizations.len(), 1);
+        let observer =
+            crate::land::tests::StaticPrObserver(crate::land_sync_recovery::ObservedPr {
+                url: state.pr.as_ref().unwrap().url.clone(),
+                number: 42,
+                open: true,
+                head: old,
+                base_branch: Some("main".to_owned()),
+            });
+        if let crate::land_sync_recovery::DispatchDecision::Hold { reason, .. } =
+            crate::land_sync_recovery::dispatch_check_with(&queue, &home, &dispatched, &observer)
+                .await
+        {
+            panic!("dispatch refused the saved grant: {reason}");
+        }
     }
 }
