@@ -566,7 +566,18 @@ fn process_paths() -> ProcessPaths {
 
 fn process_paths_with(pids: Option<&[u32]>) -> ProcessPaths {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
-    let mut system = System::new();
+    let mut system = match System::new() {
+        Ok(system) => system,
+        Err(e) => {
+            return ProcessPaths {
+                paths: Vec::new(),
+                references: Vec::new(),
+                inspection_error: Some(format!("cannot initialize process inspection: {e}")),
+                #[cfg(target_os = "linux")]
+                inaccessible: Vec::new(),
+            };
+        }
+    };
     system.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,

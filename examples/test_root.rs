@@ -69,7 +69,7 @@ fn own_a_root(namespace: &Path) -> Result<PathBuf, String> {
 /// between this process and it.
 fn nextest_ancestor() -> Option<Owner> {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-    let mut system = System::new();
+    let mut system = System::new().ok()?;
     system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
     let mut at = system.process(Pid::from_u32(std::process::id()))?.parent();
     for _ in 0..8 {
