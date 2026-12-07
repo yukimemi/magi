@@ -3331,19 +3331,25 @@ h1 { overflow-wrap: anywhere; letter-spacing: 0; }
 
 /* One compact context/goal strip shares the composer's sticky surface. The
    disclosure keeps full owner text accessible without consuming the transcript. */
-.talk-task-progress { margin: 0 0 var(--s2); padding: var(--s2) 0; border-top: 1px solid var(--line-2); overflow-wrap: anywhere; font-size: var(--t2); }
-.talk-goal { display: flex; align-items: flex-start; gap: var(--s2); min-width: 0; }
-.talk-goal details { flex: 1; min-width: 0; }
-.talk-goal summary { cursor: pointer; min-height: var(--tap); padding-right: var(--s1); }
-.talk-goal summary strong { display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden; color: var(--ink); }
-.talk-goal-state, .talk-goal-freshness { color: var(--ink-2); font-size: .9em; }
-.talk-goal summary .talk-goal-step { display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden; color: var(--ink-2); font-size: .9em; }
-.talk-goal-freshness:not(:empty)::before { content: " · "; }
-.talk-summary-expanded { max-height: 25dvh; overflow: auto; overscroll-behavior: contain; }
+.talk-task-progress { margin: 0 0 var(--s1); padding: var(--s1) 0; border-top: 1px solid var(--line-2); font-size: var(--t2); }
+.talk-goal { min-width: 0; }
+.talk-goal summary { display: flex; align-items: center; gap: var(--s1); cursor: pointer; min-height: 24px; list-style: none; }
+.talk-goal summary::-webkit-details-marker { display: none; }
+.talk-goal summary::before { content: "▸"; flex: none; }
+.talk-goal details[open] > summary::before { content: "▾"; }
+.talk-goal summary strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
+.talk-goal-meta { display: flex; align-items: center; gap: var(--s1); min-height: 24px; white-space: nowrap; color: var(--ink-2); }
+.talk-goal-state { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.talk-goal-freshness { flex: none; font-size: 0; }
+.talk-goal-freshness:not(:empty)::before { content: "⚠"; font-size: var(--t2); }
+.talk-goal-step { color: var(--ink-2); overflow-wrap: anywhere; }
+.talk-summary-expanded { max-height: 25dvh; overflow: auto; overscroll-behavior: contain; overflow-wrap: anywhere; }
+.talk-goal details:not([open]) > .talk-summary-expanded { display: none; }
 .talk-summary-expanded p { margin: var(--s1) 0 var(--s2); white-space: pre-wrap; }
-.talk-goal > a { display: flex; align-items: center; min-height: var(--tap); max-width: 38%; }
-.talk-task-counts { display: flex; flex-wrap: wrap; align-items: center; gap: 0 var(--s1); color: var(--ink-2); }
-#talk-task-progress-open { max-width: 100%; min-height: var(--tap); padding-block: 0; white-space: normal; text-align: left; }
+.talk-goal-meta > a { flex: none; }
+.talk-task-counts { display: flex; align-items: center; min-width: 0; margin-left: auto; }
+#talk-task-progress-text { overflow: hidden; text-overflow: ellipsis; }
+.talk-task-progress-link { border: 0; background: none; color: inherit; font: inherit; text-decoration: underline; cursor: pointer; padding: 0; min-height: 24px; white-space: nowrap; }
 .avatar-settings select { display: block; width: 100%; max-width: 100%; min-height: 44px; margin-block: var(--s3); }
 .avatar-settings .set-actions { flex-wrap: wrap; }
 
