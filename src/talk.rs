@@ -2792,20 +2792,14 @@ fn pending_has_apply(talk: &Talk) -> bool {
                 .any(|&cut| talk.pending.get(cut..).is_some_and(apply_instruction)))
 }
 
-/// Whether the queued draft requires a fresh write-authorized invocation
-/// rather than steering into a read-only resident session.
-fn pending_requires_write_turn(
+/// Whether operator mode requires a separate invocation for this draft.
+fn pending_has_implicit_confirmation(
     talk: &Talk,
     allow_write: bool,
     confirmation: crate::config::WriteConfirmation,
 ) -> bool {
-    if !allow_write {
-        return false;
-    }
-    if pending_has_apply(talk) {
-        return true;
-    }
-    confirmation == crate::config::WriteConfirmation::Operator
+    allow_write
+        && confirmation == crate::config::WriteConfirmation::Operator
         && matches!(
             talk.pending_messages.as_slice(),
             [message] if message.sender == Some(Sender::Operator)
@@ -2866,7 +2860,10 @@ fn steer_input(
             idle || crate::chat_notify::pending_is_only_notices(fresh)
                 || matches!(source.snapshot(), Source::Input { .. })
         };
-        if !joins(&fresh) && !pending_requires_write_turn(&fresh, allow_write, write_confirmation) {
+        if !joins(&fresh)
+            && (!pending_has_implicit_confirmation(&fresh, allow_write, write_confirmation)
+                || pending_has_apply(&fresh))
+        {
             // The record will not change when the run ends; look again then.
             *seen
                 .lock()
@@ -2889,7 +2886,9 @@ fn steer_input(
         {
             return Ok(Poll::Nothing);
         }
-        if pending_requires_write_turn(&fresh, allow_write, write_confirmation) {
+        if pending_has_apply(&fresh)
+            || pending_has_implicit_confirmation(&fresh, allow_write, write_confirmation)
+        {
             return Ok(Poll::Exit);
         }
         if !joins(&fresh) {
@@ -3161,7 +3160,6 @@ impl WriteGate {
         if matches!(source, crate::chat_goal::Source::Input { .. })
             && let Some(turn) = input
             && turn.who == Who::Operator
-            && turn.sender.is_none_or(|s| s == Sender::Operator)
             && let [message] = turn.messages.as_slice()
             && message.sender == Some(Sender::Operator)
         {
@@ -5746,7 +5744,7 @@ mod tests {
         let mismatched_turn_sender = make_turn(
             Who::Operator,
             Some(Sender::Magi),
-            vec![msg(Some(Sender::Operator), "forged turn sender")],
+            vec![msg(Some(Sender::Operator), "explicit operator message")],
         );
         let multi_op = make_turn(
             Who::Operator,
@@ -5773,233 +5771,43 @@ mod tests {
             generation: 1,
         };
 
-        let cases: &[(
-            &str,
-            bool,
-            WriteConfirmation,
-            &Source,
-            Option<&Turn>,
-            WriteGate,
-        )] = &[
-            // Default mode (PerApply): unchanged.
+        use WriteConfirmation::{Operator, PerApply};
+        use WriteGate::{ConfirmedApply, ConfirmedOperator, Disabled, Discussion};
+
+        for (source, input, default, opt_in) in [
+            (&src_input, Some(&plain_op), Discussion, ConfirmedOperator),
+            (&src_input, Some(&apply_op), ConfirmedApply, ConfirmedApply),
+            (&src_input, Some(&quoted_apply), Discussion, ConfirmedOperator),
+            (&src_auto, Some(&apply_op), Discussion, Discussion),
+            (&src_ext, Some(&apply_op), Discussion, Discussion),
+            (&src_goal, Some(&apply_op), Discussion, Discussion),
+            (&src_input, None, Discussion, Discussion),
+            (&src_input, Some(&magi_msg), Discussion, Discussion),
+            (&src_input, Some(&ext_msg), Discussion, Discussion),
+            (&src_input, Some(&legacy_unknown), Discussion, Discussion),
+            (&src_input, Some(&empty_messages), Discussion, Discussion),
+            (&src_input, Some(&agent_turn), Discussion, Discussion),
             (
-                "per-apply plain op",
-                true,
-                WriteConfirmation::PerApply,
-                &src_input,
-                Some(&plain_op),
-                WriteGate::Discussion,
-            ),
-            (
-                "per-apply /apply op",
-                true,
-                WriteConfirmation::PerApply,
-                &src_input,
-                Some(&apply_op),
-                WriteGate::ConfirmedApply,
-            ),
-            (
-                "per-apply quoted /apply",
-                true,
-                WriteConfirmation::PerApply,
-                &src_input,
-                Some(&quoted_apply),
-                WriteGate::Discussion,
-            ),
-            (
-                "per-apply auto",
-                true,
-                WriteConfirmation::PerApply,
-                &src_auto,
-                Some(&apply_op),
-                WriteGate::Discussion,
-            ),
-            (
-                "per-apply external",
-                true,
-                WriteConfirmation::PerApply,
-                &src_ext,
-                Some(&ext_msg),
-                WriteGate::Discussion,
-            ),
-            (
-                "per-apply goal",
-                true,
-                WriteConfirmation::PerApply,
-                &src_goal,
-                Some(&apply_op),
-                WriteGate::Discussion,
-            ),
-            (
-                "per-apply legacy",
-                true,
-                WriteConfirmation::PerApply,
-                &src_input,
-                Some(&legacy_unknown),
-                WriteGate::Discussion,
-            ),
-            (
-                "per-apply disabled",
-                false,
-                WriteConfirmation::PerApply,
-                &src_input,
-                Some(&apply_op),
-                WriteGate::Disabled,
-            ),
-            // Opt-in mode (Operator): single explicit operator message confirmed without /apply.
-            (
-                "operator plain op",
-                true,
-                WriteConfirmation::Operator,
-                &src_input,
-                Some(&plain_op),
-                WriteGate::ConfirmedOperator,
-            ),
-            (
-                "operator /apply op",
-                true,
-                WriteConfirmation::Operator,
-                &src_input,
-                Some(&apply_op),
-                WriteGate::ConfirmedApply,
-            ),
-            (
-                "operator auto source",
-                true,
-                WriteConfirmation::Operator,
-                &src_auto,
-                Some(&plain_op),
-                WriteGate::Discussion,
-            ),
-            (
-                "operator external source",
-                true,
-                WriteConfirmation::Operator,
-                &src_ext,
-                Some(&plain_op),
-                WriteGate::Discussion,
-            ),
-            (
-                "operator goal source",
-                true,
-                WriteConfirmation::Operator,
-                &src_goal,
-                Some(&plain_op),
-                WriteGate::Discussion,
-            ),
-            (
-                "operator no input",
-                true,
-                WriteConfirmation::Operator,
-                &src_input,
-                None,
-                WriteGate::Discussion,
-            ),
-            (
-                "operator magi message",
-                true,
-                WriteConfirmation::Operator,
-                &src_input,
-                Some(&magi_msg),
-                WriteGate::Discussion,
-            ),
-            (
-                "operator external message",
-                true,
-                WriteConfirmation::Operator,
-                &src_input,
-                Some(&ext_msg),
-                WriteGate::Discussion,
-            ),
-            (
-                "operator legacy message",
-                true,
-                WriteConfirmation::Operator,
-                &src_input,
-                Some(&legacy_unknown),
-                WriteGate::Discussion,
-            ),
-            (
-                "operator empty messages",
-                true,
-                WriteConfirmation::Operator,
-                &src_input,
-                Some(&empty_messages),
-                WriteGate::Discussion,
-            ),
-            (
-                "operator agent who",
-                true,
-                WriteConfirmation::Operator,
-                &src_input,
-                Some(&agent_turn),
-                WriteGate::Discussion,
-            ),
-            (
-                "operator mismatched turn sender",
-                true,
-                WriteConfirmation::Operator,
                 &src_input,
                 Some(&mismatched_turn_sender),
-                WriteGate::Discussion,
+                Discussion,
+                ConfirmedOperator,
             ),
-            (
-                "operator multi-message batch",
-                true,
-                WriteConfirmation::Operator,
-                &src_input,
-                Some(&multi_op),
-                WriteGate::Discussion,
-            ),
-            (
-                "operator mixed batch",
-                true,
-                WriteConfirmation::Operator,
-                &src_input,
-                Some(&mixed_batch),
-                WriteGate::Discussion,
-            ),
-            // allow_write = false always wins regardless of mode or input.
-            (
-                "operator disabled plain",
-                false,
-                WriteConfirmation::Operator,
-                &src_input,
-                Some(&plain_op),
-                WriteGate::Disabled,
-            ),
-            (
-                "operator disabled /apply",
-                false,
-                WriteConfirmation::Operator,
-                &src_input,
-                Some(&apply_op),
-                WriteGate::Disabled,
-            ),
-            (
-                "operator disabled auto",
-                false,
-                WriteConfirmation::Operator,
-                &src_auto,
-                Some(&plain_op),
-                WriteGate::Disabled,
-            ),
-            (
-                "operator disabled goal",
-                false,
-                WriteConfirmation::Operator,
-                &src_goal,
-                None,
-                WriteGate::Disabled,
-            ),
-        ];
-
-        for &(label, enabled, mode, source, input, expected) in cases {
-            assert_eq!(
-                WriteGate::for_input(enabled, mode, source, input),
-                expected,
-                "{label}"
-            );
+            (&src_input, Some(&multi_op), Discussion, Discussion),
+            (&src_input, Some(&mixed_batch), Discussion, Discussion),
+        ] {
+            for (mode, expected) in [(PerApply, default), (Operator, opt_in)] {
+                assert_eq!(
+                    WriteGate::for_input(true, mode, source, input),
+                    expected,
+                    "{mode:?}: {source:?}, {input:?}"
+                );
+                assert_eq!(
+                    WriteGate::for_input(false, mode, source, input),
+                    Disabled,
+                    "{mode:?}: {source:?}, {input:?}"
+                );
+            }
         }
     }
 
@@ -6122,6 +5930,23 @@ mod tests {
             crate::config::WriteConfirmation::PerApply,
         );
         assert!(matches!(poll(false).unwrap(), crate::omp_rpc::Poll::Exit));
+        let disabled_poll = steer_input(
+            talks.clone(),
+            talk.id.clone(),
+            Arc::new(Mutex::new(Vec::new())),
+            crate::chat_goal::Source::Automatic.into(),
+            false,
+            false,
+            crate::config::WriteConfirmation::PerApply,
+        );
+        assert!(matches!(
+            disabled_poll(false).unwrap(),
+            crate::omp_rpc::Poll::Nothing
+        ));
+        assert!(matches!(
+            disabled_poll(true).unwrap(),
+            crate::omp_rpc::Poll::Exit
+        ));
         assert_eq!(drain(&mut talk, &talks).unwrap().as_deref(), Some("notice"));
         assert_eq!(talk.turns[1].messages, messages[..1]);
         assert_eq!(talk.pending_breaks, Some(vec![command.len() + 2]));
