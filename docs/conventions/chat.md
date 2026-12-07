@@ -672,9 +672,10 @@ matching once the recovery moves the task.
 
 `src/talk_cwd.rs`. `Talk::repo` remains the historical repository path and
 control scope; `Talk::repo_identity` (`RepoIdentity`: canonical
-`git_common_dir`, optional `canonical_checkout`, and optional `root_commit` to
-detect in-place repository replacement at the same path; `#[serde(default)]`,
-`talk::SCHEMA` unchanged) and `Talk::cwd_recovery` (`CwdRecovery`,
+`git_common_dir`, optional `canonical_checkout`, root commit and filesystem
+creation times of the common directory and object store to detect replacement
+even by a clone sharing history; `#[serde(default)]`, `talk::SCHEMA` unchanged)
+and `Talk::cwd_recovery` (`CwdRecovery`,
 `#[serde(default)]`) separate execution working directory resolution from
 repository affiliation.
 
@@ -692,11 +693,11 @@ repository affiliation.
   non-bare, non-prunable, not `repo_clone::acquisition_incomplete`).
 - **Legacy recovery is strictly evidence-based.** When `repo_identity` is
   absent, recovery collects `git_common_dir` proofs from associated tasks and
-  runs (`RunState` with exact `run.repo` match and surviving candidate/review
-  worktree whose registered Git administration, checked-out branch and pinned
-  run base commit match, exact `ForeignCheckout.path` and `synced_head`
-  commit match, and exact unpruned
-  `<common>/worktrees/*/gitdir` path match). Legacy task destinations must
+  runs (exact `ForeignCheckout.path` and recorded Git administration path
+  plus `synced_head` commit match, or exact unpruned
+  `<common>/worktrees/*/gitdir` path match). A surviving candidate's path,
+  branch and base commit alone cannot distinguish a reused worktree path
+  in a related clone. Legacy task destinations must
   match the exact task's chat and repository, have no reassignment history,
   and every recorded run must identify the same repository and task.
   Only the pre-reservation completion policy lookup may use an unlinked task's

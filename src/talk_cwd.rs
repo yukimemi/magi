@@ -33,6 +33,10 @@ pub struct RepoIdentity {
     /// detect in-place replacement of a repository at the exact same path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_commit: Option<String>,
+    /// Filesystem creation times of the common directory and its object store.
+    /// Unlike commit IDs, these identify the local repository incarnation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incarnation: Option<[std::time::SystemTime; 2]>,
 }
 
 /// How a deleted worktree's repository identity was proven.
@@ -535,6 +539,33 @@ fn verify_root_commit(common_dir: &Path, expected_root: &str) -> Result<()> {
     Ok(())
 }
 
+fn incarnation(common: &Path) -> Option<[std::time::SystemTime; 2]> {
+    Some([
+        std::fs::metadata(common).ok()?.created().ok()?,
+        std::fs::metadata(common.join("objects"))
+            .ok()?
+            .created()
+            .ok()?,
+    ])
+}
+
+fn verify_incarnation(common: &Path, saved: &RepoIdentity, recovering: bool) -> Result<()> {
+    if let Some(expected) = saved.incarnation {
+        ensure!(
+            incarnation(common) == Some(expected),
+            "repository `{}` was replaced at the same path or its filesystem identity is unavailable; restore the original repository or start a new conversation",
+            common.display()
+        );
+    } else {
+        ensure!(
+            !recovering,
+            "repository `{}` has no recorded filesystem identity; restore the original checkout or start a new conversation",
+            common.display()
+        );
+    }
+    Ok(())
+}
+
 /// Inspect an existing directory to capture its durable [`RepoIdentity`].
 ///
 /// Returns `Ok(None)` for non-Git directories (preserving non-Git conversation
@@ -553,6 +584,7 @@ pub(crate) fn inspect_checkout(dir: &Path) -> Result<Option<RepoIdentity>> {
     let canonical_checkout = find_canonical_checkout(&info.git_common_dir).ok();
     let root_commit = inspect_root_commit(&info.git_common_dir);
     Ok(Some(RepoIdentity {
+        incarnation: incarnation(&info.git_common_dir),
         git_common_dir: info.git_common_dir,
         canonical_checkout,
         root_commit,
@@ -608,6 +640,7 @@ pub(crate) fn resolve(talk: &Talk, home: Option<&Path>, inspect_live: bool) -> R
                 if let Some(expected_root) = saved.root_commit.as_deref() {
                     verify_root_commit(&info.git_common_dir, expected_root)?;
                 }
+                verify_incarnation(&info.git_common_dir, saved, false)?;
                 let canonical_checkout = find_canonical_checkout(&info.git_common_dir)
                     .ok()
                     .or_else(|| saved.canonical_checkout.clone());
@@ -618,6 +651,9 @@ pub(crate) fn resolve(talk: &Talk, home: Option<&Path>, inspect_live: bool) -> R
                 return Ok(ResolvedCwd {
                     cwd: talk.repo.clone(),
                     identity: Some(RepoIdentity {
+                        incarnation: saved
+                            .incarnation
+                            .or_else(|| incarnation(&info.git_common_dir)),
                         git_common_dir: info.git_common_dir,
                         canonical_checkout,
                         root_commit,
@@ -771,6 +807,7 @@ fn recover_from_saved_identity(talk: &Talk, saved: &RepoIdentity) -> Result<Reso
     if let Some(expected_root) = saved.root_commit.as_deref() {
         verify_root_commit(&common_dir, expected_root)?;
     }
+    verify_incarnation(&common_dir, saved, true)?;
     let canonical_checkout = match &saved.canonical_checkout {
         Some(expected) => {
             if paths_match(expected, &talk.repo) {
@@ -805,6 +842,7 @@ fn recover_from_saved_identity(talk: &Talk, saved: &RepoIdentity) -> Result<Reso
     Ok(ResolvedCwd {
         cwd: canonical_checkout.clone(),
         identity: Some(RepoIdentity {
+            incarnation: saved.incarnation,
             git_common_dir: common_dir.clone(),
             canonical_checkout: Some(canonical_checkout.clone()),
             root_commit,
@@ -853,7 +891,11 @@ struct LegacyCandidate {
     branch: String,
 }
 
-fn retained_candidate_common_dir(cand: &LegacyCandidate, base_commit: &str) -> Option<PathBuf> {
+fn retained_candidate_common_dir(
+    cand: &LegacyCandidate,
+    base_commit: &str,
+    original_worktree: &Path,
+) -> Option<PathBuf> {
     // A pathname alone is not evidence: it may have been reused since the run.
     if cand.branch.is_empty() || !valid_commit_id(base_commit) {
         return None;
@@ -862,6 +904,7 @@ fn retained_candidate_common_dir(cand: &LegacyCandidate, base_commit: &str) -> O
     if !paths_match(&info.toplevel, &cand.worktree)
         || paths_match(&info.git_dir, &info.git_common_dir)
         || !unpruned_worktrees_match(&info.git_common_dir, &cand.worktree)
+        || !unpruned_worktrees_match(&info.git_common_dir, original_worktree)
     {
         return None;
     }
@@ -1179,7 +1222,8 @@ fn recover_from_legacy_metadata(
                 run_common_dirs.insert(info.git_common_dir);
             }
             for cand in &ev.candidates {
-                if let Some(common) = retained_candidate_common_dir(cand, &ev.base_commit)
+                if let Some(common) =
+                    retained_candidate_common_dir(cand, &ev.base_commit, &talk.repo)
                     && repository_has_commit(&common, &fc.synced_head)
                 {
                     run_common_dirs.insert(common);
@@ -1190,7 +1234,9 @@ fn recover_from_legacy_metadata(
         // Evidence B: exact `run.repo` match with `talk.repo` + retained candidate worktree.
         if fc_match.is_none() && paths_match(&ev.repo, &talk.repo) {
             for cand in &ev.candidates {
-                if let Some(common) = retained_candidate_common_dir(cand, &ev.base_commit) {
+                if let Some(common) =
+                    retained_candidate_common_dir(cand, &ev.base_commit, &talk.repo)
+                {
                     run_common_dirs.insert(common);
                 }
             }
@@ -1242,6 +1288,7 @@ fn recover_from_legacy_metadata(
             Ok(ResolvedCwd {
                 cwd: canonical_checkout.clone(),
                 identity: Some(RepoIdentity {
+                    incarnation: incarnation(&common_dir),
                     git_common_dir: common_dir.clone(),
                     canonical_checkout: Some(canonical_checkout.clone()),
                     root_commit,
@@ -1722,6 +1769,7 @@ done
             "base_branch": "main",
             "base_commit": git_ok(&canonical, &["rev-parse", "HEAD"]),
             "pr_head": "fix-switch-from-prompt",
+            "foreign_checkout": {"path": wt, "git_dir": git_ok(&wt, &["rev-parse", "--absolute-git-dir"]), "synced_head": git_ok(&wt, &["rev-parse", "HEAD"])},
             "pr_pushed_head": "1111111111111111111111111111111111111111",
             "candidates": [{
                 "index": 0,
@@ -1754,7 +1802,12 @@ done
         assert!(resolve(&chat, Some(&home), false).is_err());
         std::fs::remove_file(&run_path).unwrap();
         assert!(resolve(&chat, Some(&home), false).is_err());
-        std::fs::write(&run_path, &run_before).unwrap();
+        let mut candidate_only = run_json.clone();
+        candidate_only
+            .as_object_mut()
+            .unwrap()
+            .remove("foreign_checkout");
+        std::fs::write(&run_path, candidate_only.to_string()).unwrap();
         remove_worktree(&canonical, &review_wt, true);
         let (unrelated, _) =
             init_repo_with_origin(tmp.path(), "unrelated", "[graph]\nlanguage = \"ja\"\n");
@@ -1774,6 +1827,10 @@ done
                 "magi/ad64/review",
             ],
         );
+        // Even the original candidate is insufficient once the original
+        // worktree registration is gone. Restore the independent run evidence.
+        assert!(resolve(&chat, Some(&home), false).is_err());
+        std::fs::write(&run_path, &run_before).unwrap();
         let discovered = chat
             .config_in(Some(&home))
             .expect("legacy chat discovers config via recovered canonical checkout");
@@ -1881,6 +1938,7 @@ done
                 "origin": {"task": task.id},
                 "repo": wt,
                 "base_commit": git_ok(&repo, &["rev-parse", "HEAD"]),
+                "foreign_checkout": {"path": wt, "git_dir": git_ok(&wt, &["rev-parse", "--absolute-git-dir"]), "synced_head": git_ok(&wt, &["rev-parse", "HEAD"])},
                 "candidates": [{"worktree": review, "branch": "review-branch"}]
             })
             .to_string(),
@@ -2150,6 +2208,11 @@ done
                     "id": id,
                     "origin": {"task": ambig_task.id},
                     "repo": wt_ambig,
+                    "foreign_checkout": {
+                        "path": wt_ambig,
+                        "git_dir": PathBuf::from(git_ok(cand_wt, &["rev-parse", "--absolute-git-dir"])),
+                        "synced_head": git_ok(cand_wt, &["rev-parse", "HEAD"])
+                    },
                     "base_commit": git_ok(cand_wt, &["rev-parse", "HEAD"]),
                     "candidates": [{"worktree": cand_wt, "branch": branch}]
                 }))
@@ -2276,6 +2339,77 @@ done
         let err = format!("{:#}", resolve(&talk_inc, Some(&home), false).unwrap_err());
         assert!(err.contains("incomplete acquisition marker"), "got: {err}");
         let _ = std::fs::remove_file(marker);
+    }
+
+    #[test]
+    fn saved_identity_rejects_replacement_clone_with_shared_history() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, origin) = init_repo_with_origin(tmp.path(), "repo", "");
+        let wt = add_worktree(&repo, &tmp.path().join("wt/task"), "task");
+        let mut chat = talk::probe_talk("replacement", wt.clone());
+        chat.repo_identity = inspect_checkout(&wt).unwrap();
+        remove_worktree(&repo, &wt, true);
+        std::fs::rename(&repo, tmp.path().join("old-repo")).unwrap();
+        git_ok(
+            tmp.path(),
+            &[
+                "clone",
+                &crate::git::path_arg(&origin),
+                &crate::git::path_arg(&repo),
+            ],
+        );
+        let saved = chat.repo_identity.as_ref().unwrap();
+        assert!(repository_has_commit(
+            &repo.join(".git"),
+            saved.root_commit.as_deref().unwrap()
+        ));
+        let err = resolve(&chat, None, false).unwrap_err().to_string();
+        assert!(
+            err.contains("filesystem identity") || err.contains("replaced at the same path"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn legacy_candidate_path_reused_by_related_clone_is_not_proof() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, origin) = init_repo_with_origin(tmp.path(), "repo", "");
+        let wt = add_worktree(&repo, &tmp.path().join("wt/task"), "task");
+        let candidate = add_worktree(&repo, &tmp.path().join("wt/review"), "review");
+        let base = git_ok(&repo, &["rev-parse", "HEAD"]);
+        remove_worktree(&repo, &wt, true);
+        remove_worktree(&repo, &candidate, true);
+        let other = tmp.path().join("other");
+        git_ok(
+            tmp.path(),
+            &[
+                "clone",
+                &crate::git::path_arg(&origin),
+                &crate::git::path_arg(&other),
+            ],
+        );
+        let reused = add_worktree(&other, &candidate, "review");
+        assert_eq!(git_ok(&reused, &["rev-parse", "HEAD"]), base);
+        let home = tmp.path().join("home");
+        let run = home.join("runs/run-1");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(
+            run.join("run.json"),
+            serde_json::json!({
+                "id": "run-1", "repo": wt, "base_commit": base,
+                "candidates": [{"worktree": reused, "branch": "review"}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(
+            resolve(
+                &talk::probe_talk("notice-run-run-1", wt),
+                Some(&home),
+                false
+            )
+            .is_err()
+        );
     }
 
     #[tokio::test]

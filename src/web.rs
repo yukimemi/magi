@@ -12780,7 +12780,7 @@ mod tests {
         let body = serde_json::json!({
             "schema": 1,
             "id": id,
-            "repo": "/repo/magi",
+            "repo": store.root(),
             "agent": "mock",
             "status": status,
             "turns": [],
