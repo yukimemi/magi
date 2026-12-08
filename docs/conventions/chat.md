@@ -682,3 +682,24 @@ off, such a goal's wake is refused by `admit_goal_operation`). And a goal
 establish/update is audited but neither needs nor advances the cause's streak;
 the chat registers the goal first, because the report stops matching once the
 recovery moves the task.
+
+## A chat whose working directory was removed
+
+`src/talk_workdir.rs`. `Talk::repo` is the chat's identity: goal observation,
+task/run membership and control scope keep comparing against it, and nothing
+rewrites it. `Talk::checkout` (additive) records the repository's main
+checkout (`repos::main_checkout`; itself for a normal checkout) at creation and
+after each successful turn. When `Talk::repo` is gone (a removed renri
+worktree), only the CLI's working directory falls back, in order: the recorded
+checkout, the fallback an earlier turn moved to (`Talk::workdir`), the
+repository of the chat's own task (`task-<id>`, then `talk::tasks_of`), and the
+single `[repos] roots` checkout whose `<owner>/<repo>` matches two components of
+the missing path. Nothing resolving fails the turn with a note naming the path
+and what was tried. The worktree is never recreated and no lineage changes.
+
+The turn that moves records one MAGI note ("working directory X is gone;
+running in Y"), tells the agent under `# Working directory`, and starts a fresh
+CLI session (fresh briefing plus transcript) rather than resuming one: claude
+keys sessions by directory, and the old session's paths are wrong anyway.
+`Talk::config` and the title seat read from the same fallback. A spawn failure
+note carries the whole error chain, including the io error and the directory.

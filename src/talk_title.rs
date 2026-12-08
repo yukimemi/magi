@@ -262,7 +262,7 @@ async fn generate(
         let inv = Invocation {
             coordination: cfg.coordination.as_ref(),
             fetched_base: None,
-            cwd: &talk.repo,
+            cwd: talk.present_dir(),
             prompt: &body,
             timeout: remaining,
             allow_write: false,
