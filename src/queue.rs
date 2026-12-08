@@ -820,6 +820,11 @@ pub struct Task {
     /// restart reuses it instead of granting twice.
     #[serde(default)]
     pub land_sync_recovery_requests: Vec<String>,
+    /// Retired owner base-recovery request keys. Read and dropped so records
+    /// written before the owner recovery path was removed still parse under
+    /// `deny_unknown_fields`; never written.
+    #[serde(default, rename = "base_recovery_requests", skip_serializing)]
+    pub legacy_base_recovery_requests: serde::de::IgnoredAny,
     /// Durable instruction-revision request keys saved atomically with the exact-run pin.
     #[serde(default)]
     pub instruction_revision_requests: Vec<String>,
@@ -1437,6 +1442,7 @@ impl Task {
             superseded_resumes: Default::default(),
             dispatched_resumes: Default::default(),
             land_sync_recovery_requests: Vec::new(),
+            legacy_base_recovery_requests: serde::de::IgnoredAny,
             instruction_revision_requests: Vec::new(),
             resume_override: None,
             sync_only: None,
@@ -6011,6 +6017,15 @@ mod tests {
         assert_eq!(legacy.filed_by_chat(), None);
         assert_eq!(legacy.chat_talk(), None);
         assert_eq!(legacy.source_label(), "issue #42");
+    }
+
+    #[test]
+    fn a_record_with_retired_base_recovery_requests_still_loads_and_drops_them() {
+        let mut old = serde_json::to_value(task("legacy")).unwrap();
+        old["base_recovery_requests"] = serde_json::json!(["req-1"]);
+        let legacy: Task = serde_json::from_value(old).unwrap();
+        let saved = serde_json::to_value(&legacy).unwrap();
+        assert!(saved.get("base_recovery_requests").is_none());
     }
 
     #[test]
