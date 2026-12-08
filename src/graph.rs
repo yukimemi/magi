@@ -1479,6 +1479,15 @@ impl Runner {
             &format!("{}/{}", state.config.merge.remote, state.base_branch),
         )
         .await?;
+        if state.retryable_base_stop(Some(&head))
+            == Some(crate::base_sync_recovery::StopKind::Unknown)
+        {
+            let stop = state.base_sync_recovery.stop.as_ref().unwrap();
+            anyhow::ensure!(
+                git::is_ancestor(&state.repo, &stop.tip, &approved_tip).await,
+                "current base does not descend from the stopped base"
+            );
+        }
         state.authorize_base_sync(task)?;
         let episode = state.base_sync_recovery.episodes.last().unwrap().id;
         state
@@ -18729,6 +18738,33 @@ pub(crate) mod tests {
         assert!(bad.auto_retry_base_stop().is_none());
         state.driver_exited = true;
         state.save().unwrap();
+        git::git(
+            &state.repo,
+            &[
+                "push",
+                "origin",
+                &format!("+{}:refs/heads/main", state.base_commit),
+            ],
+        )
+        .await
+        .unwrap();
+        let error = Runner::authorize_base_recovery(&crate::run::home(), &state.id, &task)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("current base does not descend"));
+        assert!(
+            RunState::load(&state.id)
+                .unwrap()
+                .base_sync_recovery
+                .authorizations
+                .is_empty()
+        );
+        git::git(
+            &state.repo,
+            &["push", "origin", &format!("{tip}:refs/heads/main")],
+        )
+        .await
+        .unwrap();
         Runner::authorize_base_recovery(&crate::run::home(), &state.id, &task)
             .await
             .unwrap();
