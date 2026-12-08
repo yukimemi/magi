@@ -17489,6 +17489,15 @@ mod tests {
         queue.put(&mut task).unwrap();
         runner.state.driver_exited = true;
         runner.state.task_instruction = Some(task.instruction.clone());
+        // Runs saved before structured stops were introduced must reach
+        // the same dispatch path after an owner release.
+        runner.state.base_sync_recovery = Default::default();
+        let fingerprint = runner.state.auto_retry_base_stop().unwrap();
+        let fingerprint = (
+            fingerprint.0.to_owned(),
+            fingerprint.1.to_owned(),
+            fingerprint.2,
+        );
         runner.state.save().unwrap();
         crate::chat_control::release(&queue, &id).unwrap();
         let task = queue.get(&id).unwrap();
@@ -17514,6 +17523,21 @@ mod tests {
         let run = RunState::load(&runner.state.id).unwrap();
         assert!(run.base_recovery_pending());
         assert_eq!(run.base_sync_recovery.authorizations.len(), 1);
+        assert_eq!(
+            run.base_sync_recovery.stop.as_ref().unwrap().kind,
+            crate::base_sync_recovery::StopKind::Exhausted
+        );
+        let mut migrated = run.clone();
+        migrated.base_sync_recovery.authorizations.clear();
+        let retry = migrated.auto_retry_base_stop().unwrap();
+        assert_eq!(
+            retry,
+            (
+                fingerprint.0.as_str(),
+                fingerprint.1.as_str(),
+                fingerprint.2
+            )
+        );
 
         // Landing synchronization.
         let (_land_tmp, home, queue, task, mut state, old) =

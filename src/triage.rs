@@ -556,8 +556,8 @@ fn exhaustion_stop(task: &Task, state: crate::run::RunState) -> Option<MachineSt
     if !plain_machine_hold(task) {
         return None;
     }
-    let fingerprint = if let Some((head, tip)) = state.auto_retry_base_stop() {
-        fingerprint(&[&state.id, head, tip, "base-sync-exhausted"])
+    let fingerprint = if let Some((head, tip, cause)) = state.auto_retry_base_stop() {
+        fingerprint(&[&state.id, head, tip, cause])
     } else {
         let stop = state.land_retry_stop()?;
         fingerprint(&[
