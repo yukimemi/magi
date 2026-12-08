@@ -233,6 +233,121 @@ async fn standing_never_replays_an_occurrence_reserved_before_an_unconfirmed_dis
 }
 
 #[tokio::test]
+async fn standing_preserves_legacy_reservations_across_new_recoveries() {
+    let fx = Fixture::new();
+    let first = fx.task(true);
+    let stop = Stop::of(&first).unwrap();
+    let dir = cause_dir(fx.temp.path(), &first.id, &cause(&first, &stop).unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let legacy = serde_json::to_vec(&stop).unwrap();
+    std::fs::write(dir.join("stop.json"), &legacy).unwrap();
+
+    let mut task = first.clone();
+    for expected_audits in [0, 1] {
+        let source = fx.source(true, &task);
+        assert!(looping(fx.temp.path(), &task));
+        assert!(briefing(&source).contains("Standing recovery refuses for"));
+        assert!(recurrence_key(fx.temp.path(), &task).is_none());
+        let before = serde_json::to_value(fx.queue.get(&task.id).unwrap()).unwrap();
+        let err = fx.execute(source, &task, release(&task)).await.unwrap_err();
+        assert!(err.to_string().contains("exact stop occurrence"), "{err}");
+        assert_eq!(
+            serde_json::to_value(fx.queue.get(&task.id).unwrap()).unwrap(),
+            before
+        );
+        assert_eq!(
+            fx.talks.get(&fx.talk.id).unwrap().standing_actions.len(),
+            expected_audits
+        );
+        assert_eq!(std::fs::read(dir.join("stop.json")).unwrap(), legacy);
+        if expected_audits == 1 {
+            break;
+        }
+
+        task.hold_machine(Some("Cache unavailable again".into()));
+        task.notice_cause("resource:cache:gate", None, Some(2));
+        fx.queue.put(&mut task).unwrap();
+        assert!(recurrence_key(fx.temp.path(), &task).is_some());
+        assert!(!looping(fx.temp.path(), &task));
+        fx.execute(fx.source(true, &task), &task, release(&task))
+            .await
+            .unwrap();
+        assert_eq!(fx.queue.get(&task.id).unwrap().status, TaskStatus::Queued);
+        assert_eq!(read_streak(&dir).unwrap().count, 2);
+
+        task = fx.queue.get(&task.id).unwrap();
+        task.hold_machine(Some("Cache unavailable a third time".into()));
+        task.notice_cause("resource:cache:gate", None, Some(3));
+        fx.queue.put(&mut task).unwrap();
+        assert!(looping(fx.temp.path(), &task));
+        let err = fx
+            .execute(fx.source(true, &task), &task, release(&task))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("which is a loop"), "{err}");
+
+        task = first.clone();
+        fx.queue.put(&mut task).unwrap();
+        task = fx.queue.get(&task.id).unwrap();
+    }
+}
+
+#[test]
+fn standing_legacy_history_does_not_treat_an_unknown_head_as_progress() {
+    let fx = Fixture::new();
+    let task = fx.task(true);
+    let first = Stop::of(&task).unwrap();
+    let dir = cause_dir(fx.temp.path(), &task.id, &cause(&task, &first).unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("stop.json"), serde_json::to_vec(&first).unwrap()).unwrap();
+    let mut next = first;
+    next.attempts += 1;
+    let head = Some("retained-head".to_owned());
+    let prior = prior_streak(&dir, &next).unwrap().unwrap();
+    let streak = advance(Some(prior.streak(head.as_deref())), &next, head.clone()).unwrap();
+    assert_eq!(streak.count, 2);
+    next.run = Some("20261207-000000-bbbb".into());
+    let prior = prior_streak(&dir, &next).unwrap().unwrap();
+    let streak = advance(Some(prior.streak(head.as_deref())), &next, head).unwrap();
+    assert_eq!(streak.count, 1);
+}
+
+#[tokio::test]
+async fn standing_refuses_unreadable_legacy_reservations_but_not_empty_cause_dirs() {
+    let fx = Fixture::new();
+    let task = fx.task(true);
+    let stop = Stop::of(&task).unwrap();
+    let dir = cause_dir(fx.temp.path(), &task.id, &cause(&task, &stop).unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(!looping(fx.temp.path(), &task));
+    let path = dir.join("stop.json");
+    std::fs::write(&path, b"{").unwrap();
+    for unreadable in [false, true] {
+        if unreadable {
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+        }
+        let source = fx.source(true, &task);
+        assert!(looping(fx.temp.path(), &task));
+        assert!(briefing(&source).contains("Standing recovery refuses for"));
+        assert!(fx.execute(source, &task, release(&task)).await.is_err());
+        assert_eq!(fx.queue.get(&task.id).unwrap().status, TaskStatus::Held);
+        assert!(
+            fx.talks
+                .get(&fx.talk.id)
+                .unwrap()
+                .standing_actions
+                .is_empty()
+        );
+    }
+    std::fs::remove_dir(&path).unwrap();
+    fx.execute(fx.source(true, &task), &task, release(&task))
+        .await
+        .unwrap();
+    assert_eq!(fx.queue.get(&task.id).unwrap().status, TaskStatus::Queued);
+}
+
+#[tokio::test]
 async fn standing_automatic_report_cannot_merge_abandon_or_release_manual_hold() {
     let fx = Fixture::new();
     let mut task = fx.task(true);
