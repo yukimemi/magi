@@ -818,8 +818,14 @@ async fn invoke_on_heap(
         crate::seat_process::Running::spawn
     };
     *spawn_attempted = true;
-    let spawned = spawn(cmd, lease, outputs)
-        .with_context(|| format!("spawn `{}` for seat {}", plan.argv[0], seat.key));
+    let spawned = spawn(cmd, lease, outputs).with_context(|| {
+        format!(
+            "spawn `{}` for seat {} in {}",
+            plan.argv[0],
+            seat.key,
+            inv.cwd.display()
+        )
+    });
     let mut running = if isolated.is_some() {
         spawned.map_err(resource)?
     } else {

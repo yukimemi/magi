@@ -81,6 +81,9 @@ pub use title::{ChatTitle, ContextView, DisplayContext, TitleSource, display_con
 #[path = "talk_external.rs"]
 pub mod external;
 
+#[path = "talk_workdir.rs"]
+mod workdir;
+
 /// Prefix on a turn magi wrote rather than an agent.
 const MAGI_NOTE: &str = "magi: ";
 
@@ -564,6 +567,16 @@ pub struct Talk {
     pub id: String,
     /// Repository this conversation is about.
     pub repo: PathBuf,
+    /// Main checkout of [`Self::repo`] (itself for a normal checkout), recorded
+    /// at creation and after each successful turn. A turn runs here once a
+    /// worktree `repo` is removed; `repo` stays the identity.
+    /// `#[serde(default)]`: [`SCHEMA`] stays put.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout: Option<PathBuf>,
+    /// Where turns run while [`Self::repo`] is gone (see `talk_workdir.rs`);
+    /// `None` means `repo`. `#[serde(default)]`: [`SCHEMA`] stays put.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workdir: Option<PathBuf>,
     /// Explicit configuration selected when this conversation was created.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     explicit_config: Option<PathBuf>,
@@ -674,7 +687,20 @@ impl Talk {
 
     /// Resolve the conversation's own configuration, independently of the caller.
     pub fn config(&self) -> Result<Config> {
-        Config::discover(&self.repo, self.explicit_config.as_deref()).map(|(cfg, _)| cfg)
+        Config::discover(self.present_dir(), self.explicit_config.as_deref()).map(|(cfg, _)| cfg)
+    }
+
+    /// [`Self::repo`] while it exists, else the fallback a turn moved to or the
+    /// recorded checkout: the same repository, for config and the title seat.
+    pub(crate) fn present_dir(&self) -> &Path {
+        if self.repo.is_dir() {
+            return &self.repo;
+        }
+        [self.workdir.as_deref(), self.checkout.as_deref()]
+            .into_iter()
+            .flatten()
+            .find(|dir| dir.is_dir())
+            .unwrap_or(&self.repo)
     }
 }
 
@@ -1214,6 +1240,8 @@ pub(crate) fn seeded_for_test(id: &str, repo: PathBuf) -> Talk {
         schema: SCHEMA,
         id: id.to_owned(),
         repo,
+        checkout: None,
+        workdir: None,
         explicit_config: None,
         agent: "test".to_owned(),
         status: TalkStatus::Open,
@@ -1767,6 +1795,8 @@ pub(crate) fn begin_with_id(
         pending_messages: Vec::new(),
         schema: SCHEMA,
         id,
+        checkout: workdir::checkout_of(&repo),
+        workdir: None,
         repo,
         explicit_config,
         agent: spec.id.clone(),
@@ -3487,12 +3517,26 @@ async fn turn(
             max_age: turn_timeout(cfg).mul_f64(0.9),
         })
     });
-    let mut outcome = None;
     let mut fell_back_from: Option<String> = None;
+    // A removed worktree runs the turn in the same repository's main checkout;
+    // `talk.repo` stays the chat's identity. Unresolvable fails the turn.
+    let queue = home
+        .as_ref()
+        .map(|home| crate::queue::Queue::at(home.join("queue")));
+    let workdir = workdir::resolve(talk, queue.as_ref(), &cfg.repos.roots);
+    let moved = workdir
+        .as_ref()
+        .ok()
+        .and_then(|dir| workdir::settle(talk, dir));
+    let mut outcome = workdir
+        .as_ref()
+        .err()
+        .map(|why| Err(anyhow::anyhow!("{why}")));
     // What the conversation looked like after the first agent's failed try,
     // so an exhausted chain leaves exactly what a single failed seat would.
     let mut first_try: Option<(String, SeatState)> = None;
     for (n, spec) in chain.iter().enumerate() {
+        let Ok(dir) = &workdir else { break };
         if n > 0 {
             if first_try.is_none() {
                 first_try = Some((talk.agent.clone(), talk.seat.clone()));
@@ -3510,7 +3554,7 @@ async fn turn(
             format!(
                 "{}\n\n# {input_label}\n\n{text}{last_note}",
                 briefing_for_policy(
-                    &talk.repo,
+                    dir,
                     &cfg.graph.language,
                     cfg.talk.allow_write,
                     cfg.talk.write_confirmation,
@@ -3525,7 +3569,7 @@ async fn turn(
             format!(
                 "{}\n\n{}\n\n# {input_label}\n\n{text}{last_note}",
                 briefing_for_policy(
-                    &talk.repo,
+                    dir,
                     &cfg.graph.language,
                     cfg.talk.allow_write,
                     cfg.talk.write_confirmation,
@@ -3592,6 +3636,10 @@ async fn turn(
         };
         body.push_str("\n\n# Direct execution for this turn\n\n");
         body.push_str(write_gate.instruction(cfg.talk.write_confirmation));
+        if let Some(moved) = &moved {
+            body.push_str("\n\n# Working directory\n\n");
+            body.push_str(moved);
+        }
         let attempt_stem = if n == 0 {
             stem.clone()
         } else {
@@ -3600,7 +3648,7 @@ async fn turn(
         let inv = Invocation {
             coordination: cfg.coordination.as_ref(),
             fetched_base: None,
-            cwd: &talk.repo,
+            cwd: dir,
             prompt: &body,
             timeout: turn_timeout(cfg),
             allow_write,
@@ -3681,8 +3729,8 @@ async fn turn(
     let _ = std::fs::remove_file(&hooks.stop);
     let (reply, failure) = match outcome {
         Err(e) => (
-            note(format!("could not run agent `{}`: {e}", talk.agent)),
-            Some(format!("could not run agent `{}`: {e}", talk.agent)),
+            note(format!("could not run agent `{}`: {e:#}", talk.agent)),
+            Some(format!("could not run agent `{}`: {e:#}", talk.agent)),
         ),
         // A stop is the operator's own decision, not a failure: keep whatever
         // the agent had said and say that it was stopped.
@@ -3840,6 +3888,9 @@ async fn turn(
                 });
             talk.turns.extend(posted);
         }
+        if let Some(moved) = &moved {
+            talk.turns.push(note(moved.clone()));
+        }
         if let Some(from) = fell_back_from.filter(|_| failure.is_none()) {
             // The switch persists: quota coming back does not move the chat
             // home, an operator's switch does.
@@ -3854,6 +3905,9 @@ async fn turn(
             talk.persona_dirty = false;
             talk.implementers_dirty = false;
             talk.posts_read_through = Some(prompt_turns);
+            if let Some(checkout) = workdir::checkout_of(&talk.repo) {
+                talk.checkout = Some(checkout);
+            }
         }
         let reply_start = talk.turns.len();
         if let Some(request) = talk.external_requests.iter_mut().find(|request| {
@@ -4550,6 +4604,8 @@ mod tests {
             schema: SCHEMA,
             id: "20260904-014455-ab12".to_owned(),
             repo: PathBuf::from("."),
+            checkout: None,
+            workdir: None,
             explicit_config: None,
             agent: agent.to_owned(),
             status: TalkStatus::Open,
@@ -4921,6 +4977,8 @@ mod tests {
             schema: SCHEMA,
             id: "20260904-014455-ab12".to_owned(),
             repo: tmp.path().to_owned(),
+            checkout: None,
+            workdir: None,
             explicit_config: None,
             agent: "sonnet".to_owned(),
             status: TalkStatus::Open,
@@ -8258,6 +8316,8 @@ mod tests {
                 schema: SCHEMA,
                 id: id.to_owned(),
                 repo: tmp.path().to_owned(),
+                checkout: None,
+                workdir: None,
                 explicit_config: None,
                 agent: "mock".to_owned(),
                 status,
@@ -8334,6 +8394,109 @@ mod tests {
         let found = tasks_of(&queue, "20260904-014455-ab12");
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].id, mine.id);
+    }
+
+    /// Leave a mark in the directory the turn runs in, then answer.
+    const MARK: &str = "#!/bin/sh\ncat >/dev/null\ntouch ran-here\nprintf 'ok\\n'\n";
+
+    fn moved_notes(talk: &Talk) -> usize {
+        talk.turns
+            .iter()
+            .filter(|t| t.body.contains("is gone; running in"))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn a_removed_worktree_runs_in_the_recorded_checkout_and_keeps_its_identity() {
+        let (tmp, talks) = store();
+        let cfg = config(mock_agent(tmp.path(), MARK, BTreeMap::new()));
+        let wt = tmp.path().join("wt");
+        let main = tmp.path().join("main");
+        std::fs::create_dir(&wt).unwrap();
+        std::fs::create_dir(&main).unwrap();
+        let mut talk = begin(&talks, &cfg, wt.clone(), None).expect("begin");
+        let repo = talk.repo.clone();
+        talk.checkout = Some(main.clone());
+        talks.put(&mut talk).unwrap();
+        std::fs::remove_dir(&wt).unwrap();
+
+        let lease = talks.claim_turn(&talk.id).unwrap().expect("lease");
+        say(&lease, &mut talk, &talks, &cfg, "hello", Vec::new())
+            .await
+            .expect("the turn runs in the checkout");
+        assert!(main.join("ran-here").is_file());
+        let saved = talks.get(&talk.id).unwrap();
+        assert_eq!(saved.repo, repo, "the chat's identity stays the worktree");
+        assert_eq!(saved.workdir.as_deref(), Some(main.as_path()));
+        assert_eq!(moved_notes(&saved), 1);
+        assert_eq!(saved.turns.last().unwrap().body, "ok");
+
+        // Membership still keys on `Talk::repo`: a task recorded against the
+        // worktree path stays this chat's, and the next turn adds no note.
+        let queue = Queue::at(tmp.path().join("queue"));
+        let mut task = Task::new("x".into(), "x".into(), repo.clone(), Source::Human);
+        task.chat = Some(talk.id.clone());
+        queue.put(&mut task).unwrap();
+        let owned = tasks_of(&queue, &talk.id);
+        assert_eq!(owned.len(), 1);
+        assert_eq!(owned[0].repo, saved.repo);
+        say(&lease, &mut talk, &talks, &cfg, "again", Vec::new())
+            .await
+            .expect("second turn");
+        let saved = talks.get(&talk.id).unwrap();
+        assert_eq!(moved_notes(&saved), 1);
+        assert_eq!(saved.repo, repo);
+    }
+
+    #[tokio::test]
+    async fn an_existing_repo_runs_in_place_and_records_its_checkout() {
+        let (tmp, talks) = store();
+        let cfg = config(mock_agent(tmp.path(), MARK, BTreeMap::new()));
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let mut talk = begin(&talks, &cfg, repo.clone(), None).expect("begin");
+        assert_eq!(talk.checkout.as_ref(), Some(&talk.repo));
+        let lease = talks.claim_turn(&talk.id).unwrap().expect("lease");
+        say(&lease, &mut talk, &talks, &cfg, "hello", Vec::new())
+            .await
+            .expect("turn");
+        assert!(repo.join("ran-here").is_file());
+        let saved = talks.get(&talk.id).unwrap();
+        assert_eq!(saved.workdir, None);
+        assert_eq!(moved_notes(&saved), 0);
+    }
+
+    #[tokio::test]
+    async fn an_unresolvable_working_directory_fails_the_turn_explicitly() {
+        let (tmp, talks) = store();
+        let cfg = config(mock_agent(tmp.path(), MARK, BTreeMap::new()));
+        let wt = tmp.path().join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let mut talk = begin(&talks, &cfg, wt.clone(), None).expect("begin");
+        assert_eq!(talk.checkout, None, "a plain directory is no checkout");
+        std::fs::remove_dir(&wt).unwrap();
+
+        let lease = talks.claim_turn(&talk.id).unwrap().expect("lease");
+        let err = say(&lease, &mut talk, &talks, &cfg, "hello", Vec::new())
+            .await
+            .expect_err("nothing to run in");
+        let missing = talk.repo.display().to_string();
+        assert!(err.to_string().contains(&missing), "{err:#}");
+        assert!(
+            err.to_string().contains("no checkout was recorded"),
+            "{err:#}"
+        );
+        let saved = talks.get(&talk.id).unwrap();
+        assert!(
+            saved
+                .turns
+                .last()
+                .unwrap()
+                .body
+                .contains("no longer exists"),
+            "the owner sees why"
+        );
+        assert!(!tmp.path().join("ran-here").exists());
     }
 
     #[test]

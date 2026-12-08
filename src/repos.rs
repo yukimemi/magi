@@ -179,7 +179,7 @@ fn collect(dir: &Path, depth: u32, seen: &mut HashSet<PathBuf>, out: &mut Vec<Ca
 /// would never succeed. This is also what makes a normal checkout and one of
 /// its own linked worktrees collapse to a single [`Candidate`] in [`collect`]
 /// rather than competing as if they were two different repositories.
-fn main_checkout(dir: &Path) -> Option<PathBuf> {
+pub(crate) fn main_checkout(dir: &Path) -> Option<PathBuf> {
     let dot_git = dir.join(".git");
     if dot_git.is_dir() {
         return (!crate::repo_clone::acquisition_incomplete(dir)).then(|| dir.to_path_buf());
@@ -187,7 +187,8 @@ fn main_checkout(dir: &Path) -> Option<PathBuf> {
     let contents = std::fs::read_to_string(&dot_git).ok()?;
     let gitdir = contents.strip_prefix("gitdir:")?.trim();
     // `<main>/.git/worktrees/<id>` -> `<main>/.git/worktrees` -> `<main>/.git`.
-    let git_dir = PathBuf::from(gitdir).parent()?.parent()?.to_path_buf();
+    // A relative `gitdir` (`extensions.relativeWorktrees`) is relative to `dir`.
+    let git_dir = dir.join(gitdir).parent()?.parent()?.to_path_buf();
     if git_dir.file_name()?.to_str()? != ".git" {
         return None;
     }
