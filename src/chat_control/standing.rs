@@ -142,6 +142,54 @@ fn read_streak(cause_dir: &Path) -> Option<Streak> {
     serde_json::from_slice(&std::fs::read(cause_dir.join("streak.json")).ok()?).ok()
 }
 
+enum Prior {
+    Current(Streak),
+    Legacy(Stop),
+}
+
+impl Prior {
+    fn stop(&self) -> &Stop {
+        match self {
+            Self::Current(streak) => &streak.stop,
+            Self::Legacy(stop) => stop,
+        }
+    }
+
+    fn streak(self, head: Option<&str>) -> Streak {
+        match self {
+            Self::Current(streak) => streak,
+            Self::Legacy(stop) => Streak {
+                stop,
+                // A readable head now does not prove progress since the
+                // legacy reservation, which recorded no historical head.
+                head: head.map(str::to_owned),
+                count: 1,
+            },
+        }
+    }
+}
+
+fn prior_streak(dir: &Path, stop: &Stop) -> Result<Option<Prior>> {
+    // Older versions reserved the cause by writing a bare Stop before dispatch.
+    // Check that reservation even after a newer streak has been saved.
+    let legacy =
+        match std::fs::read(dir.join("stop.json")) {
+            Ok(bytes) => Some(serde_json::from_slice::<Stop>(&bytes).context(
+                "unreadable legacy standing recovery reservation; inspect before retrying",
+            )?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(error).context(
+                    "unreadable legacy standing recovery reservation; inspect before retrying",
+                );
+            }
+        };
+    ensure!(legacy.as_ref() != Some(stop), EXACT_REPEAT);
+    Ok(read_streak(dir)
+        .map(Prior::Current)
+        .or_else(|| legacy.map(Prior::Legacy)))
+}
+
 fn write_streak(cause_dir: &Path, streak: &Streak) -> Result<()> {
     let tmp = cause_dir.join("streak.json.tmp");
     std::fs::write(&tmp, serde_json::to_vec(streak)?)?;
@@ -197,8 +245,14 @@ fn refused(home: &Path, task: &Task, stop: &Stop) -> bool {
     };
     let dir = cause_dir(home, &task.id, &cause);
     occurrence_dir(&dir, stop).is_ok_and(|occurrence| occurrence.exists())
-        || read_streak(&dir)
-            .is_some_and(|prior| advance(Some(prior), stop, retained_head(home, task)).is_err())
+        || match prior_streak(&dir, stop) {
+            Ok(Some(prior)) => {
+                let head = retained_head(home, task);
+                advance(Some(prior.streak(head.as_deref())), stop, head).is_err()
+            }
+            Ok(None) => false,
+            Err(_) => true,
+        }
 }
 
 /// [`refused`] for the task's current stop.
@@ -213,8 +267,9 @@ pub(crate) fn recurrence_key(home: &Path, task: &Task) -> Option<String> {
         return None;
     }
     let stop = Stop::of(task)?;
-    let prior = read_streak(&cause_dir(home, &task.id, &cause(task, &stop).ok()?))?;
-    if prior.stop == stop {
+    let dir = cause_dir(home, &task.id, &cause(task, &stop).ok()?);
+    let prior = prior_streak(&dir, &stop).ok()??;
+    if prior.stop() == &stop {
         return None;
     }
     Some(format!(
@@ -387,7 +442,7 @@ pub(crate) fn briefing(source: &Source) -> String {
     if !scope.refused.is_empty() {
         let _ = write!(
             text,
-            "\nStanding recovery refuses for: {}. This exact stop was already acted on, or its cause stopped {LOOP_LIMIT} times in a row with no new run or retained head. Report the loop and ask the owner; do not act again.",
+            "\nStanding recovery refuses for: {}. This exact stop was already acted on, a prior reservation cannot be read, or its cause stopped {LOOP_LIMIT} times in a row with no new run or retained head. Report the loop and ask the owner; do not act again.",
             scope.refused.join(", ")
         );
     }
@@ -728,7 +783,13 @@ pub(super) async fn execute(
     let streak = if goal_operation {
         None
     } else {
-        let streak = advance(read_streak(&dir), &report.stop, retained_head(home, &task))?;
+        let prior = prior_streak(&dir, &report.stop)?;
+        let head = retained_head(home, &task);
+        let streak = advance(
+            prior.map(|prior| prior.streak(head.as_deref())),
+            &report.stop,
+            head,
+        )?;
         std::fs::create_dir_all(&dir)?;
         Some(streak)
     };
