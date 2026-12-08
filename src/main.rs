@@ -570,6 +570,10 @@ enum Command {
         /// Omit to create a new inquiry on each invocation.
         #[arg(long, conflicts_with_all = ["wait", "thread", "settle"])]
         request: Option<String>,
+        /// This inquiry can wait until the exact linked prerequisite task finishes.
+        /// Display only; never use for independent consent or authorization.
+        #[arg(long, conflicts_with_all = ["wait", "thread", "settle"])]
+        defer_until_task: Option<String>,
         /// An answer to offer; repeat for more. Omit for a free-text reply.
         ///
         /// With `--thread`, replaces the question's choices wholesale rather
@@ -829,6 +833,14 @@ enum ControlCmd {
     },
     /// Reconcile an uncertain task-local effect without replaying it.
     ReconcileDecision { inquiry: String },
+    /// On explicit owner request, defer an existing unanswered decision or clear its deferral.
+    DecisionPrerequisite {
+        /// Full inquiry ID.
+        inquiry: String,
+        /// Full linked prerequisite task ID. Omit to restore actionable display.
+        #[arg(long = "until-task")]
+        task: Option<String>,
+    },
     /// Explicitly confirm no effect remains, including accepted legacy choices.
     SettleDecision {
         inquiry: String,
@@ -2400,6 +2412,7 @@ async fn dispatch(command: Command) -> Result<()> {
             summary,
             detail,
             request,
+            defer_until_task,
             choices,
             actions,
             timeout,
@@ -2415,6 +2428,7 @@ async fn dispatch(command: Command) -> Result<()> {
                 summary,
                 detail,
                 request,
+                defer_until_task,
                 choices,
                 actions,
                 timeout,
@@ -3114,6 +3128,7 @@ struct AskArgs {
     summary: Option<String>,
     detail: Option<String>,
     request: Option<String>,
+    defer_until_task: Option<String>,
     choices: Vec<String>,
     actions: Vec<String>,
     timeout: Option<u64>,
@@ -3144,6 +3159,7 @@ async fn ask_cmd(args: AskArgs) -> Result<()> {
         summary,
         detail,
         request,
+        defer_until_task,
         choices,
         actions,
         timeout,
@@ -3222,11 +3238,20 @@ async fn ask_cmd(args: AskArgs) -> Result<()> {
             );
             let request = request
                 .unwrap_or_else(|| magi::rng::SplitMix64::new(magi::rng::entropy()).uuid_v4());
-            let inquiry = magi::task_inquiry::Outbox::at(&home).file_for_occurrence(
+            let prerequisite = defer_until_task
+                .as_deref()
+                .map(|id| {
+                    let dependency = queue.get(id)?;
+                    anyhow::ensure!(dependency.id == id, "give the full prerequisite task ID");
+                    magi::task_decision::DecisionPrerequisite::capture(task, &dependency)
+                        .context("prerequisite is not linked to the current blocking episode")
+                })
+                .transpose()?;
+            let inquiry = magi::task_inquiry::Outbox::at(&home).file_with_prerequisite(
                 task,
                 (task.id != run).then(|| run.clone()),
                 format!("{node}:{seat}:{run}"),
-                &request,
+                (&request, prerequisite),
                 &summary,
                 &detail,
             )?;
@@ -3237,6 +3262,10 @@ async fn ask_cmd(args: AskArgs) -> Result<()> {
             return Ok(());
         }
     }
+    anyhow::ensure!(
+        defer_until_task.is_none(),
+        "--defer-until-task requires a task inquiry"
+    );
 
     let budget = std::time::Duration::from_secs(timeout.unwrap_or(cfg.graph.answer_timeout));
     // Refused here, at filing time, so a typo cannot become a question whose
@@ -4654,6 +4683,9 @@ async fn task_cmd_inner(command: TaskCmd, q: Queue) -> Result<()> {
                 ControlCmd::GrantRepair { request } => cc::Operation::GrantRepair { request },
                 ControlCmd::ReconcileDecision { inquiry } => {
                     cc::Operation::ReconcileDecision { inquiry }
+                }
+                ControlCmd::DecisionPrerequisite { inquiry, task } => {
+                    cc::Operation::DecisionPrerequisite { inquiry, task }
                 }
                 ControlCmd::SettleDecision {
                     inquiry,

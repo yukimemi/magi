@@ -219,6 +219,19 @@ impl Outbox {
         summary: &str,
         detail: &str,
     ) -> Result<Inquiry> {
+        self.file_with_prerequisite(task, run, source, (request, None), summary, detail)
+    }
+
+    /// File a new occurrence with an explicit display-only prerequisite.
+    pub fn file_with_prerequisite(
+        &self,
+        task: &crate::queue::Task,
+        run: Option<String>,
+        source: String,
+        (request, prerequisite): (&str, Option<crate::task_decision::DecisionPrerequisite>),
+        summary: &str,
+        detail: &str,
+    ) -> Result<Inquiry> {
         ensure!(!request.trim().is_empty(), "inquiry occurrence is empty");
         ensure!(!summary.trim().is_empty(), "inquiry summary is empty");
         ensure!(
@@ -277,6 +290,9 @@ impl Outbox {
             task.id,
             run.as_deref().unwrap_or("none")
         );
+        let mut decision =
+            crate::task_decision::Decision::awaiting(clean(summary).chars().take(240).collect());
+        decision.prerequisite = prerequisite;
         self.enqueue(Inquiry {
             schema: 1,
             id: id.clone(),
@@ -291,9 +307,7 @@ impl Outbox {
             evidence: None,
             created_at: Timestamp::now(),
             delivered_to: None,
-            decision: Some(crate::task_decision::Decision::awaiting(
-                clean(summary).chars().take(240).collect(),
-            )),
+            decision: Some(decision),
             delivery_error: None,
             archived: false,
         })
@@ -601,6 +615,67 @@ impl Outbox {
         Ok(())
     }
 
+    /// Annotate an existing unanswered inquiry's display timing without changing
+    /// any request, effect, delivery receipt, or lifecycle state.
+    pub(crate) fn set_prerequisite(
+        &self,
+        queue: &Queue,
+        chat: &str,
+        id: &str,
+        task: Option<&str>,
+    ) -> Result<()> {
+        let _execution = self.execution_claim(id)?;
+        let _lock = self.lock(id)?;
+        let mut inquiry = self.get(id)?;
+        ensure!(
+            inquiry.delivered_to.as_deref() == Some(chat) && !inquiry.archived,
+            "decision is not active in this chat"
+        );
+        let decision = inquiry
+            .decision
+            .as_mut()
+            .context("inquiry is informational")?;
+        ensure!(
+            decision.status == crate::task_decision::Status::AwaitingOwner
+                && decision.request.is_none(),
+            "only an unanswered decision can change display timing"
+        );
+        let prerequisite = if let Some(id) = task {
+            let origin = queue.get(&inquiry.task)?;
+            let dependency = queue.get(id)?;
+            ensure!(dependency.id == id, "give the full prerequisite task ID");
+            ensure!(
+                origin.id == inquiry.task
+                    && origin.repo == inquiry.repo
+                    && inquiry
+                        .run
+                        .as_ref()
+                        .is_none_or(|run| origin.execution_run(run))
+                    && origin
+                        .reassignments
+                        .last()
+                        .is_none_or(|r| inquiry.created_at > r.at),
+                "decision targets an earlier task assignment"
+            );
+            ensure!(
+                !origin.blocked_by.iter().any(|b| b == &inquiry.id
+                    || inquiry.key.strip_prefix("question:") == Some(b.as_str())),
+                "task is blocked on this decision itself"
+            );
+            Some(
+                crate::task_decision::DecisionPrerequisite::capture(&origin, &dependency)
+                    .context("prerequisite is not linked to the current blocking episode")?,
+            )
+        } else {
+            None
+        };
+        if decision.prerequisite != prerequisite {
+            decision.prerequisite = prerequisite;
+            self.save(&inquiry)?;
+        }
+        Ok(())
+    }
+
     /// Explicit settlement belongs to the owning task chat. Replacement must
     /// already exist and have the same task/repository; it executes nothing.
     /// Undelivered ownerless imports may be settled from any authorized chat
@@ -784,6 +859,83 @@ mod tests {
             PathBuf::from("/repo"),
             Source::Human,
         )
+    }
+
+    #[test]
+    fn existing_inquiry_can_be_deferred_without_replacing_or_settling_it() {
+        use crate::chat_status::{Goals, Inventory, Kind};
+        let dir = tempfile::tempdir().unwrap();
+        let queue = Queue::at(dir.path().join("queue"));
+        let outbox = Outbox::at(dir.path());
+        let mut origin = task();
+        origin.chat = Some("chat-a".into());
+        let mut repair = task();
+        repair.chat = origin.chat.clone();
+        queue.put(&mut repair).unwrap();
+        origin.block(vec![repair.id.clone()], Some("repair required".into()));
+        queue.put(&mut origin).unwrap();
+        let mut saved = outbox
+            .file(&origin, None, "s".into(), "Policy?", "detail")
+            .unwrap();
+        saved.delivered_to = origin.chat.clone();
+        outbox.save(&saved).unwrap();
+        let status = || {
+            Inventory::collect(dir.path(), &[origin.clone(), repair.clone()], &[]).status_of(
+                "chat-a",
+                true,
+                Goals::default(),
+                false,
+            )
+        };
+        assert_eq!(status().kind, Kind::NeedsOwner);
+        assert!(
+            outbox
+                .set_prerequisite(&queue, "chat-b", &saved.id, Some(&repair.id))
+                .is_err()
+        );
+        assert!(
+            outbox
+                .set_prerequisite(&queue, "chat-a", &saved.id, Some(&origin.id))
+                .is_err()
+        );
+        assert_eq!(outbox.get(&saved.id).unwrap(), saved);
+
+        outbox
+            .set_prerequisite(&queue, "chat-a", &saved.id, Some(&repair.id))
+            .unwrap();
+        let deferred = status();
+        assert_eq!((deferred.kind, deferred.owner_count), (Kind::Waiting, 0));
+        assert!(
+            deferred
+                .details
+                .iter()
+                .any(|d| d.role == "deferred_decision")
+        );
+        let mut annotated = outbox.get(&saved.id).unwrap();
+        assert!(
+            annotated
+                .decision
+                .as_mut()
+                .unwrap()
+                .prerequisite
+                .take()
+                .is_some()
+        );
+        assert_eq!(annotated, saved);
+
+        outbox
+            .set_prerequisite(&queue, "chat-a", &saved.id, None)
+            .unwrap();
+        assert_eq!(status().kind, Kind::NeedsOwner);
+        assert_eq!(outbox.get(&saved.id).unwrap(), saved);
+        outbox
+            .update_decision(&saved.id, |d| d.accept("owner request"))
+            .unwrap();
+        assert!(
+            outbox
+                .set_prerequisite(&queue, "chat-a", &saved.id, Some(&repair.id))
+                .is_err()
+        );
     }
 
     #[test]
