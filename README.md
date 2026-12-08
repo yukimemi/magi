@@ -880,6 +880,31 @@ request. Use `goal update <id> --repo <path-or-name>` from a new owner request
 to change the target. If any retained task or run belongs elsewhere, the whole
 update is refused; create a separate goal instead of silently dropping links.
 
+A goal may also wait for read-only prerequisites outside its target repository.
+Use `--after-task <task-id>` and, for a Rust package release,
+`--after-crate <crate>@<version>` when establishing or updating it. For example,
+when a launcher repair must wait for work in a shared dependency and for its
+exact version to appear in crates.io:
+
+```sh
+magi task control goal establish --id restore-launcher \
+  --repo launcher --task "$launcher_task" --completion runs-merged \
+  --purpose "Restore launcher templates" \
+  --scope "Resume and repair the existing launcher task only" \
+  --condition "Launcher repair merged after dependency publication" \
+  --after-task "$dependency_task" --after-crate shared-template@0.13.0
+```
+
+Prerequisites do not grant authority over the referenced task, its runs, or
+its repository. They are distinct from the goal's own `--task` and `--run`
+targets. Only a fresh owner input can add prerequisites. The observer waits
+until all prerequisites are verified, including a non-yanked registry entry
+for an exact crate version; missing or unavailable evidence is not success.
+The goal then resumes its authorized work using the existing task controls,
+without spending automatic agent turns while the prerequisites are pending.
+Crate publication checks require `curl` on `PATH`; failed or unavailable
+registry lookups leave the goal waiting rather than releasing it.
+
 Guarded goal transitions advance per-goal revisions. Whole-conversation saves
 retain missing goals and prefer durable state at equal or newer revisions, so
 a stale reply cannot erase progress, execution receipts or an owner's stop.

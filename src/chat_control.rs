@@ -3504,6 +3504,8 @@ mod goal_admission_tests {
                 tasks: vec![task.id.clone()],
                 runs: vec![],
                 watches: vec![],
+                after_tasks: vec![],
+                after_crates: vec![],
             },
         )
         .await
