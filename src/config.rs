@@ -533,9 +533,9 @@ pub struct Graph {
     /// answered, otherwise the initial vote.
     ///
     /// Off by default (owner decision, 2026-12-07): with `land_approval` off,
-    /// internal review objections are evidence carried into the PR body and
-    /// the follow-up tasks (`file_followups`), not a reason to stop. Turn it on
-    /// to have them reach a human before an unattended merge.
+    /// internal review objections are evidence carried into the PR body, not
+    /// a reason to stop. Turn it on to have them reach a human before an
+    /// unattended merge.
     ///
     /// `land_approval` independently asks about every merge. With both controls
     /// off, new ordinary approvals are skipped. Neither control bypasses an
@@ -547,11 +547,14 @@ pub struct Graph {
     /// inquiries always route to chat; this value never selects a workflow.
     pub question_routing: bool,
     /// After a run's pull request merges, file the findings its last review
-    /// round left open as follow-up tasks (`crate::followup`) instead of
-    /// letting them vanish with the merge: every Major-or-above finding, and
-    /// every finding of a seat whose final vote was reject. Other Minor/Nit
-    /// findings are only listed in the pull-request comment. Does not affect
-    /// whether the merge happens. On; best-effort, a failure is a run event.
+    /// round left open as follow-up tasks (`crate::followup`): every
+    /// Major-or-above finding, and every finding of a seat whose final vote was
+    /// reject. Other Minor/Nit findings are only listed in the pull-request
+    /// comment. Does not affect whether the merge happens.
+    ///
+    /// Off by default (owner decision, 2026-12-08): automatically filed tasks
+    /// piled up in the queue unattended. Best-effort when on; a failure is a
+    /// run event.
     pub file_followups: bool,
     /// After a run's pull request merges, release the follow-up tasks the
     /// merge approval's deputy filed held for that pull request
@@ -659,7 +662,7 @@ impl Default for Graph {
             land_approval: true,
             hold_contested_merge: false,
             question_routing: true,
-            file_followups: true,
+            file_followups: false,
             release_deputy_followups: true,
             answer_timeout: 86_400,
             incomplete_review: IncompleteReviewPolicy::Block,

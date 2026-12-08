@@ -2108,6 +2108,10 @@ fn settle_in(
             task.handed_off(detail)
         }
         RunStatus::VerifiedNoop => task.fail(detail, max_attempts),
+        // A review whose branch moved on the remote to somebody else's work
+        // (`graph::Runner::deliver_review_head`): nothing failed. Refund and
+        // retry; the retry reviews the new head.
+        RunStatus::Superseded if task.review_of.is_some() => task.stall(detail),
         other => task.fail((p.graph_stopped)(label(other), detail), max_attempts),
     }
 }
@@ -2985,6 +2989,120 @@ fn request_task_park(
     crate::worker::request(home, &job.key, crate::worker::Control::Park)
 }
 
+/// What `magi task stop` did.
+#[derive(Debug)]
+pub enum Stopped {
+    /// Nothing was executing the task: it is held (or closed as superseded)
+    /// already.
+    Settled(Task),
+    /// Something holds the task's claim. The request is recorded; the worker
+    /// parks at its next node boundary and settles it before it lets go of
+    /// the claim, so the task is never requeued in between.
+    Requested(Task),
+}
+
+/// `magi task stop`: stop a task without killing anything. An unclaimed task
+/// is held at once ([`crate::queue::STOPPED_BY_OWNER`]), or closed as
+/// discarded when `superseded_by` names its replacement. A claimed one gets a
+/// durable [`crate::queue::StopRequest`] that its worker honours whatever its
+/// liveness looks like from here, plus the scheduler's park control so a
+/// worker of an older executable generation parks as well (the next dispatch
+/// then settles the request before executing anything).
+pub async fn stop_task(
+    queue: &Queue,
+    home: &Path,
+    reference: &str,
+    superseded_by: Option<&str>,
+) -> Result<Stopped> {
+    let id = queue.resolve_id(reference)?;
+    let request = crate::queue::StopRequest::now(superseded_by.map(str::to_owned));
+    let claim = match queue.claim(&id) {
+        Ok(claim) => claim,
+        Err(e)
+            if e.is::<crate::queue::InstructionAdoptionPending>()
+                || e.chain().any(|c| c.is::<std::io::Error>()) =>
+        {
+            return Err(e.context("claim the task to stop it"));
+        }
+        Err(_) => {
+            queue.request_stop(&id, &request)?;
+            let key = format!("task:{id}");
+            match task_jobs(home) {
+                Ok(jobs) => {
+                    for job in jobs.iter().filter(|job| job.key == key) {
+                        if let Err(error) =
+                            request_task_park(home, job, crate::run::ParkCause::Operator)
+                        {
+                            tracing::warn!("task {id}: park control not delivered: {error:#}");
+                        }
+                    }
+                }
+                Err(error) => tracing::warn!("task {id}: workers unreadable: {error:#}"),
+            }
+            return Ok(Stopped::Requested(queue.get(&id)?));
+        }
+    };
+    queue.clear_stop(&id)?;
+    let mut task = queue.get(&id)?;
+    if task.status == TaskStatus::Done {
+        anyhow::ensure!(
+            superseded_by.is_some(),
+            "task {id} is already done; nothing to stop"
+        );
+        return Ok(Stopped::Settled(task));
+    }
+    if superseded_by.is_some() {
+        let task = crate::task_completion::close_claimed(
+            queue,
+            home,
+            (claim, task),
+            CompletionActor::Cli,
+            Some(request.reason()),
+            None,
+            true,
+        )
+        .await?;
+        return Ok(Stopped::Settled(task));
+    }
+    task.hold_manual(Some(request.reason()));
+    queue.put(&mut task)?;
+    Ok(Stopped::Settled(task))
+}
+
+/// Settle the owner's pending stop request for `id` while the caller holds
+/// the task's claim (see [`crate::queue::Task::honour_stop`]).
+fn settle_stop(queue: &Queue, home: &Path, id: &str) -> Result<()> {
+    let Some(request) = queue.stop_request(id)? else {
+        return Ok(());
+    };
+    let mut task = queue.get(id)?;
+    if task.honour_stop(&request, home) {
+        queue.put(&mut task)?;
+    }
+    queue.clear_stop(id)
+}
+
+/// Why a task worker's watcher parks its run: the scheduler's park control
+/// (with the cause it recorded) or the owner's `magi task stop`.
+fn park_requested(
+    home: &Path,
+    key: &str,
+    park_path: &Path,
+    stop_path: &Path,
+) -> Option<crate::run::ParkCause> {
+    if crate::worker::control(home, key).ok().flatten().is_some() {
+        return Some(
+            std::fs::read(park_path)
+                .ok()
+                .and_then(|body| serde_json::from_slice(&body).ok())
+                .unwrap_or(crate::run::ParkCause::Operator),
+        );
+    }
+    stop_path
+        .exists()
+        .then_some(crate::run::ParkCause::Operator)
+}
+
 /// Stop dispatch immediately; only an explicit park reaches existing workers.
 pub fn request_control(home: &Path, control: crate::worker::Control) -> Result<()> {
     if control == crate::worker::Control::Park {
@@ -3070,6 +3188,9 @@ pub async fn run_task_worker(home: &Path, payload: serde_json::Value) -> Result<
             }
         }
     };
+    // A stop the owner asked for before this worker started (an older
+    // generation may have parked for it) is settled before anything runs.
+    settle_stop(&queue, home, &request.task)?;
     let mut task = queue.get(&request.task)?;
     if !task.status.runnable()
         || (!request.standalone
@@ -3087,13 +3208,10 @@ pub async fn run_task_worker(home: &Path, payload: serde_json::Value) -> Result<
         let home = home.to_path_buf();
         let stop = stop.clone();
         let park_path = park_path.clone();
+        let stop_path = queue.stop_path(&task.id);
         tokio::spawn(async move {
             loop {
-                if crate::worker::control(&home, &key).ok().flatten().is_some() {
-                    let cause = std::fs::read(&park_path)
-                        .ok()
-                        .and_then(|body| serde_json::from_slice(&body).ok())
-                        .unwrap_or(crate::run::ParkCause::Operator);
+                if let Some(cause) = park_requested(&home, &key, &park_path, &stop_path) {
                     stop.park(cause);
                     // Publication of the control precedes delivery to the
                     // pause handle. Record delivery for observers.
@@ -3124,8 +3242,11 @@ pub async fn run_task_worker(home: &Path, payload: serde_json::Value) -> Result<
     let _ = watcher.await;
     let _ = std::fs::remove_file(park_path.with_extension("ack"));
     let _ = std::fs::remove_file(park_path);
+    // The run parked at a node boundary (or finished first). Settle the
+    // owner's stop while the claim is still ours, so nothing requeues it.
+    let stopped = settle_stop(&queue, home, &request.task);
     persist_cooldown(home, &quota).await?;
-    Ok(())
+    stopped
 }
 
 /// Launch the standalone task worker with a claim-to-reservation handoff.
@@ -6254,6 +6375,17 @@ async fn attempt(
             .unwrap_or(false),
         None => false,
     };
+    // A `magi review <branch>` task always reviews the branch's current head.
+    // An unfinished run is resumed while the branch tip is still its work
+    // (its own fixes on top included); a tip it does not hold is a fresh
+    // review of the new head, never a resume pinned to the old commit.
+    let head_move = match (&task.review_of, unfinished.as_deref(), previous.as_ref()) {
+        (Some(branch), Some(id), Some(run)) if run.id == id => {
+            // Boxed: `attempt`'s future is already near the test-thread stack.
+            Box::pin(review_head_moved(&repo, &config.merge.remote, branch, run)).await
+        }
+        _ => None,
+    };
     // An explicit `magi review <branch>` is reviewed whatever happens to the
     // branch unless an explicit implementer change requires fresh work. An
     // unfinished run of the same task still wins, so a retry resumes.
@@ -6263,6 +6395,7 @@ async fn attempt(
         review_branch,
         branch_exists,
         unfinished.as_deref(),
+        head_move.is_some(),
     );
     let retry_selected = task.replacement.is_some()
         && task.resumption.is_some()
@@ -6376,6 +6509,7 @@ async fn attempt(
     // No attempt is spent here.
     if let Some(run) = &task.disk_resume_run
         && starter != Starter::Resume(run.clone())
+        && head_move.is_none()
     {
         task.hold_manual(Some("Automatic recovery cannot resume the retained execution safely: the task's current settings would start a different run. Inspect its state and recovery approvals; no replacement competition was started.".into()));
         record(queue, task);
@@ -6463,7 +6597,8 @@ async fn attempt(
             let takeover = crate::handover::Takeover {
                 earlier: task.earlier_attempts().to_vec(),
                 home: crate::run::home(),
-                choice: take_divergence_answer(branch, &config.merge.remote, task),
+                choice: take_divergence_answer(branch, &config.merge.remote, task)
+                    .or_else(|| head_move.as_ref().and_then(|m| m.choice.clone())),
                 task_instruction: Some(instruction_for(task)),
             };
             Runner::review_taking_over(
@@ -6686,6 +6821,17 @@ async fn attempt(
             return Vec::new();
         }
     };
+    if let (Some(moved), Starter::Review(branch)) = (&head_move, &starter) {
+        runner.state.event(
+            "review-head",
+            format!(
+                "`{branch}` moved from {} (run {}) to {}; reviewing the current head instead of resuming",
+                crate::run::short_of(&moved.from),
+                crate::run::short_of(&moved.run),
+                crate::run::short_of(&moved.to),
+            ),
+        );
+    }
     if !matches!(starter, Starter::Resume(_))
         && let Some((mode, source)) = task.build_cache_override(&runner.state.config)
     {
@@ -7944,7 +8090,11 @@ fn review_retry_starter(
     branch: Option<&str>,
     exists: bool,
     unfinished: Option<&str>,
+    head_moved: bool,
 ) -> Starter {
+    if head_moved && let Some(branch) = &task.review_of {
+        return Starter::Review(branch.clone());
+    }
     if let Some(run) = previous
         && unfinished == Some(run.id.as_str())
         && run.reviewed_commits.is_some()
@@ -7959,6 +8109,70 @@ fn review_retry_starter(
         (None, None, Some(branch)) => Starter::Review(branch.clone()),
         _ => choose_starter(branch, exists, unfinished),
     }
+}
+
+/// A review task's branch tip that its unfinished run does not hold.
+#[derive(Debug)]
+struct ReviewHeadMove {
+    /// The run that reviewed the old head.
+    run: String,
+    /// That run's head.
+    from: String,
+    /// The branch tip now (the remote's, else the local one).
+    to: String,
+    /// Move the local branch onto the remote tip once the old run's worktree is
+    /// released, when the local ref is only that run's work.
+    choice: Option<crate::reconcile::Choice>,
+}
+
+/// Whether `branch` moved away from what the unfinished review `run` holds.
+/// `None` when it did not, or when that cannot be told (no review run of this
+/// branch, unreadable refs): the run is then resumed as before.
+///
+/// The tip is read from the remote after a successful fetch, else the local
+/// branch. It is still the run's work while `graph::holds_tip` says so: the
+/// run's own fixes on top, or a head the run held before its own base sync.
+async fn review_head_moved(
+    repo: &Path,
+    remote: &str,
+    branch: &str,
+    run: &RunState,
+) -> Option<ReviewHeadMove> {
+    let [candidate] = run.candidates.as_slice() else {
+        return None;
+    };
+    let reviews_branch = candidate.branch == branch
+        || (run.foreign_checkout.is_some() && run.pr_head.as_deref() == Some(branch));
+    if !crate::graph::is_review_run(run) || !reviews_branch {
+        return None;
+    }
+    let local_ref = |name: &str| format!("refs/heads/{name}");
+    let head = match crate::git::rev_parse(repo, &local_ref(&candidate.branch)).await {
+        Ok(head) => head,
+        Err(_) => crate::git::rev_parse(&candidate.worktree, "HEAD")
+            .await
+            .ok()?,
+    };
+    let origin = crate::graph::fetched_tip(repo, remote, branch).await;
+    let local = crate::git::rev_parse(repo, &local_ref(branch)).await.ok();
+    let tip = origin.clone().or_else(|| local.clone())?;
+    if crate::graph::holds_tip(repo, run, &head, &tip).await {
+        return None;
+    }
+    let choice = (origin.is_some()
+        && run.foreign_checkout.is_none()
+        && local.as_deref() == Some(head.as_str()))
+    .then(|| crate::reconcile::Choice {
+        side: crate::reconcile::Side::KeepRemote,
+        local: head.clone(),
+        origin: tip.clone(),
+    });
+    Some(ReviewHeadMove {
+        run: run.id.clone(),
+        from: head,
+        to: tip,
+        choice,
+    })
 }
 
 /// A retained review is valid only while its authored criteria still match.
@@ -8439,6 +8653,119 @@ mod tests {
         )
     }
 
+    /// A private home with its queue, and one queued task filed there.
+    fn stop_fixture() -> (tempfile::TempDir, Queue, Task) {
+        let home = tempfile::tempdir().unwrap();
+        let q = Queue::at(home.path().join("queue"));
+        let mut t = task();
+        q.put(&mut t).unwrap();
+        (home, q, t)
+    }
+
+    /// What the run reports when its worker's park reaches a node boundary.
+    fn parked_at_boundary(t: &mut Task) {
+        settle(
+            t,
+            Verdict {
+                status: RunStatus::Implementing,
+                left_pr: false,
+                quota_hit: false,
+                parked: true,
+                no_viable_candidates: false,
+            },
+            "parked after `implementing`",
+            3,
+        );
+    }
+
+    #[tokio::test]
+    async fn stopping_a_queued_task_holds_it_at_once() {
+        let (home, q, t) = stop_fixture();
+        let Stopped::Settled(held) = stop_task(&q, home.path(), &t.id, None).await.unwrap() else {
+            panic!("an unclaimed task is settled at once");
+        };
+        assert_eq!(held.status, TaskStatus::Held);
+        let stored = q.get(&t.id).unwrap();
+        assert_eq!(
+            stored.hold_reason.as_deref(),
+            Some(crate::queue::STOPPED_BY_OWNER)
+        );
+        assert!(stored.operator_held(), "only the owner releases it");
+        assert!(q.next_runnable().is_none());
+        assert!(q.stop_request(&t.id).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn stopping_a_running_task_parks_it_at_the_boundary_and_leaves_it_held() {
+        let (home, q, mut t) = stop_fixture();
+        t.start("20261208-100000-aaaa".to_owned());
+        q.put(&mut t).unwrap();
+        // Its worker holds the claim for the whole execution.
+        let claim = q.claim(&t.id).unwrap();
+        let Stopped::Requested(seen) = stop_task(&q, home.path(), &t.id, None).await.unwrap()
+        else {
+            panic!("a claimed task is asked, not rewritten");
+        };
+        assert_eq!(seen.status, TaskStatus::Running, "nothing is killed");
+        assert_eq!(
+            park_requested(
+                home.path(),
+                &format!("task:{}", t.id),
+                &home.path().join("no-park.json"),
+                &q.stop_path(&t.id),
+            ),
+            Some(crate::run::ParkCause::Operator),
+            "the worker's watcher parks the run at its next node boundary"
+        );
+        parked_at_boundary(&mut t);
+        assert!(t.status.runnable(), "a park alone would requeue the task");
+        q.put(&mut t).unwrap();
+        settle_stop(&q, home.path(), &t.id).unwrap();
+        drop(claim);
+        let stored = q.get(&t.id).unwrap();
+        assert_eq!(stored.status, TaskStatus::Held);
+        assert_eq!(
+            stored.hold_reason.as_deref(),
+            Some(crate::queue::STOPPED_BY_OWNER)
+        );
+        assert!(q.next_runnable().is_none(), "never requeued automatically");
+        assert!(q.stop_request(&t.id).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_superseded_review_is_closed_as_discarded_naming_its_successor() {
+        const NEW: &str = "20261208-110000-bbbb";
+        let closed_for_new = |t: &Task| {
+            let event = t.completion_history.last().expect("a completion");
+            t.status == TaskStatus::Done
+                && event.discard
+                && event.reason.as_deref().is_some_and(|r| r.contains(NEW))
+        };
+
+        let (home, q, t) = stop_fixture();
+        let Stopped::Settled(closed) = stop_task(&q, home.path(), &t.id, Some(NEW)).await.unwrap()
+        else {
+            panic!("an unclaimed review is closed at once");
+        };
+        assert!(closed_for_new(&closed), "{closed:?}");
+
+        let (home, q, mut t) = stop_fixture();
+        t.start("20261208-100000-aaaa".to_owned());
+        q.put(&mut t).unwrap();
+        let claim = q.claim(&t.id).unwrap();
+        assert!(matches!(
+            stop_task(&q, home.path(), &t.id, Some(NEW)).await.unwrap(),
+            Stopped::Requested(_)
+        ));
+        parked_at_boundary(&mut t);
+        q.put(&mut t).unwrap();
+        settle_stop(&q, home.path(), &t.id).unwrap();
+        drop(claim);
+        let stored = q.get(&t.id).unwrap();
+        assert!(closed_for_new(&stored), "{stored:?}");
+        assert!(q.next_runnable().is_none());
+    }
+
     #[test]
     fn dispatch_wait_aggregates_unique_skips_in_stable_count_order() {
         let skips = DispatchSkips::from([
@@ -8725,7 +9052,14 @@ mod tests {
         task.runs = vec![run.id.clone()];
         let unfinished = unfinished_run_with(&task.runs, task.short(), |_| Ok(run.clone()));
         assert_eq!(
-            review_retry_starter(&task, Some(&run), Some(branch), true, unfinished.as_deref()),
+            review_retry_starter(
+                &task,
+                Some(&run),
+                Some(branch),
+                true,
+                unfinished.as_deref(),
+                false
+            ),
             Starter::Resume(run.id.clone())
         );
         assert!(matches!(
@@ -8734,7 +9068,8 @@ mod tests {
                 Some(&run),
                 Some("different"),
                 true,
-                unfinished.as_deref()
+                unfinished.as_deref(),
+                false
             ),
             Starter::Review(_)
         ));
@@ -8744,19 +9079,161 @@ mod tests {
                 Some(&run),
                 Some(branch),
                 false,
-                unfinished.as_deref()
+                unfinished.as_deref(),
+                false
             ),
             Starter::Start
         );
         task.instruction.push_str(" changed criteria");
         assert!(matches!(
-            review_retry_starter(&task, Some(&run), Some(branch), true, unfinished.as_deref()),
+            review_retry_starter(
+                &task,
+                Some(&run),
+                Some(branch),
+                true,
+                unfinished.as_deref(),
+                false
+            ),
             Starter::Review(_)
         ));
         assert!(matches!(
-            review_retry_starter(&task, Some(&run), Some(branch), true, None),
+            review_retry_starter(&task, Some(&run), Some(branch), true, None, false),
             Starter::Review(_)
         ));
+    }
+
+    #[test]
+    fn a_review_task_whose_branch_moved_reviews_the_new_head_instead_of_resuming() {
+        let mut task = task();
+        task.review_of = Some("feat/x".into());
+        let mut run = run_state(RunStatus::Blocked);
+        run.task_instruction = Some(task.instruction.clone());
+        run.reviewed_commits = Some(vec!["old head".into()]);
+        run.candidates.push(crate::run::Candidate {
+            branch: "feat/x".into(),
+            ..candidate('A', "old head", false, None)
+        });
+        task.runs = vec![run.id.clone()];
+        let unfinished = unfinished_run_with(&task.runs, task.short(), |_| Ok(run.clone()));
+        assert_eq!(unfinished.as_deref(), Some(run.id.as_str()));
+        // Same head: the retry carries the unfinished run on.
+        assert_eq!(
+            review_retry_starter(&task, Some(&run), None, false, unfinished.as_deref(), false),
+            Starter::Resume(run.id.clone())
+        );
+        // Moved head: a fresh review of the branch, never the old run.
+        assert_eq!(
+            review_retry_starter(&task, Some(&run), None, false, unfinished.as_deref(), true),
+            Starter::Review("feat/x".into())
+        );
+        // Only a review task is redirected by a moved head.
+        task.review_of = None;
+        assert_eq!(
+            review_retry_starter(&task, Some(&run), None, false, unfinished.as_deref(), true),
+            Starter::Resume(run.id.clone())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_review_head_moves_only_when_the_branch_tip_is_not_the_runs_work() {
+        use crate::proc::Quiet as _;
+        let dir = tempfile::tempdir().unwrap();
+        let git = |cwd: &Path, args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .quiet()
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let commit = |repo: &Path, file: &str| {
+            std::fs::write(repo.join(file), file).unwrap();
+            git(repo, &["add", "-A"]);
+            git(repo, &["commit", "-q", "-m", file]);
+            git(repo, &["rev-parse", "HEAD"])
+        };
+        let origin = dir.path().join("origin.git");
+        let repo = dir.path().join("repo");
+        git(
+            dir.path(),
+            &[
+                "init",
+                "-q",
+                "--bare",
+                "-b",
+                "main",
+                origin.to_str().unwrap(),
+            ],
+        );
+        git(
+            dir.path(),
+            &["init", "-q", "-b", "main", repo.to_str().unwrap()],
+        );
+        git(&repo, &["config", "user.name", "t"]);
+        git(&repo, &["config", "user.email", "t@example.com"]);
+        commit(&repo, "README");
+        git(
+            &repo,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        git(&repo, &["push", "-q", "origin", "main"]);
+        git(&repo, &["checkout", "-q", "-b", "feat/x"]);
+        commit(&repo, "work");
+        git(&repo, &["push", "-q", "origin", "feat/x"]);
+        // The run's own fix on top of the reviewed head, not pushed yet.
+        let fixed = commit(&repo, "fix");
+        let mut run = run_state(RunStatus::Blocked);
+        run.reviewed_commits = Some(vec!["work".into()]);
+        run.candidates.push(Candidate {
+            branch: "feat/x".into(),
+            worktree: repo.clone(),
+            ..candidate('A', "work", false, None)
+        });
+        assert!(
+            review_head_moved(&repo, "origin", "feat/x", &run)
+                .await
+                .is_none(),
+            "the run's own fixes on top keep the run"
+        );
+
+        // Somebody force-pushes different work over the branch.
+        git(&repo, &["checkout", "-q", "--detach", "main"]);
+        let theirs = commit(&repo, "theirs");
+        git(
+            &repo,
+            &["push", "-q", "-f", "origin", "HEAD:refs/heads/feat/x"],
+        );
+        git(&repo, &["checkout", "-q", "feat/x"]);
+        let moved = review_head_moved(&repo, "origin", "feat/x", &run)
+            .await
+            .expect("the branch moved to work the run does not hold");
+        assert_eq!(
+            (moved.from.as_str(), moved.to.as_str()),
+            (fixed.as_str(), theirs.as_str())
+        );
+        assert_eq!(
+            moved.choice,
+            Some(crate::reconcile::Choice {
+                side: crate::reconcile::Side::KeepRemote,
+                local: fixed.clone(),
+                origin: theirs.clone(),
+            }),
+            "the local ref is only the old run's work, so it follows the remote"
+        );
+
+        // A branch only on this machine is read locally: still the run's head.
+        git(&repo, &["push", "-q", "origin", "--delete", "feat/x"]);
+        assert!(
+            review_head_moved(&repo, "origin", "feat/x", &run)
+                .await
+                .is_none()
+        );
     }
 
     #[test]
@@ -10366,6 +10843,29 @@ mod tests {
             assert_eq!(t.status, want, "task status after {}", label(run));
             assert_eq!(t.attempts, attempts, "attempts after {}", label(run));
         }
+    }
+
+    #[test]
+    fn a_superseded_review_is_retried_on_the_new_head_without_spending_an_attempt() {
+        let superseded = Verdict {
+            status: RunStatus::Superseded,
+            left_pr: false,
+            parked: false,
+            quota_hit: false,
+            no_viable_candidates: false,
+        };
+        let mut review = task();
+        review.review_of = Some("feat/x".into());
+        review.start("20260902-000000-aaaa".to_owned());
+        settle(&mut review, superseded, "branch moved", 1);
+        assert_eq!((review.status, review.attempts), (TaskStatus::Failed, 0));
+        assert!(review.status.runnable());
+
+        // Anything else that ends superseded keeps the ordinary charge.
+        let mut other = task();
+        other.start("20260902-000000-aaaa".to_owned());
+        settle(&mut other, superseded, "why", 1);
+        assert_eq!(other.attempts, 1);
     }
 
     #[test]

@@ -50,7 +50,9 @@ pub struct Filing {
 }
 
 impl Filing {
-    fn into_task(self) -> Task {
+    /// The task this filing would store, with its id already minted.
+    #[must_use]
+    pub fn into_task(self) -> Task {
         let mut task = Task::new(self.title, self.instruction, self.repo, self.source);
         task.issue = self.issue;
         task.sources = self.sources;
@@ -96,7 +98,19 @@ pub fn file(
     filing: Filing,
     force_local: bool,
 ) -> Result<Filed> {
-    let mut task = filing.into_task();
+    file_task(queue, home, now, own_pid, filing.into_task(), force_local)
+}
+
+/// [`file`] for a task already built with [`Filing::into_task`], when the
+/// caller needs its id (or a dependency) before it is stored.
+pub fn file_task(
+    queue: &Queue,
+    home: &Path,
+    now: Timestamp,
+    own_pid: u32,
+    mut task: Task,
+    force_local: bool,
+) -> Result<Filed> {
     let chat_cfg = if force_local {
         None
     } else {

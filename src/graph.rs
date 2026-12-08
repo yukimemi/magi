@@ -2221,7 +2221,10 @@ impl Runner {
         if self.state.base_sync_blocked() {
             self.sync_to_base().await?;
             if !self.state.base_sync_blocked()
-                && self.state.status != RunStatus::AlreadyInBase
+                && !matches!(
+                    self.state.status,
+                    RunStatus::AlreadyInBase | RunStatus::Superseded
+                )
                 && !self.resource_halt()?
             {
                 self.finish_after_tally().await?;
@@ -2575,18 +2578,24 @@ impl Runner {
         if self.hold_base_sync().await? || self.resource_halt()? {
             return Ok(());
         }
-        if self.state.status == RunStatus::AlreadyInBase {
+        if matches!(
+            self.state.status,
+            RunStatus::AlreadyInBase | RunStatus::Superseded
+        ) {
             return Ok(());
         }
         self.review_loop().await?;
-        if self.resource_halt()? {
+        if self.resource_halt()? || self.state.status == RunStatus::Superseded {
             return Ok(());
         }
         self.sync_to_base().await?;
         if self.hold_base_sync().await? || self.resource_halt()? {
             return Ok(());
         }
-        if self.state.status == RunStatus::AlreadyInBase {
+        if matches!(
+            self.state.status,
+            RunStatus::AlreadyInBase | RunStatus::Superseded
+        ) {
             return Ok(());
         }
         self.gate().await?;
@@ -5927,7 +5936,10 @@ impl Runner {
     /// afterwards a no-op instead of a second attempt at the same wall. A
     /// push failure ends the same way.
     async fn sync_to_base(&mut self) -> Result<()> {
-        if self.state.status == RunStatus::AlreadyInBase {
+        if matches!(
+            self.state.status,
+            RunStatus::AlreadyInBase | RunStatus::Superseded
+        ) {
             return Ok(());
         }
         self.hold_base_sync().await?;
@@ -6254,8 +6266,17 @@ impl Runner {
             // before pushing it (only the fresh-rebase arm below pushes).
             // Publish it now, so the plain push at PR time is not refused as
             // a non-fast-forward. A run already holding a recorded conflict
-            // never reaches here; that case is out of scope.
-            let conflict = self.publish_resumed_rebase(&winner.branch, &head).await;
+            // never reaches here; that case is out of scope. A review-only
+            // `--merge none` run delivers its head to the reviewed branch
+            // instead, and stops superseded when that branch moved away.
+            let conflict = if delivers_review_fixes(&self.state) {
+                if !self.deliver_review_head(&winner.branch, &head).await? {
+                    return Ok(());
+                }
+                None
+            } else {
+                self.publish_resumed_rebase(&winner.branch, &head).await
+            };
             if let Some(why) = &conflict {
                 self.state.status = RunStatus::Blocked;
                 self.state.event("land", why.clone());
@@ -6389,6 +6410,13 @@ impl Runner {
         } else {
             None
         };
+        if delivers_review_fixes(&self.state)
+            && let Some(theirs) = &remote_tip
+            && !holds_tip(&repo, &self.state, &head, theirs).await
+        {
+            self.stop_superseded(&branch_tracking, theirs)?;
+            return Ok(());
+        }
         // A remote tip this branch does not contain is somebody else's work:
         // rebasing would leave a local tip that can never be pushed. Stop
         // before touching anything and say so.
@@ -6593,6 +6621,147 @@ impl Runner {
                 "{branch} is rebased locally but could not be pushed: {e:#}"
             )),
         }
+    }
+
+    /// Deliver a review-only `--merge none` run's `head` to the branch it
+    /// reviewed, so the branch the owner named holds exactly what was reviewed
+    /// and fixed. Returns `false` when the run stopped as
+    /// [`RunStatus::Superseded`].
+    ///
+    /// - **The branch is on the remote**: a normal push. A remote tip `head`
+    ///   does not descend from but [`holds_tip`] still calls this run's own (a
+    ///   head it held before its own base sync rewrote it) is pushed over with
+    ///   a lease pinned to that tip. Any other remote tip is somebody else's
+    ///   work: the run stops superseded instead of rebasing over it, and a
+    ///   retry of the task reviews the new head.
+    /// - **Local only**: the local ref is fast-forwarded with `git branch -f`,
+    ///   which git refuses for a branch checked out elsewhere; never moved
+    ///   otherwise.
+    /// - An unreadable remote or a push refused for another reason leaves the
+    ///   fixes local and says so; the next delivery tries again.
+    ///
+    /// Boxed: it is awaited inside `sync_to_base`, `merge_inner` and the
+    /// review loop, whose futures must not grow by its git state machine.
+    fn deliver_review_head<'a>(
+        &'a mut self,
+        branch: &'a str,
+        head: &'a str,
+    ) -> impl Future<Output = Result<bool>> + 'a {
+        Box::pin(self.deliver_review_head_inner(branch, head))
+    }
+
+    async fn deliver_review_head_inner(&mut self, branch: &str, head: &str) -> Result<bool> {
+        let repo = self.state.repo.clone();
+        let remote = self.state.config.merge.remote.clone();
+        let tracking = format!("{remote}/{branch}");
+        match git::remote_has_branch(&repo, &remote, branch).await {
+            Err(e) => {
+                self.state.event(
+                    REVIEW_PUSH,
+                    format!(
+                        "could not read {remote}: {e:#}; the fixes stay on the local `{branch}`"
+                    ),
+                );
+            }
+            Ok(false) => {
+                let Ok(local) = git::rev_parse(&repo, &format!("refs/heads/{branch}")).await else {
+                    return Ok(true);
+                };
+                if local == head {
+                    return Ok(true);
+                }
+                let message = if git::is_ancestor(&repo, &local, head).await {
+                    let out = git::git_raw(&repo, &["branch", "-f", branch, head]).await?;
+                    if out.ok() {
+                        format!(
+                            "fast-forwarded the local `{branch}` {} -> {}",
+                            short(&local),
+                            short(head)
+                        )
+                    } else {
+                        format!(
+                            "could not fast-forward the local `{branch}`: {}",
+                            out.stderr.trim()
+                        )
+                    }
+                } else {
+                    format!(
+                        "the local `{branch}` ({}) moved away from the reviewed head {}; left alone",
+                        short(&local),
+                        short(head)
+                    )
+                };
+                self.state.event(REVIEW_PUSH, message);
+            }
+            Ok(true) => {
+                let theirs = fetched_tip(&repo, &remote, branch).await;
+                if theirs.as_deref() == Some(head) {
+                    return Ok(true);
+                }
+                let mut lease = None;
+                if let Some(theirs) = &theirs
+                    && !git::is_ancestor(&repo, theirs, head).await
+                {
+                    if !holds_tip(&repo, &self.state, head, theirs).await {
+                        return self.stop_superseded(&tracking, theirs);
+                    }
+                    lease = Some(format!("--force-with-lease=refs/heads/{branch}:{theirs}"));
+                }
+                let refspec = format!("{head}:refs/heads/{branch}");
+                let mut args = vec!["push"];
+                args.extend(lease.as_deref());
+                args.extend([remote.as_str(), refspec.as_str()]);
+                let pushed = git::git_raw(&repo, &args).await?;
+                if pushed.ok() {
+                    // A sha refspec does not move the tracking ref; refresh it.
+                    git::fetch(&repo, &remote, branch).await.ok();
+                    self.state
+                        .event(REVIEW_PUSH, format!("pushed {} to {tracking}", short(head)));
+                } else {
+                    match fetched_tip(&repo, &remote, branch).await {
+                        Some(now) if now == head => {}
+                        Some(now) if !holds_tip(&repo, &self.state, head, &now).await => {
+                            return self.stop_superseded(&tracking, &now);
+                        }
+                        _ => self.state.event(
+                            REVIEW_PUSH,
+                            format!(
+                                "{remote} refused the push of {} to `{branch}`; the fixes stay local: {}",
+                                short(head),
+                                pushed.stderr.chars().take(600).collect::<String>()
+                            ),
+                        ),
+                    }
+                }
+            }
+        }
+        self.state.save()?;
+        Ok(true)
+    }
+
+    /// The reviewed branch moved on the remote to work this run does not hold.
+    fn stop_superseded(&mut self, tracking: &str, theirs: &str) -> Result<bool> {
+        self.state.status = RunStatus::Superseded;
+        self.state.event(
+            REVIEW_PUSH,
+            format!(
+                "{tracking} moved to {}, which this run's head does not contain; stopped as \
+                 superseded without pushing over it (a retry reviews the new head)",
+                short(theirs)
+            ),
+        );
+        self.state.save()?;
+        Ok(false)
+    }
+
+    /// [`Self::deliver_review_head`] after a review fix round, for a run that
+    /// reviews a branch magi checked out itself.
+    async fn deliver_review_fixes(&mut self, winner: &Candidate) -> Result<bool> {
+        if !delivers_review_fixes(&self.state) {
+            return Ok(true);
+        }
+        let head = git::rev_parse(&winner.worktree, "HEAD").await?;
+        self.deliver_review_head(&winner.branch, &head).await
     }
 
     /// End the run as [`RunStatus::AlreadyInBase`] when `head`'s whole change
@@ -8418,6 +8587,9 @@ impl Runner {
             self.state.reviews[round - 1] = round_record;
         }
         self.state.save()?;
+        if !self.deliver_review_fixes(winner).await? {
+            return Ok(false);
+        }
 
         // The fixer's own report never came back this round, even after
         // `continue_fix_report`'s own budget was spent on it — not an
@@ -10216,6 +10388,14 @@ impl Runner {
 
         let delivery_head = git::rev_parse(&winner.worktree, "HEAD").await?;
         if !crate::foreign_checkout::write_back(&mut self.state, &delivery_head).await? {
+            return Ok(());
+        }
+        if mode == MergeMode::None
+            && delivers_review_fixes(&self.state)
+            && !self
+                .deliver_review_head(&winner.branch, &delivery_head)
+                .await?
+        {
             return Ok(());
         }
         let outcome = match mode {
@@ -13635,6 +13815,49 @@ pub(crate) const EXISTING_BRANCH: &str = "(existing branch)";
 /// candidate marker.
 pub(crate) fn is_review_run(state: &RunState) -> bool {
     state.reviewed_commits.is_some() || state.candidates.iter().any(|c| c.agent == EXISTING_BRANCH)
+}
+
+/// Event node of [`Runner::deliver_review_head`].
+const REVIEW_PUSH: &str = "review-push";
+
+/// A review-only `--merge none` run of a branch magi checked out itself: its
+/// fixes go back to that branch. A foreign checkout delivers through
+/// `foreign_checkout::write_back`, and a run continuing a task's pull request
+/// head publishes through landing.
+fn delivers_review_fixes(state: &RunState) -> bool {
+    is_review_run(state)
+        && state.config.merge.mode == MergeMode::None
+        && state.foreign_checkout.is_none()
+        && state.pr_head.is_none()
+        && state.pr_recovery.is_none()
+}
+
+/// `<remote>/<branch>` read right after a successful fetch; `None` otherwise
+/// (a stale tracking ref is never evidence).
+pub(crate) async fn fetched_tip(repo: &Path, remote: &str, branch: &str) -> Option<String> {
+    let fetched = git::fetch(repo, remote, branch).await;
+    if !matches!(&fetched, Ok(o) if o.ok()) {
+        return None;
+    }
+    git::rev_parse(repo, &format!("{remote}/{branch}"))
+        .await
+        .ok()
+}
+
+/// Is `tip` still this review run's own work? It is when `head` descends from
+/// it (the run's fixes on top), or when it is a head the run itself held
+/// before a base synchronization rewrote it (a reviewed round's head or a
+/// synchronization's starting point). A tip with the same patches rebased by
+/// somebody else is not: that is their work, never pushed over.
+pub(crate) async fn holds_tip(repo: &Path, state: &RunState, head: &str, tip: &str) -> bool {
+    tip == head
+        || state.reviews.iter().any(|r| r.head == tip)
+        || state
+            .base_sync_recovery
+            .operations
+            .iter()
+            .any(|op| op.head == tip || op.validated_head.as_deref() == Some(tip))
+        || git::is_ancestor(repo, tip, head).await
 }
 
 /// The title of a review-only run: the subject of the oldest commit under

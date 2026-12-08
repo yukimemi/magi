@@ -519,6 +519,7 @@ consuming ordinary or urgent concurrency slots.
 | `magi task implementers <id> <count>` | change implementers on a queued or held task (1 = Solo, 2–3 = competition) |
 | `magi task build-cache <id> shared\|isolated\|default` | set or clear the build cache override on an unclaimed queued or held task |
 | `magi task hold` / `release` | park work, or give it a real second chance |
+| `magi task stop <id>` | stop a task, running or not, and leave it held ("stopped by the owner"); a running one parks at its next node boundary, nothing is killed, and it is never retried automatically |
 | `magi task done` | mark it finished once landing is confirmed (or with `--result` for investigations, or `--discard --reason`) |
 | `magi task rm` | delete it |
 

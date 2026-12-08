@@ -475,3 +475,106 @@ async fn a_branch_whose_tree_equals_the_base_is_refused_and_releases_its_worktre
     assert!(!String::from_utf8_lossy(&list.stdout).contains("feat/placeholder"));
 }
 }
+
+/// A hand-written commit on `branch` off `main`, pushed to the fixture's own
+/// origin when `push`.
+fn hand_written_branch(fx: &common::Fixture, branch: &str, push: bool) {
+    run_git(&fx.repo, &["checkout", "-q", "-b", branch]);
+    std::fs::write(fx.repo.join("note.txt"), "written by a human\n").unwrap();
+    run_git(&fx.repo, &["add", "-A"]);
+    run_git(&fx.repo, &["commit", "-q", "-m", "add note.txt by hand"]);
+    if push {
+        run_git(&fx.repo, &["push", "-q", "origin", branch]);
+    }
+    run_git(&fx.repo, &["checkout", "-q", "main"]);
+}
+
+/// `branch` on the fixture's origin, read without a tracking ref.
+fn origin_tip(fx: &common::Fixture, branch: &str) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(["ls-remote", "origin", &format!("refs/heads/{branch}")])
+        .current_dir(&fx.repo)
+        .output()
+        .expect("spawn git");
+    assert!(out.status.success());
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .next()
+        .map(str::to_owned)
+}
+
+common::e2e! {
+async fn a_review_pushes_its_fixes_to_the_reviewed_branch_on_origin() {
+    let _home = common::home_lock().await;
+    let fx = fixture(_home, Judges::Unanimous, true);
+    hand_written_branch(&fx, "feat/pushed-review", true);
+
+    let mut runner = Runner::review(&fx.repo, "feat/pushed-review", fx.config.clone(), magi::run::Origin::operator())
+        .await
+        .expect("open a review-only run");
+    runner.execute().await.expect("execute");
+    let state = &runner.state;
+    assert_eq!(state.status, RunStatus::Ready, "{:?}", state.events);
+    assert!(state.reviews[0].fix.as_ref().is_some_and(|f| f.committed));
+
+    // The branch the owner named holds exactly what was reviewed and fixed.
+    let head = rev(&state.winner().unwrap().worktree, "HEAD");
+    assert_eq!(origin_tip(&fx, "feat/pushed-review").as_deref(), Some(head.as_str()));
+    assert_eq!(rev(&fx.repo, "refs/heads/feat/pushed-review"), head);
+    run_git(&fx.repo, &["cat-file", "-e", &format!("{head}:fixed.txt")]);
+}
+}
+
+common::e2e! {
+async fn a_review_whose_branch_moved_on_origin_stops_superseded_without_pushing_over_it() {
+    let _home = common::home_lock().await;
+    let fx = fixture(_home, Judges::Unanimous, true);
+    hand_written_branch(&fx, "feat/moved", true);
+    let mut runner = Runner::review(&fx.repo, "feat/moved", fx.config.clone(), magi::run::Origin::operator())
+        .await
+        .expect("open a review-only run");
+
+    // The owner force-pushes different work over the branch meanwhile.
+    let side = fx.tmp.path().join("side");
+    let origin = fx.tmp.path().join("fixture-origin.git");
+    run_git(fx.tmp.path(), &["clone", "-q", origin.to_str().unwrap(), side.to_str().unwrap()]);
+    run_git(&side, &["config", "user.name", "owner"]);
+    run_git(&side, &["config", "user.email", "owner@example.com"]);
+    run_git(&side, &["checkout", "-q", "-b", "feat/moved", "origin/main"]);
+    std::fs::write(side.join("note.txt"), "rewritten by the owner\n").unwrap();
+    run_git(&side, &["add", "-A"]);
+    run_git(&side, &["commit", "-q", "-m", "rewrite note.txt"]);
+    run_git(&side, &["push", "-q", "-f", "origin", "feat/moved"]);
+    let theirs = rev(&side, "HEAD");
+
+    runner.execute().await.expect("execute");
+    let state = &runner.state;
+    assert_eq!(state.status, RunStatus::Superseded, "{:?}", state.events);
+    assert!(state.reviews.is_empty(), "nobody reviewed a head that is no longer the branch");
+    assert!(
+        state.events.iter().any(|e| e.node == "review-push" && e.message.contains("superseded")),
+        "{:?}",
+        state.events
+    );
+    assert_eq!(origin_tip(&fx, "feat/moved").as_deref(), Some(theirs.as_str()));
+}
+}
+
+common::e2e! {
+async fn a_review_of_a_local_only_branch_leaves_its_fixes_on_that_branch() {
+    let _home = common::home_lock().await;
+    let fx = fixture(_home, Judges::Unanimous, true);
+    hand_written_branch(&fx, "feat/local-review", false);
+
+    let mut runner = Runner::review(&fx.repo, "feat/local-review", fx.config.clone(), magi::run::Origin::operator())
+        .await
+        .expect("open a review-only run");
+    runner.execute().await.expect("execute");
+    let state = &runner.state;
+    assert_eq!(state.status, RunStatus::Ready, "{:?}", state.events);
+    let head = rev(&state.winner().unwrap().worktree, "HEAD");
+    assert_eq!(rev(&fx.repo, "refs/heads/feat/local-review"), head);
+    run_git(&fx.repo, &["cat-file", "-e", &format!("{head}:fixed.txt")]);
+    assert_eq!(origin_tip(&fx, "feat/local-review"), None, "nothing is published");
+}
+}

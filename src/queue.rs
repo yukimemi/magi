@@ -2178,6 +2178,27 @@ impl Task {
         self.stamp_schema();
     }
 
+    /// Settle an owner's [`StopRequest`] once nothing is executing the task:
+    /// a plain stop leaves it held by hand ([`STOPPED_BY_OWNER`]), a
+    /// supersession closes it as discarded unmerged work naming its successor
+    /// (`magi task done --discard`, runs and branches preserved). A finished
+    /// task stays finished, and a request older than the owner's latest hold
+    /// or release is spent. Returns whether the task changed.
+    pub fn honour_stop(&mut self, request: &StopRequest, home: &Path) -> bool {
+        if self.status == TaskStatus::Done || !request.applies_to(self) {
+            return false;
+        }
+        if request.superseded_by.is_some() {
+            let mut context =
+                CompletionContext::new(CompletionActor::Cli, Some(request.reason()), home, self);
+            context.discard = true;
+            self.succeed(context);
+        } else {
+            self.hold_manual(Some(request.reason()));
+        }
+        true
+    }
+
     /// Record a settled pass whose start time is unknown (see [`Self::record_pass_at`]).
     pub fn record_pass(
         &mut self,
@@ -3528,6 +3549,53 @@ fn validate_attachments(sources: &[PathBuf]) -> Result<Vec<(&PathBuf, &str)>> {
     Ok(wanted)
 }
 
+/// The hold reason a stop the owner asked for leaves behind.
+pub const STOPPED_BY_OWNER: &str = "stopped by the owner";
+
+/// `magi task stop`: the owner's request that a claimed task stop at its next
+/// node boundary. Stored beside the task file as `<id>.stop` because the task
+/// record itself belongs to the worker that holds the claim; the worker reads
+/// it, parks, and settles it with [`Task::honour_stop`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopRequest {
+    /// When the owner asked.
+    pub at: Timestamp,
+    /// The review task that replaces this one (a newer head of the same
+    /// branch); the task is then closed, not held.
+    #[serde(default)]
+    pub superseded_by: Option<String>,
+}
+
+impl StopRequest {
+    /// A request made now.
+    #[must_use]
+    pub fn now(superseded_by: Option<String>) -> Self {
+        Self {
+            at: Timestamp::now(),
+            superseded_by,
+        }
+    }
+
+    /// Whether this request still speaks for the owner: a later explicit hold
+    /// or release of the task replaces it.
+    #[must_use]
+    pub fn applies_to(&self, task: &Task) -> bool {
+        task.operator_decided_at
+            .is_none_or(|decided| decided < self.at)
+    }
+
+    /// The hold or completion reason.
+    #[must_use]
+    pub fn reason(&self) -> String {
+        match &self.superseded_by {
+            Some(by) => format!(
+                "superseded by task {by}, a review of a newer head of the same branch ({STOPPED_BY_OWNER})"
+            ),
+            None => STOPPED_BY_OWNER.to_owned(),
+        }
+    }
+}
+
 impl Queue {
     /// The operator's queue, `<home>/queue`.
     pub fn open() -> Self {
@@ -3656,6 +3724,44 @@ impl Queue {
     /// not a `*.json`, so [`Queue::list`] and [`Queue::revision`] never see it.
     pub fn attachments_dir(&self, id: &str) -> PathBuf {
         self.root.join(format!("{id}.attachments"))
+    }
+
+    /// Where the owner's pending [`StopRequest`] for `id` lives. Not a
+    /// `*.json`, so [`Queue::list`] and [`Queue::revision`] never see it.
+    pub fn stop_path(&self, id: &str) -> PathBuf {
+        self.root.join(format!("{id}.stop"))
+    }
+
+    /// Record (or replace) the owner's stop request for `id`.
+    pub fn request_stop(&self, id: &str, request: &StopRequest) -> Result<()> {
+        let path = self.stop_path(id);
+        let tmp = self.root.join(format!("{id}.stop.tmp"));
+        std::fs::write(&tmp, serde_json::to_vec(request)?)
+            .and_then(|()| std::fs::rename(&tmp, &path))
+            .with_context(|| format!("write {}", path.display()))
+    }
+
+    /// The owner's pending stop request for `id`, if any.
+    pub fn stop_request(&self, id: &str) -> Result<Option<StopRequest>> {
+        let path = self.stop_path(id);
+        match std::fs::read(&path) {
+            Ok(body) => serde_json::from_slice(&body)
+                .map(Some)
+                .with_context(|| format!("read {}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+        }
+    }
+
+    /// Forget `id`'s stop request once it has been settled or spent.
+    pub fn clear_stop(&self, id: &str) -> Result<()> {
+        let path = self.stop_path(id);
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(e).with_context(|| format!("remove {}", path.display()))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Copy each of `sources` into `task`'s attachment directory and record
@@ -4654,6 +4760,7 @@ impl Queue {
                 tracing::warn!("leftover attachments {}: {e}", aside.display());
             }
         }
+        let _ = self.clear_stop(resolved);
         let lock = self.lock_path(resolved);
         if let Err(e) = std::fs::remove_file(&lock) {
             if e.kind() != std::io::ErrorKind::NotFound {
@@ -5823,6 +5930,43 @@ mod tests {
             PathBuf::from("."),
             Source::Human,
         )
+    }
+
+    #[test]
+    fn a_stop_request_older_than_the_owners_latest_decision_is_spent() {
+        let home = tempfile::tempdir().unwrap();
+        let request = StopRequest::now(None);
+        let mut t = task("stopped, then released");
+        t.hold_manual(None);
+        t.release_operator("cli", None);
+        assert!(!t.honour_stop(&request, home.path()));
+        assert_eq!(t.status, TaskStatus::Queued, "the later release wins");
+
+        let mut done = task("landed");
+        let context = CompletionContext::new(
+            CompletionActor::Cli,
+            Some("landed".into()),
+            home.path(),
+            &done,
+        );
+        done.succeed(context);
+        assert!(!done.honour_stop(&StopRequest::now(None), home.path()));
+        assert_eq!(done.status, TaskStatus::Done, "finished stays finished");
+    }
+
+    #[test]
+    fn a_stop_request_lives_beside_the_task_and_goes_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let q = Queue::at(dir.path().join("queue"));
+        let mut t = task("stop me");
+        q.put(&mut t).unwrap();
+        let request = StopRequest::now(Some("20261208-110000-bbbb".into()));
+        q.request_stop(&t.id, &request).unwrap();
+        assert_eq!(q.stop_request(&t.id).unwrap(), Some(request));
+        assert_eq!(q.list().len(), 1, "a request is not a task record");
+        q.remove(&t.id, false, &Questions::at(dir.path().join("questions")))
+            .unwrap();
+        assert!(!q.stop_path(&t.id).exists());
     }
 
     #[test]
