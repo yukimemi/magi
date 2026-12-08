@@ -1458,15 +1458,15 @@ impl Runner {
             "{}",
             crate::repair_budget::legacy::LEGACY_EXEC_ACTION
         );
+        anyhow::ensure!(
+            state.retryable_base_stop(Some(&head)).is_some(),
+            "base recovery refused: missing eligible movement-exhaustion or preparation-stop evidence; inspect with `magi task inspect-base-stop {task} --run {id}`"
+        );
         state.ensure_base_episode();
         state.record_base_sync_stop(&head);
         anyhow::ensure!(
-            state
-                .base_sync_recovery
-                .stop
-                .as_ref()
-                .is_some_and(|s| s.kind == crate::base_sync_recovery::StopKind::Exhausted),
-            "base recovery refused: missing eligible movement-exhaustion evidence; inspect with `magi task inspect-base-stop {task} --run {id}`. Textual stops require an evidence-bound base-conflict grant"
+            state.retryable_base_stop(Some(&head)).is_some(),
+            "base recovery refused: stop evidence changed during migration"
         );
         let fetched =
             git::fetch(&state.repo, &state.config.merge.remote, &state.base_branch).await?;
@@ -1493,7 +1493,7 @@ impl Runner {
         });
         state.event(
             "base-recovery",
-            "magi granted a bounded base synchronization interval for its automatic retry; fresh verification required",
+            "magi granted a bounded base synchronization retry; fresh verification required",
         );
         state.save_under(home)?;
         Ok(())
@@ -6165,8 +6165,8 @@ impl Runner {
             });
             let invalidation = if !owner_valid {
                 Some("latest task ownership changed")
-            } else if authorization.stop.kind != crate::base_sync_recovery::StopKind::Exhausted {
-                Some("only exhausted base movement is retried")
+            } else if self.state.retryable_base_stop(Some(&head)).is_none() {
+                Some("base synchronization stop evidence changed")
             } else if let Some(scope) = &authorization.scope {
                 if scope.tip != tip {
                     Some("fetched base changed")
@@ -18700,6 +18700,50 @@ pub(crate) mod tests {
         runner.sync_to_base().await.unwrap();
         assert_eq!(runner.state.status, RunStatus::Blocked);
         (tmp, runner, head, task.id)
+    }
+
+    #[tokio::test]
+    async fn historical_base_preparation_stop_retries_with_remaining_budget() {
+        let (_tmp, mut runner, head, task) = exhausted_base_fixture().await;
+        let state = &mut runner.state;
+        let tip = state.base_sync.as_ref().unwrap().tip.clone();
+        state.base_sync_recovery = Default::default();
+        state.base_sync.as_mut().unwrap().attempts = 0;
+        state.reserve_base_operation(&head, &tip);
+        state.finish_base_operation(None);
+        let detail = "could not rebase fix/retained onto origin/main: spawn git rev-parse --git-path magi-rebase-heads: Invalid directory (os error 267)";
+        state.base_sync.as_mut().unwrap().conflict = Some(detail.into());
+        state.event("land", detail);
+        state.record_base_sync_stop(&head);
+        assert_eq!(
+            state.auto_retry_base_stop(),
+            Some((head.as_str(), tip.as_str(), "base-sync-preparation"))
+        );
+        let mut bad = state.clone();
+        bad.base_sync_recovery.operations[0].validated_head = Some(head.clone());
+        assert!(bad.auto_retry_base_stop().is_none());
+        assert!(bad.authorize_base_sync(&task).is_err());
+        let mut bad = state.clone();
+        bad.base_sync_recovery.episodes[0].used = BASE_SYNC_ROUNDS;
+        bad.base_sync.as_mut().unwrap().attempts = BASE_SYNC_ROUNDS;
+        assert!(bad.auto_retry_base_stop().is_none());
+        state.driver_exited = true;
+        state.save().unwrap();
+        Runner::authorize_base_recovery(&crate::run::home(), &state.id, &task)
+            .await
+            .unwrap();
+        runner.state = RunState::load(&runner.state.id).unwrap();
+        let mut stale = runner.state.clone();
+        stale.base_sync_recovery.operations[0].validated_head = Some(head.clone());
+        assert!(!stale.consume_base_recovery(&head));
+        assert!(stale.base_sync_blocked());
+        assert!(runner.state.consume_base_recovery(&head));
+        assert!(!runner.state.base_sync_blocked());
+        assert_eq!(runner.state.base_sync_recovery.episodes.len(), 1);
+        assert_eq!(runner.state.base_episode_used(), 1);
+        runner.sync_to_base().await.unwrap();
+        assert!(!runner.state.base_sync_blocked());
+        assert_eq!(runner.state.base_episode_used(), 2);
     }
 
     #[tokio::test]

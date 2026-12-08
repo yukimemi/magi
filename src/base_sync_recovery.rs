@@ -203,6 +203,14 @@ impl RunState {
                 op.id, op.tip
             );
         }
+        if self.retryable_base_stop(None) == Some(StopKind::Unknown) {
+            return "magi retries the proven scratch preparation failure within the remaining synchronization budget".into();
+        }
+        if self.base_sync_recovery.stop.is_none()
+            && self.retryable_base_stop(None) == Some(StopKind::Exhausted)
+        {
+            return "magi retries legacy movement exhaustion with a new bounded synchronization interval".into();
+        }
         if self.base_sync_blocked()
             && (self.base_sync_recovery.stop.is_none()
                 || self
@@ -473,6 +481,36 @@ impl RunState {
         self.record_base_sync_stop_as(head, None);
     }
 
+    fn legacy_stop_kind(&self) -> Option<StopKind> {
+        let sync = self.base_sync.as_ref()?;
+        let detail = sync.conflict.as_ref()?;
+        let exhausted = self.winner().is_some_and(|w| {
+            [
+                ("rebase(s)", "rebasing"),
+                ("synchronization(s)", "synchronizing"),
+            ].iter().any(|(noun, verb)| *detail == format!(
+                "{} moved {} commit(s) ahead of {} after {} {}; {} again would only race it",
+                self.base_branch, sync.behind, w.branch, crate::graph::BASE_SYNC_ROUNDS, noun, verb
+            ))
+        });
+        Some(if self.base_sync_closure_pending() {
+            StopKind::ClosingIntegratedPr
+        } else if sync.attempts >= crate::graph::BASE_SYNC_ROUNDS && exhausted {
+            StopKind::Exhausted
+        } else if detail.contains("not rebasing over") {
+            StopKind::Divergence
+        } else if detail.contains("refused the push")
+            || detail.contains("could not push")
+            || detail.contains("could not be pushed")
+        {
+            StopKind::Publication
+        } else if detail.contains("conflicts with") && detail.contains("did not rebase") {
+            StopKind::Conflict
+        } else {
+            StopKind::Unknown
+        })
+    }
+
     pub(crate) fn record_base_sync_stop_as(&mut self, head: &str, kind: Option<StopKind>) {
         let Some(sync) = self.base_sync.as_ref() else {
             return;
@@ -489,34 +527,7 @@ impl RunState {
             self.status = RunStatus::Blocked;
             return;
         }
-        let exhausted = self.winner().is_some_and(|w| {
-            [
-                ("rebase(s)", "rebasing"),
-                ("synchronization(s)", "synchronizing"),
-            ].iter().any(|(noun, verb)| detail == format!(
-                "{} moved {} commit(s) ahead of {} after {} {}; {} again would only race it",
-                self.base_branch, sync.behind, w.branch, crate::graph::BASE_SYNC_ROUNDS, noun, verb
-            ))
-        });
-        let inferred = || {
-            if self.base_sync_closure_pending() {
-                StopKind::ClosingIntegratedPr
-            } else if sync.attempts >= crate::graph::BASE_SYNC_ROUNDS && exhausted {
-                StopKind::Exhausted
-            } else if detail.contains("not rebasing over") {
-                StopKind::Divergence
-            } else if detail.contains("refused the push")
-                || detail.contains("could not push")
-                || detail.contains("could not be pushed")
-            {
-                StopKind::Publication
-            } else if detail.contains("conflicts with") && detail.contains("did not rebase") {
-                StopKind::Conflict
-            } else {
-                StopKind::Unknown
-            }
-        };
-        let kind = kind.unwrap_or_else(inferred);
+        let kind = kind.or_else(|| self.legacy_stop_kind()).unwrap();
         let at = self
             .events
             .iter()
@@ -556,16 +567,99 @@ impl RunState {
             })
     }
 
-    /// The exhausted movement stop magi retries by itself, as its retained
-    /// head and stopped base tip. Conflicts, divergence, publication, closure
-    /// and unknown stops keep their own explicit workflows.
-    pub(crate) fn auto_retry_base_stop(&self) -> Option<(&str, &str)> {
-        let stop = self.base_sync_recovery.stop.as_ref()?;
-        (stop.kind == StopKind::Exhausted
-            && self.base_sync_blocked()
-            && self.resource_block.is_none()
-            && !self.base_recovery_pending())
-        .then_some((stop.head.as_str(), stop.tip.as_str()))
+    /// The historical Windows scratch preparation failure, with its durable
+    /// operation and remaining budget. No sequencer was started.
+    fn unknown_preparation_stop(&self, head: &str) -> bool {
+        let Some(stop) = &self.base_sync_recovery.stop else {
+            return false;
+        };
+        let Some(sync) = &self.base_sync else {
+            return false;
+        };
+        let Some(winner) = self.winner() else {
+            return false;
+        };
+        let prefix = format!(
+            "could not rebase {} onto {}/{}: spawn git rev-parse --git-path magi-rebase-heads: ",
+            winner.branch, self.config.merge.remote, self.base_branch
+        );
+        stop.kind == StopKind::Unknown
+            && stop.head == head
+            && stop.tip == sync.tip
+            && stop.attempts == sync.attempts
+            && stop.attempts > 0
+            && self.base_sync_recovery.stops.contains(stop)
+            && self
+                .base_sync_recovery
+                .operations
+                .iter()
+                .all(|op| op.finished)
+            && self
+                .base_sync_recovery
+                .episodes
+                .iter()
+                .try_fold(0usize, |sum, e| sum.checked_add(e.used))
+                == Some(stop.attempts)
+            && sync.conflict.as_ref() == Some(&stop.detail)
+            && stop.detail.strip_prefix(&prefix).is_some_and(|suffix| {
+                suffix.ends_with(" (os error 267)") && !suffix.contains(['\r', '\n'])
+            })
+            && self
+                .events
+                .iter()
+                .any(|e| e.node == "land" && e.message == stop.detail && e.at == stop.at)
+            && self.base_episode_used() < crate::graph::BASE_SYNC_ROUNDS
+            && self.base_sync_recovery.operations.last().is_some_and(|op| {
+                op.finished
+                    && op.id == self.base_sync_recovery.operations.len() - 1
+                    && op.validated_head.is_none()
+                    && op.head == head
+                    && op.tip == stop.tip
+                    && self
+                        .base_sync_recovery
+                        .episodes
+                        .last()
+                        .is_some_and(|e| e.id == op.episode)
+            })
+            && self.rebase_fixes.is_empty()
+    }
+
+    pub(crate) fn retryable_base_stop(&self, head: Option<&str>) -> Option<StopKind> {
+        if !self.base_sync_blocked() || self.resource_block.is_some() {
+            return None;
+        }
+        match &self.base_sync_recovery.stop {
+            Some(stop) if stop.kind == StopKind::Exhausted => Some(StopKind::Exhausted),
+            Some(stop) if self.unknown_preparation_stop(head.unwrap_or(&stop.head)) => {
+                Some(StopKind::Unknown)
+            }
+            None if self.legacy_stop_kind() == Some(StopKind::Exhausted) => {
+                Some(StopKind::Exhausted)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn auto_retry_base_stop(&self) -> Option<(&str, &str, &'static str)> {
+        if self.base_recovery_pending() {
+            return None;
+        }
+        let kind = self.retryable_base_stop(None)?;
+        let sync = self.base_sync.as_ref()?;
+        // Legacy records have no reserved operation from which to identify HEAD.
+        // Keep the same fingerprint when that record is migrated to a typed stop.
+        let head = self
+            .base_sync_recovery
+            .stop
+            .as_ref()
+            .filter(|_| !self.base_sync_recovery.operations.is_empty())
+            .map_or("", |s| s.head.as_str());
+        let cause = if kind == StopKind::Unknown {
+            "base-sync-preparation"
+        } else {
+            "base-sync-exhausted"
+        };
+        Some((head, &sync.tip, cause))
     }
 
     pub(crate) fn authorize_base_sync(&mut self, task: &str) -> Result<()> {
@@ -575,8 +669,8 @@ impl RunState {
             .clone()
             .ok_or_else(|| anyhow::anyhow!("no recorded base-sync stop"))?;
         ensure!(
-            stop.kind == StopKind::Exhausted,
-            "only exhausted base movement permits recovery"
+            self.retryable_base_stop(Some(&stop.head)).is_some(),
+            "only exhausted base movement or a proven scratch preparation stop permits recovery"
         );
         ensure!(
             !self
@@ -588,7 +682,7 @@ impl RunState {
         );
         self.base_sync_recovery.authorizations.push(Authorization {
             scope: None,
-            interval: true,
+            interval: stop.kind == StopKind::Exhausted,
             invalidated: None,
             task: task.to_owned(),
             run: self.id.clone(),
@@ -609,10 +703,11 @@ impl RunState {
         if !self.base_recovery_pending() {
             return false;
         }
+        let eligible = self.retryable_base_stop(Some(head)).is_some();
         let a = self.base_sync_recovery.authorizations.last_mut().unwrap();
         a.consumed = true;
-        if a.stop.kind != StopKind::Exhausted {
-            a.refuse("only exhausted base movement is retried");
+        if !eligible {
+            a.refuse("base synchronization stop evidence changed");
             return false;
         }
         if a.stop.head != head {
@@ -628,10 +723,33 @@ impl RunState {
         a.gate_ran = std::mem::replace(&mut self.gate_ran, false);
         let interval = a.interval;
         self.base_sync.as_mut().unwrap().conflict = None;
-        self.open_base_episode("automatic exhausted-base retry");
-        if !interval {
-            self.base_sync_recovery.episodes.last_mut().unwrap().used =
-                crate::graph::BASE_SYNC_ROUNDS - 1;
+        if a.stop.kind == StopKind::Unknown {
+            for review in &mut self.reviews {
+                review.verified_head = None;
+            }
+            for e2e in [self.head_e2e.take(), self.gate_repair_e2e.take()]
+                .into_iter()
+                .flatten()
+            {
+                self.verification_history
+                    .push(crate::run::VerificationEvidence {
+                        superseded_by: None,
+                        archived_at: Some(Timestamp::now()),
+                        fixes_spent: Some(self.gate_fixes.len()),
+                        gate_head: None,
+                        gate_ran: false,
+                        gate: Vec::new(),
+                        e2e: Some(e2e),
+                    });
+            }
+            self.pre_gate.clear();
+            self.pre_gate_commit = None;
+        } else {
+            self.open_base_episode("automatic exhausted-base retry");
+            if !interval {
+                self.base_sync_recovery.episodes.last_mut().unwrap().used =
+                    crate::graph::BASE_SYNC_ROUNDS - 1;
+            }
         }
         self.base_sync_recovery.stop = None;
         true
