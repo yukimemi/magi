@@ -525,8 +525,14 @@ async fn execute(
                 && let Some(source) = source
                 && !(record.task.is_empty() && record.delivered_to.is_none())
             {
+                // An abandoned source has no recorded answer, so no consumer
+                // can still apply an effect for it; only a live or answered
+                // source can await reconciliation.
                 ensure!(
-                    unaccepted_history || !crate::task_chat::awaits_decision(&source),
+                    unaccepted_history
+                        || (source.status == crate::ask::QuestionStatus::Abandoned
+                            && source.answer.is_none())
+                        || !crate::task_chat::awaits_decision(&source),
                     "a legacy effect still awaits consumer reconciliation; settlement executes no action"
                 );
             }
