@@ -1062,6 +1062,19 @@ async fn queued_task_companion_chat_links_are_visible_and_navigable() {
     let base = serve(&home, queue, Talks::at(home.join("talks")), home.join("runs"), &fx.repo).await;
     let mut browser = cdp::Browser::launch(&chrome).await.expect("Chrome");
     for &(w, h, mobile) in &VIEWPORTS {
+        let page = browser.open_page(&format!("{base}#/chat"), w, h, mobile).await.expect("chat list");
+        browser.wait_for(&page, &format!("document.querySelector('[data-talk-id=\"{chat}\"] .card-title')?.textContent === 'Create the queue chat example'"), Duration::from_secs(30)).await.expect("automatic chat title");
+        let row = browser.eval(&page, &format!(r#"(() => {{
+            const card = document.querySelector('[data-talk-id="{chat}"]');
+            const label = card.querySelector('.talk-purpose');
+            const link = card.parentElement.querySelector('.talk-purpose-link');
+            return {{label: label.textContent, href: link.getAttribute('href'),
+                visible: label.getClientRects().length > 0 && link.getClientRects().length > 0}};
+        }})()"#)).await.expect("automatic chat purpose");
+        assert!(row["label"].as_str().unwrap().contains("Task conversation · queued"), "@{w}: {row}");
+        assert_eq!(row["href"], format!("#/tasks/{}", task.id));
+        assert_eq!(row["visible"], true, "@{w}: {row}");
+        browser.close_page(&page).await;
         let page = browser.open_page(&format!("{base}#/tasks/{}", task.id), w, h, mobile).await.expect("task page");
         browser.wait_for(&page, "!!document.querySelector('#task-flow [data-kind=start]')", Duration::from_secs(30)).await.expect("task flow");
         let link = browser.eval(&page, r#"(() => {
@@ -1078,6 +1091,8 @@ async fn queued_task_companion_chat_links_are_visible_and_navigable() {
         assert_eq!(link["fits"], true, "@{w}: {link}");
         browser.eval(&page, "document.querySelector('#task-flow a[data-kind=chat]').click()").await.expect("open companion");
         browser.wait_for(&page, &format!("location.hash === '#/chat/{chat}' && !document.getElementById('talk-task-progress-open').hidden"), Duration::from_secs(30)).await.expect("linked chat");
+        assert_eq!(browser.eval(&page, "document.getElementById('talk-h').textContent").await.unwrap(), "Create the queue chat example");
+        assert_eq!(browser.eval(&page, "document.getElementById('talk-purpose-link').getAttribute('href')").await.unwrap(), format!("#/tasks/{}", task.id));
         browser.eval(&page, "document.getElementById('talk-task-progress-open').click()").await.expect("open related tasks");
         let back = browser.eval(&page, "document.querySelector('#talk-tasks a').getAttribute('href')").await.expect("reverse link");
         assert_eq!(back, format!("#/tasks/{}", task.id), "@{w}");

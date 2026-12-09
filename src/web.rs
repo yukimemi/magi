@@ -5681,6 +5681,7 @@ struct TalkListView {
     thinking: bool,
     /// Display-only triage state derived from durable evidence.
     chat_status: crate::chat_status::ChatStatus,
+    purpose: Option<crate::chat_status::Purpose>,
     created_at: Timestamp,
     updated_at: Timestamp,
 }
@@ -5800,6 +5801,7 @@ fn talk_rows(ui: &Ui, ids: Vec<String>, headers: &header::HeaderMap) -> Vec<Talk
                     turn_count: talk.turns.len(),
                     goals: crate::chat_status::Goals::of(&talk.goals),
                     chat_status: crate::chat_status::ChatStatus::placeholder(),
+                    purpose: None,
                     unread_count: 0,
                     context: talk::context_usage(&talk, None),
                     turns,
@@ -5824,6 +5826,7 @@ fn talk_rows(ui: &Ui, ids: Vec<String>, headers: &header::HeaderMap) -> Vec<Talk
                 agent_times: Vec::new(),
                 goals: row.goals,
                 chat_status: row.chat_status.clone(),
+                purpose: inventory.purpose_of(&id),
                 id: row.id.clone(),
                 repo: row.repo.clone(),
                 agent: row.agent.clone(),
@@ -9203,6 +9206,8 @@ struct TalkView {
     /// [`talk::context_usage`]. Carried on every talk response (list, detail
     /// and each mutation) so the phone needs no extra call or polling.
     context: talk::ContextUsage,
+    /// Automatic reservation's purpose, even before the first turn.
+    purpose: Option<crate::chat_status::Purpose>,
     /// Display-only topic; independent of executable goals and manual titles.
     display_context: talk::ContextView,
     /// `[talk] operator_name`, when configured; the Chat labels the
@@ -9439,6 +9444,7 @@ impl TalkView {
             .collect();
         let operator_name = cfg.and_then(|c| c.talk.operator_name()).map(str::to_owned);
         let display_context = talk::display_context(&talk);
+        let purpose = crate::chat_status::Purpose::load(&talk.id, &Queue::at(home.join("queue")));
         Self {
             turn_bodies_md,
             turn_messages_md,
@@ -9447,6 +9453,7 @@ impl TalkView {
             thinking,
             context,
             display_context,
+            purpose,
             operator_name,
             persona_name,
             persona_avatar,
@@ -16242,6 +16249,81 @@ mod tests {
             "{}",
             refused.message
         );
+    }
+
+    #[tokio::test]
+    async fn automatic_chat_purpose_survives_empty_history_and_task_changes() {
+        let f = Fixture::start().await;
+        let queue = f.queue();
+        let mut task = Task::new(
+            "Fix the old follow-up".into(),
+            "Repair a finding".into(),
+            PathBuf::from("/repo/magi"),
+            Source::Human,
+        );
+        task.followup = Some(crate::queue::FollowUp {
+            run: "parent-run".into(),
+            origin_task: None,
+            pr: "https://github.com/example/repo/pull/1".into(),
+            findings: vec!["R1-1-1".into()],
+            generation: 1,
+        });
+        let id = seed_talk(&f, &format!("task-{}", task.id), "open");
+        task.chat = Some(id.clone());
+        task.status = TaskStatus::Done;
+        queue.put(&mut task).unwrap();
+        let other = seed_talk(&f, "notice-operations", "open");
+        let run = seed_talk(&f, "notice-run-existing-run", "open");
+        let missing = seed_talk(&f, "task-missing", "open");
+        let manual = seed_talk(&f, "manual", "open");
+        for (name, status) in [
+            ("Fix the old follow-up", "done"),
+            ("Renamed follow-up", "queued"),
+            ("Discarded follow-up", "discarded"),
+        ] {
+            task.title = name.into();
+            task.status = if status == "done" {
+                TaskStatus::Done
+            } else {
+                TaskStatus::Queued
+            };
+            if status == "discarded" {
+                task.succeed(crate::queue::CompletionContext {
+                    actor: crate::queue::CompletionActor::Cli,
+                    reason: Some("No longer needed".into()),
+                    discard: true,
+                    run: None,
+                    unavailable_runs: Vec::new(),
+                });
+            }
+            queue.put(&mut task).unwrap();
+            let rows = f
+                .get(&format!(
+                    "/api/talks?ids={id},{other},{run},{missing},{manual}"
+                ))
+                .await
+                .json();
+            let rows = rows.as_array().unwrap();
+            let row = |id: &str| rows.iter().find(|r| r["id"] == id).unwrap();
+            let purpose = &row(&id)["purpose"];
+            assert_eq!(purpose["title"], name);
+            assert_eq!(purpose["label"], format!("Follow-up task · {status}"));
+            assert_eq!(purpose["link"]["id"], task.id);
+            assert_eq!(row(&id)["turn_count"], 0);
+            assert_eq!(row(&id)["title"], serde_json::Value::Null);
+            assert_eq!(row(&other)["purpose"]["title"], "Operations");
+            assert_eq!(row(&run)["purpose"]["link"]["id"], "existing-run");
+            assert_eq!(
+                row(&missing)["purpose"]["label"],
+                "Task conversation · source unavailable"
+            );
+            assert_eq!(row(&manual)["purpose"], serde_json::Value::Null);
+            for suffix in ["", "/core"] {
+                let detail = f.get(&format!("/api/talks/{id}{suffix}")).await.json();
+                assert_eq!(&detail["purpose"], purpose);
+                assert_eq!(detail["turns"], serde_json::json!([]));
+            }
+        }
     }
 
     #[tokio::test]

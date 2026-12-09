@@ -21,3 +21,11 @@ test('saved Japanese titles name cards and detail headings, preserving the legac
   assert.match(source, /setText\(r\.title, firstLine\(talkOpener\(talk\)\)/);
   assert.match(source, /setText\(\$\("talk-h"\), firstLine\(talkOpener\(talk\)\)/);
 });
+
+test('automatic conversations use their purpose even with no turns, without replacing saved titles', () => {
+  const talk = { turns: [], purpose: { title: 'Fix the old follow-up' } };
+  assert.equal(title(talk), 'Fix the old follow-up');
+  for (const source of ['generated', 'manual']) {
+    assert.equal(title({ ...talk, title: { text: '最近の話題', source } }), '最近の話題');
+  }
+});
