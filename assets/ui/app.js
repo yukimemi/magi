@@ -7387,8 +7387,9 @@ const talkTurnsMd = (talk) => (talk && Array.isArray(talk.turn_bodies_md) ? talk
    thing the operator said, if anything has been said yet. */
 function talkOpener(talk) {
   if (talk && talk.title && talk.title.text) return talk.title.text;
+  if (talk?.purpose?.link && talk.purpose.title) return talk.purpose.title;
   const first = talkTurns(talk).find((turn) => turn.who === "operator");
-  return first ? String(first.body || "") : "";
+  return (first && firstLine(first.body || "")) || talk?.purpose?.title || "";
 }
 
 /* ---- unread -------------------------------------------------------------- *
@@ -7490,6 +7491,11 @@ function talkContextLabel(ctx) {
   return { text, warn: Boolean(ctx.warn), estimated: Boolean(ctx.estimated) };
 }
 
+function contextText(talk, label) {
+  if (label) return `context ${label.text}`;
+  return (talk.turn_count ?? talkTurns(talk).length) === 0 ? "context not measured" : "context unknown";
+}
+
 /* One tooltip for the card and the detail tag, so they cannot disagree. */
 function contextTitle(label) {
   const parts = [];
@@ -7501,10 +7507,10 @@ function contextTitle(label) {
   return parts.join(" ");
 }
 
-function contextTag(ctx) {
-  const label = talkContextLabel(ctx);
+function contextTag(talk) {
+  const label = talkContextLabel(talk.context);
   const tag = el("span", { class: "tag", "data-tone": label && label.warn ? "rust" : "ink" });
-  setText(tag, label ? `context ${label.text}` : "context unknown");
+  setText(tag, contextText(talk, label));
   setAttr(tag, "title", contextTitle(label));
   return tag;
 }
@@ -7520,6 +7526,7 @@ function createTalkCard() {
   const tasks = el("span", { class: "win" });
   const context = el("span", { class: "win" });
   const meta = el("div", { class: "card-meta" }, agent, turns, tasks, context);
+  const purpose = el("p", { class: "talk-purpose" });
   const last = el("p", { class: "card-event" });
   const snippet = el("p", { class: "card-snippet" });
   const stateIcon = el("span", { class: "talk-state-icon", "aria-hidden": "true" });
@@ -7528,13 +7535,14 @@ function createTalkCard() {
   const state = el("p", { class: "talk-state" }, stateIcon, stateLabel, stateReason);
   /* A sibling of the card, never inside it: links do not nest. */
   const stateLink = el("a", { class: "talk-state-link" });
+  const purposeLink = el("a", { class: "talk-purpose-link" });
 
   const card = el("a", { class: "card" },
     el("div", { class: "card-top" }, chipSlot, thinking, whenSlot, unread),
-    title, meta, state, last, snippet,
+    title, meta, purpose, state, last, snippet,
   );
-  const row = el("li", {}, card, stateLink);
-  row.refs = { card, chipSlot, thinking, whenSlot, unread, title, agent, turns, tasks, context, last, snippet, state, stateIcon, stateLabel, stateReason, stateLink };
+  const row = el("li", {}, card, purposeLink, stateLink);
+  row.refs = { card, chipSlot, thinking, whenSlot, unread, title, agent, turns, tasks, context, last, snippet, state, stateIcon, stateLabel, stateReason, stateLink, purpose, purposeLink };
   return row;
 }
 
@@ -7563,6 +7571,17 @@ function talkStateHref(link) {
   if (link.kind === "run") return `#/runs/${id}`;
   return null;
 }
+function renderTalkPurpose(text, link, talk) {
+  const purpose = talk?.purpose;
+  const href = talkStateHref(purpose?.link);
+  setText(text, purpose ? `${purpose.label} · ${queueRepoName(talk)}` : "");
+  show(text, Boolean(purpose));
+  show(link, Boolean(href));
+  if (href) {
+    setAttr(link, "href", href);
+    setText(link, `Open ${purpose.link.kind}`);
+  }
+}
 function renderTalkState(r, talk) {
   const st = talkState(talk);
   const count = st.kind === "needs_owner" && st.owner_count > 1 ? ` (${st.owner_count})` : "";
@@ -7574,7 +7593,7 @@ function renderTalkState(r, talk) {
   show(r.stateReason, Boolean(st.reason));
   setAttr(r.state, "aria-label", `${st.label}${count}${st.reason ? `: ${st.reason}` : ""}`);
   const href = (st.kind === "needs_owner" || st.kind === "needs_attention") ? talkStateHref(st.link) : null;
-  show(r.stateLink, Boolean(href));
+  show(r.stateLink, Boolean(href) && href !== talkStateHref(talk.purpose?.link));
   if (href) {
     setAttr(r.stateLink, "href", href);
     setText(r.stateLink, st.link.kind === "decision" ? "Open pending decisions" : `Open ${st.link.kind}`);
@@ -7623,10 +7642,11 @@ function updateTalkCard(row, talk) {
   setAttr(r.whenSlot, "title", `updated ${at.title}`);
 
   setText(r.title, firstLine(talkOpener(talk)) || `conversation ${shortId(talk.id)}`);
+  renderTalkPurpose(r.purpose, r.purposeLink, talk);
   setText(r.agent, talk.agent || "");
   show(r.agent, Boolean(talk.agent));
   const ctxLabel = talkContextLabel(talk.context);
-  setText(r.context, ctxLabel ? `context ${ctxLabel.text}` : "context unknown");
+  setText(r.context, contextText(talk, ctxLabel));
   setAttr(r.context, "data-warn", ctxLabel && ctxLabel.warn ? "1" : null);
   setAttr(r.context, "title", contextTitle(ctxLabel));
   setText(r.turns, plural(talk.turn_count ?? turns.length, "turn", "turns"));
@@ -8272,6 +8292,7 @@ function renderTalk() {
       $("talk-meta"),
       gone ? `${shortId(state.talkDetail.id)} · It was deleted. Pick another conversation from the list.` : meta,
     );
+    renderTalkPurpose($("talk-purpose"), $("talk-purpose-link"), null);
     const head = $("talk-status");
     clear(head);
     if (summary && summary.status) {
@@ -8333,9 +8354,10 @@ function renderTalk() {
   const head = $("talk-status");
   clear(head);
   head.append(chip(status, TALK_STATUS));
-  head.append(contextTag(talk.context));
+  head.append(contextTag(talk));
 
   setText($("talk-h"), firstLine(talkOpener(talk)) || `Conversation ${shortId(talk.id)}`);
+  renderTalkPurpose($("talk-purpose"), $("talk-purpose-link"), talk);
   const started = when(talk.created_at);
   setText($("talk-meta"),
     `${shortId(talk.id)} · ${talk.agent || "agent"} · ${plural(turns.length, "turn", "turns")} · started ${started.text}`);
@@ -8440,7 +8462,7 @@ function renderTalkSections() {
   for (const row of $("talk-turns").children) updateTurnIdentity(row, row.dataset.who, identity);
   const head = $("talk-status");
   clear(head);
-  head.append(chip(String(talk.status || "open"), TALK_STATUS), contextTag(talk.context));
+  head.append(chip(String(talk.status || "open"), TALK_STATUS), contextTag(talk));
 }
 
 /* The agent selector. Native <select>, so a phone gets its own picker. Never

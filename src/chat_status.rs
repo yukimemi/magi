@@ -49,6 +49,85 @@ pub struct Link {
     pub id: String,
 }
 
+/// Display identity of an automatically reserved conversation, independent of
+/// its transcript, generated title, and current triage status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct Purpose {
+    pub title: String,
+    pub label: String,
+    pub link: Option<Link>,
+}
+
+impl Purpose {
+    fn for_task(chat: &str, task: &Task) -> Option<Self> {
+        let id = chat.strip_prefix("task-")?;
+        if id != task.id || task.chat.as_deref() != Some(chat) {
+            return None;
+        }
+        let kind = if task.followup.is_some() {
+            "Follow-up task"
+        } else {
+            "Task conversation"
+        };
+        let state = if task.completed_by_discard() {
+            "discarded"
+        } else {
+            task.status.as_str()
+        };
+        Some(Self {
+            title: task.title.clone(),
+            label: format!("{kind} · {state}"),
+            link: Some(Link {
+                kind: "task",
+                id: task.id.clone(),
+            }),
+        })
+    }
+
+    fn reserved(chat: &str) -> Option<Self> {
+        let (title, label, link) = if let Some(id) = chat.strip_prefix("task-") {
+            (
+                format!("Task {id}"),
+                "Task conversation · source unavailable",
+                None,
+            )
+        } else if let Some(id) = chat.strip_prefix("notice-run-") {
+            (
+                format!("Run {id}"),
+                "Run attention report",
+                Some(Link {
+                    kind: "run",
+                    id: id.to_owned(),
+                }),
+            )
+        } else if chat == "notice-operations" {
+            ("Operations".into(), "Operations attention reports", None)
+        } else if chat.starts_with("notice-") {
+            ("Landing attention report".into(), "Attention report", None)
+        } else {
+            return None;
+        };
+        Some(Self {
+            title,
+            label: label.into(),
+            link,
+        })
+    }
+
+    pub(crate) fn load(chat: &str, queue: &crate::queue::Queue) -> Option<Self> {
+        // The reservation's ID is a full task ID, never a prefix lookup.
+        if let Some(id) = chat.strip_prefix("task-")
+            && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && queue.path_of(id).is_file()
+            && let Ok(task) = queue.get(id)
+            && let Some(purpose) = Self::for_task(chat, &task)
+        {
+            return Some(purpose);
+        }
+        Self::reserved(chat)
+    }
+}
+
 /// The wire projection of one row's status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ChatStatus {
@@ -114,6 +193,7 @@ pub struct Evidence {
     waiting: Vec<Item>,
     tasks: usize,
     tasks_done: usize,
+    purpose: Option<Purpose>,
 }
 
 /// Evidence for every conversation, built once per store revision.
@@ -324,6 +404,9 @@ impl Inventory {
             };
             let ev = inv.evidence(chat);
             ev.tasks += 1;
+            if let Some(purpose) = Purpose::for_task(chat, task) {
+                ev.purpose = Some(purpose);
+            }
             match task.status {
                 TaskStatus::Done => {
                     ev.tasks_done += 1;
@@ -372,6 +455,13 @@ impl Inventory {
             }
         }
         inv
+    }
+
+    pub(crate) fn purpose_of(&self, id: &str) -> Option<Purpose> {
+        self.chats
+            .get(id)
+            .and_then(|e| e.purpose.clone())
+            .or_else(|| Purpose::reserved(id))
     }
 
     /// Mark incomplete source inventories without treating absence as idle.
@@ -438,7 +528,7 @@ pub fn derive(
     if unattributed_unreadable {
         return status(
             Kind::Unknown,
-            "some status records are unreadable".into(),
+            "some status records are unreadable or unlinked".into(),
             0,
             None,
         );
