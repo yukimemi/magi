@@ -1613,6 +1613,35 @@ async fn task_owned_historical_replies_support_explicit_settlement_without_accep
 }
 
 common::e2e! {
+async fn an_abandoned_unanswered_source_can_be_settled_without_an_effect() {
+    use magi::{ask::{ChoiceAction, Question, Questions}, chat_control::{self, Operation}, task_decision::Status};
+    let fx = common::fixture(common::home_lock().await, common::Judges::Unanimous, false);
+    let home = fx.tmp.path().join("abandoned");
+    let queue = Queue::at(home.join("queue"));
+    let questions = Questions::at(home.join("questions"));
+    let talks = Talks::at(home.join("talks"));
+    let chat = talk::begin(&talks, &fx.config, fx.repo.clone(), Some("alpha")).unwrap();
+    let mut task = Task::new("held".into(), "held".into(), fx.repo.clone(), Source::Human);
+    task.origin_chat = Some(chat.id.clone()); task.runs.push("run-a".into()); queue.put(&mut task).unwrap();
+    let mut q = Question::new("run-a".into(), "conduct".into(), "conduct".into(), "Keep holding?".into(), String::new(), vec!["keep holding".into()]);
+    q.actions.insert("keep holding".into(), ChoiceAction::Hold);
+    questions.put(&mut q).unwrap();
+    magi::task_chat::sweep(&queue, &talks, &questions, &home);
+    let outbox = Outbox::at(&home);
+    assert_eq!(outbox.get(&q.id).unwrap().decision.unwrap().status, Status::AwaitingOwner);
+    let mut abandoned = questions.get(&q.id).unwrap();
+    abandoned.abandon("timed out");
+    questions.put(&mut abandoned).unwrap();
+    chat_control::dispatch(&queue, &home, &talks, &chat.id, Operation::SettleDecision {
+        inquiry: q.id.clone(), reason: "Nothing will apply an abandoned question".into(), replacement: None,
+    }).await.unwrap();
+    let decision = outbox.get(&q.id).unwrap().decision.unwrap();
+    assert_eq!(decision.status, Status::Resolved);
+    assert!(decision.request.is_none());
+}
+}
+
+common::e2e! {
 async fn accepted_legacy_effects_support_explicit_settlement_without_replay() {
     use magi::{ask::{Question, Questions}, chat_control::{self, Operation}, task_decision::Status};
     let fx = common::fixture(common::home_lock().await, common::Judges::Unanimous, false);
