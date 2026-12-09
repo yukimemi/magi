@@ -29,3 +29,11 @@ test('automatic conversations use their purpose even with no turns, without repl
     assert.equal(title({ ...talk, title: { text: '最近の話題', source } }), '最近の話題');
   }
 });
+
+test('unavailable source does not replace the first owner message', () => {
+  const talk = { turns: [{ who: 'operator', body: 'Investigate the old failure' }],
+    purpose: { title: 'Task missing', link: null } };
+  assert.equal(title(talk), 'Investigate the old failure');
+  assert.equal(title({ ...talk, turns: [] }), 'Task missing');
+  assert.equal(title({ ...talk, purpose: { title: 'Known task', link: { kind: 'task', id: 'known' } } }), 'Known task');
+});

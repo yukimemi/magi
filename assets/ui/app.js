@@ -7387,9 +7387,9 @@ const talkTurnsMd = (talk) => (talk && Array.isArray(talk.turn_bodies_md) ? talk
    thing the operator said, if anything has been said yet. */
 function talkOpener(talk) {
   if (talk && talk.title && talk.title.text) return talk.title.text;
-  if (talk?.purpose?.title) return talk.purpose.title;
+  if (talk?.purpose?.link && talk.purpose.title) return talk.purpose.title;
   const first = talkTurns(talk).find((turn) => turn.who === "operator");
-  return first ? String(first.body || "") : "";
+  return (first && firstLine(first.body || "")) || talk?.purpose?.title || "";
 }
 
 /* ---- unread -------------------------------------------------------------- *
@@ -7491,6 +7491,11 @@ function talkContextLabel(ctx) {
   return { text, warn: Boolean(ctx.warn), estimated: Boolean(ctx.estimated) };
 }
 
+function contextText(talk, label) {
+  if (label) return `context ${label.text}`;
+  return (talk.turn_count ?? talkTurns(talk).length) === 0 ? "context not measured" : "context unknown";
+}
+
 /* One tooltip for the card and the detail tag, so they cannot disagree. */
 function contextTitle(label) {
   const parts = [];
@@ -7502,10 +7507,10 @@ function contextTitle(label) {
   return parts.join(" ");
 }
 
-function contextTag(ctx) {
-  const label = talkContextLabel(ctx);
+function contextTag(talk) {
+  const label = talkContextLabel(talk.context);
   const tag = el("span", { class: "tag", "data-tone": label && label.warn ? "rust" : "ink" });
-  setText(tag, label ? `context ${label.text}` : "context unknown");
+  setText(tag, contextText(talk, label));
   setAttr(tag, "title", contextTitle(label));
   return tag;
 }
@@ -7641,7 +7646,7 @@ function updateTalkCard(row, talk) {
   setText(r.agent, talk.agent || "");
   show(r.agent, Boolean(talk.agent));
   const ctxLabel = talkContextLabel(talk.context);
-  setText(r.context, ctxLabel ? `context ${ctxLabel.text}` : (talk.turn_count === 0 ? "context not measured" : "context unknown"));
+  setText(r.context, contextText(talk, ctxLabel));
   setAttr(r.context, "data-warn", ctxLabel && ctxLabel.warn ? "1" : null);
   setAttr(r.context, "title", contextTitle(ctxLabel));
   setText(r.turns, plural(talk.turn_count ?? turns.length, "turn", "turns"));
@@ -8349,7 +8354,7 @@ function renderTalk() {
   const head = $("talk-status");
   clear(head);
   head.append(chip(status, TALK_STATUS));
-  head.append(contextTag(talk.context));
+  head.append(contextTag(talk));
 
   setText($("talk-h"), firstLine(talkOpener(talk)) || `Conversation ${shortId(talk.id)}`);
   renderTalkPurpose($("talk-purpose"), $("talk-purpose-link"), talk);
@@ -8457,7 +8462,7 @@ function renderTalkSections() {
   for (const row of $("talk-turns").children) updateTurnIdentity(row, row.dataset.who, identity);
   const head = $("talk-status");
   clear(head);
-  head.append(chip(String(talk.status || "open"), TALK_STATUS), contextTag(talk.context));
+  head.append(chip(String(talk.status || "open"), TALK_STATUS), contextTag(talk));
 }
 
 /* The agent selector. Native <select>, so a phone gets its own picker. Never
