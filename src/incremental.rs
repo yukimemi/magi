@@ -12,6 +12,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use crate::proc::Quiet as _;
+
 /// Stable resource-admission marker emitted by the private compiler wrapper.
 pub const BLOCKED: &str = "incremental cache admission blocked";
 
@@ -205,6 +207,7 @@ fn publish_wrapper(script: &Path, body: &str, candidate: impl FnMut() -> PathBuf
 
 fn git_dir(worktree: &Path) -> Result<PathBuf> {
     let output = std::process::Command::new("git")
+        .quiet()
         .current_dir(worktree)
         .args(["rev-parse", "--absolute-git-dir"])
         .output()?;
@@ -750,7 +753,7 @@ async fn wrapper_inner(args: Vec<OsString>) -> Result<i32> {
             generation = Some(made);
         }
     }
-    let command = if let Some(previous) =
+    let mut command = if let Some(previous) =
         std::env::var_os("MAGI_PREVIOUS_RUSTC_WRAPPER").filter(|s| !s.is_empty())
     {
         let mut command = std::process::Command::new(previous);
@@ -761,6 +764,7 @@ async fn wrapper_inner(args: Vec<OsString>) -> Result<i32> {
         command.args(&args[1..]);
         command
     };
+    command.quiet();
     let mut running =
         crate::seat_process::Running::spawn_operation(command.into(), None, Vec::new())?;
     let result: Result<_> = async {

@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{MergeMode, MergeStyle};
 use crate::land::ExternalMerge;
 use crate::notices::{Link, Notice, Notices};
+use crate::proc::Quiet as _;
 use crate::queue::{CompletionActor, CompletionContext, Queue, Task, TaskStatus};
 use crate::run::{Liveness, RunState, RunStatus};
 
@@ -167,6 +168,7 @@ fn remote(run: &RunState) -> &str {
 
 async fn probe(program: &str, args: &[&str], repo: &Path) -> Result<Output, String> {
     tokio::process::Command::new(program)
+        .quiet()
         .args(args)
         .current_dir(repo)
         .env_remove("GH_REPO")
