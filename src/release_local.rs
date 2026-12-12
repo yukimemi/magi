@@ -1015,6 +1015,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_plain_version_symlink_is_not_tagged_as_its_target_name() {
+        let f = fixture();
+        let mut release = release(&[]);
+        release.version_files = vec![crate::config::VersionFile {
+            path: "VERSION".to_owned(),
+            kind: VersionKind::Semver,
+        }];
+        std::fs::write(f.repo.join("1.2.3"), "2.0.0\n").unwrap();
+        std::fs::write(f.repo.join("VERSION"), "1.2.3").unwrap();
+        let oid = g(&f.repo, &["hash-object", "-w", "VERSION"]);
+        g(&f.repo, &["add", "1.2.3"]);
+        // Record the symlink in Git without needing OS permission to create it.
+        let entry = format!("120000,{oid},VERSION");
+        g(&f.repo, &["update-index", "--add", "--cacheinfo", &entry]);
+        g(&f.repo, &["commit", "-qm", "release"]);
+        g(&f.repo, &["push", "-q", "origin", "main"]);
+        let commit = g(&f.repo, &["rev-parse", "HEAD"]);
+
+        let mut job = Job::new("1.2.3", "u", &commit);
+        let err = go(&f, &release, &mut job).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("VERSION is not a regular file"),
+            "{err:#}"
+        );
+        assert_eq!(g(&f.remote, &["tag", "-l"]), "");
+    }
+
+    #[tokio::test]
     async fn a_commit_that_left_the_version_alone_is_not_tagged_under_a_stale_one() {
         let f = fixture();
         std::fs::write(f.repo.join("a.txt"), "x").unwrap();

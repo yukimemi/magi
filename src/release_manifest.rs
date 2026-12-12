@@ -140,11 +140,16 @@ fn plain_version(text: &str) -> Result<&str> {
         .strip_suffix("\r\n")
         .or_else(|| text.strip_suffix('\n'))
         .unwrap_or(text);
+    parse_plain_version(version)?;
+    Ok(version)
+}
+
+pub(crate) fn parse_plain_version(version: &str) -> Result<semver::Version> {
     let parsed = semver::Version::parse(version).context("expected a single SemVer version")?;
     if !parsed.build.is_empty() {
         bail!("release versions must not contain SemVer build metadata");
     }
-    Ok(version)
+    Ok(parsed)
 }
 
 /// Rewrite the version in a file of the given kind.

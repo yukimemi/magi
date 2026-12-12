@@ -969,14 +969,22 @@ pub enum Coalesce {
     },
 }
 
-/// Decide what a pending marker means against `current_version`.
+/// Decide what a pending marker means against the current Cargo version.
 pub fn coalesce(pending: Option<&PendingBump>, current_version: &str) -> Result<Coalesce> {
+    coalesce_for_kind(VersionKind::Cargo, pending, current_version)
+}
+
+fn coalesce_for_kind(
+    kind: VersionKind,
+    pending: Option<&PendingBump>,
+    current_version: &str,
+) -> Result<Coalesce> {
     let Some(pending) = pending else {
         return Ok(Coalesce::Proceed);
     };
-    let current = Version::parse(current_version)?;
-    let target = Version::parse(&pending.target_version)?;
-    if current >= target {
+    let current = comparison_version(kind, current_version)?;
+    let target = comparison_version(kind, &pending.target_version)?;
+    if !target.cmp_precedence(&current).is_gt() {
         return Ok(Coalesce::Proceed);
     }
     Ok(Coalesce::Skip {
@@ -1177,23 +1185,40 @@ async fn wait_for_marker_lock_with(
     }
 }
 
-/// Which digit differs between `from` and `to`? `None` when they are equal.
-///
-/// Used to recover the level a pull request found by [`find_open_release_pr`]
-/// was judged at: the forge has the resulting version (in the branch name and
-/// the title) but not the digit an agent chose to get there, and this is the
-/// one other host-independent fact every host can compute the same way from
-/// it.
-fn level_between(from: Version, to: Version) -> Option<BumpLevel> {
-    if to.major != from.major {
-        Some(BumpLevel::Major)
-    } else if to.minor != from.minor {
-        Some(BumpLevel::Minor)
-    } else if to.patch != from.patch {
-        Some(BumpLevel::Patch)
-    } else {
-        None
+fn comparison_version(kind: VersionKind, text: &str) -> Result<semver::Version> {
+    if kind == VersionKind::Semver {
+        return release_manifest::parse_plain_version(text);
     }
+    let Version {
+        major,
+        minor,
+        patch,
+    } = Version::parse(text)?;
+    Ok(semver::Version::new(major, minor, patch))
+}
+
+/// Recover the level of an open release PR that advances the base version.
+/// A prerelease-only advance covers a patch, but not a minor or major change.
+fn open_release_target(
+    kind: VersionKind,
+    base: &str,
+    target: &str,
+) -> Result<Option<(String, BumpLevel)>> {
+    let Ok(target) = comparison_version(kind, target) else {
+        return Ok(None);
+    };
+    let base = comparison_version(kind, base)?;
+    if !target.cmp_precedence(&base).is_gt() {
+        return Ok(None);
+    }
+    let level = if target.major != base.major {
+        BumpLevel::Major
+    } else if target.minor != base.minor {
+        BumpLevel::Minor
+    } else {
+        BumpLevel::Patch
+    };
+    Ok(Some((target.to_string(), level)))
 }
 
 /// Parse `gh pr list --state open --json url,headRefName` output, returning
@@ -1823,7 +1848,7 @@ async fn after_merge_inner(
 
     let mut pending = read_marker(&marker);
     if let Some(p) = &pending {
-        match coalesce(Some(p), &base_version)? {
+        match coalesce_for_kind(kind, Some(p), &base_version)? {
             Coalesce::Proceed => {
                 // Landed, or superseded by a manual bump: free for a fresh
                 // decision.
@@ -1857,25 +1882,20 @@ async fn after_merge_inner(
         // See `find_open_release_pr`'s own doc for what this does and does
         // not close.
         if let Ok(Some((branch, url))) = find_open_release_pr(&repo).await
-            && let Some(target) = branch_version(&repo, &remote, &branch, (primary, kind))
-                .await
-                .and_then(|v| Version::parse(&v).ok())
+            && let Some(target) = branch_version(&repo, &remote, &branch, (primary, kind)).await
+            && let Some((target_version, level)) =
+                open_release_target(kind, &base_version, &target)?
         {
-            let base_parsed = Version::parse(&base_version)?;
-            if target > base_parsed
-                && let Some(level) = level_between(base_parsed, target)
-            {
-                let adopted = PendingBump {
-                    target_version: target.to_string(),
-                    level,
-                    branch,
-                    pr_url: url,
-                };
-                // Best-effort: worst case this host asks the forge again
-                // next time instead of finding its own record of it.
-                let _ = write_marker(&marker, &adopted);
-                pending = Some(adopted);
-            }
+            let adopted = PendingBump {
+                target_version,
+                level,
+                branch,
+                pr_url: url,
+            };
+            // Best-effort: worst case this host asks the forge again
+            // next time instead of finding its own record of it.
+            let _ = write_marker(&marker, &adopted);
+            pending = Some(adopted);
         }
     }
 
@@ -4755,35 +4775,41 @@ version = \"0.45.18\"\n";
     }
 
     #[test]
-    fn level_between_reads_off_the_differing_digit() {
+    fn open_cargo_release_target_uses_the_differing_digit() {
+        for (target, level) in [
+            ("1.0.0", BumpLevel::Major),
+            ("0.9.0", BumpLevel::Minor),
+            ("0.8.1", BumpLevel::Patch),
+        ] {
+            assert_eq!(
+                open_release_target(VersionKind::Cargo, "0.8.0", target).unwrap(),
+                Some((target.to_owned(), level))
+            );
+        }
         assert_eq!(
-            level_between(
-                Version::parse("0.8.0").unwrap(),
-                Version::parse("1.0.0").unwrap()
-            ),
-            Some(BumpLevel::Major)
-        );
-        assert_eq!(
-            level_between(
-                Version::parse("0.8.0").unwrap(),
-                Version::parse("0.9.0").unwrap()
-            ),
-            Some(BumpLevel::Minor)
-        );
-        assert_eq!(
-            level_between(
-                Version::parse("0.8.0").unwrap(),
-                Version::parse("0.8.1").unwrap()
-            ),
-            Some(BumpLevel::Patch)
-        );
-        assert_eq!(
-            level_between(
-                Version::parse("0.8.0").unwrap(),
-                Version::parse("0.8.0").unwrap()
-            ),
+            open_release_target(VersionKind::Cargo, "0.8.0-rc.1", "0.8.0").unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn plain_release_target_uses_prerelease_precedence_with_or_without_a_marker() {
+        let kind = VersionKind::Semver;
+        for (base, target) in [("1.2.4-rc.1", "1.2.4"), ("1.2.4-rc.2", "1.2.4-rc.10")] {
+            let (target_version, level) = open_release_target(kind, base, target).unwrap().unwrap();
+            assert_eq!(target_version, target);
+            assert_eq!(level, BumpLevel::Patch);
+            let pending = test_pending(&target_version, level);
+            assert_eq!(
+                coalesce_for_kind(kind, Some(&pending), base).unwrap(),
+                Coalesce::Skip { target_version }
+            );
+            assert_eq!(
+                coalesce_for_kind(kind, Some(&pending), target).unwrap(),
+                Coalesce::Proceed
+            );
+            assert_eq!(open_release_target(kind, target, base).unwrap(), None);
+        }
     }
 
     #[test]

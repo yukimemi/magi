@@ -171,10 +171,27 @@ async fn git_raw_unlocked(cwd: &Path, args: &[&str], kill_on_drop: bool) -> Resu
     })
 }
 
-/// Read a UTF-8 blob without the whitespace trimming used for display output.
+/// Read a regular UTF-8 file from a tree without trimming its contents.
 pub(crate) async fn show_blob(repo: &Path, rev: &str, path: &str) -> Result<String> {
     let spec = format!("{rev}:{path}");
-    let out = git_output(repo, &["cat-file", "blob", &spec], false).await?;
+    let entry = git(
+        repo,
+        &[
+            "--literal-pathspecs",
+            "ls-tree",
+            "--full-tree",
+            "--format=%(objectmode) %(objectname)",
+            rev,
+            "--",
+            path,
+        ],
+    )
+    .await?;
+    let Some(("100644" | "100755", oid)) = entry.split_once(' ') else {
+        bail!("{spec} is not a regular file");
+    };
+    // Read the checked object's contents even if the ref moves in the meantime.
+    let out = git_output(repo, &["cat-file", "blob", oid], false).await?;
     ensure!(
         out.status.success(),
         "git cat-file blob {spec}: {}",
