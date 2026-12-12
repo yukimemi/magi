@@ -797,27 +797,28 @@ pub(crate) fn current_version(toml: &str) -> Result<String> {
         .context("no `version` field found under `[package]` or `[workspace.package]`")
 }
 
-/// The version a release pull request really carries: the manifest on its head
-/// branch (an escalation rewrites it but keeps the branch name), falling back
-/// to the branch name only when the manifest cannot be read.
+/// The version a release pull request really carries: the version of record
+/// on its head branch (an escalation rewrites it but keeps the branch name).
+/// Fall back to the branch name when fetching fails. After a successful fetch,
+/// only the legacy Cargo path falls back on a version read error.
 async fn branch_version(
     repo: &Path,
     remote: &str,
     branch: &str,
     primary: (&str, VersionKind),
 ) -> Option<String> {
-    let from_name = branch.strip_prefix("chore/release-v").map(str::to_owned);
     // A tracking ref of its own: FETCH_HEAD is shared with every other fetch in
     // this repository (the release watcher runs them concurrently).
     let tracking = format!("refs/remotes/{remote}/{branch}");
     let spec = format!("+refs/heads/{branch}:{tracking}");
     let fetched = git::git_raw(repo, &["fetch", "--quiet", remote, &spec]).await;
-    if fetched.is_ok_and(|o| o.code == Some(0))
-        && let Ok(v) = release_manifest::version_at(repo, &tracking, primary).await
-    {
-        return Some(v);
+    if fetched.is_ok_and(|o| o.code == Some(0)) {
+        let version = release_manifest::version_at(repo, &tracking, primary).await;
+        if version.is_ok() || primary.1 == VersionKind::Semver {
+            return version.ok();
+        }
     }
-    from_name
+    branch.strip_prefix("chore/release-v").map(str::to_owned)
 }
 
 /// Build the prompt asking an agent which digit of `major.minor.patch` a
@@ -3079,13 +3080,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_plain_version_with_trailing_whitespace_is_invalid_even_in_a_git_blob() {
-        let (_dir, repo) = origin_with(&[("VERSION", "0.2.5 \n")]).await;
-        assert!(
-            release_manifest::version_at(&repo, "origin/main", ("VERSION", VersionKind::Semver))
+    async fn a_fetched_release_branch_with_an_invalid_plain_version_is_not_adopted() {
+        let (_dir, repo) = origin_with(&[("VERSION", "0.2.5\n")]).await;
+        let branch = "chore/release-v0.2.6";
+        let primary = ("VERSION", VersionKind::Semver);
+        assert_eq!(
+            branch_version(&repo, "origin", branch, primary)
                 .await
-                .is_err()
+                .as_deref(),
+            Some("0.2.6"),
+            "an unfetchable head still falls back to the branch name"
         );
+
+        tokio::fs::write(repo.join("VERSION"), "0.2.6 \n")
+            .await
+            .unwrap();
+        git::git(
+            &repo,
+            &["commit", "-am", "release with trailing whitespace"],
+        )
+        .await
+        .unwrap();
+        git::git(&repo, &["push", "origin", &format!("HEAD:{branch}")])
+            .await
+            .unwrap();
+        assert_eq!(branch_version(&repo, "origin", branch, primary).await, None);
     }
 
     #[tokio::test]
