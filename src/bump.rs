@@ -1336,8 +1336,13 @@ async fn find_open_release_pr(repo: &Path) -> Result<Option<(String, String)>> {
 /// an escalation of it) is notified here too, naming that pull request: the
 /// escalation path itself never raises one, so suppressing it would leave the
 /// operator with nothing.
-pub async fn after_merge(state: &mut RunState, pr_url: &str) -> Result<()> {
-    after_merge_at(state, pr_url, None, None).await
+pub fn after_merge<'a>(
+    state: &'a mut RunState,
+    pr_url: &'a str,
+) -> impl Future<Output = Result<()>> + 'a {
+    // Allocate before polling so the release planner does not grow the landing
+    // future or leave its construction frame live across the nested poll.
+    Box::pin(after_merge_at(state, pr_url, None, None))
 }
 
 /// What one attempt had settled by the time it failed.
