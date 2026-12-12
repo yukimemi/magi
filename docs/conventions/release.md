@@ -127,9 +127,10 @@ timeout_minutes = 30                # per command
   when the title names it or the merge commit itself changed the version
   relative to its first parent; otherwise a mismatch still refuses to tag. A
   record failed with that mismatch recovers on `retry`. Adopting an open release
-  PR (`bump.rs`) likewise reads its head's version of record. If the fetch fails,
-  it falls back to the branch name. A fetched head with an invalid or missing
-  plain version is not adopted; Cargo still falls back on a manifest read error.
+  PR (`bump.rs`) likewise reads its head's version of record. For plain SemVer,
+  only same-repository PRs are eligible, and the fetched branch must match the
+  forge's reported PR head and contain a valid version. Cargo still falls back
+  to the branch name when fetch or manifest read fails.
 - **Needs `magi serve`** (the watcher is a task inside it) and
   `[daemon] release_stall_minutes > 0` (`0` switches the watcher off, local
   releases included). The per-repo config is read with `Config::discover(repo,

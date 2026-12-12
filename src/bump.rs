@@ -799,24 +799,35 @@ pub(crate) fn current_version(toml: &str) -> Result<String> {
 
 /// The version a release pull request really carries: the version of record
 /// on its head branch (an escalation rewrites it but keeps the branch name).
-/// Fall back to the branch name when fetching fails. After a successful fetch,
-/// only the legacy Cargo path falls back on a version read error.
+/// Only the legacy Cargo path falls back to the branch name.
 async fn branch_version(
     repo: &Path,
     remote: &str,
-    branch: &str,
+    pr: &OpenReleasePr,
     primary: (&str, VersionKind),
 ) -> Option<String> {
+    let branch = &pr.head_ref_name;
     // A tracking ref of its own: FETCH_HEAD is shared with every other fetch in
     // this repository (the release watcher runs them concurrently).
     let tracking = format!("refs/remotes/{remote}/{branch}");
     let spec = format!("+refs/heads/{branch}:{tracking}");
-    let fetched = git::git_raw(repo, &["fetch", "--quiet", remote, &spec]).await;
-    if fetched.is_ok_and(|o| o.code == Some(0)) {
-        let version = release_manifest::version_at(repo, &tracking, primary).await;
-        if version.is_ok() || primary.1 == VersionKind::Semver {
-            return version.ok();
+    let fetched = git::git_raw(repo, &["fetch", "--quiet", remote, &spec])
+        .await
+        .is_ok_and(|o| o.code == Some(0));
+    if primary.1 == VersionKind::Semver {
+        if !fetched {
+            return None;
         }
+        let head = git::rev_parse(repo, &tracking).await.ok()?;
+        if pr.head_ref_oid.as_deref() != Some(head.as_str()) {
+            return None;
+        }
+        return release_manifest::version_at(repo, &head, primary)
+            .await
+            .ok();
+    }
+    if fetched && let Ok(version) = release_manifest::version_at(repo, &tracking, primary).await {
+        return Some(version);
     }
     branch.strip_prefix("chore/release-v").map(str::to_owned)
 }
@@ -1222,21 +1233,25 @@ fn open_release_target(
     Ok(Some((target.to_string(), level)))
 }
 
-/// Parse `gh pr list --state open --json url,headRefName` output, returning
-/// the first pull request whose branch is one of this module's own. No I/O.
-fn parse_open_release_pr(json: &str) -> Result<Option<(String, String)>> {
-    #[derive(Deserialize)]
-    struct Pr {
-        url: String,
-        #[serde(rename = "headRefName")]
-        head_ref_name: String,
-    }
-    let list: Vec<Pr> =
-        serde_json::from_str(json).context("parse `gh pr list --json url,headRefName` output")?;
-    Ok(list
-        .into_iter()
-        .find(|p| p.head_ref_name.starts_with("chore/release-v"))
-        .map(|p| (p.head_ref_name, p.url)))
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OpenReleasePr {
+    url: String,
+    head_ref_name: String,
+    head_ref_oid: Option<String>,
+    is_cross_repository: Option<bool>,
+}
+
+/// Find the first open release PR eligible for adoption. Plain-version PRs
+/// must come from the same repository: escalation pushes to its release branch,
+/// not to a fork.
+fn parse_open_release_pr(json: &str, kind: VersionKind) -> Result<Option<OpenReleasePr>> {
+    let list: Vec<OpenReleasePr> =
+        serde_json::from_str(json).context("parse `gh pr list` output")?;
+    Ok(list.into_iter().find(|p| {
+        p.head_ref_name.starts_with("chore/release-v")
+            && (kind != VersionKind::Semver || p.is_cross_repository == Some(false))
+    }))
 }
 
 /// Every open pull request on one of this module's own branches, as
@@ -1300,10 +1315,18 @@ pub(crate) async fn list_open_release_prs(repo: &Path) -> Result<Vec<(String, St
 /// and whichever host's `gh pr create` lands first - it does not close it -
 /// because turning that into a real distributed lock would need coordination
 /// this crate has no dependency for.
-async fn find_open_release_pr(repo: &Path) -> Result<Option<(String, String)>> {
+async fn find_open_release_pr(repo: &Path, kind: VersionKind) -> Result<Option<OpenReleasePr>> {
     let out = tokio::process::Command::new("gh")
-        .args(["pr", "list", "--state", "open", "--json", "url,headRefName"])
+        .args([
+            "pr",
+            "list",
+            "--state",
+            "open",
+            "--json",
+            "url,headRefName,headRefOid,isCrossRepository",
+        ])
         .current_dir(repo)
+        .env_remove("GH_REPO")
         .quiet()
         .stdin(std::process::Stdio::null())
         .output()
@@ -1315,7 +1338,7 @@ async fn find_open_release_pr(repo: &Path) -> Result<Option<(String, String)>> {
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    parse_open_release_pr(&String::from_utf8_lossy(&out.stdout))
+    parse_open_release_pr(&String::from_utf8_lossy(&out.stdout), kind)
 }
 
 /// After a merge lands, ask an agent how big the change was and open a
@@ -1887,16 +1910,16 @@ async fn after_merge_inner(
         // before trusting that to mean a fresh pull request is safe to open.
         // See `find_open_release_pr`'s own doc for what this does and does
         // not close.
-        if let Ok(Some((branch, url))) = find_open_release_pr(&repo).await
-            && let Some(target) = branch_version(&repo, &remote, &branch, (primary, kind)).await
+        if let Ok(Some(pr)) = find_open_release_pr(&repo, kind).await
+            && let Some(target) = branch_version(&repo, &remote, &pr, (primary, kind)).await
             && let Some((target_version, level)) =
                 open_release_target(kind, &base_version, &target)?
         {
             let adopted = PendingBump {
                 target_version,
                 level,
-                branch,
-                pr_url: url,
+                branch: pr.head_ref_name,
+                pr_url: pr.url,
             };
             // Best-effort: worst case this host asks the forge again
             // next time instead of finding its own record of it.
@@ -3057,8 +3080,16 @@ mod tests {
         .await
         .unwrap();
         let primary = release_manifest::primary(&state.config.release.version_files);
+        let mut pr = OpenReleasePr {
+            url: "https://example.invalid/pull/2".to_owned(),
+            head_ref_name: "chore/release-v0.2.5".to_owned(),
+            head_ref_oid: Some(git::rev_parse(&repo, "HEAD^").await.unwrap()),
+            is_cross_repository: Some(false),
+        };
+        assert_eq!(branch_version(&repo, "origin", &pr, primary).await, None);
+        pr.head_ref_oid = Some(git::rev_parse(&repo, "HEAD").await.unwrap());
         assert_eq!(
-            branch_version(&repo, "origin", "chore/release-v0.2.5", primary)
+            branch_version(&repo, "origin", &pr, primary)
                 .await
                 .as_deref(),
             Some("0.2.6")
@@ -3079,17 +3110,40 @@ mod tests {
         assert!(skip.action.is_none());
     }
 
+    #[test]
+    fn plain_version_adoption_ignores_fork_release_prs() {
+        let json = r#"[
+            {"url":"https://example.invalid/pull/1","headRefName":"chore/release-v0.2.6","isCrossRepository":true},
+            {"url":"https://example.invalid/pull/2","headRefName":"chore/release-v0.2.6","isCrossRepository":false}
+        ]"#;
+        let plain = parse_open_release_pr(json, VersionKind::Semver)
+            .unwrap()
+            .unwrap();
+        assert_eq!(plain.url, "https://example.invalid/pull/2");
+        let cargo = parse_open_release_pr(json, VersionKind::Cargo)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cargo.url, "https://example.invalid/pull/1");
+    }
+
     #[tokio::test]
-    async fn a_fetched_release_branch_with_an_invalid_plain_version_is_not_adopted() {
+    async fn an_unreadable_or_invalid_plain_version_is_not_adopted() {
         let (_dir, repo) = origin_with(&[("VERSION", "0.2.5\n")]).await;
         let branch = "chore/release-v0.2.6";
         let primary = ("VERSION", VersionKind::Semver);
+        let mut pr = OpenReleasePr {
+            url: "https://example.invalid/pull/1".to_owned(),
+            head_ref_name: branch.to_owned(),
+            head_ref_oid: Some(git::rev_parse(&repo, "HEAD").await.unwrap()),
+            is_cross_repository: Some(false),
+        };
+        assert_eq!(branch_version(&repo, "origin", &pr, primary).await, None);
         assert_eq!(
-            branch_version(&repo, "origin", branch, primary)
+            branch_version(&repo, "origin", &pr, release_manifest::primary(&[]))
                 .await
                 .as_deref(),
             Some("0.2.6"),
-            "an unfetchable head still falls back to the branch name"
+            "Cargo still falls back to the branch name when fetching fails"
         );
 
         tokio::fs::write(repo.join("VERSION"), "0.2.6 \n")
@@ -3104,7 +3158,8 @@ mod tests {
         git::git(&repo, &["push", "origin", &format!("HEAD:{branch}")])
             .await
             .unwrap();
-        assert_eq!(branch_version(&repo, "origin", branch, primary).await, None);
+        pr.head_ref_oid = Some(git::rev_parse(&repo, "HEAD").await.unwrap());
+        assert_eq!(branch_version(&repo, "origin", &pr, primary).await, None);
     }
 
     #[tokio::test]
@@ -4842,22 +4897,24 @@ version = \"0.45.18\"\n";
             {"url": "https://example.invalid/pull/1", "headRefName": "feat/something"},
             {"url": "https://example.invalid/pull/2", "headRefName": "chore/release-v0.9.0"}
         ]"#;
-        let found = parse_open_release_pr(json).unwrap();
-        assert_eq!(
-            found,
-            Some((
-                "chore/release-v0.9.0".to_owned(),
-                "https://example.invalid/pull/2".to_owned()
-            ))
-        );
+        let found = parse_open_release_pr(json, VersionKind::Cargo)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.head_ref_name, "chore/release-v0.9.0");
+        assert_eq!(found.url, "https://example.invalid/pull/2");
     }
 
     #[test]
     fn no_open_release_pr_reads_as_none_not_an_error() {
         let json =
             r#"[{"url": "https://example.invalid/pull/1", "headRefName": "feat/something"}]"#;
-        assert_eq!(parse_open_release_pr(json).unwrap(), None);
-        assert_eq!(parse_open_release_pr("[]").unwrap(), None);
+        for json in [json, "[]"] {
+            assert!(
+                parse_open_release_pr(json, VersionKind::Cargo)
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 
     #[test]
