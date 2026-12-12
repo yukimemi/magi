@@ -420,6 +420,29 @@ pub(crate) fn state_for_question(home: &Path, question_id: &str) -> Option<Watch
         .find(|s| s.question.as_deref() == Some(question_id))
 }
 
+/// Bulk retirement needs positive evidence that no watch still owns the
+/// question; an unreadable watch is not evidence of absence.
+pub(crate) fn has_question(home: &Path, id: &str) -> Result<bool> {
+    let entries = match std::fs::read_dir(home.join("release-watch")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "json")
+        {
+            let state: WatchState = serde_json::from_slice(&std::fs::read(path)?)?;
+            if state.question.as_deref() == Some(id) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Quiet watcher effects retain receipts even after the PR watch is retired.
 pub(crate) fn quiet_effect_applied(home: &Path, q: &Question) -> Result<bool> {
     if q.node != crate::bump::NOTICE_NODE

@@ -2436,6 +2436,13 @@ merge and check-rerun operations retain their own request-bound receipts. No exa
 click is required; silence remains a hold and landing approval remains on by
 default.
 
+To clear old items from the **Pending decisions** badge, ask any open chat to run
+`magi task control settle-stale-decisions --reason '<reason>'`. It closes only
+unanswered choices whose exact task is `Done` or no longer exists, including
+choices delivered to closed chats. It preserves history, does not answer any
+choice, and leaves accepted effects, live tasks, and questions still owned by
+the release watcher alone. It reports records that could not be checked or closed.
+
 An imported inquiry with missing ownership can be explicitly settled from any
 existing authorized chat using `settle-decision <id> --reason <reason>` when the
 owner confirms no effect remains. This assigns neither a task nor a delivery
