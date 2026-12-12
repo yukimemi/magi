@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use crate::agent::{self, Invocation, SeatState};
 #[cfg(test)]
 use crate::ask;
-use crate::config::AgentSpec;
+use crate::config::{AgentSpec, VersionKind};
 use crate::git;
 use crate::land;
 use crate::notices::{Link, Notice, Notices};
@@ -797,24 +797,39 @@ pub(crate) fn current_version(toml: &str) -> Result<String> {
         .context("no `version` field found under `[package]` or `[workspace.package]`")
 }
 
-/// The version a release pull request really carries: the manifest on its head
-/// branch (an escalation rewrites it but keeps the branch name), falling back
-/// to the branch name only when the manifest cannot be read.
-async fn branch_version(repo: &Path, remote: &str, branch: &str, primary: &str) -> Option<String> {
-    let from_name = branch.strip_prefix("chore/release-v").map(str::to_owned);
+/// The version a release pull request really carries: the version of record
+/// on its head branch (an escalation rewrites it but keeps the branch name).
+/// Only the legacy Cargo path falls back to the branch name.
+async fn branch_version(
+    repo: &Path,
+    remote: &str,
+    pr: &OpenReleasePr,
+    primary: (&str, VersionKind),
+) -> Option<String> {
+    let branch = &pr.head_ref_name;
     // A tracking ref of its own: FETCH_HEAD is shared with every other fetch in
     // this repository (the release watcher runs them concurrently).
     let tracking = format!("refs/remotes/{remote}/{branch}");
     let spec = format!("+refs/heads/{branch}:{tracking}");
-    let fetched = git::git_raw(repo, &["fetch", "--quiet", remote, &spec]).await;
-    if fetched.is_ok_and(|o| o.code == Some(0))
-        && let Ok(out) = git::git_raw(repo, &["show", &format!("{tracking}:{primary}")]).await
-        && out.code == Some(0)
-        && let Ok(v) = current_version(&out.stdout)
-    {
-        return Some(v);
+    let fetched = git::git_raw(repo, &["fetch", "--quiet", remote, &spec])
+        .await
+        .is_ok_and(|o| o.code == Some(0));
+    if primary.1 == VersionKind::Semver {
+        if !fetched {
+            return None;
+        }
+        let head = git::rev_parse(repo, &tracking).await.ok()?;
+        if pr.head_ref_oid.as_deref() != Some(head.as_str()) {
+            return None;
+        }
+        return release_manifest::version_at(repo, &head, primary)
+            .await
+            .ok();
     }
-    from_name
+    if fetched && let Ok(version) = release_manifest::version_at(repo, &tracking, primary).await {
+        return Some(version);
+    }
+    branch.strip_prefix("chore/release-v").map(str::to_owned)
 }
 
 /// Build the prompt asking an agent which digit of `major.minor.patch` a
@@ -966,14 +981,22 @@ pub enum Coalesce {
     },
 }
 
-/// Decide what a pending marker means against `current_version`.
+/// Decide what a pending marker means against the current Cargo version.
 pub fn coalesce(pending: Option<&PendingBump>, current_version: &str) -> Result<Coalesce> {
+    coalesce_for_kind(VersionKind::Cargo, pending, current_version)
+}
+
+fn coalesce_for_kind(
+    kind: VersionKind,
+    pending: Option<&PendingBump>,
+    current_version: &str,
+) -> Result<Coalesce> {
     let Some(pending) = pending else {
         return Ok(Coalesce::Proceed);
     };
-    let current = Version::parse(current_version)?;
-    let target = Version::parse(&pending.target_version)?;
-    if current >= target {
+    let current = comparison_version(kind, current_version)?;
+    let target = comparison_version(kind, &pending.target_version)?;
+    if !target.cmp_precedence(&current).is_gt() {
         return Ok(Coalesce::Proceed);
     }
     Ok(Coalesce::Skip {
@@ -1174,40 +1197,61 @@ async fn wait_for_marker_lock_with(
     }
 }
 
-/// Which digit differs between `from` and `to`? `None` when they are equal.
-///
-/// Used to recover the level a pull request found by [`find_open_release_pr`]
-/// was judged at: the forge has the resulting version (in the branch name and
-/// the title) but not the digit an agent chose to get there, and this is the
-/// one other host-independent fact every host can compute the same way from
-/// it.
-fn level_between(from: Version, to: Version) -> Option<BumpLevel> {
-    if to.major != from.major {
-        Some(BumpLevel::Major)
-    } else if to.minor != from.minor {
-        Some(BumpLevel::Minor)
-    } else if to.patch != from.patch {
-        Some(BumpLevel::Patch)
-    } else {
-        None
+fn comparison_version(kind: VersionKind, text: &str) -> Result<semver::Version> {
+    if kind == VersionKind::Semver {
+        return release_manifest::parse_plain_version(text);
     }
+    let Version {
+        major,
+        minor,
+        patch,
+    } = Version::parse(text)?;
+    Ok(semver::Version::new(major, minor, patch))
 }
 
-/// Parse `gh pr list --state open --json url,headRefName` output, returning
-/// the first pull request whose branch is one of this module's own. No I/O.
-fn parse_open_release_pr(json: &str) -> Result<Option<(String, String)>> {
-    #[derive(Deserialize)]
-    struct Pr {
-        url: String,
-        #[serde(rename = "headRefName")]
-        head_ref_name: String,
+/// Recover the level of an open release PR that advances the base version.
+/// A prerelease-only advance covers a patch, but not a minor or major change.
+fn open_release_target(
+    kind: VersionKind,
+    base: &str,
+    target: &str,
+) -> Result<Option<(String, BumpLevel)>> {
+    let Ok(target) = comparison_version(kind, target) else {
+        return Ok(None);
+    };
+    let base = comparison_version(kind, base)?;
+    if !target.cmp_precedence(&base).is_gt() {
+        return Ok(None);
     }
-    let list: Vec<Pr> =
-        serde_json::from_str(json).context("parse `gh pr list --json url,headRefName` output")?;
-    Ok(list
-        .into_iter()
-        .find(|p| p.head_ref_name.starts_with("chore/release-v"))
-        .map(|p| (p.head_ref_name, p.url)))
+    let level = if target.major != base.major {
+        BumpLevel::Major
+    } else if target.minor != base.minor {
+        BumpLevel::Minor
+    } else {
+        BumpLevel::Patch
+    };
+    Ok(Some((target.to_string(), level)))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OpenReleasePr {
+    url: String,
+    head_ref_name: String,
+    head_ref_oid: Option<String>,
+    is_cross_repository: Option<bool>,
+}
+
+/// Find the first open release PR eligible for adoption. Plain-version PRs
+/// must come from the same repository: escalation pushes to its release branch,
+/// not to a fork.
+fn parse_open_release_pr(json: &str, kind: VersionKind) -> Result<Option<OpenReleasePr>> {
+    let list: Vec<OpenReleasePr> =
+        serde_json::from_str(json).context("parse `gh pr list` output")?;
+    Ok(list.into_iter().find(|p| {
+        p.head_ref_name.starts_with("chore/release-v")
+            && (kind != VersionKind::Semver || p.is_cross_repository == Some(false))
+    }))
 }
 
 /// Every open pull request on one of this module's own branches, as
@@ -1271,10 +1315,18 @@ pub(crate) async fn list_open_release_prs(repo: &Path) -> Result<Vec<(String, St
 /// and whichever host's `gh pr create` lands first - it does not close it -
 /// because turning that into a real distributed lock would need coordination
 /// this crate has no dependency for.
-async fn find_open_release_pr(repo: &Path) -> Result<Option<(String, String)>> {
+async fn find_open_release_pr(repo: &Path, kind: VersionKind) -> Result<Option<OpenReleasePr>> {
     let out = tokio::process::Command::new("gh")
-        .args(["pr", "list", "--state", "open", "--json", "url,headRefName"])
+        .args([
+            "pr",
+            "list",
+            "--state",
+            "open",
+            "--json",
+            "url,headRefName,headRefOid,isCrossRepository",
+        ])
         .current_dir(repo)
+        .env_remove("GH_REPO")
         .quiet()
         .stdin(std::process::Stdio::null())
         .output()
@@ -1286,7 +1338,7 @@ async fn find_open_release_pr(repo: &Path) -> Result<Option<(String, String)>> {
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    parse_open_release_pr(&String::from_utf8_lossy(&out.stdout))
+    parse_open_release_pr(&String::from_utf8_lossy(&out.stdout), kind)
 }
 
 /// After a merge lands, ask an agent how big the change was and open a
@@ -1308,8 +1360,13 @@ async fn find_open_release_pr(repo: &Path) -> Result<Option<(String, String)>> {
 /// an escalation of it) is notified here too, naming that pull request: the
 /// escalation path itself never raises one, so suppressing it would leave the
 /// operator with nothing.
-pub async fn after_merge(state: &mut RunState, pr_url: &str) -> Result<()> {
-    after_merge_at(state, pr_url, None, None).await
+pub fn after_merge<'a>(
+    state: &'a mut RunState,
+    pr_url: &'a str,
+) -> impl Future<Output = Result<()>> + 'a {
+    // Allocate before polling so the release planner does not grow the landing
+    // future or leave its construction frame live across the nested poll.
+    Box::pin(after_merge_at(state, pr_url, None, None))
 }
 
 /// What one attempt had settled by the time it failed.
@@ -1575,7 +1632,7 @@ fn parse_merged_pr_files(merge: String, expected: usize, json: &str) -> Result<M
 async fn merged_versions(
     repo: &Path,
     change: &MergedChange,
-    primary: &str,
+    primary: (&str, VersionKind),
 ) -> Result<(String, String)> {
     let before = git::rev_parse(repo, &format!("{}^1", change.merge))
         .await
@@ -1628,25 +1685,13 @@ async fn merged_versions(
         actual == change.numstat,
         "merge first-parent diff does not match the complete PR; version comparison is unknown"
     );
-    let before = primary_version_at(repo, &before, primary)
+    let before = release_manifest::version_at(repo, &before, primary)
         .await
         .context("read version before merged PR")?;
-    let after = primary_version_at(repo, &change.merge, primary)
+    let after = release_manifest::version_at(repo, &change.merge, primary)
         .await
         .context("read version after merged PR")?;
     Ok((before, after))
-}
-
-/// The version of record's version at `rev`, read in `dir`. `None` when it
-/// cannot be read (unknown, never "unchanged").
-async fn primary_version_at(dir: &Path, rev: &str, path: &str) -> Option<String> {
-    let out = git::git_raw(dir, &["show", &format!("{rev}:{path}")])
-        .await
-        .ok()?;
-    if out.code != Some(0) {
-        return None;
-    }
-    current_version(&out.stdout).ok()
 }
 
 /// [`after_merge`] with an optional magi home, so tests can point the
@@ -1710,12 +1755,12 @@ async fn after_merge_inner(
 
     let declared = state.config.release.version_files.clone();
     let custom = release_manifest::is_custom(&declared);
-    let primary = release_manifest::primary_path(&declared).to_owned();
+    let (primary, kind) = release_manifest::primary(&declared);
 
     // Outside the lock, and before anything that assumes a Rust manifest.
     // Fetch first so a stale remote-tracking ref cannot misjudge the base.
     git::fetch(&repo, &remote, &base).await.ok();
-    if !base_has_file(&repo, &remote, &base, &primary).await? {
+    if !base_has_file(&repo, &remote, &base, primary).await? {
         state.event(
             "bump",
             if custom {
@@ -1737,7 +1782,7 @@ async fn after_merge_inner(
         let action = releases_by_workflow.then(|| {
             if ja {
                 format!(
-                    "base ブランチに {primary} がありません。auto-tag.yml があるリポジトリです。magi.toml の [release] version_files に版の正本 (auto-tag.yml が読む Cargo.toml) を指定するか、リリースを手で行ってください"
+                    "base ブランチに {primary} がありません。auto-tag.yml があるリポジトリです。magi.toml の [release] version_files に auto-tag.yml が読む版の正本を指定するか、リリースを手で行ってください"
                 )
             } else {
                 format!(
@@ -1769,12 +1814,9 @@ async fn after_merge_inner(
 
     git::fetch(&repo, &remote, &base).await.ok();
     let mut versions = Vec::new();
+    let base_ref = format!("{remote}/{base}");
     for f in release_manifest::effective(&declared) {
-        let text = git::git(&repo, &["show", &format!("{remote}/{base}:{}", f.path)])
-            .await
-            .with_context(|| format!("read {} from the base branch", f.path))?;
-        let v = release_manifest::read_version(f.kind, &text)
-            .with_context(|| format!("read the version of {}", f.path))?;
+        let v = release_manifest::version_at(&repo, &base_ref, (&f.path, f.kind)).await?;
         versions.push((f.path, v));
     }
     let base_version = match release_manifest::agree(&versions) {
@@ -1792,7 +1834,7 @@ async fn after_merge_inner(
     let change = change.await.context("read the merged PR's own change")?;
     let files = &change.files;
     let versions = if custom {
-        Some(merged_versions(&repo, &change, &primary).await?)
+        Some(merged_versions(&repo, &change, (primary, kind)).await?)
     } else {
         None
     };
@@ -1835,7 +1877,7 @@ async fn after_merge_inner(
 
     let mut pending = read_marker(&marker);
     if let Some(p) = &pending {
-        match coalesce(Some(p), &base_version)? {
+        match coalesce_for_kind(kind, Some(p), &base_version)? {
             Coalesce::Proceed => {
                 // Landed, or superseded by a manual bump: free for a fresh
                 // decision.
@@ -1868,26 +1910,21 @@ async fn after_merge_inner(
         // before trusting that to mean a fresh pull request is safe to open.
         // See `find_open_release_pr`'s own doc for what this does and does
         // not close.
-        if let Ok(Some((branch, url))) = find_open_release_pr(&repo).await
-            && let Some(target) = branch_version(&repo, &remote, &branch, &primary)
-                .await
-                .and_then(|v| Version::parse(&v).ok())
+        if let Ok(Some(pr)) = find_open_release_pr(&repo, kind).await
+            && let Some(target) = branch_version(&repo, &remote, &pr, (primary, kind)).await
+            && let Some((target_version, level)) =
+                open_release_target(kind, &base_version, &target)?
         {
-            let base_parsed = Version::parse(&base_version)?;
-            if target > base_parsed
-                && let Some(level) = level_between(base_parsed, target)
-            {
-                let adopted = PendingBump {
-                    target_version: target.to_string(),
-                    level,
-                    branch,
-                    pr_url: url,
-                };
-                // Best-effort: worst case this host asks the forge again
-                // next time instead of finding its own record of it.
-                let _ = write_marker(&marker, &adopted);
-                pending = Some(adopted);
-            }
+            let adopted = PendingBump {
+                target_version,
+                level,
+                branch: pr.head_ref_name,
+                pr_url: pr.url,
+            };
+            // Best-effort: worst case this host asks the forge again
+            // next time instead of finding its own record of it.
+            let _ = write_marker(&marker, &adopted);
+            pending = Some(adopted);
         }
     }
 
@@ -2537,6 +2574,7 @@ async fn open_bump_pr(
         next_version,
         &state.id,
         source_pr_url,
+        release_manifest::primary(&state.config.release.version_files).0,
     );
     let (title, body) = crate::github_text::prepare(state, &title, &body);
     let url = gh_pr_create(worktree, &state.base_branch, branch, &title, &body).await?;
@@ -2662,7 +2700,7 @@ async fn gh_merge_directly(
 }
 
 /// Put `version` into the repository's release files in `worktree`: the
-/// configured `version_files` (the lock beside the first one is edited as text),
+/// configured `version_files` (a Cargo primary's lock is edited as text),
 /// else the root `Cargo.toml` with `cargo build` moving `Cargo.lock`.
 async fn write_release_files(state: &RunState, worktree: &Path, version: &str) -> Result<()> {
     let declared = &state.config.release.version_files;
@@ -2744,19 +2782,20 @@ fn release_pr(
     next_version: &str,
     run_id: &str,
     source_pr_url: &str,
+    primary: &str,
 ) -> (String, String) {
     let title = format!("chore: release v{next_version} ({level} bump)");
     let body = format!(
         "## Background\n\n\
-         A change that was just merged is a `{level}` change, so the crate needs a new \
+         A change that was just merged is a `{level}` change, so the project needs a new \
          release: {reason}\n\n\
          Triggered by magi run `{run_id}`, which landed {source}.\n\n\
          ## Change\n\n\
-         Raises the package version to `v{next_version}` in `Cargo.toml`, with \
-         `Cargo.lock` following it. Nothing else changes.\n\n\
+         Raises the version of record to `v{next_version}` in `{primary}` and \
+         synchronizes any associated release files.\n\n\
          ## Risk\n\n\
          Version-bump-only, so there is nothing here for a reviewer to find. Merging \
-         it starts the release pipeline (auto-tag, then the release workflow).",
+         it starts the repository's release process.",
         source = source_pr_url,
     );
     (title, body)
@@ -2966,7 +3005,7 @@ mod tests {
             ));
             let evidence = fixture_change(&repo).await.unwrap();
             assert_eq!(
-                merged_versions(&repo, &evidence, "Cargo.toml")
+                merged_versions(&repo, &evidence, release_manifest::primary(&[]))
                     .await
                     .unwrap(),
                 ("0.1.0".to_owned(), "0.1.1".to_owned())
@@ -2974,7 +3013,7 @@ mod tests {
             let mut mismatched = fixture_change(&repo).await.unwrap();
             mismatched.numstat.pop();
             assert!(
-                merged_versions(&repo, &mismatched, "Cargo.toml")
+                merged_versions(&repo, &mismatched, release_manifest::primary(&[]))
                     .await
                     .is_err()
             );
@@ -3020,6 +3059,110 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn merged_plain_version_hands_release_to_the_workflow_and_adopts_branch_contents() {
+        let (_dir, repo) = origin_with(&[("VERSION", "0.2.5\n"), ("plugin.lua", "-- old\n")]).await;
+        let mut state = winner_state(&repo, "main");
+        state.config.release.version_files = vec![crate::config::VersionFile {
+            path: "VERSION".to_owned(),
+            kind: VersionKind::Semver,
+        }];
+        write_release_files(&state, &repo, "0.2.6").await.unwrap();
+        tokio::fs::write(repo.join("plugin.lua"), "-- new\n")
+            .await
+            .unwrap();
+        git::git(&repo, &["commit", "-am", "release the fix"])
+            .await
+            .unwrap();
+        git::git(
+            &repo,
+            &["push", "origin", "HEAD:main", "HEAD:chore/release-v0.2.5"],
+        )
+        .await
+        .unwrap();
+        let primary = release_manifest::primary(&state.config.release.version_files);
+        let mut pr = OpenReleasePr {
+            url: "https://example.invalid/pull/2".to_owned(),
+            head_ref_name: "chore/release-v0.2.5".to_owned(),
+            head_ref_oid: Some(git::rev_parse(&repo, "HEAD^").await.unwrap()),
+            is_cross_repository: Some(false),
+        };
+        assert_eq!(branch_version(&repo, "origin", &pr, primary).await, None);
+        pr.head_ref_oid = Some(git::rev_parse(&repo, "HEAD").await.unwrap());
+        assert_eq!(
+            branch_version(&repo, "origin", &pr, primary)
+                .await
+                .as_deref(),
+            Some("0.2.6")
+        );
+        let home = tempfile::tempdir().unwrap();
+        let mut progress = Progress::default();
+        after_merge_inner(
+            &mut state,
+            "https://example.invalid/pull/1",
+            Some(home.path()),
+            &mut progress,
+            fixture_change(&repo),
+        )
+        .await
+        .unwrap();
+        let skip = progress.skip.unwrap();
+        assert!(skip.reason.contains("raised VERSION from v0.2.5 to v0.2.6"));
+        assert!(skip.action.is_none());
+    }
+
+    #[test]
+    fn plain_version_adoption_ignores_fork_release_prs() {
+        let json = r#"[
+            {"url":"https://example.invalid/pull/1","headRefName":"chore/release-v0.2.6","isCrossRepository":true},
+            {"url":"https://example.invalid/pull/2","headRefName":"chore/release-v0.2.6","isCrossRepository":false}
+        ]"#;
+        let plain = parse_open_release_pr(json, VersionKind::Semver)
+            .unwrap()
+            .unwrap();
+        assert_eq!(plain.url, "https://example.invalid/pull/2");
+        let cargo = parse_open_release_pr(json, VersionKind::Cargo)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cargo.url, "https://example.invalid/pull/1");
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_or_invalid_plain_version_is_not_adopted() {
+        let (_dir, repo) = origin_with(&[("VERSION", "0.2.5\n")]).await;
+        let branch = "chore/release-v0.2.6";
+        let primary = ("VERSION", VersionKind::Semver);
+        let mut pr = OpenReleasePr {
+            url: "https://example.invalid/pull/1".to_owned(),
+            head_ref_name: branch.to_owned(),
+            head_ref_oid: Some(git::rev_parse(&repo, "HEAD").await.unwrap()),
+            is_cross_repository: Some(false),
+        };
+        assert_eq!(branch_version(&repo, "origin", &pr, primary).await, None);
+        assert_eq!(
+            branch_version(&repo, "origin", &pr, release_manifest::primary(&[]))
+                .await
+                .as_deref(),
+            Some("0.2.6"),
+            "Cargo still falls back to the branch name when fetching fails"
+        );
+
+        tokio::fs::write(repo.join("VERSION"), "0.2.6 \n")
+            .await
+            .unwrap();
+        git::git(
+            &repo,
+            &["commit", "-am", "release with trailing whitespace"],
+        )
+        .await
+        .unwrap();
+        git::git(&repo, &["push", "origin", &format!("HEAD:{branch}")])
+            .await
+            .unwrap();
+        pr.head_ref_oid = Some(git::rev_parse(&repo, "HEAD").await.unwrap());
+        assert_eq!(branch_version(&repo, "origin", &pr, primary).await, None);
+    }
+
+    #[tokio::test]
     async fn merged_versions_accepts_rename_and_checks_both_paths() {
         let (_dir, repo) = origin_with(&[
             ("Cargo.toml", "[package]\nname=\"x\"\nversion=\"0.1.0\"\n"),
@@ -3038,14 +3181,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            merged_versions(&repo, &evidence, "Cargo.toml")
+            merged_versions(&repo, &evidence, release_manifest::primary(&[]))
                 .await
                 .unwrap(),
             ("0.1.0".to_owned(), "0.1.0".to_owned())
         );
         evidence.numstat[0].1 = Some("unrelated.rs".to_owned());
         assert!(
-            merged_versions(&repo, &evidence, "Cargo.toml")
+            merged_versions(&repo, &evidence, release_manifest::primary(&[]))
                 .await
                 .is_err()
         );
@@ -3162,8 +3305,15 @@ mod tests {
     }
     #[test]
     fn github_facing_bump_text_is_english() {
-        let (title, body) =
-            release_pr("minor", "adds a flag", "0.37.0", "ab12", "https://x/pull/1");
+        let (title, body) = release_pr(
+            "minor",
+            "adds a flag",
+            "0.37.0",
+            "ab12",
+            "https://x/pull/1",
+            "VERSION",
+        );
+        assert!(body.contains("in `VERSION`") && !body.contains("Cargo.toml"));
         assert!(crate::github_text::check(&title, &body).is_empty());
         assert!(title.is_ascii() && body.is_ascii(), "{title}\n{body}");
         assert_eq!(title, "chore: release v0.37.0 (minor bump)");
@@ -4704,35 +4854,41 @@ version = \"0.45.18\"\n";
     }
 
     #[test]
-    fn level_between_reads_off_the_differing_digit() {
+    fn open_cargo_release_target_uses_the_differing_digit() {
+        for (target, level) in [
+            ("1.0.0", BumpLevel::Major),
+            ("0.9.0", BumpLevel::Minor),
+            ("0.8.1", BumpLevel::Patch),
+        ] {
+            assert_eq!(
+                open_release_target(VersionKind::Cargo, "0.8.0", target).unwrap(),
+                Some((target.to_owned(), level))
+            );
+        }
         assert_eq!(
-            level_between(
-                Version::parse("0.8.0").unwrap(),
-                Version::parse("1.0.0").unwrap()
-            ),
-            Some(BumpLevel::Major)
-        );
-        assert_eq!(
-            level_between(
-                Version::parse("0.8.0").unwrap(),
-                Version::parse("0.9.0").unwrap()
-            ),
-            Some(BumpLevel::Minor)
-        );
-        assert_eq!(
-            level_between(
-                Version::parse("0.8.0").unwrap(),
-                Version::parse("0.8.1").unwrap()
-            ),
-            Some(BumpLevel::Patch)
-        );
-        assert_eq!(
-            level_between(
-                Version::parse("0.8.0").unwrap(),
-                Version::parse("0.8.0").unwrap()
-            ),
+            open_release_target(VersionKind::Cargo, "0.8.0-rc.1", "0.8.0").unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn plain_release_target_uses_prerelease_precedence_with_or_without_a_marker() {
+        let kind = VersionKind::Semver;
+        for (base, target) in [("1.2.4-rc.1", "1.2.4"), ("1.2.4-rc.2", "1.2.4-rc.10")] {
+            let (target_version, level) = open_release_target(kind, base, target).unwrap().unwrap();
+            assert_eq!(target_version, target);
+            assert_eq!(level, BumpLevel::Patch);
+            let pending = test_pending(&target_version, level);
+            assert_eq!(
+                coalesce_for_kind(kind, Some(&pending), base).unwrap(),
+                Coalesce::Skip { target_version }
+            );
+            assert_eq!(
+                coalesce_for_kind(kind, Some(&pending), target).unwrap(),
+                Coalesce::Proceed
+            );
+            assert_eq!(open_release_target(kind, target, base).unwrap(), None);
+        }
     }
 
     #[test]
@@ -4741,22 +4897,24 @@ version = \"0.45.18\"\n";
             {"url": "https://example.invalid/pull/1", "headRefName": "feat/something"},
             {"url": "https://example.invalid/pull/2", "headRefName": "chore/release-v0.9.0"}
         ]"#;
-        let found = parse_open_release_pr(json).unwrap();
-        assert_eq!(
-            found,
-            Some((
-                "chore/release-v0.9.0".to_owned(),
-                "https://example.invalid/pull/2".to_owned()
-            ))
-        );
+        let found = parse_open_release_pr(json, VersionKind::Cargo)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.head_ref_name, "chore/release-v0.9.0");
+        assert_eq!(found.url, "https://example.invalid/pull/2");
     }
 
     #[test]
     fn no_open_release_pr_reads_as_none_not_an_error() {
         let json =
             r#"[{"url": "https://example.invalid/pull/1", "headRefName": "feat/something"}]"#;
-        assert_eq!(parse_open_release_pr(json).unwrap(), None);
-        assert_eq!(parse_open_release_pr("[]").unwrap(), None);
+        for json in [json, "[]"] {
+            assert!(
+                parse_open_release_pr(json, VersionKind::Cargo)
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 
     #[test]

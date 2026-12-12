@@ -29,18 +29,18 @@ unrelated crate by another author.
 
 ## Release bumps outside a root `Cargo.toml` (`[release] version_files`)
 
-`src/release_manifest.rs` (pure, plus `apply`) resolves, reads, checks and
+`src/release_manifest.rs` resolves, reads, checks and
 rewrites the declared files; `bump`, `release_local` (`bumped_by`, the version
-check in `drive`) and `branch_version` all take the version-of-record path from
-`release_manifest::primary_path`. Unset means the root `Cargo.toml` and the old
+check in `drive`) and `branch_version` all take the version-of-record path and
+kind from `release_manifest::primary`. Unset means the root `Cargo.toml` and the old
 `cargo build` lock sync, unchanged.
 
-- **Declared, never detected.** The first entry must be a `Cargo.toml` with
-  kind `cargo` and be the file the repository's `auto-tag.yml` reads; JSON
-  files get one string replaced. With declared files the lock beside the first
-  entry is edited as text (no `cargo build`: a Tauri crate may not build here)
-  and exactly one entry must match. `package-lock.json` is out of scope. shun's
-  own `magi.toml` needs the list from the README; that is a change in its repo.
+- **Declared, never detected.** The first entry is the file `auto-tag.yml`
+  reads: `cargo` for `Cargo.toml`, `semver` for a plain file such as a Neovim
+  plugin's `VERSION`. Read plain versions from untrimmed Git blobs so invalid
+  whitespace cannot look valid. JSON mirrors get one string replaced. Only
+  a Cargo primary synchronizes the adjacent lock as text, and exactly one
+  entry must match. `package-lock.json` is out of scope.
 - **A skip is state, not prose.** `ReleaseBump::skipped` (`#[serde(default)]`,
   `run::SCHEMA` unchanged) records no-manifest, disagreeing files, a change that
   already raised the version, and release-only changes. `Skip::action` also
@@ -90,7 +90,7 @@ timeout_minutes = 30                # per command
   a "merge it by hand" notice and is not retried until the head moves. CI rerun
   and stall escalation do not apply to a local PR.
 - **After the merge** `release_local::run_job` runs from a clean detached
-  checkout of the merge commit: the Cargo.toml version there must equal the
+  checkout of the merge commit: the version of record there must equal the
   release version; the tag is created (annotated) and pushed with an explicit
   refspec, no force, and **only if neither the remote nor this checkout has it**
   (`tag_step`: a remote tag at the merge commit is "already done", anywhere else
@@ -122,12 +122,15 @@ timeout_minutes = 30                # per command
   finishes - only if the task is still a machine hold with that prefix.
 - **The version comes from the manifest, not the branch name.** An escalated
   bump (patch -> minor) keeps its first branch name but gets a new title and
-  manifest. The merge commit's `Cargo.toml` decides (`release_local::reconcile_version`):
+  version of record. The merge commit's version decides (`release_local::reconcile_version`):
   it replaces the job's version only before anything is tagged or run, and only
   when the title names it or the merge commit itself changed the version
   relative to its first parent; otherwise a mismatch still refuses to tag. A
   record failed with that mismatch recovers on `retry`. Adopting an open release
-  PR (`bump.rs`) likewise reads its head's manifest, falling back to the branch name.
+  PR (`bump.rs`) likewise reads its head's version of record. For plain SemVer,
+  only same-repository PRs are eligible, and the fetched branch must match the
+  forge's reported PR head and contain a valid version. Cargo still falls back
+  to the branch name when fetch or manifest read fails.
 - **Needs `magi serve`** (the watcher is a task inside it) and
   `[daemon] release_stall_minutes > 0` (`0` switches the watcher off, local
   releases included). The per-repo config is read with `Config::discover(repo,

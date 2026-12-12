@@ -144,10 +144,10 @@ async fn lock_worktree_config(repo: &Path) -> Result<std::fs::File> {
     }
 }
 
-async fn git_raw_unlocked(cwd: &Path, args: &[&str], kill_on_drop: bool) -> Result<GitOut> {
+async fn git_output(cwd: &Path, args: &[&str], kill_on_drop: bool) -> Result<std::process::Output> {
     #[cfg(test)]
     crate::web::request_cost::git();
-    let out = Command::new("git")
+    Command::new("git")
         .args(args)
         .current_dir(cwd)
         .quiet()
@@ -159,12 +159,50 @@ async fn git_raw_unlocked(cwd: &Path, args: &[&str], kill_on_drop: bool) -> Resu
         .kill_on_drop(kill_on_drop)
         .output()
         .await
-        .with_context(|| format!("spawn git {}", args.join(" ")))?;
+        .with_context(|| format!("spawn git {}", args.join(" ")))
+}
+
+async fn git_raw_unlocked(cwd: &Path, args: &[&str], kill_on_drop: bool) -> Result<GitOut> {
+    let out = git_output(cwd, args, kill_on_drop).await?;
     Ok(GitOut {
         code: out.status.code(),
         stdout: String::from_utf8_lossy(&out.stdout).trim_end().to_owned(),
         stderr: String::from_utf8_lossy(&out.stderr).trim_end().to_owned(),
     })
+}
+
+/// Read a regular UTF-8 file from a tree without trimming its contents.
+pub(crate) async fn show_blob(repo: &Path, rev: &str, path: &str) -> Result<String> {
+    let spec = format!("{rev}:{path}");
+    let entry = git(
+        repo,
+        &[
+            "--literal-pathspecs",
+            "ls-tree",
+            "--full-tree",
+            rev,
+            "--",
+            path,
+        ],
+    )
+    .await?;
+    // The default record is <mode> <type> <oid>\t<path>, even on older Git.
+    let oid = entry.split_once('\t').and_then(|(header, _)| {
+        header
+            .strip_prefix("100644 blob ")
+            .or_else(|| header.strip_prefix("100755 blob "))
+    });
+    let Some(oid) = oid else {
+        bail!("{spec} is not a regular file");
+    };
+    // Read the checked object's contents even if the ref moves in the meantime.
+    let out = git_output(repo, &["cat-file", "blob", oid], false).await?;
+    ensure!(
+        out.status.success(),
+        "git cat-file blob {spec}: {}",
+        String::from_utf8_lossy(&out.stderr).trim_end()
+    );
+    String::from_utf8(out.stdout).with_context(|| format!("{spec} is not UTF-8"))
 }
 
 /// Native filesystem paths stay canonical internally; Git for Windows needs
