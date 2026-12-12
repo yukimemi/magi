@@ -1967,8 +1967,10 @@ where
 }
 
 async fn observe_decision_pr(repo: &Path, pr: &str) -> Option<(String, String)> {
+    use crate::proc::Quiet as _;
     let mut command = tokio::process::Command::new("gh");
     command
+        .quiet()
         .args(["pr", "view", pr, "--json", "url,state,headRefOid"])
         .current_dir(repo)
         .env_remove("GH_REPO")
