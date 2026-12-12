@@ -819,6 +819,7 @@ fn recipients(task: &Task, key: &str) -> Vec<String> {
 
 /// Whether a task not filed by a chat may get its completion chat reserved.
 fn completion_chat_enabled(task: &Task, explicit_config: Option<&Path>) -> Result<bool> {
+    let explicit_config = crate::task_chat::effective_config(task, explicit_config);
     let (cfg, _) = crate::config::Config::discover(&task.repo, explicit_config)?;
     Ok(cfg.talk.completion_chat)
 }
@@ -896,9 +897,7 @@ pub fn sweep(
         let mut disabled = false;
         if task.filed_by_chat().is_none() {
             match completion_chat_enabled(&task, explicit_config) {
-                Ok(true)
-                    if task.chat.is_none() || task.chat_reservation == ChatReservation::Pending =>
-                {
+                Ok(true) if task.chat.is_none() => {
                     if let Err(e) = reserve_chat(queue, talks, &task.id, explicit_config) {
                         tracing::warn!(
                             "completion chat for task {} not ready: {e:#}",
@@ -1673,10 +1672,9 @@ mod tests {
         h.queue.put(&mut parent).unwrap();
         crate::task_chat::finish_filing(&h.queue, &mut parent, cfg.as_ref());
         let id = format!("task-{}", parent.id);
+        assert_eq!(parent.chat_reservation, ChatReservation::Pending);
+        assert!(h.talks.missing(&id));
         assert_eq!(parent.chat.as_deref(), Some(id.as_str()));
-        assert_eq!(parent.chat_reservation, ChatReservation::Established);
-        let chat = h.talks.get(&id).unwrap();
-        assert!(chat.turns.is_empty() && chat.pending_messages.is_empty());
         parent.link_run("parent-run");
         h.queue.put(&mut parent).unwrap();
         let mut child = Task::new(
@@ -1693,6 +1691,17 @@ mod tests {
         crate::task_chat::finish_filing(&h.queue, &mut child, cfg.as_ref());
         assert_eq!(child.chat, parent.chat);
         assert!(h.talks.missing(&format!("task-{}", child.id)));
+        assert_eq!(child.chat_reservation, ChatReservation::Pending);
+        assert!(h.talks.missing(&id));
+        assert!(h.sweep().is_empty());
+        for task in [&parent, &child] {
+            assert_eq!(
+                h.queue.get(&task.id).unwrap().chat_reservation,
+                ChatReservation::Established
+            );
+        }
+        let chat = h.talks.get(&id).unwrap();
+        assert!(chat.turns.is_empty() && chat.pending_messages.is_empty());
         let mut filed = Task::new(
             "chat".into(),
             "work".into(),
@@ -1744,8 +1753,104 @@ mod tests {
         let cfg = crate::task_chat::prepare_filing(&h.queue, &mut task);
         h.queue.put(&mut task).unwrap();
         crate::task_chat::finish_filing(&h.queue, &mut task, cfg.as_ref());
-        assert!(task.chat.is_none());
+        assert_eq!(task.chat_reservation, ChatReservation::Pending);
+        assert!(h.sweep().is_empty());
         assert!(h.talks.missing(&format!("task-{}", task.id)));
+    }
+
+    #[test]
+    fn queued_companion_uses_scheduler_policy_in_both_directions() {
+        for enabled in [false, true] {
+            let h = Home::new(if enabled {
+                "[talk]\ncompletion_chat = false"
+            } else {
+                "[talk]\ncompletion_chat = true"
+            });
+            let explicit = h.tmp.path().join("scheduler.toml");
+            std::fs::write(
+                &explicit,
+                format!("[[agents]]\nid = 'scheduler'\nkind = 'command'\ncommand = ['w']\n[roles]\nchatter = ['scheduler']\n[talk]\ncompletion_chat = {enabled}"),
+            ).unwrap();
+            let mut task = Task::new("new".into(), "work".into(), h.repo(), Source::Human);
+            let repo_cfg = crate::config::Config::discover(&task.repo, None).unwrap().0;
+            let cfg =
+                crate::task_chat::prepare_filing_with_config(&h.queue, &mut task, Some(repo_cfg));
+            h.queue.put(&mut task).unwrap();
+            crate::task_chat::finish_filing(&h.queue, &mut task, cfg.as_ref());
+            let id = task.chat.as_deref().unwrap();
+            assert!(h.talks.missing(id));
+            assert!(sweep(&h.queue, &h.talks, h.tmp.path(), Some(&explicit)).is_empty());
+            assert_eq!(h.talks.missing(id), !enabled);
+            if enabled {
+                let chat = h.talks.get(id).unwrap();
+                assert_eq!(chat.agent, "scheduler");
+                assert!(chat.config().unwrap().talk.completion_chat);
+            }
+        }
+    }
+
+    #[test]
+    fn queued_companion_uses_own_policy_but_not_for_inherited_reservations() {
+        let h = Home::new("[talk]\ncompletion_chat = false");
+        let explicit = h.tmp.path().join("own.toml");
+        std::fs::write(
+            &explicit,
+            "[[agents]]\nid = 'own'\nkind = 'command'\ncommand = ['w']\n[roles]\nchatter = ['own']\n[talk]\ncompletion_chat = true",
+        ).unwrap();
+        let overrides = crate::queue::RunOverrides {
+            config: Some(explicit.clone()),
+            ..Default::default()
+        };
+        let mut parent = Task::new("parent".into(), "work".into(), h.repo(), Source::Human);
+        parent.link_run("parent-run");
+        let cfg = crate::task_chat::prepare_filing(&h.queue, &mut parent);
+        h.queue.put(&mut parent).unwrap();
+        crate::task_chat::finish_filing(&h.queue, &mut parent, cfg.as_ref());
+        let mut child = Task::new(
+            "child".into(),
+            "work".into(),
+            h.repo(),
+            Source::Agent {
+                run: "parent-run".into(),
+                node: "followup".into(),
+            },
+        );
+        child.overrides = Some(overrides.clone());
+        let cfg = crate::task_chat::prepare_filing(&h.queue, &mut child);
+        h.queue.put(&mut child).unwrap();
+        crate::task_chat::finish_filing(&h.queue, &mut child, cfg.as_ref());
+        assert_eq!(child.chat, parent.chat);
+        assert!(h.sweep().is_empty());
+        assert!(h.talks.missing(parent.chat.as_deref().unwrap()));
+
+        child.start("child-run".into());
+        let ctx = crate::queue::CompletionContext::new(
+            crate::queue::CompletionActor::DaemonSettle,
+            None,
+            h.tmp.path(),
+            &child,
+        );
+        child.succeed(ctx);
+        h.queue.put(&mut child).unwrap();
+        assert!(h.sweep().is_empty());
+        let saved = h.queue.get(&child.id).unwrap();
+        assert_eq!(saved.status, TaskStatus::Done);
+        // Agent-filed follow-ups (unlike chat-filed tasks) owe no completion notice.
+        assert!(saved.chat_notice_due().is_none());
+        assert!(saved.chat_notice.is_none());
+        assert_eq!(saved.chat, parent.chat);
+        assert!(h.talks.missing(parent.chat.as_deref().unwrap()));
+        assert!(h.talks.missing(&format!("task-{}", child.id)));
+
+        let mut own = Task::new("own".into(), "work".into(), h.repo(), Source::Human);
+        own.overrides = Some(overrides);
+        let cfg = crate::task_chat::prepare_filing(&h.queue, &mut own);
+        h.queue.put(&mut own).unwrap();
+        crate::task_chat::finish_filing(&h.queue, &mut own, cfg.as_ref());
+        assert_eq!(own.chat_reservation, ChatReservation::Established);
+        let chat = h.talks.get(own.chat.as_deref().unwrap()).unwrap();
+        assert_eq!(chat.agent, "own");
+        assert!(chat.config().unwrap().talk.completion_chat);
     }
 
     // Model a crash between shared destination creation and its receipt.
