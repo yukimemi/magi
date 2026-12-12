@@ -248,3 +248,65 @@ comparison; it does not justify a unit-test thread cap.
 The baseline `cargo test --locked --lib` log ended before its summary.
 Running the preserved baseline libtest executable directly completed in
 29m37.995s (2,734 passed, 7 ignored; excludes Cargo startup and build time).
+
+## Test temp directories live under one owned root per run
+
+Issue #1275: fixtures kept `.tmpXXXXXX` directories in the system temp directory
+and relied on destructors, so killed runs left thousands of them (59 GB on one
+Windows machine).
+
+- **Layout.** `<system temp>/mt/<slot>/` holds `owner.json` (pid **and** process
+  start time; a pid alone is reused on Windows), `tmp/` (the root) and
+  `monitor/` (a private copy of the monitor executable, so a rebuild of
+  `examples/test_root.rs` never collides with a running monitor).
+  `src/test_root.rs` is the mechanism, `examples/test_root.rs` the entry point.
+- **nextest.** `.config/nextest.toml` runs `cargo run --example test_root -- setup`
+  as a setup script (`[profile.default]` and `[profile.ci]`; the feature is
+  `experimental = ["setup-scripts"]`). Before any test it removes slots whose owner is
+  *proven* dead, owns a new slot by the nextest process, starts a detached
+  monitor and exports the root as `TMP`, `TEMP`, `TMPDIR` and `MAGI_TEST_ROOT`
+  to every test process, so `tempfile`, git, cargo, the `magi` binary under test,
+  Chromium and `run::test_home` all land inside it. All the processes of one run
+  share the root. nextest has no end-of-run hook, so the monitor waits for the
+  owner to die and removes `tmp/`. The monitor's stderr is opened as
+  `remove-failed.txt` before detaching; the next sweep reports errors even
+  for slots it cannot reclaim, and reports a missing cleanup confirmation
+  if the root remains and the diagnostic stream is empty.
+- **Sweep rules.** Owner alive, unknown (query failed), unreadable, missing or
+  corrupt record, a link instead of a directory, or a live process whose cwd,
+  executable, environment or command line references the slot: left alone.
+  The cleanup path is compared both as supplied and after resolving aliases
+  (including macOS `/var` versus `/private/var`). Unix slots are private
+  (`0700`): Linux checks open descriptors and mapped files via `/proc` for
+  processes with the test user's filesystem UID (not merely its real UID),
+  and macOS checks that user's open paths via `lsof`. Linux associates
+  inspection failures with process creation times: a process predating the
+  run cannot be its descendant, so an inspection failure for it alone does
+  not block reclamation. Unknown or newer inaccessible processes still defer
+  cleanup, as does a failed `lsof` invocation. A newer unrelated long-lived
+  process can therefore postpone reclamation indefinitely. The sweep reports
+  the blocking reason rather than silently leaving the slot behind. This
+  assumes fixtures are used by the run and its children, not passed to
+  unrelated pre-existing processes. Privileged processes and races between
+  inspection and deletion remain outside this protection.
+  Windows also relies on the filesystem refusing deletion of files held open
+  without delete sharing. A namespace-wide OS lock serializes sweep and
+  monitor cleanup. Only the namespace is examined for removal.
+  A concurrent run from another checkout is alive and is left alone. Removal
+  never follows a symlink or junction, clears read-only attributes, uses `\\?\`
+  paths and keeps the owner record until last.
+- **Raw `cargo test` is not covered.** Without the setup script there is no
+  owner to record, so the process keeps the ambient temp directory and its own
+  destructors. `run::test_home` and `tests/common` fixtures print one line saying
+  so (`test_root::note_if_ambient`). The same holds for
+  `cargo test --examples --benches` and `--doc`, which `cargo make test` runs
+  after nextest, and for a `cargo nextest run` that does not read this config.
+- **Children that clear their environment** (`env_clear` fixtures running cargo)
+  must pass `TMP`, `TEMP` and `TMPDIR` through, or they fall back to the
+  profile's temp directory.
+- **Tests of the mechanism** pass a private namespace explicitly and never sweep
+  the real temp directory. Linux mechanism tests inspect their own real child
+  processes rather than unrelated host services; an incomplete inspection is
+  separately tested through both sweep and end-of-run removal. Unix socket
+  directories shorten their names when needed for `sun_path`; `/tmp` fallback
+  is disabled under an owned test root.
