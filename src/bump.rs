@@ -1791,15 +1791,16 @@ async fn after_merge_inner(
     };
     let change = change.await.context("read the merged PR's own change")?;
     let files = &change.files;
-    let versions = if custom {
+    let release_files_only = release_manifest::release_only(files, &declared);
+    let versions = if custom || release_files_only {
         Some(merged_versions(&repo, &change, &primary).await?)
     } else {
         None
     };
-    if release_manifest::release_only(files, &declared)
-        && !versions
+    if release_files_only
+        && versions
             .as_ref()
-            .is_some_and(|(before, after)| before == after)
+            .is_some_and(|(before, after)| before != after)
     {
         state.event(
             "bump",
@@ -3017,6 +3018,46 @@ mod tests {
                 assert!(store.all().is_empty());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn default_manifest_dependency_changes_reach_the_bump_decision() {
+        let manifest = "[package]\nname=\"x\"\nversion=\"0.1.0\"\n";
+        let (_dir, repo) = origin_with(&[("Cargo.toml", manifest), ("Cargo.lock", "old\n")]).await;
+        tokio::fs::write(
+            repo.join("Cargo.toml"),
+            format!("{manifest}\n[dependencies]\negui = {{ version = \"0.38\", features = [\"system_fonts\"] }}\n"),
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(repo.join("Cargo.lock"), "new\n")
+            .await
+            .unwrap();
+        git::git(&repo, &["commit", "-am", "Enable system font fallback"])
+            .await
+            .unwrap();
+        git::git(&repo, &["push", "origin", "HEAD:main"])
+            .await
+            .unwrap();
+
+        let home = tempfile::tempdir().unwrap();
+        let store = Notices::at(home.path().join("notifications"));
+        let mut state = winner_state(&repo, "main");
+        let err = after_merge_at(
+            &mut state,
+            "https://example.invalid/pull/1",
+            Some(home.path()),
+            Some(&store),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("chatter (release-bump decision)"),
+            "{err:#}"
+        );
+        let bump = state.release_bump.unwrap();
+        assert!(bump.skipped.is_none());
+        assert!(bump.problem.is_some());
     }
 
     #[tokio::test]

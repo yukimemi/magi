@@ -46,8 +46,10 @@ check in `drive`) and `branch_version` all take the version-of-record path from
   already raised the version, and release-only changes. `Skip::action` also
   sets `action_required` and raises a `release-bump:<run>` notice (no manifest
   with an `auto-tag.yml` present, disagreeing files). Unreadable versions are
-  unknown, never "unchanged". The already-raised check applies only with
-  declared files; the legacy default path is untouched.
+  unknown, never "unchanged". A manifest/lockfile-only PR skips the bump only
+  if the version of record actually changed across the merge, including in
+  repositories that use the default root `Cargo.toml`. The separate check for
+  mixed changes that already moved the version applies only with declared files.
 - Approval gates, automerge, local-mode approval and the no-manual-tag rule are
   not changed by any of this.
 
