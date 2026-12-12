@@ -839,6 +839,12 @@ enum ControlCmd {
         #[arg(long)]
         replacement: Option<String>,
     },
+    /// Close unanswered decisions for finished or missing tasks across chats.
+    SettleStaleDecisions {
+        /// Owner's reason; no answer or task operation will be executed.
+        #[arg(long)]
+        reason: String,
+    },
     /// Explicitly retire a closed unmerged PR after a settled repair and select a new implementer.
     RetireClosedPr {
         id: String,
@@ -4664,6 +4670,9 @@ async fn task_cmd_inner(command: TaskCmd, q: Queue) -> Result<()> {
                     reason,
                     replacement,
                 },
+                ControlCmd::SettleStaleDecisions { reason } => {
+                    cc::Operation::SettleStaleDecisions { reason }
+                }
                 ControlCmd::MergePr {
                     repo,
                     number,
@@ -7453,6 +7462,17 @@ mod tests {
                 "inquiry-a",
                 "--reason",
                 "owner no longer needs an effect"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "magi",
+                "task",
+                "control",
+                "settle-stale-decisions",
+                "--reason",
+                "close old decisions without acting on them"
             ])
             .is_ok()
         );
