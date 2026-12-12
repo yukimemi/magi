@@ -1050,7 +1050,7 @@ mod tests {
         g(&f.repo, &["commit", "-q", "-m", "other"]);
         g(&f.repo, &["push", "-q", "origin", "main"]);
         let commit = g(&f.repo, &["rev-parse", "HEAD"]);
-        let mut job = Job::new("0.9.0", "u", &commit);
+        let mut job = Job::new("1.0.1", "u", &commit);
         let err = go(&f, &release(&[]), &mut job)
             .await
             .unwrap_err()

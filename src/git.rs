@@ -180,14 +180,19 @@ pub(crate) async fn show_blob(repo: &Path, rev: &str, path: &str) -> Result<Stri
             "--literal-pathspecs",
             "ls-tree",
             "--full-tree",
-            "--format=%(objectmode) %(objectname)",
             rev,
             "--",
             path,
         ],
     )
     .await?;
-    let Some(("100644" | "100755", oid)) = entry.split_once(' ') else {
+    // The default record is <mode> <type> <oid>\t<path>, even on older Git.
+    let oid = entry.split_once('\t').and_then(|(header, _)| {
+        header
+            .strip_prefix("100644 blob ")
+            .or_else(|| header.strip_prefix("100755 blob "))
+    });
+    let Some(oid) = oid else {
         bail!("{spec} is not a regular file");
     };
     // Read the checked object's contents even if the ref moves in the meantime.
