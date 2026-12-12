@@ -103,6 +103,11 @@ pub enum Operation {
         /// Replacement active inquiry in the same task/chat.
         replacement: Option<String>,
     },
+    /// Close unanswered decisions for finished or missing tasks across chats.
+    SettleStaleDecisions {
+        /// Owner's reason for closing the old decisions.
+        reason: String,
+    },
     /// File a new task through the launcher, including from read-only chats.
     Add {
         /// Validated filing inputs, without task state or a caller-selected id.
@@ -348,6 +353,7 @@ pub async fn dispatch(
     if matches!(
         &operation,
         Operation::Reassign { .. }
+            | Operation::SettleStaleDecisions { .. }
             | Operation::AdoptInstruction { .. }
             | Operation::RetireClosedPr { .. }
             | Operation::SyncBaseOnly { .. }
@@ -538,6 +544,16 @@ async fn execute(
             }
             outbox.settle(&inquiry, talk, &reason, replacement.as_deref())?;
             format!("settled decision {inquiry}: {reason}")
+        }
+        Operation::SettleStaleDecisions { reason } => {
+            ensure!(
+                matches!(
+                    crate::chat_goal::current_source(),
+                    crate::chat_goal::Source::Input { .. }
+                ),
+                "settle-stale-decisions requires explicit owner input"
+            );
+            crate::task_inquiry::Outbox::at(home).settle_stale(queue, &reason)?
         }
         Operation::Add { filing } => {
             ensure!(
@@ -974,6 +990,11 @@ fn admit_goal_operation(
         Operation::RetireClosedPr { .. } => {
             bail!(
                 "automatic goal turns cannot authorize closed PR retirement; explicit owner input is required"
+            )
+        }
+        Operation::SettleStaleDecisions { .. } => {
+            bail!(
+                "automatic goal turns cannot settle stale decisions; explicit owner input is required"
             )
         }
         Operation::Resume { run }
@@ -3005,6 +3026,260 @@ mod tests {
         );
         queue.put(&mut t).unwrap();
         t
+    }
+
+    #[tokio::test]
+    async fn bulk_settlement_requires_an_owner_turn_and_only_closes_stale_unanswered_decisions() {
+        use crate::chat_goal::Source as TurnSource;
+        use crate::task_decision::{Closure, Status};
+        use crate::task_inquiry::HistoryResolution;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let talks = Talks::at(home.join("talks"));
+        let queue = Queue::at(home.join("queue"));
+        let caller = talk(&talks, "owner-chat");
+        let mut other = talk(&talks, "old-chat");
+        crate::talk::close(&mut other, &talks).unwrap();
+        let mut done = filed(&queue, &other.id, "done");
+        done.status = TaskStatus::Done;
+        queue.put(&mut done).unwrap();
+        let live = filed(&queue, &other.id, "live");
+        let mut missing = live.clone();
+        missing.id = "missing-task".into();
+        let mut corrupt = live.clone();
+        corrupt.id = "corrupt-task".into();
+        std::fs::write(queue.path_of(&corrupt.id), b"{").unwrap();
+
+        let outbox = crate::task_inquiry::Outbox::at(home);
+        let templates = crate::task_inquiry::Outbox::at(&home.join("templates"));
+        let file = |task: &Task, id: &str| {
+            let mut inquiry = templates.file(task, None, "test".into(), id, "").unwrap();
+            inquiry.id = id.into();
+            inquiry.delivered_to = Some(other.id.clone());
+            outbox
+                .reclassify_history(inquiry.clone(), HistoryResolution::Retired)
+                .unwrap();
+            inquiry
+        };
+        let finished = file(&done, "finished");
+        let absent = file(&missing, "absent");
+        let active = file(&live, "active");
+        let unreadable = file(&corrupt, "unreadable");
+        let accepted = file(&done, "accepted");
+        outbox
+            .update_decision(&accepted.id, |d| d.accept("existing operation"))
+            .unwrap();
+        let busy = file(&done, "busy");
+        let claim = outbox.execution_claim(&busy.id).unwrap();
+        let _active_claim = queue.claim(&live.id).unwrap();
+
+        let operation = || Operation::SettleStaleDecisions {
+            reason: "owner no longer needs these decisions".into(),
+        };
+        let run =
+            |source| execute_authenticated(&queue, home, &talks, &caller.id, source, operation());
+        for source in [TurnSource::Automatic, TurnSource::External] {
+            assert!(run(source).await.is_err());
+            assert_eq!(
+                outbox.get(&finished.id).unwrap().decision.unwrap().status,
+                Status::AwaitingOwner
+            );
+        }
+        let result = run(TurnSource::Input { turn: 0 }).await.unwrap();
+        assert!(result.contains("Closed 2 stale decisions; 2 could not be checked"));
+        for inquiry in [&finished, &absent] {
+            let current = outbox.get(&inquiry.id).unwrap();
+            assert_eq!(current.delivered_to.as_deref(), Some(other.id.as_str()));
+            let decision = current.decision.unwrap();
+            assert_eq!(decision.closure, Some(Closure::Obsolete));
+            assert!(decision.source_retired);
+            assert!(decision.request.is_none());
+        }
+        for inquiry in [&active, &unreadable, &busy] {
+            assert_eq!(outbox.get(&inquiry.id).unwrap(), *inquiry);
+        }
+        assert_eq!(
+            outbox.get(&accepted.id).unwrap().decision.unwrap().status,
+            Status::Queued
+        );
+        assert_eq!(queue.get(&done.id).unwrap().status, TaskStatus::Done);
+        assert!(!talks.get(&other.id).unwrap().status.open());
+        assert!(result.contains("busy:"));
+        assert!(result.contains("unreadable:"));
+        drop(claim);
+        assert!(
+            run(TurnSource::Input { turn: 0 })
+                .await
+                .unwrap()
+                .contains("Closed 1 stale decision")
+        );
+        assert!(
+            run(TurnSource::Input { turn: 0 })
+                .await
+                .unwrap()
+                .contains("Closed 0 stale decisions")
+        );
+
+        let more: Vec<_> = (0..20)
+            .map(|i| file(&done, &format!("extra-{i:02}")))
+            .collect();
+        let result = run(TurnSource::Input { turn: 0 }).await.unwrap();
+        assert!(result.contains("Closed 20 stale decisions"));
+        assert!(result.contains("4 additional closures"));
+        assert!(!result.contains("extra-19"));
+        for inquiry in more {
+            assert_eq!(
+                outbox.get(&inquiry.id).unwrap().decision.unwrap().status,
+                Status::Resolved
+            );
+        }
+    }
+
+    #[test]
+    fn bulk_settlement_preserves_the_release_watchers_current_approval() {
+        use crate::{
+            ask::{Question, Questions},
+            release_watch::{HOLD, WatchState},
+            task_decision::Status,
+            task_inquiry::Outbox,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let queue = Queue::at(home.join("queue"));
+        let talks = Talks::at(home.join("talks"));
+        let caller = talk(&talks, "owner-chat");
+        let mut task = filed(&queue, &caller.id, "released");
+        task.status = TaskStatus::Done;
+        let run = "release-origin";
+        task.runs.push(run.into());
+        queue.put(&mut task).unwrap();
+
+        let questions = Questions::at(home.join("questions"));
+        let outbox = Outbox::at(home);
+        let approval = || {
+            let mut q = Question::new(
+                String::new(),
+                crate::bump::NOTICE_NODE.into(),
+                "release-watch".into(),
+                "Release approval".into(),
+                String::new(),
+                vec![crate::land::APPROVE.into(), HOLD.into()],
+            );
+            questions.put(&mut q).unwrap();
+            outbox
+                .enqueue(crate::task_chat::live_record(home, &task, &q))
+                .unwrap();
+            q.id
+        };
+        let active = approval();
+        let unlinked = approval();
+        let watches = home.join("release-watch");
+        std::fs::create_dir(&watches).unwrap();
+        let state_path = watches.join(format!(
+            "{}.json",
+            crate::notices::id_of("example/project#42")
+        ));
+        std::fs::write(&state_path, b"{").unwrap();
+        let settle = || outbox.settle_stale(&queue, "obsolete decisions");
+        assert!(settle().unwrap().contains("Closed 0 stale decisions; 2"));
+        std::fs::write(
+            state_path,
+            serde_json::to_vec(&WatchState {
+                local: true,
+                run: Some(run.into()),
+                question: Some(active.clone()),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        assert!(settle().unwrap().contains("Closed 1 stale decision"));
+        assert_eq!(
+            outbox.get(&unlinked).unwrap().decision.unwrap().status,
+            Status::Resolved
+        );
+        assert_eq!(
+            outbox.get(&active).unwrap().decision.unwrap().status,
+            Status::AwaitingOwner
+        );
+        decide(&talks, home, &caller.id, &active, HOLD).unwrap();
+        assert_eq!(
+            questions
+                .get_for_effects(&active)
+                .unwrap()
+                .resolution()
+                .as_deref(),
+            Some(HOLD)
+        );
+    }
+
+    #[test]
+    fn bulk_settlement_serializes_with_legacy_source_answers() {
+        use crate::{
+            ask::{Answer, Question, Questions},
+            task_inquiry::Outbox,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let queue = Queue::at(home.join("queue"));
+        let talks = Talks::at(home.join("talks"));
+        let caller = talk(&talks, "owner-chat");
+        let mut task = filed(&queue, "other-chat", "finished");
+        task.status = TaskStatus::Done;
+        queue.put(&mut task).unwrap();
+        let outbox = Outbox::at(home);
+        let questions = Questions::at(home.join("questions"));
+        let file = || {
+            let mut q = Question::new(
+                task.id.clone(),
+                crate::reconcile::NODE.into(),
+                crate::reconcile::SEAT.into(),
+                "Continue?".into(),
+                String::new(),
+                vec!["hold".into()],
+            );
+            questions.put(&mut q).unwrap();
+            outbox
+                .enqueue(crate::task_chat::live_record(home, &task, &q))
+                .unwrap();
+            q.id
+        };
+        let answer_first = file();
+        let retire_first = file();
+        let settle = || outbox.settle_stale(&queue, "obsolete decisions");
+
+        questions
+            .update(&answer_first, |q| {
+                q.answer(Answer::Choice("hold".into()))?;
+                let result = settle()?;
+                assert!(result.contains("Closed 1 stale decisions; 1"), "{result}");
+                assert!(result.contains(&format!("{answer_first}:")));
+                Ok(())
+            })
+            .unwrap();
+
+        assert!(settle().unwrap().contains("Closed 0 stale decisions"));
+        assert_eq!(
+            questions
+                .get_for_effects(&answer_first)
+                .unwrap()
+                .resolution()
+                .as_deref(),
+            Some("hold")
+        );
+        let error = decide(&talks, home, &caller.id, &retire_first, "hold").unwrap_err();
+        assert!(error.to_string().contains("approval target is obsolete"));
+        assert!(
+            questions
+                .read_history(&retire_first)
+                .unwrap()
+                .answer
+                .is_none()
+        );
     }
 
     #[tokio::test]
