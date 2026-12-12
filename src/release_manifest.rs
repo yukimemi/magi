@@ -11,9 +11,9 @@
 //! Everything here is a pure function over text, except [`apply`] which writes
 //! inside a worktree it is handed.
 //!
-//! - The first entry is the version of record (`kind = "cargo"`, the file
-//!   `auto-tag.yml` reads). The `Cargo.lock` beside it follows, edited as text
-//!   rather than through `cargo build`, which a Tauri crate cannot always run.
+//! - The first entry is the version of record, the Cargo manifest or plain
+//!   SemVer file that `auto-tag.yml` reads. Only a Cargo primary synchronizes
+//!   its adjacent lock, edited as text rather than through `cargo build`.
 //! - JSON files are edited by replacing one string, so formatting and key order
 //!   survive. `package-lock.json` is deliberately not touched.
 //! - An empty list means the root `Cargo.toml`, as before.
@@ -32,10 +32,12 @@ pub fn validate(files: &[VersionFile]) -> Result<()> {
     let Some(first) = files.first() else {
         return Ok(());
     };
-    if first.kind != VersionKind::Cargo || !first.path.ends_with("Cargo.toml") {
+    if first.kind == VersionKind::Json {
+        bail!("the first entry must be the version of record with kind \"cargo\" or \"semver\"");
+    }
+    if first.kind == VersionKind::Cargo && !first.path.ends_with("Cargo.toml") {
         bail!(
-            "the first entry is the version of record and must be a `Cargo.toml` with kind \
-             \"cargo\" (the file auto-tag.yml reads), not `{}`",
+            "the Cargo version of record must be a Cargo.toml, not `{}`",
             first.path
         );
     }
@@ -86,9 +88,11 @@ pub fn effective(files: &[VersionFile]) -> Vec<VersionFile> {
     }
 }
 
-/// The version of record's path.
-pub fn primary_path(files: &[VersionFile]) -> &str {
-    files.first().map_or(DEFAULT_PRIMARY, |f| f.path.as_str())
+/// The version of record's path and format.
+pub fn primary(files: &[VersionFile]) -> (&str, VersionKind) {
+    files
+        .first()
+        .map_or((DEFAULT_PRIMARY, VersionKind::Cargo), |f| (&f.path, f.kind))
 }
 
 /// The `Cargo.lock` beside a `Cargo.toml` path.
@@ -102,12 +106,12 @@ pub fn lock_path(manifest: &str) -> String {
 /// Did a change touch only the release files and the lockfile? (Its paths, not
 /// its content: the caller still checks the version moved.)
 pub fn release_only(changed: &[String], files: &[VersionFile]) -> bool {
-    let eff = effective(files);
-    let lock = lock_path(primary_path(&eff));
+    let (path, kind) = primary(files);
+    let lock = (kind == VersionKind::Cargo).then(|| lock_path(path));
     !changed.is_empty()
         && changed
             .iter()
-            .all(|c| *c == lock || eff.iter().any(|f| f.path == *c))
+            .all(|c| c == path || lock.as_ref() == Some(c) || files.iter().any(|f| f.path == *c))
 }
 
 /// Read the version out of a file of the given kind.
@@ -117,7 +121,30 @@ pub fn read_version(kind: VersionKind, text: &str) -> Result<String> {
         VersionKind::Json => json_version(text)
             .map(|(_, _, v)| v)
             .context("no top-level `\"version\"` string found"),
+        VersionKind::Semver => Ok(plain_version(text)?.to_owned()),
     }
+}
+
+/// Read the declared format from an immutable Git revision.
+pub(crate) async fn version_at(
+    repo: &Path,
+    rev: &str,
+    (path, kind): (&str, VersionKind),
+) -> Result<String> {
+    let text = crate::git::show_blob(repo, rev, path).await?;
+    read_version(kind, &text).with_context(|| format!("read the version of {rev}:{path}"))
+}
+
+fn plain_version(text: &str) -> Result<&str> {
+    let version = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(text);
+    let parsed = semver::Version::parse(version).context("expected a single SemVer version")?;
+    if !parsed.build.is_empty() {
+        bail!("release versions must not contain SemVer build metadata");
+    }
+    Ok(version)
 }
 
 /// Rewrite the version in a file of the given kind.
@@ -128,6 +155,13 @@ pub fn rewrite_version(kind: VersionKind, text: &str, new: &str) -> Result<Strin
             let (start, end, _) =
                 json_version(text).context("no top-level `\"version\"` string found")?;
             Ok(format!("{}{new}{}", &text[..start], &text[end..]))
+        }
+        VersionKind::Semver => {
+            let old = plain_version(text)?;
+            if plain_version(new)? != new {
+                bail!("the replacement version must not contain a line ending");
+            }
+            Ok(format!("{new}{}", &text[old.len()..]))
         }
     }
 }
@@ -274,41 +308,30 @@ fn inside(root: &Path, rel: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Rewrite every configured file in `worktree` to `new`, and the `Cargo.lock`
-/// beside the version of record. Only for configured `version_files`: the
-/// default root-manifest path keeps `cargo build` for its lock.
+/// Rewrite every configured file and, for a Cargo primary, its adjacent lock.
+/// The default root-manifest path still uses `cargo build` for its lock.
 pub fn apply(worktree: &Path, files: &[VersionFile], new: &str) -> Result<()> {
     validate(files)?;
     let primary = files.first().context("no version files configured")?;
-    let primary_path_buf = inside(worktree, &primary.path)?;
-    let primary_text = std::fs::read_to_string(&primary_path_buf)
-        .with_context(|| format!("read {}", primary.path))?;
-    let old = read_version(VersionKind::Cargo, &primary_text)?;
-    let name = package_name(&primary_text);
-
-    let lock_rel = lock_path(&primary.path);
-    let lock = inside(worktree, &lock_rel)
-        .ok()
-        .and_then(|p| std::fs::read_to_string(&p).ok().map(|t| (p, t)));
-    let new_lock = match (&lock, &name) {
-        (Some((_, text)), Some(n)) => Some(rewrite_lock(text, n, &old, new)?),
-        (Some(_), None) => bail!(
-            "{} has a Cargo.lock but no `[package] name`; cannot move its entry",
-            primary.path
-        ),
-        _ => None,
-    };
-
     let mut staged = Vec::new();
     for f in files {
         let path = inside(worktree, &f.path)?;
         let text = std::fs::read_to_string(&path).with_context(|| format!("read {}", f.path))?;
         let rewritten = rewrite_version(f.kind, &text, new)
             .with_context(|| format!("rewrite the version in {}", f.path))?;
+        if f == primary && f.kind == VersionKind::Cargo {
+            let old = read_version(f.kind, &text)?;
+            let lock = inside(worktree, &lock_path(&f.path))
+                .ok()
+                .and_then(|p| std::fs::read_to_string(&p).ok().map(|t| (p, t)));
+            if let Some((path, lock)) = lock {
+                let name = package_name(&text).with_context(|| {
+                    format!("{} has a Cargo.lock but no `[package] name`", f.path)
+                })?;
+                staged.push((path, rewrite_lock(&lock, &name, &old, new)?));
+            }
+        }
         staged.push((path, rewritten));
-    }
-    if let (Some((path, _)), Some(text)) = (&lock, new_lock) {
-        staged.push((path.clone(), text));
     }
     // Everything computed first: a failure above leaves the tree untouched.
     for (path, text) in staged {
@@ -340,8 +363,11 @@ mod tests {
     fn a_shun_shaped_list_is_valid_and_an_empty_one_is_the_default() {
         validate(&shun()).unwrap();
         validate(&[]).unwrap();
-        assert_eq!(primary_path(&[]), "Cargo.toml");
-        assert_eq!(primary_path(&shun()), "src-tauri/Cargo.toml");
+        assert_eq!(primary(&[]), ("Cargo.toml", VersionKind::Cargo));
+        assert_eq!(
+            primary(&shun()),
+            ("src-tauri/Cargo.toml", VersionKind::Cargo)
+        );
         assert_eq!(lock_path("src-tauri/Cargo.toml"), "src-tauri/Cargo.lock");
         assert_eq!(lock_path("Cargo.toml"), "Cargo.lock");
     }
@@ -363,6 +389,56 @@ mod tests {
             vf("Cargo.toml", VersionKind::Cargo),
             vf("x.txt", VersionKind::Json)
         ]));
+    }
+
+    #[test]
+    fn plain_release_versions_preserve_the_terminator_and_reject_other_content() {
+        for ending in ["", "\n", "\r\n"] {
+            let text = format!("0.2.5-rc.1{ending}");
+            assert_eq!(
+                read_version(VersionKind::Semver, &text).unwrap(),
+                "0.2.5-rc.1"
+            );
+            assert_eq!(
+                rewrite_version(VersionKind::Semver, &text, "0.2.6").unwrap(),
+                format!("0.2.6{ending}")
+            );
+        }
+        for invalid in [
+            "",
+            "v0.2.5",
+            "0.02.5",
+            "0.2.5 ",
+            "0.2.5\n\n",
+            "0.2.5+build",
+            "0.2.5\n# comment",
+        ] {
+            assert!(
+                read_version(VersionKind::Semver, invalid).is_err(),
+                "{invalid:?}"
+            );
+        }
+        assert!(rewrite_version(VersionKind::Semver, "0.2.5", "0.2.6\n").is_err());
+    }
+
+    #[test]
+    fn plain_primary_neither_updates_nor_classifies_cargo_lock_as_a_release_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = [vf("VERSION", VersionKind::Semver)];
+        std::fs::write(dir.path().join("VERSION"), "0.2.5\r\n").unwrap();
+        let lock = dir.path().join("Cargo.lock");
+        std::fs::write(&lock, "untouched").unwrap();
+        apply(dir.path(), &files, "0.2.6").unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join("VERSION")).unwrap(),
+            b"0.2.6\r\n"
+        );
+        assert_eq!(std::fs::read_to_string(lock).unwrap(), "untouched");
+        assert!(release_only(&["VERSION".to_owned()], &files));
+        assert!(!release_only(
+            &["VERSION".to_owned(), "Cargo.lock".to_owned()],
+            &files
+        ));
     }
 
     #[test]

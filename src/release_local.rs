@@ -29,9 +29,10 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::config::Release;
+use crate::config::{Release, VersionKind};
 use crate::git;
 use crate::proc::Quiet as _;
+use crate::release_manifest;
 
 /// Bytes of a command's output kept in the record; the whole of it goes to
 /// `release-<n>.out` beside the job.
@@ -156,13 +157,9 @@ pub fn reconcile_version(manifest: &str, bumped: bool, job: &mut Job) -> bool {
 /// since the commit is the one the pull request merged as. A shallow boundary
 /// hides its parent from every revision lookup, so existence is read from the
 /// commit object's own `parent` header, which no graft rewrites.
-async fn bumped_by(wt: &Path, commit: &str, version: &str, manifest: &str) -> bool {
+async fn bumped_by(wt: &Path, commit: &str, version: &str, primary: (&str, VersionKind)) -> bool {
     let parent = format!("{commit}^1");
-    let shown = git::git_raw(wt, &["show", &format!("{parent}:{manifest}")]).await;
-    if let Ok(out) = &shown
-        && out.code == Some(0)
-        && let Ok(v) = crate::bump::current_version(&out.stdout)
-    {
+    if let Ok(v) = release_manifest::version_at(wt, &parent, primary).await {
         return v != version;
     }
     git::git_raw(wt, &["cat-file", "commit", commit])
@@ -387,12 +384,19 @@ async fn drive(env: &Env<'_>, dir: &Path, wt: &Path, job: &mut Job, save: Save<'
             bail!("the release checkout is not clean");
         }
     }
-    let manifest = crate::release_manifest::primary_path(&env.release.version_files);
-    if let Ok(toml) = std::fs::read_to_string(wt.join(manifest)) {
+    let primary = release_manifest::primary(&env.release.version_files);
+    let version = if primary.1 == VersionKind::Semver {
+        Some(release_manifest::version_at(wt, &job.commit, primary).await)
+    } else {
+        std::fs::read_to_string(wt.join(primary.0))
+            .ok()
+            .map(|text| release_manifest::read_version(primary.1, &text))
+    };
+    if let Some(version) = version {
         let before = job.version.clone();
-        match crate::bump::current_version(&toml) {
+        match version {
             Ok(v) if v != job.version && !job.tag_done && job.done == 0 => {
-                let bumped = bumped_by(wt, &job.commit, &v, manifest).await;
+                let bumped = bumped_by(wt, &job.commit, &v, primary).await;
                 if !reconcile_version(&v, bumped, job) {
                     bail!(
                         "{VERSION_MISMATCH_PREFIX}{v}, but the release is {}; not tagging",
@@ -982,6 +986,30 @@ mod tests {
         ));
         job.resume();
         go(&f, &release(&[]), &mut job).await.unwrap();
+        assert_eq!(job.version, "1.1.0");
+        assert_eq!(g(&f.remote, &["tag", "-l"]), "v1.1.0");
+    }
+
+    #[tokio::test]
+    async fn a_plain_version_is_required_and_controls_the_local_tag() {
+        let f = fixture();
+        let mut release = release(&[]);
+        release.version_files = vec![crate::config::VersionFile {
+            path: "VERSION".to_owned(),
+            kind: VersionKind::Semver,
+        }];
+        let mut missing = Job::new("1.0.1", "u", &f.commit);
+        let err = go(&f, &release, &mut missing).await.unwrap_err();
+        assert!(format!("{err:#}").contains("VERSION"));
+        assert_eq!(g(&f.remote, &["tag", "-l"]), "");
+
+        std::fs::write(f.repo.join("VERSION"), "1.1.0\n").unwrap();
+        g(&f.repo, &["add", "VERSION"]);
+        g(&f.repo, &["commit", "-qm", "release"]);
+        g(&f.repo, &["push", "-q", "origin", "main"]);
+        let commit = g(&f.repo, &["rev-parse", "HEAD"]);
+        let mut job = Job::new("1.0.1", "u", &commit);
+        go(&f, &release, &mut job).await.unwrap();
         assert_eq!(job.version, "1.1.0");
         assert_eq!(g(&f.remote, &["tag", "-l"]), "v1.1.0");
     }

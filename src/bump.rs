@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use crate::agent::{self, Invocation, SeatState};
 #[cfg(test)]
 use crate::ask;
-use crate::config::AgentSpec;
+use crate::config::{AgentSpec, VersionKind};
 use crate::git;
 use crate::land;
 use crate::notices::{Link, Notice, Notices};
@@ -800,7 +800,12 @@ pub(crate) fn current_version(toml: &str) -> Result<String> {
 /// The version a release pull request really carries: the manifest on its head
 /// branch (an escalation rewrites it but keeps the branch name), falling back
 /// to the branch name only when the manifest cannot be read.
-async fn branch_version(repo: &Path, remote: &str, branch: &str, primary: &str) -> Option<String> {
+async fn branch_version(
+    repo: &Path,
+    remote: &str,
+    branch: &str,
+    primary: (&str, VersionKind),
+) -> Option<String> {
     let from_name = branch.strip_prefix("chore/release-v").map(str::to_owned);
     // A tracking ref of its own: FETCH_HEAD is shared with every other fetch in
     // this repository (the release watcher runs them concurrently).
@@ -808,9 +813,7 @@ async fn branch_version(repo: &Path, remote: &str, branch: &str, primary: &str) 
     let spec = format!("+refs/heads/{branch}:{tracking}");
     let fetched = git::git_raw(repo, &["fetch", "--quiet", remote, &spec]).await;
     if fetched.is_ok_and(|o| o.code == Some(0))
-        && let Ok(out) = git::git_raw(repo, &["show", &format!("{tracking}:{primary}")]).await
-        && out.code == Some(0)
-        && let Ok(v) = current_version(&out.stdout)
+        && let Ok(v) = release_manifest::version_at(repo, &tracking, primary).await
     {
         return Some(v);
     }
@@ -1575,7 +1578,7 @@ fn parse_merged_pr_files(merge: String, expected: usize, json: &str) -> Result<M
 async fn merged_versions(
     repo: &Path,
     change: &MergedChange,
-    primary: &str,
+    primary: (&str, VersionKind),
 ) -> Result<(String, String)> {
     let before = git::rev_parse(repo, &format!("{}^1", change.merge))
         .await
@@ -1628,25 +1631,13 @@ async fn merged_versions(
         actual == change.numstat,
         "merge first-parent diff does not match the complete PR; version comparison is unknown"
     );
-    let before = primary_version_at(repo, &before, primary)
+    let before = release_manifest::version_at(repo, &before, primary)
         .await
         .context("read version before merged PR")?;
-    let after = primary_version_at(repo, &change.merge, primary)
+    let after = release_manifest::version_at(repo, &change.merge, primary)
         .await
         .context("read version after merged PR")?;
     Ok((before, after))
-}
-
-/// The version of record's version at `rev`, read in `dir`. `None` when it
-/// cannot be read (unknown, never "unchanged").
-async fn primary_version_at(dir: &Path, rev: &str, path: &str) -> Option<String> {
-    let out = git::git_raw(dir, &["show", &format!("{rev}:{path}")])
-        .await
-        .ok()?;
-    if out.code != Some(0) {
-        return None;
-    }
-    current_version(&out.stdout).ok()
 }
 
 /// [`after_merge`] with an optional magi home, so tests can point the
@@ -1710,12 +1701,12 @@ async fn after_merge_inner(
 
     let declared = state.config.release.version_files.clone();
     let custom = release_manifest::is_custom(&declared);
-    let primary = release_manifest::primary_path(&declared).to_owned();
+    let (primary, kind) = release_manifest::primary(&declared);
 
     // Outside the lock, and before anything that assumes a Rust manifest.
     // Fetch first so a stale remote-tracking ref cannot misjudge the base.
     git::fetch(&repo, &remote, &base).await.ok();
-    if !base_has_file(&repo, &remote, &base, &primary).await? {
+    if !base_has_file(&repo, &remote, &base, primary).await? {
         state.event(
             "bump",
             if custom {
@@ -1737,7 +1728,7 @@ async fn after_merge_inner(
         let action = releases_by_workflow.then(|| {
             if ja {
                 format!(
-                    "base ブランチに {primary} がありません。auto-tag.yml があるリポジトリです。magi.toml の [release] version_files に版の正本 (auto-tag.yml が読む Cargo.toml) を指定するか、リリースを手で行ってください"
+                    "base ブランチに {primary} がありません。auto-tag.yml があるリポジトリです。magi.toml の [release] version_files に auto-tag.yml が読む版の正本を指定するか、リリースを手で行ってください"
                 )
             } else {
                 format!(
@@ -1769,12 +1760,9 @@ async fn after_merge_inner(
 
     git::fetch(&repo, &remote, &base).await.ok();
     let mut versions = Vec::new();
+    let base_ref = format!("{remote}/{base}");
     for f in release_manifest::effective(&declared) {
-        let text = git::git(&repo, &["show", &format!("{remote}/{base}:{}", f.path)])
-            .await
-            .with_context(|| format!("read {} from the base branch", f.path))?;
-        let v = release_manifest::read_version(f.kind, &text)
-            .with_context(|| format!("read the version of {}", f.path))?;
+        let v = release_manifest::version_at(&repo, &base_ref, (&f.path, f.kind)).await?;
         versions.push((f.path, v));
     }
     let base_version = match release_manifest::agree(&versions) {
@@ -1792,7 +1780,7 @@ async fn after_merge_inner(
     let change = change.await.context("read the merged PR's own change")?;
     let files = &change.files;
     let versions = if custom {
-        Some(merged_versions(&repo, &change, &primary).await?)
+        Some(merged_versions(&repo, &change, (primary, kind)).await?)
     } else {
         None
     };
@@ -1869,7 +1857,7 @@ async fn after_merge_inner(
         // See `find_open_release_pr`'s own doc for what this does and does
         // not close.
         if let Ok(Some((branch, url))) = find_open_release_pr(&repo).await
-            && let Some(target) = branch_version(&repo, &remote, &branch, &primary)
+            && let Some(target) = branch_version(&repo, &remote, &branch, (primary, kind))
                 .await
                 .and_then(|v| Version::parse(&v).ok())
         {
@@ -2537,6 +2525,7 @@ async fn open_bump_pr(
         next_version,
         &state.id,
         source_pr_url,
+        release_manifest::primary(&state.config.release.version_files).0,
     );
     let (title, body) = crate::github_text::prepare(state, &title, &body);
     let url = gh_pr_create(worktree, &state.base_branch, branch, &title, &body).await?;
@@ -2662,7 +2651,7 @@ async fn gh_merge_directly(
 }
 
 /// Put `version` into the repository's release files in `worktree`: the
-/// configured `version_files` (the lock beside the first one is edited as text),
+/// configured `version_files` (a Cargo primary's lock is edited as text),
 /// else the root `Cargo.toml` with `cargo build` moving `Cargo.lock`.
 async fn write_release_files(state: &RunState, worktree: &Path, version: &str) -> Result<()> {
     let declared = &state.config.release.version_files;
@@ -2744,19 +2733,20 @@ fn release_pr(
     next_version: &str,
     run_id: &str,
     source_pr_url: &str,
+    primary: &str,
 ) -> (String, String) {
     let title = format!("chore: release v{next_version} ({level} bump)");
     let body = format!(
         "## Background\n\n\
-         A change that was just merged is a `{level}` change, so the crate needs a new \
+         A change that was just merged is a `{level}` change, so the project needs a new \
          release: {reason}\n\n\
          Triggered by magi run `{run_id}`, which landed {source}.\n\n\
          ## Change\n\n\
-         Raises the package version to `v{next_version}` in `Cargo.toml`, with \
-         `Cargo.lock` following it. Nothing else changes.\n\n\
+         Raises the version of record to `v{next_version}` in `{primary}` and \
+         synchronizes any associated release files.\n\n\
          ## Risk\n\n\
          Version-bump-only, so there is nothing here for a reviewer to find. Merging \
-         it starts the release pipeline (auto-tag, then the release workflow).",
+         it starts the repository's release process.",
         source = source_pr_url,
     );
     (title, body)
@@ -2966,7 +2956,7 @@ mod tests {
             ));
             let evidence = fixture_change(&repo).await.unwrap();
             assert_eq!(
-                merged_versions(&repo, &evidence, "Cargo.toml")
+                merged_versions(&repo, &evidence, release_manifest::primary(&[]))
                     .await
                     .unwrap(),
                 ("0.1.0".to_owned(), "0.1.1".to_owned())
@@ -2974,7 +2964,7 @@ mod tests {
             let mut mismatched = fixture_change(&repo).await.unwrap();
             mismatched.numstat.pop();
             assert!(
-                merged_versions(&repo, &mismatched, "Cargo.toml")
+                merged_versions(&repo, &mismatched, release_manifest::primary(&[]))
                     .await
                     .is_err()
             );
@@ -3020,6 +3010,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn merged_plain_version_hands_release_to_the_workflow_and_adopts_branch_contents() {
+        let (_dir, repo) = origin_with(&[("VERSION", "0.2.5\n"), ("plugin.lua", "-- old\n")]).await;
+        let mut state = winner_state(&repo, "main");
+        state.config.release.version_files = vec![crate::config::VersionFile {
+            path: "VERSION".to_owned(),
+            kind: VersionKind::Semver,
+        }];
+        write_release_files(&state, &repo, "0.2.6").await.unwrap();
+        tokio::fs::write(repo.join("plugin.lua"), "-- new\n")
+            .await
+            .unwrap();
+        git::git(&repo, &["commit", "-am", "release the fix"])
+            .await
+            .unwrap();
+        git::git(
+            &repo,
+            &["push", "origin", "HEAD:main", "HEAD:chore/release-v0.2.5"],
+        )
+        .await
+        .unwrap();
+        let primary = release_manifest::primary(&state.config.release.version_files);
+        assert_eq!(
+            branch_version(&repo, "origin", "chore/release-v0.2.5", primary)
+                .await
+                .as_deref(),
+            Some("0.2.6")
+        );
+        let home = tempfile::tempdir().unwrap();
+        let mut progress = Progress::default();
+        after_merge_inner(
+            &mut state,
+            "https://example.invalid/pull/1",
+            Some(home.path()),
+            &mut progress,
+            fixture_change(&repo),
+        )
+        .await
+        .unwrap();
+        let skip = progress.skip.unwrap();
+        assert!(skip.reason.contains("raised VERSION from v0.2.5 to v0.2.6"));
+        assert!(skip.action.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_plain_version_with_trailing_whitespace_is_invalid_even_in_a_git_blob() {
+        let (_dir, repo) = origin_with(&[("VERSION", "0.2.5 \n")]).await;
+        assert!(
+            release_manifest::version_at(&repo, "origin/main", ("VERSION", VersionKind::Semver))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
     async fn merged_versions_accepts_rename_and_checks_both_paths() {
         let (_dir, repo) = origin_with(&[
             ("Cargo.toml", "[package]\nname=\"x\"\nversion=\"0.1.0\"\n"),
@@ -3038,14 +3082,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            merged_versions(&repo, &evidence, "Cargo.toml")
+            merged_versions(&repo, &evidence, release_manifest::primary(&[]))
                 .await
                 .unwrap(),
             ("0.1.0".to_owned(), "0.1.0".to_owned())
         );
         evidence.numstat[0].1 = Some("unrelated.rs".to_owned());
         assert!(
-            merged_versions(&repo, &evidence, "Cargo.toml")
+            merged_versions(&repo, &evidence, release_manifest::primary(&[]))
                 .await
                 .is_err()
         );
@@ -3162,8 +3206,15 @@ mod tests {
     }
     #[test]
     fn github_facing_bump_text_is_english() {
-        let (title, body) =
-            release_pr("minor", "adds a flag", "0.37.0", "ab12", "https://x/pull/1");
+        let (title, body) = release_pr(
+            "minor",
+            "adds a flag",
+            "0.37.0",
+            "ab12",
+            "https://x/pull/1",
+            "VERSION",
+        );
+        assert!(body.contains("in `VERSION`") && !body.contains("Cargo.toml"));
         assert!(crate::github_text::check(&title, &body).is_empty());
         assert!(title.is_ascii() && body.is_ascii(), "{title}\n{body}");
         assert_eq!(title, "chore: release v0.37.0 (minor bump)");
