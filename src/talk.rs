@@ -781,7 +781,11 @@ impl Talks {
                 let body = serde_json::to_string_pretty(talk).context("serialize new talk")?;
                 let path = self.path_of(id);
                 let tmp = path.with_extension(format!("json.new.{}", fresh_token()));
-                publish_exclusive(&path, &tmp, &body)
+                #[cfg(windows)]
+                let publish = publish_new_talk;
+                #[cfg(not(windows))]
+                let publish = publish_exclusive;
+                publish(&path, &tmp, &body)
             },
         )?;
         Ok(())
@@ -1353,6 +1357,67 @@ fn create_in_place(path: &Path, body: &str, retry: crate::lock_file::Retry) -> R
     // Written through our own handle, so a stalled writer can only write into
     // its own file; confirm the path still carries it before claiming it.
     Ok(std::fs::read_to_string(path).is_ok_and(|t| t == body))
+}
+
+#[cfg(windows)]
+fn publish_new_talk(path: &Path, tmp: &Path, body: &str) -> Result<bool> {
+    use std::io::Write as _;
+
+    let mut staged = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(tmp)
+        .with_context(|| format!("create {}", tmp.display()))?;
+    let written = staged.write_all(body.as_bytes());
+    drop(staged);
+    let result = written
+        .with_context(|| format!("write {}", tmp.display()))
+        .and_then(|()| match move_new_talk(tmp, path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e).with_context(|| format!("publish {}", path.display())),
+        });
+    if !matches!(result, Ok(true)) {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
+}
+
+#[cfg(windows)]
+fn move_new_talk(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(source: *const u16, target: *const u16, flags: u32) -> i32;
+    }
+
+    // Both names are in the same store. Canonicalizing its directory gives Win32
+    // a verbatim path, including when the full record path exceeds MAX_PATH.
+    let directory = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let directory = std::fs::canonicalize(directory)?;
+    let wide = |name: &Path| -> Vec<u16> {
+        directory
+            .join(name.file_name().expect("talk record has a filename"))
+            .as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect()
+    };
+    let source = wide(tmp);
+    let target = wide(path);
+    // Hard-link publication followed by unlinking the staging name can leave
+    // the new record unreplaceable on Windows. Move the complete file instead.
+    // SAFETY: Both buffers are live, nul-terminated Win32 paths. Zero flags
+    // permit neither destination replacement nor a copy across volumes.
+    if unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), 0) } == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 fn publish_exclusive(path: &Path, tmp: &Path, body: &str) -> Result<bool> {
@@ -4613,20 +4678,56 @@ mod tests {
     }
 
     #[test]
-    fn creating_talks_without_hard_links_still_reserves_exclusively() {
+    fn publishing_without_hard_links_still_reserves_exclusively() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut talks = Talks::at(tmp.path().join("talks"));
-        talks.ids = crate::id_reserve::sequence(&["first", "first", "second"]);
+        let path = tmp.path().join("record");
+        let staging = tmp.path().join("staging");
         failpoint::force_no_link(true);
-        let mut first = ctx_talk("original", Vec::new());
-        talks.create(&mut first).unwrap();
-        let before = std::fs::read(talks.path_of(&first.id)).unwrap();
-        let mut second = ctx_talk("independent", Vec::new());
-        talks.create(&mut second).unwrap();
+        assert!(publish_exclusive(&path, &staging, "original").unwrap());
+        assert!(!publish_exclusive(&path, &staging, "independent").unwrap());
         failpoint::force_no_link(false);
-        assert_eq!(second.id, "second");
-        assert_eq!(std::fs::read(talks.path_of(&first.id)).unwrap(), before);
-        assert_eq!(talks.list().len(), 2);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn new_windows_talk_accepts_its_first_update_without_clobbering_an_existing_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("long".repeat(55)).join("nested".repeat(8));
+        let talks = Talks::at(root);
+        let mut talk = ctx_talk("original", Vec::new());
+        talks.create(&mut talk).unwrap();
+        let path = talks.path_of(&talk.id);
+        let staging = path.with_extension("json.new.collision");
+        let original = std::fs::read(&path).unwrap();
+
+        // Exercise a conflict at publication, after the ID precheck would
+        // already have passed.
+        assert!(!publish_new_talk(&path, &staging, "{}").unwrap());
+        assert!(!staging.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        record(&mut talk, &talks, "first message", vec![]).unwrap();
+        assert_eq!(talks.get(&talk.id).unwrap().turns[0].body, "first message");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn moved_talk_accepts_replacement_with_a_staging_reader_still_open() {
+        let (_tmp, talks) = store();
+        std::fs::create_dir(&talks.root).unwrap();
+        let mut talk = ctx_talk("original", Vec::new());
+        let path = talks.path_of(&talk.id);
+        let staging = path.with_extension("json.new.reader");
+        std::fs::write(&staging, serde_json::to_vec(&talk).unwrap()).unwrap();
+        // Rust readers share delete access. Retain this handle across
+        // publication and the first update, as a concurrent reader could.
+        let reader = std::fs::File::open(&staging).unwrap();
+        move_new_talk(&staging, &path).unwrap();
+        assert!(!staging.exists());
+        record(&mut talk, &talks, "first message", vec![]).unwrap();
+        assert_eq!(talks.get(&talk.id).unwrap().turns[0].body, "first message");
+        let original: Talk = serde_json::from_reader(reader).unwrap();
+        assert!(original.turns.is_empty());
     }
 
     #[test]
