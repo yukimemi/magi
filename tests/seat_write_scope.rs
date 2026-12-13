@@ -245,7 +245,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"f
                 &mut seat,
                 &Invocation {
                     coordination: Some(coordination()),
-                    fetched_base: Some(&fetched_base),
+                    fetched_base: (node != "chat").then_some(&fetched_base),
                     cwd: &fx.seat,
                     prompt: "fixture",
                     timeout: Duration::from_secs(10),
@@ -264,13 +264,18 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"f
             .unwrap();
             assert!(out.usable(), "{out:?}");
             let prompt = std::fs::read_to_string(artifacts.join(format!("{node}.prompt.md"))).unwrap();
-            assert!(prompt.contains("fixture-pinned-base"), "{node}, resumed={resumed}");
-            assert!(prompt.contains("Do not fetch again"));
             assert!(!prompt.contains("Network access is restricted"), "{node}");
             let access: serde_json::Value = serde_json::from_slice(
                 &std::fs::read(artifacts.join(format!("{node}.access.json"))).unwrap(),
             ).unwrap();
-            assert_eq!(access["fetched_base"]["commit"], "fixture-pinned-base");
+            if node == "chat" {
+                assert!(!prompt.contains("Launcher repository access contract"), "resumed={resumed}");
+                assert!(access["fetched_base"].is_null());
+            } else {
+                assert!(prompt.contains("fixture-pinned-base"), "{node}, resumed={resumed}");
+                assert!(prompt.contains("Do not fetch again"));
+                assert_eq!(access["fetched_base"]["commit"], "fixture-pinned-base");
+            }
             assert_eq!(access["unsandboxed"], true, "{node}");
             // The resolved scope is still recorded (agy widens per directory),
             // but codex runs without a sandbox to scope.
