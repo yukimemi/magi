@@ -1734,7 +1734,7 @@ dependencies = [
 
 [[package]]
 name = "magi-cli"
-version = "0.287.2"
+version = "0.287.3"
 dependencies = [
  "ansi-to-tui",
  "anyhow",
