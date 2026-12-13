@@ -820,19 +820,44 @@ pub fn stop_from_terminal(
 
 fn stop_goal(talks: &Talks, talk_id: &str, goal_id: &str, reason: &str) -> Result<String> {
     text(reason, "reason")?;
+    let known = |talk: &Talk| -> Result<()> {
+        ensure!(
+            talk.id == talk_id,
+            "stop needs the full Chat ID from talk list, not {talk_id}"
+        );
+        ensure!(
+            talk.goals.iter().any(|g| g.id == goal_id),
+            "unknown goal {goal_id}; this chat has: {}",
+            talk.goals
+                .iter()
+                .map(|g| g.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        Ok(())
+    };
+    let talk = talks.get(talk_id)?;
+    known(&talk)?;
+    if talk
+        .goals
+        .iter()
+        .any(|g| g.id == goal_id && g.state == State::Stopped)
+    {
+        return Ok(format!("goal {goal_id} already stopped"));
+    }
     talks.mutate(talk_id, |talk| {
+        known(talk)?;
         let goal = talk
             .goals
             .iter_mut()
             .find(|g| g.id == goal_id)
             .context("unknown goal")?;
-        if goal.state == State::Stopped {
-            return Ok(format!("goal {goal_id} already stopped"));
+        if goal.state != State::Stopped {
+            goal.state = State::Stopped;
+            goal.step = reason.to_owned();
+            goal.wake = goal.wake.saturating_add(1);
+            goal.started = None;
         }
-        goal.state = State::Stopped;
-        goal.step = reason.to_owned();
-        goal.wake = goal.wake.saturating_add(1);
-        goal.started = None;
         Ok(format!("goal {goal_id} stopped"))
     })
 }
@@ -1203,7 +1228,13 @@ mod authorization_tests {
             .unwrap();
         let before = talks.get(&talk.id).unwrap().goals[0].wake;
         assert!(stop_goal(&talks, &talk.id, "ship", " ").is_err());
-        assert!(stop_goal(&talks, &talk.id, "nope", "r").is_err());
+        assert!(
+            stop_goal(&talks, &talk.id, "nope", "r")
+                .unwrap_err()
+                .to_string()
+                .contains("ship")
+        );
+        assert!(stop_goal(&talks, &talk.id[..4], "ship", "r").is_err());
         assert_eq!(
             stop_goal(&talks, &talk.id, "ship", "merged").unwrap(),
             "goal ship stopped"
