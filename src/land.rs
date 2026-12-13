@@ -10679,24 +10679,25 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
     }
 
     #[test]
-    fn the_contested_record_is_asked_about_only_when_the_switch_is_on() {
+    fn contested_question_evidence_requires_a_current_record_and_no_opt_out() {
         let mut state = run_state();
         state.reviews.push(review_round(1, Vec::new()));
-        state.contested_handoff = Some(contested());
         assert!(
             contested_to_ask(&state, "abc1234").is_none(),
-            "off by default: evidence, not a stop"
+            "nothing recorded"
         );
-        state.config.graph.hold_contested_merge = true;
+
+        state.contested_handoff = Some(contested());
         assert!(contested_to_ask(&state, "abc1234").is_some());
         assert!(
             contested_to_ask(&state, "def5678").is_none(),
             "the head moved after the review"
         );
-        state.contested_handoff = None;
+
+        state.config.graph.hold_contested_merge = false;
         assert!(
             contested_to_ask(&state, "abc1234").is_none(),
-            "nothing recorded"
+            "explicitly opted out"
         );
     }
 
