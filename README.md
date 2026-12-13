@@ -737,13 +737,14 @@ and warns when disabled; its value no longer selects a legacy workflow.
 An approval without a saved PR/head remains discoverable in chat for recovery;
 its missing target never authorizes a merge.
 
-Merge approval uses two independent controls: `land_approval=true` asks for
-every merge; `hold_contested_merge=true` asks for unresolved Major-or-above
-internal findings **or** a final rejecting reviewer vote, even with zero Major
-findings. Final votes include answered reconsideration, falling back to the
-initial vote otherwise. With both controls off, ordinary new approvals are
-skipped. Existing questions and owner decisions, and fresh approval after
-merge repair, cannot be bypassed by disabling these controls.
+Merge approval uses two independent `[graph]` controls, both on by default:
+`land_approval` asks for every merge; `hold_contested_merge` asks for unresolved
+Major-or-above internal findings **or** a final rejecting reviewer vote, even
+with zero Major findings. Final votes include answered reconsideration, falling
+back to the initial vote otherwise. Set just `land_approval = false` to let
+clean merges proceed without approval. Set both to `false` to skip ordinary
+new approvals even on contested merges. Existing questions and owner decisions,
+and fresh approval after merge repair, cannot be bypassed with either setting.
 
 For existing-branch reviews, literal `true` values for either control in the
 reviewed commit's `magi.toml` or `.magi/config.toml` also require the hold. These

@@ -504,8 +504,8 @@ pub struct Graph {
     ///
     /// Turning this on does **not** hand magi the merge button:
     /// [`Graph::land_approval`] is on too, and nothing merges without an
-    /// explicit answer. Setting both to their non-defaults is the only way to
-    /// get an unattended merge, and it has to be chosen twice.
+    /// explicit answer. Turn `land_approval` off to allow an unattended clean
+    /// merge; contested merges still ask unless `hold_contested_merge` is off.
     pub land: bool,
     /// Land rounds - watch, fix, push - before the run is left for a human.
     pub land_rounds: usize,
@@ -532,10 +532,8 @@ pub struct Graph {
     /// rejecting reviewer vote remain. Final votes use reconsideration when
     /// answered, otherwise the initial vote.
     ///
-    /// Off by default (owner decision, 2026-12-07): with `land_approval` off,
-    /// internal review objections are evidence carried into the PR body, not
-    /// a reason to stop. Turn it on to have them reach a human before an
-    /// unattended merge.
+    /// On by default, even when `land_approval` is off. Turn it off explicitly
+    /// to allow a contested merge without a new owner decision.
     ///
     /// `land_approval` independently asks about every merge. With both controls
     /// off, new ordinary approvals are skipped. Neither control bypasses an
@@ -660,7 +658,7 @@ impl Default for Graph {
             land_rounds: 4,
             rerun_flaky_checks: true,
             land_approval: true,
-            hold_contested_merge: false,
+            hold_contested_merge: true,
             question_routing: true,
             file_followups: false,
             release_deputy_followups: true,
@@ -2701,6 +2699,8 @@ impl Config {
              gate_fix_rounds = 1\n\
              # Rerun a failed required CI check once before a land fix round (flaky tests).\n\
              rerun_flaky_checks = true\n\
+             # Require approval for unresolved Major-or-above findings or a final reject, even with land_approval off (default: true).\n\
+             # hold_contested_merge = true\n\
              # Rerun a failed verify.e2e once on the same commit before deciding; a pass is recorded as a flake and filed once as a task.\n\
              rerun_failed_e2e = true\n\
              # Port the strengths judges named in the losing candidates onto the\n\
@@ -5335,10 +5335,6 @@ lock_file = "{{ vars.bad }}"
     }
     #[test]
     fn the_land_loop_is_on_but_it_cannot_merge_without_being_asked() {
-        // Both default on, and that pair is the safety property: `land` takes
-        // over the watching an operator was doing by hand, `land_approval`
-        // keeps the irreversible step a human decision. An unattended merge
-        // needs BOTH flipped, which has to be chosen deliberately twice.
         let g = Graph::default();
         assert!(
             g.land,
@@ -5349,10 +5345,6 @@ lock_file = "{{ vars.bad }}"
             "on-by-default land is only defensible while this is also on"
         );
         assert!(g.land_rounds > 0, "a loop with no budget never terminates");
-        assert!(
-            !g.hold_contested_merge,
-            "internal review objections are evidence, not a stop, once approvals are off"
-        );
     }
     #[test]
     fn an_array_declared_in_two_layers_is_refused_instead_of_concatenated() {

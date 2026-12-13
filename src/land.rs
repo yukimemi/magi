@@ -9964,14 +9964,14 @@ Read through `src/graph.rs`, `src/main.rs`, `src/prompt.rs`, and the new/edited 
     }
 
     #[tokio::test]
-    async fn approval_merge_paths_apply_controls_to_major_and_reject_independently() {
+    async fn approval_merge_paths_hold_contested_by_default_and_allow_explicit_opt_out() {
         for every in [false, true] {
-            for contested in [false, true] {
+            for (setting, contested) in [("", true), ("hold_contested_merge = false", false)] {
+                let graph = format!("land_approval = {every}\nreview_rounds = 1\n{setting}");
                 for (major, reject) in [(false, false), (false, true), (true, false), (true, true)]
                 {
                     let mut state = repair_state(major, reject);
-                    state.config.graph.land_approval = every;
-                    state.config.graph.hold_contested_merge = contested;
+                    state.config.graph = toml::from_str(&graph).unwrap();
                     let forge = Scripted::new(
                         vec![seen("abc", Checks::Green, "CLEAN", false)],
                         vec![(true, "")],

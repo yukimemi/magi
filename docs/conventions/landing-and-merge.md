@@ -3,10 +3,10 @@
 Conventions for this area of magi. `AGENTS.md` indexes these files: read this
 one before changing the code it covers.
 
-## Two gates guard the merge, and both are on
+## Landing and merge approval
 
-`graph.land` and `graph.land_approval` both default to `true`, and neither is
-redundant:
+`graph.land`, `graph.land_approval`, and `graph.hold_contested_merge` default
+to `true` and serve different purposes:
 
 - `land` decides whether magi keeps watching the pull request after opening it.
   It only engages for `merge = "pr"`.
@@ -14,6 +14,8 @@ redundant:
   Silence is a hold. Only the button, or the owner's own clear
   instruction to merge as the approval agent judges it (see the deputy
   section: it no longer has to be the single word), merges.
+- `hold_contested_merge` still asks when internal review objections remain,
+  even if approval for every merge is off.
 
 **CI failures are attributed before spending a fix round.** A red check with
 unreadable (`UNKNOWN`) merge state waits up to three minutes per head, persisted
@@ -28,10 +30,8 @@ evidence retains the ordinary safe stop. This never authorizes merging over a
 required failure or bypasses either approval gate. A resume reobserves the PR;
 it cannot automatically rerun the same workflow run again.
 
-An unattended merge requires flipping both, which is two deliberate choices.
-Do not "simplify" them into one flag: the useful middle state - magi does the
-watching and the fixing, a human owns the irreversible step - is exactly the
-default, and one flag cannot express it.
+With `land` on, turning off `land_approval` allows unattended clean merges.
+Contested merges require a separate opt-out of `hold_contested_merge`.
 
 **Retries publish the same task head.** `pr_head` is separate from the
 per-run candidate branch. Before pushing, publication searches for an open PR
@@ -145,9 +145,7 @@ by task-head publication; existing evidence-based closure rules still apply.
 **Conditional owner approval for internal review objections.**
 `land::approval_reasons` is the dedicated merge approval policy, independent
 of repair-choice availability. `graph.land_approval` asks about every merge.
-`graph.hold_contested_merge` (default off since 2026-12-07, by owner decision:
-with approvals off, internal objections are PR-body and follow-up evidence, not
-a stop) asks when open Major-or-above
+`graph.hold_contested_merge` asks by default when open Major-or-above
 findings OR a final rejecting vote remain, including a reject with zero Major
 findings. Final votes come from `ReviewRound::final_votes`: an answered
 reconsideration replaces the initial vote, otherwise the initial vote stands.
