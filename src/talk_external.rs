@@ -306,6 +306,13 @@ pub async fn send(
 
 /// Submit an explicit local operator request, independently of external ingress.
 pub async fn send_owner(store: &Talks, id: &str, request: &str, text: &str) -> Result<Value> {
+    ensure_owner_terminal("send-owner")?;
+    submit(store, id, request, InputKind::Owner, text).await
+}
+
+/// Refuse any caller that inherited a magi seat, worker or chat-control
+/// environment: only the owner's own terminal may speak as the owner.
+pub(crate) fn ensure_owner_terminal(command: &str) -> Result<()> {
     let seat_environment = ["MAGI_RUN", "MAGI_NODE", "MAGI_SEAT"];
     anyhow::ensure!(
         !seat_environment
@@ -313,9 +320,9 @@ pub async fn send_owner(store: &Talks, id: &str, request: &str, text: &str) -> R
             .chain(crate::worker::INVOCATION_ENV.iter())
             .chain(crate::chat_control::bridge::ENVIRONMENT)
             .any(|key| std::env::var_os(key).is_some()),
-        "send-owner is unavailable inside a magi seat or worker; run it from the owner's trusted local terminal using their private MAGI_HOME"
+        "{command} is unavailable inside a magi seat or worker; run it from the owner's trusted local terminal using their private MAGI_HOME"
     );
-    submit(store, id, request, InputKind::Owner, text).await
+    Ok(())
 }
 
 async fn submit(

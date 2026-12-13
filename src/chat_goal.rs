@@ -806,6 +806,37 @@ pub(crate) async fn apply(
     })
 }
 
+/// Stop one goal of any conversation, open or closed, on the owner's own
+/// authority: the trusted local terminal is the owner, so no chat turn is needed.
+pub fn stop_from_terminal(
+    talks: &Talks,
+    talk_id: &str,
+    goal_id: &str,
+    reason: &str,
+) -> Result<String> {
+    crate::talk::external::ensure_owner_terminal("talk goal-stop")?;
+    stop_goal(talks, talk_id, goal_id, reason)
+}
+
+fn stop_goal(talks: &Talks, talk_id: &str, goal_id: &str, reason: &str) -> Result<String> {
+    text(reason, "reason")?;
+    talks.mutate(talk_id, |talk| {
+        let goal = talk
+            .goals
+            .iter_mut()
+            .find(|g| g.id == goal_id)
+            .context("unknown goal")?;
+        if goal.state == State::Stopped {
+            return Ok(format!("goal {goal_id} already stopped"));
+        }
+        goal.state = State::Stopped;
+        goal.step = reason.to_owned();
+        goal.wake = goal.wake.saturating_add(1);
+        goal.started = None;
+        Ok(format!("goal {goal_id} stopped"))
+    })
+}
+
 fn check_source(talk: &Talk, source: &Source, expected: &str) -> Result<()> {
     let Source::Goal { id, generation } = source else {
         bail!("this input has no goal authority");
@@ -1143,6 +1174,49 @@ mod authorization_tests {
             serde_json::to_value(stopped).unwrap(),
         );
         assert!(!saved.goals[0].active());
+    }
+
+    #[tokio::test]
+    async fn the_owner_terminal_stops_a_goal_of_a_closed_chat_idempotently() {
+        let tmp = tempfile::tempdir().unwrap();
+        let talks = Talks::at(tmp.path().join("talks"));
+        let queue = crate::queue::Queue::at(tmp.path().join("queue"));
+        let mut talk = crate::talk::seeded_for_test("terminal-stop", tmp.path().into());
+        talk.turns
+            .push(input("operator", "Follow this change through"));
+        talks.put(&mut talk).unwrap();
+        apply(
+            &queue,
+            tmp.path(),
+            &talks,
+            &talk.id,
+            &Source::Input { turn: 0 },
+            establish(),
+        )
+        .await
+        .unwrap();
+        talks
+            .mutate(&talk.id, |t| {
+                t.status = crate::talk::TalkStatus::Closed;
+                Ok(())
+            })
+            .unwrap();
+        let before = talks.get(&talk.id).unwrap().goals[0].wake;
+        assert!(stop_goal(&talks, &talk.id, "ship", " ").is_err());
+        assert!(stop_goal(&talks, &talk.id, "nope", "r").is_err());
+        assert_eq!(
+            stop_goal(&talks, &talk.id, "ship", "merged").unwrap(),
+            "goal ship stopped"
+        );
+        let after = talks.get(&talk.id).unwrap();
+        assert!(!after.status.open());
+        assert_eq!(after.goals[0].state, State::Stopped);
+        assert_eq!(after.goals[0].wake, before + 1);
+        assert_eq!(
+            stop_goal(&talks, &talk.id, "ship", "again").unwrap(),
+            "goal ship already stopped"
+        );
+        assert_eq!(talks.get(&talk.id).unwrap().goals[0].wake, before + 1);
     }
 
     #[tokio::test]

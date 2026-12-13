@@ -767,6 +767,19 @@ enum TalkCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Stop a Goal of any conversation, open or closed, from the owner's terminal.
+    #[command(
+        long_about = "Stop one saved Goal of an existing chat on the owner's authority, from the owner's trusted local terminal and private MAGI_HOME. Unavailable inside a magi seat or worker. Idempotent: an already stopped Goal is reported, not changed. Find Goal ids with talk list --json or the chat view."
+    )]
+    GoalStop {
+        /// Full conversation ID from talk list.
+        id: String,
+        /// Exact saved Goal identity.
+        goal: String,
+        /// Why the Goal is stopped.
+        #[arg(long)]
+        reason: String,
+    },
     /// Observe an exact CLI submission and any saved Goal authorizations.
     Reply {
         /// Conversation id or unambiguous prefix.
@@ -1602,7 +1615,7 @@ fn spawn_update_check(command: &Command) -> Option<updater::Pending> {
             | Command::Tui
             | Command::Worker { .. }
             | Command::Talk {
-                command: TalkCmd::SendOwner { .. },
+                command: TalkCmd::SendOwner { .. } | TalkCmd::GoalStop { .. },
             }
     ) {
         return None;
@@ -2520,6 +2533,18 @@ async fn dispatch(command: Command) -> Result<()> {
                     magi::talk::external::reply(&magi::talk::Talks::open(), &id, &request, wait)
                         .await?;
                 print_external_talk_result(&value, json)
+            }
+            TalkCmd::GoalStop { id, goal, reason } => {
+                println!(
+                    "{}",
+                    magi::chat_goal::stop_from_terminal(
+                        &magi::talk::Talks::open(),
+                        &id,
+                        &goal,
+                        &reason
+                    )?
+                );
+                Ok(())
             }
             TalkCmd::Post { talk_id, message } => talk_post(&talk_id, &message),
         },
