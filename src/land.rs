@@ -3754,8 +3754,8 @@ impl Forge for GhForge {
     }
 }
 
-/// Percent-encode a branch name for a URL path segment (`/` included).
-fn encode_path_segment(s: &str) -> String {
+/// Percent-encode a URL path segment (`/` included).
+pub(crate) fn encode_path_segment(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {

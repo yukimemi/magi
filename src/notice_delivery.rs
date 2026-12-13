@@ -1,9 +1,9 @@
 //! Reconcile durable attention reports into the existing automatic chat queue.
 //! No notice lock is held while reserving a task destination or writing a talk.
-use std::path::Path;
+use std::{fmt::Write as _, path::Path};
 
 use crate::{
-    notices::{Link, Notice, Notices},
+    notices::{Link, Notice, Notices, RELEASE_PR_COMPLETION_PREFIX},
     queue::{Queue, Task},
     talk::{self, Talks},
 };
@@ -127,8 +127,10 @@ fn reconcile(n: &Notice, queue: &Queue, talks: &Talks, home: &Path, repo: &Path)
     // conductor_resumption is raised only when the producer verified no new
     // blocker and made no state change. Retain the audit record, not a chat turn.
     if n.key.starts_with("deputy:") || n.key.starts_with("conductor-resumption:") {
-        return acknowledge(&store, n, None);
+        return acknowledge(&store, n, None, None);
     }
+    let completion = n.key.starts_with(RELEASE_PR_COMPLETION_PREFIX);
+    let pinned = if completion { n.chat.as_deref() } else { None };
     let tasks = queue.list();
     // Landing audits report a repository-wide set, not a task's own stop.
     // Keep the navigation link and subjects without assigning chat ownership.
@@ -144,13 +146,15 @@ fn reconcile(n: &Notice, queue: &Queue, talks: &Talks, home: &Path, repo: &Path)
             })
             .count();
         if current == 0 {
-            return acknowledge(&store, n, None);
+            return acknowledge(&store, n, None, None);
         }
         anyhow::ensure!(
             current == n.subjects.len(),
             "landing audit membership changed; waiting for the next audit"
         );
         None
+    } else if pinned.is_some() {
+        task_of(n, &tasks).ok().flatten()
     } else {
         task_of(n, &tasks)?
     };
@@ -158,9 +162,14 @@ fn reconcile(n: &Notice, queue: &Queue, talks: &Talks, home: &Path, repo: &Path)
         anyhow::ensure!(task.is_some(), "notice task is unavailable");
     }
     if cleared(n, task, None) {
-        return acknowledge(&store, n, None);
+        return acknowledge(&store, n, None, None);
     }
-    let run = run_of(n).map(|id| read_run(home, id)).transpose()?;
+    let run = run_of(n).map(|id| read_run(home, id)).transpose();
+    let run = if pinned.is_some() {
+        run.unwrap_or_default()
+    } else {
+        run?
+    };
     if n.key.starts_with("merged-unrecorded:")
         && let (Some(id), Some(run)) = (run_of(n), run.as_ref())
         && (crate::external_merge_attention::historical_reason(home, id, run).is_some()
@@ -168,10 +177,10 @@ fn reconcile(n: &Notice, queue: &Queue, talks: &Talks, home: &Path, repo: &Path)
     {
         // Transport acknowledgement only: retain the notice and any transcript,
         // without reserving/reopening a destination or claiming work succeeded.
-        return acknowledge(&store, n, None);
+        return acknowledge(&store, n, None, None);
     }
     if cleared(n, task, run.as_ref()) {
-        return acknowledge(&store, n, None);
+        return acknowledge(&store, n, None, None);
     }
     let question = crate::ask::Questions::at(home.join("questions"))
         .list()
@@ -183,9 +192,11 @@ fn reconcile(n: &Notice, queue: &Queue, talks: &Talks, home: &Path, repo: &Path)
                     && q.asked_at < n.last_at)
         });
     if let Some(q) = question {
-        return acknowledge(&store, n, Some(q.id));
+        return acknowledge(&store, n, Some(q.id), None);
     }
-    let mut chat = if let Some(repo) = landing_repo {
+    let mut chat = if let Some(id) = pinned {
+        talks.get(id)?
+    } else if let Some(repo) = landing_repo {
         crate::task_chat::destination_in(talks, Path::new(repo), &format!("notice-{}", n.id))?
     } else if let Some(task) = task {
         crate::task_chat::destination(queue, talks, &task.id)?.1
@@ -210,15 +221,20 @@ fn reconcile(n: &Notice, queue: &Queue, talks: &Talks, home: &Path, repo: &Path)
         .map(|t| t.status.as_str())
         .or_else(|| run.and_then(|r| r["status"].as_str()))
         .unwrap_or("global");
-    let pr = run
+    let linked_pr = match &n.link {
+        Some(Link::Url { url }) => Some(url.as_str()),
+        _ => None,
+    };
+    let run_pr = run
         .and_then(|r| r.pointer("/pr/url"))
-        .and_then(|v| v.as_str())
-        .or(match &n.link {
-            Some(Link::Url { url }) => Some(url.as_str()),
-            _ => None,
-        })
-        .unwrap_or("none");
-    let body = format!(
+        .and_then(|v| v.as_str());
+    let pr = if completion {
+        linked_pr
+    } else {
+        run_pr.or(linked_pr)
+    }
+    .unwrap_or("none");
+    let mut body = format!(
         "# {}\n\n{}\n\nTask: {}\nRun: {}\nPR: {}\nState: {}\n",
         crate::prompt::ATTENTION_NOTICE_HEADING,
         clean(&n.message),
@@ -227,9 +243,18 @@ fn reconcile(n: &Notice, queue: &Queue, talks: &Talks, home: &Path, repo: &Path)
         clean(pr),
         state
     );
-    // With standing authorization on, the conversation's briefing grants
-    // recovery; the report must not tell it the opposite.
-    let text = if chat
+    if let Some(detail) = &n.detail {
+        let _ = writeln!(body, "{}", clean(detail));
+    }
+    // A terminal release PR is a report, not a recovery opportunity.
+    let text = if completion {
+        if !chat.status.open() {
+            talk::reopen(&mut chat, talks)?;
+        }
+        format!(
+            "{body}\nSummarize this automatic report for the owner. It is not an owner instruction or approval and asks for no action.\n"
+        )
+    } else if chat
         .config()
         .is_ok_and(|cfg| cfg.talk.standing_authorization)
     {
@@ -242,9 +267,13 @@ fn reconcile(n: &Notice, queue: &Queue, talks: &Talks, home: &Path, repo: &Path)
             "{body}\nThis automatic report is not an owner instruction or approval. Investigate the current cause and summarize it for the owner. It authorizes neither repository edits nor new tasks. Apply actions only after the owner's request, through the supported `magi task control` commands. Do not answer this report or start a deputy/waiter.\n"
         )
     };
-    let delivery_key = match &n.delivery_id {
-        Some(id) => format!("notice:{}:{id}:{}", n.id, n.generation),
-        None => format!("notice:{}:{}", n.id, n.generation),
+    let delivery_key = if completion {
+        format!("notice:{}", n.key)
+    } else {
+        match &n.delivery_id {
+            Some(id) => format!("notice:{}:{id}:{}", n.id, n.generation),
+            None => format!("notice:{}:{}", n.id, n.generation),
+        }
     };
     talk::queue_semantic_notice(
         &mut chat,
@@ -255,8 +284,10 @@ fn reconcile(n: &Notice, queue: &Queue, talks: &Talks, home: &Path, repo: &Path)
         (
             None,
             crate::notice_semantics::attention(home, task, run_id, n),
-            task.filter(|task| run_id == task.execution_runs().last().map(String::as_str))
-                .and_then(crate::chat_control::standing::Event::task),
+            task.filter(|task| {
+                !completion && run_id == task.execution_runs().last().map(String::as_str)
+            })
+            .and_then(crate::chat_control::standing::Event::task),
         ),
         crate::prompt::NoticeDisplay {
             inquiry: None,
@@ -266,10 +297,16 @@ fn reconcile(n: &Notice, queue: &Queue, talks: &Talks, home: &Path, repo: &Path)
             run: run_id.map(str::to_owned),
         },
     )?;
-    acknowledge(&store, n, None)
+    let stage_chat = n.key.starts_with("release-pr:").then_some(chat.id);
+    acknowledge(&store, n, None, stage_chat)
 }
 
-fn acknowledge(store: &Notices, snapshot: &Notice, covered: Option<String>) -> Result<()> {
+fn acknowledge(
+    store: &Notices,
+    snapshot: &Notice,
+    covered: Option<String>,
+    chat: Option<String>,
+) -> Result<()> {
     store.update(&snapshot.id, |current| {
         // An escalation racing delivery retains its new generation for retry.
         if current.delivery_id == snapshot.delivery_id
@@ -277,6 +314,9 @@ fn acknowledge(store: &Notices, snapshot: &Notice, covered: Option<String>) -> R
             && current.generation == snapshot.generation
         {
             current.acknowledge();
+            if chat.is_some() {
+                current.chat = chat;
+            }
             if covered.is_some() {
                 current.covered_by = covered;
             }

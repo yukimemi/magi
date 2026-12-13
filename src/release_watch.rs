@@ -25,6 +25,10 @@
 //!   only reruns jobs. Silence is a hold. The owner's choice is applied by the
 //!   watcher itself on its next lap, recorded in `WatchState::applied` so an
 //!   answer is applied once.
+//! - **An Actions watch reports its end once.** A tracked pull request that
+//!   merges or closes without merging gets a completion notice in the same
+//!   chat as its earlier reports, or in the operations chat. A merge is not
+//!   a release: details distinguish a verified release or tag from pending.
 //! - **`[release] mode = "local"` replaces all of the above for that
 //!   repository's release pull requests.** No check is awaited, reran or
 //!   stalled on. The watcher asks the owner (`merge` / `hold`, bound to the
@@ -35,7 +39,7 @@
 //!   (`retry` / `leave it`), never a blind retry. See [`decide_local`].
 //! - **Notice wording is fixed per stage** and carries only the pull request,
 //!   so a repeated poll never relights it; everything that varies (job names,
-//!   links) rides in the question.
+//!   links) rides in the question or notice details.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -73,8 +77,8 @@ pub const RETRY: &str = "retry";
 /// What one look at one pull request concludes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Step {
-    /// Merged or closed: stop watching.
-    Done,
+    /// Merged or closed: stop watching, with a report for tracked PRs.
+    Ended(Option<Completion>),
     /// Nothing to do yet.
     Wait,
     /// The forge answer could not be read; change nothing.
@@ -83,6 +87,12 @@ pub(crate) enum Step {
     Rerun(Vec<String>),
     /// A human is needed.
     Escalate(Why),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Completion {
+    Merged,
+    Closed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,8 +196,14 @@ pub(crate) fn decide(
     let Some(snap) = snap else {
         return Step::Unknown;
     };
-    if snap.state != PrLifecycle::Open {
-        return Step::Done;
+    let completion = match snap.state {
+        PrLifecycle::Open => None,
+        PrLifecycle::Merged => Some(Completion::Merged),
+        PrLifecycle::Closed => Some(Completion::Closed),
+    };
+    if let Some(end) = completion {
+        let tracked = !st.url.is_empty() || !st.fingerprint.is_empty();
+        return Step::Ended((tracked && !st.ignored).then_some(end));
     }
     if st.ignored || st.held.as_deref() == Some(fingerprint(snap).as_str()) {
         return Step::Wait;
@@ -256,6 +272,33 @@ pub(crate) fn pr_key(url: &str) -> Option<String> {
 
 fn notice_key(pr: &str) -> String {
     format!("release-pr:{pr}")
+}
+
+fn completion_key(pr: &str) -> String {
+    format!("{}{pr}", notices::RELEASE_PR_COMPLETION_PREFIX)
+}
+
+impl Completion {
+    fn message(self, pr: &str) -> String {
+        match self {
+            Self::Merged => format!("Release PR {pr} merged"),
+            Self::Closed => format!("Release PR {pr} closed without merging"),
+        }
+    }
+}
+
+pub(crate) enum VisibleRelease {
+    Tag(String),
+    Release(String),
+}
+
+impl VisibleRelease {
+    fn detail(self) -> String {
+        match self {
+            Self::Tag(tag) => format!("Release tag: {tag}"),
+            Self::Release(url) => format!("Release: {url}"),
+        }
+    }
 }
 
 /// Fixed per stage: no counts, times or job names.
@@ -589,6 +632,15 @@ pub(crate) trait ReleaseForge: Send + Sync {
     fn info<'a>(&'a self, _repo: &'a Path, url: &'a str) -> Fut<'a, Result<PrInfo>> {
         Box::pin(async move { bail!("no pull request info for {url}") })
     }
+    /// Published release or verified tag for the PR's merge commit.
+    fn visible_release<'a>(
+        &'a self,
+        _repo: &'a Path,
+        _url: &'a str,
+        _cfg: &'a crate::config::Config,
+    ) -> Fut<'a, Option<VisibleRelease>> {
+        Box::pin(async { None })
+    }
     /// Merge `url` (squash, delete branch) pinned to `head`. `Ok(true)` once
     /// the forge says it merged, `Ok(false)` when it did not.
     fn merge<'a>(&'a self, _repo: &'a Path, url: &'a str, _head: &'a str) -> Fut<'a, Result<bool>> {
@@ -630,6 +682,83 @@ pub(crate) fn parse_info(json: &str) -> Result<PrInfo> {
 
 /// The real forge: `gh`.
 pub(crate) struct GhForge;
+
+/// Read from the PR's repository, not the worktree's current branch or
+/// configured remote (which could be a fork).
+async fn release_probe(
+    repo: &Path,
+    url: &str,
+    commit: &str,
+    cfg: &crate::config::Config,
+) -> Option<VisibleRelease> {
+    let (_, rest) = url.split_once("://")?;
+    let (host, path) = rest.split_once('/')?;
+    let (slug, _) = path.rsplit_once("/pull/")?;
+    let api = |endpoint: String, raw: bool| {
+        let mut args = vec![
+            "api".to_owned(),
+            format!("repos/{slug}/{endpoint}"),
+            "--hostname".to_owned(),
+            host.to_owned(),
+        ];
+        if raw {
+            args.extend([
+                "-H".to_owned(),
+                "Accept: application/vnd.github.raw+json".to_owned(),
+            ]);
+        }
+        async move {
+            let out = land::gh(repo, &args).await.ok()?;
+            out.ok.then_some(out.stdout)
+        }
+    };
+    visible_release_at(commit, &cfg.release.version_files, api).await
+}
+
+async fn visible_release_at<F: Future<Output = Option<String>>>(
+    commit: &str,
+    files: &[crate::config::VersionFile],
+    api: impl Fn(String, bool) -> F,
+) -> Option<VisibleRelease> {
+    let (path, kind) = crate::release_manifest::primary(files);
+    let path = path
+        .split('/')
+        .map(land::encode_path_segment)
+        .collect::<Vec<_>>()
+        .join("/");
+    let contents = api(format!("contents/{path}?ref={commit}"), true).await?;
+    let version = crate::release_manifest::read_version(kind, &contents).ok()?;
+    let version = semver::Version::parse(&version).ok()?;
+    let tag = format!("v{version}");
+    let segment = land::encode_path_segment(&tag);
+    let mut endpoint = format!("git/ref/tags/{segment}");
+    loop {
+        let answer: serde_json::Value = serde_json::from_str(&api(endpoint, false).await?).ok()?;
+        let object = &answer["object"];
+        let sha = object["sha"].as_str()?;
+        match object["type"].as_str()? {
+            "commit" if sha == commit => {
+                let release = api(format!("releases/tags/{segment}"), false)
+                    .await
+                    .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok());
+                return Some(visible_tag(tag, release.as_ref()));
+            }
+            "tag" => endpoint = format!("git/tags/{sha}"),
+            _ => return None,
+        }
+    }
+}
+
+fn visible_tag(tag: String, release: Option<&serde_json::Value>) -> VisibleRelease {
+    if let Some(release) = release
+        && release["draft"].as_bool() == Some(false)
+        && let Some(url) = release["html_url"].as_str().filter(|url| !url.is_empty())
+    {
+        VisibleRelease::Release(url.to_owned())
+    } else {
+        VisibleRelease::Tag(tag)
+    }
+}
 
 impl ReleaseForge for GhForge {
     fn list<'a>(&'a self, repo: &'a Path) -> Fut<'a, Result<Vec<(String, String)>>> {
@@ -699,6 +828,18 @@ impl ReleaseForge for GhForge {
                 bail!("gh pr view {url}: {}", out.combined());
             }
             parse_info(&out.stdout)
+        })
+    }
+
+    fn visible_release<'a>(
+        &'a self,
+        repo: &'a Path,
+        url: &'a str,
+        cfg: &'a crate::config::Config,
+    ) -> Fut<'a, Option<VisibleRelease>> {
+        Box::pin(async move {
+            let commit = self.info(repo, url).await.ok()?.merge_commit?;
+            release_probe(repo, url, &commit, cfg).await
         })
     }
 
@@ -860,6 +1001,7 @@ impl Watcher {
                     Vec::new()
                 }
             };
+            let listed = urls.len();
             // A pull request that left the open list is kept until its end is
             // confirmed, never assumed.
             let here = repo.to_string_lossy();
@@ -868,20 +1010,22 @@ impl Watcher {
                     urls.push(s.url.clone());
                 }
             }
-            for url in urls {
+            for (i, url) in urls.into_iter().enumerate() {
                 if halt() {
                     return;
                 }
-                self.watch(repo, &url, stall_secs, now, halt).await;
+                self.watch(repo, &url, i < listed, stall_secs, now, halt)
+                    .await;
             }
         }
     }
 
     /// Look at one pull request and act once.
-    pub(crate) async fn watch(
+    async fn watch(
         &self,
         repo: &Path,
         url: &str,
+        listed_open: bool,
         stall_secs: i64,
         now: i64,
         halt: &(dyn Fn() -> bool + Sync),
@@ -902,9 +1046,6 @@ impl Watcher {
         } else {
             None
         };
-        st.repo = repo.to_string_lossy().into_owned();
-        st.url = url.to_owned();
-
         let snap = match self.forge.snapshot(repo, url).await {
             Ok(s) => Some(s),
             Err(e) => {
@@ -912,13 +1053,24 @@ impl Watcher {
                 None
             }
         };
-        match self.forge.config(repo).await {
+        let cfg = self.forge.config(repo).await;
+        // Only the saved watch or the forge's open list is evidence of tracking.
+        if listed_open {
+            st.url = url.to_owned();
+        }
+        let ending = decide(snap.as_ref(), &st, now, stall_secs);
+        st.repo = repo.to_string_lossy().into_owned();
+        st.url = url.to_owned();
+        let cfg = match cfg {
             Ok(cfg) if cfg.release.is_local() => {
                 st.local = true;
                 self.watch_local(repo, &pr, st, snap, Some(&cfg)).await;
                 return;
             }
-            Ok(_) => st.local = false,
+            Ok(cfg) => {
+                st.local = false;
+                Some(cfg)
+            }
             Err(e) if st.is_local() => {
                 tracing::warn!(
                     "could not read the config of {}: {e:#}; watching {url} as a local release without it",
@@ -927,12 +1079,26 @@ impl Watcher {
                 self.watch_local(repo, &pr, st, snap, None).await;
                 return;
             }
-            Err(e) => tracing::warn!(
-                "could not read the config of {}: {e:#}; watching {url} as an Actions release",
-                repo.display()
-            ),
-        }
-        if decide(snap.as_ref(), &st, now, stall_secs) == Step::Done {
+            Err(e) => {
+                tracing::warn!(
+                    "could not read the config of {}: {e:#}; watching {url} as an Actions release",
+                    repo.display()
+                );
+                None
+            }
+        };
+        if let Step::Ended(end) = ending {
+            if let Some(end) = end
+                && let Err(e) = self
+                    .report_completion(repo, &pr, &st.url, end, cfg.as_ref())
+                    .await
+            {
+                tracing::warn!("could not record completion for {pr}: {e:#}");
+                // Even a PR that merged between listing and inspection must
+                // survive a failed outbox write and retry when unlisted.
+                self.save(&pr, &st);
+                return;
+            }
             self.finish(&pr, &st);
             return;
         }
@@ -955,7 +1121,7 @@ impl Watcher {
         }
 
         match decide(Some(&snap), &st, now, stall_secs) {
-            Step::Done | Step::Unknown | Step::Wait => {}
+            Step::Ended(_) | Step::Unknown | Step::Wait => {}
             Step::Rerun(runs) => {
                 // Durable before the call: at most once per failing run.
                 for r in &runs {
@@ -1015,6 +1181,49 @@ impl Watcher {
             }
         }
         self.save(&pr, &st);
+    }
+
+    async fn report_completion(
+        &self,
+        repo: &Path,
+        pr: &str,
+        url: &str,
+        end: Completion,
+        cfg: Option<&crate::config::Config>,
+    ) -> Result<()> {
+        // Outbox history can be pruned. Keep a compact terminal watch marker
+        // (not enumerated as an active watch), even if the PR is reopened.
+        let completions = self.dir().join("completed");
+        let recorded = completions.join(notices::id_of(pr));
+        if recorded.try_exists()? {
+            return Ok(());
+        }
+        let store = Notices::at(self.home.join("notifications"));
+        let key = completion_key(pr);
+        if store.get_if_present(&notices::id_of(&key))?.is_none() {
+            let mut notice = Notice::info(&key, end.message(pr)).link(Link::Url {
+                url: url.to_owned(),
+            });
+            if let Some(stage) = store.get_if_present(&notices::id_of(&notice_key(pr)))? {
+                notice.chat = stage.chat;
+                notice.subjects = stage.subjects;
+                notice.related_run = stage.related_run;
+            }
+            if end == Completion::Merged {
+                let published = match cfg {
+                    Some(cfg) => self.forge.visible_release(repo, url, cfg).await,
+                    None => None,
+                };
+                notice.detail = Some(published.map_or_else(
+                    || "Release is still pending".to_owned(),
+                    VisibleRelease::detail,
+                ));
+            }
+            store.raise(notice)?;
+        }
+        std::fs::create_dir_all(completions)?;
+        std::fs::write(recorded, [])?;
+        Ok(())
     }
 
     /// The local-mode path of [`Watcher::watch`]: approval, merge, release.
@@ -1611,13 +1820,25 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_is_unknown_and_merged_or_closed_is_done() {
-        assert_eq!(decide(None, &st_at(0), 10, 60), Step::Unknown);
-        for s in [PrLifecycle::Merged, PrLifecycle::Closed] {
+    fn only_a_confirmed_end_for_a_tracked_pr_produces_completion() {
+        let mut tracked = st_at(0);
+        observe(&mut tracked, &open(vec![]), 1);
+        assert_eq!(decide(None, &tracked, 10, 60), Step::Unknown);
+        for (state, end) in [
+            (PrLifecycle::Merged, Completion::Merged),
+            (PrLifecycle::Closed, Completion::Closed),
+        ] {
+            let snap = snap(state, "h", vec![]);
             assert_eq!(
-                decide(Some(&snap(s, "h", vec![])), &st_at(0), 10, 60),
-                Step::Done
+                decide(Some(&snap), &tracked, 10, 60),
+                Step::Ended(Some(end))
             );
+            assert_eq!(decide(Some(&snap), &st_at(0), 10, 60), Step::Ended(None));
+            let ignored = WatchState {
+                ignored: true,
+                ..tracked.clone()
+            };
+            assert_eq!(decide(Some(&snap), &ignored, 10, 60), Step::Ended(None));
         }
     }
 
@@ -1770,11 +1991,20 @@ mod tests {
         merge_paused: std::sync::atomic::AtomicBool,
         merge_entered: tokio::sync::Notify,
         merge_release: tokio::sync::Notify,
+        unlisted: Mutex<bool>,
+        visible_tag: Mutex<Option<String>>,
     }
 
     impl ReleaseForge for std::sync::Arc<Fake> {
         fn list<'a>(&'a self, _: &'a Path) -> Fut<'a, Result<Vec<(String, String)>>> {
-            Box::pin(async { Ok(vec![("chore/release-v1.0.0".to_owned(), URL.to_owned())]) })
+            let unlisted = *self.unlisted.lock().unwrap();
+            Box::pin(async move {
+                Ok(if unlisted {
+                    vec![]
+                } else {
+                    vec![("chore/release-v1.0.0".to_owned(), URL.to_owned())]
+                })
+            })
         }
         fn snapshot<'a>(&'a self, _: &'a Path, _: &'a str) -> Fut<'a, Result<RollupView>> {
             let s = self.snap.lock().unwrap().clone();
@@ -1798,6 +2028,20 @@ mod tests {
         fn info<'a>(&'a self, _: &'a Path, _: &'a str) -> Fut<'a, Result<PrInfo>> {
             let i = self.info.lock().unwrap().clone();
             Box::pin(async move { i.context("no info") })
+        }
+        fn visible_release<'a>(
+            &'a self,
+            _: &'a Path,
+            _: &'a str,
+            _: &'a crate::config::Config,
+        ) -> Fut<'a, Option<VisibleRelease>> {
+            let release = self
+                .visible_tag
+                .lock()
+                .unwrap()
+                .clone()
+                .map(VisibleRelease::Tag);
+            Box::pin(async move { release })
         }
         fn merge<'a>(&'a self, _: &'a Path, _: &'a str, head: &'a str) -> Fut<'a, Result<bool>> {
             self.merges.lock().unwrap().push(head.to_owned());
@@ -2099,6 +2343,16 @@ mod tests {
         );
         assert_eq!(fake.reruns.lock().unwrap().len(), 1, "no extra rerun");
         assert_eq!(w.questions().list().len(), 1, "no second question");
+        *fake.snap.lock().unwrap() = Some(snap(PrLifecycle::Closed, "h1", vec![]));
+        *fake.unlisted.lock().unwrap() = true;
+        w.lap(&[], 3600, 3200, &no).await;
+        assert!(w.stored().is_empty());
+        assert!(
+            Notices::at(d.path().join("notifications"))
+                .get_if_present(&notices::id_of(&completion_key("o/r#7")))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -2128,19 +2382,194 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn merged_clears_the_notice_the_question_and_the_record() {
+    async fn merged_reports_to_the_chat_that_received_the_warning_and_retires_it() {
         let (d, fake, w, _id) = escalated().await;
+        let home = d.path();
+        let chats = crate::talk::Talks::at(home.join("talks"));
+        let queue = crate::queue::Queue::at(home.join("queue"));
+        let store = Notices::at(home.join("notifications"));
+        let stage = notices::id_of(&notice_key("o/r#7"));
+        let linked = "notice-run-release-run";
+        seed_completion_chat(&chats, home, linked);
+        seed_completion_chat(&chats, home, "notice-operations");
+        let run = home.join("runs/release-run");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(
+            run.join("run.json"),
+            serde_json::json!({"repo": home}).to_string(),
+        )
+        .unwrap();
+        store
+            .update(&stage, |n| n.related_run = Some("release-run".into()))
+            .unwrap();
+        crate::notice_delivery::sweep(&queue, &chats, home, home);
+        assert_eq!(chats.get(linked).unwrap().pending_messages.len(), 1);
+        // The delivered destination still wins if the original run is pruned.
+        std::fs::remove_file(run.join("run.json")).unwrap();
+
         *fake.snap.lock().unwrap() = Some(snap(PrLifecycle::Merged, "h1", vec![]));
-        let repo = PathBuf::from("/nowhere");
-        w.lap(&[repo], 3600, 5000, &(|| false)).await;
+        *fake.unlisted.lock().unwrap() = true;
+        w.lap(&[], 3600, 5000, &|| false).await;
+        crate::notice_delivery::sweep(&queue, &chats, home, home);
+        let linked_chat = chats.get(linked).unwrap();
+        assert_eq!(linked_chat.pending_messages.len(), 2);
+        let message = &linked_chat.pending_messages[1].body;
+        assert!(message.contains("Release PR o/r#7 merged"));
+        assert!(message.contains("Release is still pending"));
         assert!(
-            !Notices::at(d.path().join("notifications"))
-                .get(&notices::id_of("release-pr:o/r#7"))
+            chats
+                .get("notice-operations")
                 .unwrap()
-                .pending()
+                .pending_messages
+                .is_empty()
         );
+        assert!(!store.get(&stage).unwrap().pending());
         assert!(w.questions().list().iter().all(|q| !q.status.open()));
         assert!(w.stored().is_empty());
+        assert!(fake.merges.lock().unwrap().is_empty());
+    }
+
+    fn seed_completion_chat(chats: &crate::talk::Talks, repo: &Path, id: &str) {
+        chats
+            .put(&mut crate::talk::seeded_for_test(id, repo.to_path_buf()))
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn quiet_watches_report_merge_or_close_once_even_after_reopen_and_pruning() {
+        for (end, message) in [
+            (PrLifecycle::Merged, "Release PR o/r#7 merged"),
+            (
+                PrLifecycle::Closed,
+                "Release PR o/r#7 closed without merging",
+            ),
+        ] {
+            let (d, fake, w) = rig();
+            let home = d.path();
+            let repos = [home.to_path_buf()];
+            let chats = crate::talk::Talks::at(home.join("talks"));
+            let queue = crate::queue::Queue::at(home.join("queue"));
+            let store = Notices::at(home.join("notifications"));
+            let chat = "notice-operations";
+            seed_completion_chat(&chats, home, chat);
+            // The open-list read is enough, even if the first lifecycle
+            // inspection immediately sees the PR closed or merged.
+            *fake.visible_tag.lock().unwrap() = Some("v2.0.0".into());
+            *fake.snap.lock().unwrap() = Some(snap(end, "h1", vec![]));
+            w.lap(&repos, 60, 1, &|| false).await;
+            crate::notice_delivery::sweep(&queue, &chats, home, home);
+            let talk = chats.get(chat).unwrap();
+            assert_eq!(talk.pending_messages.len(), 1);
+            assert!(talk.pending_messages[0].body.contains(message));
+            assert_eq!(
+                talk.pending_messages[0]
+                    .body
+                    .contains("Release tag: v2.0.0"),
+                end == PrLifecycle::Merged
+            );
+            assert!(w.questions().list().is_empty());
+
+            // Simulate a lost outbox acknowledgement (with a different
+            // incarnation) and then history pruning after delivery.
+            let id = notices::id_of(&completion_key("o/r#7"));
+            store
+                .update(&id, |n| {
+                    n.read_at = None;
+                    n.delivered = 0;
+                    n.delivery_id = Some("new-incarnation".into());
+                })
+                .unwrap();
+            crate::notice_delivery::sweep(&queue, &chats, home, home);
+            assert_eq!(chats.get(chat).unwrap().pending_messages.len(), 1);
+            std::fs::remove_file(store.root().join(format!("{id}.json"))).unwrap();
+
+            let restarted = Watcher::new(Box::new(fake.clone()), home.to_path_buf());
+            *fake.snap.lock().unwrap() = Some(open(vec![]));
+            restarted.lap(&repos, 60, 2, &|| false).await;
+            *fake.snap.lock().unwrap() = Some(snap(PrLifecycle::Merged, "h1", vec![]));
+            restarted.lap(&repos, 60, 3, &|| false).await;
+            assert!(store.all().is_empty());
+            assert!(fake.reruns.lock().unwrap().is_empty());
+            assert!(fake.merges.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn completion_retries_outbox_failure_even_after_the_pr_leaves_the_open_list() {
+        let (d, fake, w) = rig();
+        let home = d.path();
+        let outbox = home.join("notifications");
+        std::fs::write(&outbox, "").unwrap();
+        *fake.snap.lock().unwrap() = Some(snap(PrLifecycle::Merged, "h1", vec![]));
+        w.lap(&[home.to_path_buf()], 60, 1, &|| false).await;
+        std::fs::remove_file(&outbox).unwrap();
+        *fake.unlisted.lock().unwrap() = true;
+        let restarted = Watcher::new(Box::new(fake), home.to_path_buf());
+        restarted.lap(&[], 60, 2, &|| false).await;
+        let notices = Notices::at(outbox).all();
+        assert_eq!(notices[0].message, "Release PR o/r#7 merged");
+        assert!(restarted.stored().is_empty());
+    }
+
+    #[tokio::test]
+    async fn historical_ends_and_unreadable_lifecycle_do_not_report() {
+        let (d, fake, w) = rig();
+        let home = d.path();
+        let store = Notices::at(home.join("notifications"));
+        *fake.snap.lock().unwrap() = Some(snap(PrLifecycle::Merged, "h1", vec![]));
+        w.watch(home, URL, false, 60, 1, &|| false).await;
+        assert!(store.all().is_empty());
+
+        *fake.snap.lock().unwrap() = Some(open(vec![]));
+        w.lap(&[home.to_path_buf()], 60, 2, &|| false).await;
+        *fake.snap.lock().unwrap() = None;
+        *fake.unlisted.lock().unwrap() = true;
+        w.lap(&[], 60, 3, &|| false).await;
+        assert!(store.all().is_empty());
+        assert_eq!(w.stored()[0].progress_at, 2);
+    }
+
+    #[tokio::test]
+    async fn release_evidence_requires_the_version_of_record_and_a_tag_at_the_merge_commit() {
+        let files = [crate::config::VersionFile {
+            path: "plugin/VERSION".into(),
+            kind: crate::config::VersionKind::Semver,
+        }];
+        for (sha, release, expected) in [
+            ("merge", None, Some("Release tag: v2.3.4")),
+            (
+                "merge",
+                Some(r#"{"draft":true,"html_url":"https://example.org/draft"}"#),
+                Some("Release tag: v2.3.4"),
+            ),
+            (
+                "merge",
+                Some(r#"{"draft":false,"html_url":"https://example.org/release"}"#),
+                Some("Release: https://example.org/release"),
+            ),
+            ("other", None, None),
+        ] {
+            let api = |endpoint: String, raw| {
+                std::future::ready(match (endpoint.as_str(), raw) {
+                    ("contents/plugin/VERSION?ref=merge", true) => Some("2.3.4\n".to_owned()),
+                    ("git/ref/tags/v2.3.4", false) => {
+                        Some(r#"{"object":{"type":"tag","sha":"annotated"}}"#.into())
+                    }
+                    ("git/tags/annotated", false) => Some(
+                        serde_json::json!({"object": {"type": "commit", "sha": sha}}).to_string(),
+                    ),
+                    ("releases/tags/v2.3.4", false) if sha == "merge" => release.map(str::to_owned),
+                    _ => panic!("unexpected release probe: {endpoint}"),
+                })
+            };
+            assert_eq!(
+                visible_release_at("merge", &files, api)
+                    .await
+                    .map(VisibleRelease::detail)
+                    .as_deref(),
+                expected
+            );
+        }
     }
 
     #[tokio::test]
@@ -2227,7 +2656,7 @@ mod tests {
             });
             // The failed-job case uses the actual release driver: the empty
             // fixture repository cannot provide the release commit.
-            w.watch(&repo, URL, 60, 1, &|| false).await;
+            w.watch(&repo, URL, false, 60, 1, &|| false).await;
             let questions = w.questions();
             let q = questions
                 .list()
@@ -2245,7 +2674,7 @@ mod tests {
                     .status,
                 Status::Queued
             );
-            w.watch(&repo, URL, 60, 2, &|| false).await;
+            w.watch(&repo, URL, false, 60, 2, &|| false).await;
             let st = w.load("o/r#7");
             assert!(st.applied.contains(&q.id));
             if choice == HOLD {
@@ -2255,7 +2684,7 @@ mod tests {
             }
             for now in [3, 4] {
                 let restarted = Watcher::new(Box::new(fake.clone()), home.into());
-                restarted.watch(&repo, URL, 60, now, &|| false).await;
+                restarted.watch(&repo, URL, false, 60, now, &|| false).await;
                 crate::task_chat::sweep(&Queue::at(home.join("queue")), &talks, &questions, home);
                 assert_eq!(
                     Outbox::at(home)

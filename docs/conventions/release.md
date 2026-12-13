@@ -165,8 +165,8 @@ new generation and retain the explicit `serve --config` layer.
   with `chore/release-v`, in the checkouts under `[repos] roots` plus the
   serve repo. The pending marker is not read, so a missing one changes
   nothing. A pull request that leaves the open list stays watched until
-  `land`'s lifecycle read confirms merged / closed; only then are its notice
-  dismissed, its question abandoned and its record deleted.
+  `land`'s lifecycle read confirms merged / closed; only then are its warning
+  dismissed, its question abandoned and its active record removed.
 - **`release_watch::decide` is pure.** An unreadable forge answer is
   `Unknown`: nothing moves, not even the stall clock. It deliberately does not
   reuse `land::rollup_verdict`, whose pending-anywhere rule would let another
@@ -189,6 +189,13 @@ new generation and retain the explicit `serve --config` layer.
   `bump::NOTICE_NODE`, no run and no `cwd`, so `settle_run`, the waiter, the
   deputies and `notices::covers` ignore it (a test pins that), and it pages
   once, through the notice.
+- **An Actions watch reports its end once.** A tracked PR that merges or closes
+  without merging gets a short completion notice in the same chat as its earlier
+  reports, or in the operations chat if none were sent. A merge names the
+  verified release URL or tag in its details if visible at that time; otherwise
+  it says the release is pending, with no follow-up poll or notice. Only PRs
+  seen open or already recorded are eligible, and `leave it` stays quiet.
+  Local mode keeps its existing release-success notice.
 - **The owner's choice is applied by the watcher on its next lap**, not by the
   daemon's task-bound action path: `rerun again` clears the failed runs'
   records for one more rerun, `hold` (and silence or an abandoned question)
