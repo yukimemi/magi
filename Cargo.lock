@@ -1750,6 +1750,7 @@ dependencies = [
  "libc",
  "pretty_assertions",
  "ratatui",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.11.3",

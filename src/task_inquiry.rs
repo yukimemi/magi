@@ -61,10 +61,15 @@ pub struct Inquiry {
 
 impl Inquiry {
     pub(crate) fn attention(&self) -> Option<crate::task_decision::Attention> {
-        let release = self.source.split_once(':').is_some_and(|(node, rest)| {
+        self.decision
+            .as_ref()
+            .map(|d| d.attention(self.is_release_watch()))
+    }
+
+    fn is_release_watch(&self) -> bool {
+        self.source.split_once(':').is_some_and(|(node, rest)| {
             node == crate::bump::NOTICE_NODE && rest.starts_with("release-watch:")
-        });
-        self.decision.as_ref().map(|d| d.attention(release))
+        })
     }
 }
 
@@ -104,6 +109,16 @@ fn valid_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn unanswered_owner_choice(inquiry: &Inquiry) -> bool {
+    use crate::task_decision::{Attention, Status};
+
+    !inquiry.task.is_empty()
+        && inquiry.attention() == Some(Attention::OwnerChoice)
+        && inquiry.decision.as_ref().is_some_and(|decision| {
+            decision.status == Status::AwaitingOwner && decision.request.is_none()
+        })
 }
 
 /// Stable identity for one producer-assigned occurrence.
@@ -672,6 +687,114 @@ impl Outbox {
             self.save(&current)?;
         }
         Ok(())
+    }
+
+    /// Called only by the authenticated explicit-owner bulk control.
+    pub(crate) fn settle_stale(&self, queue: &Queue, reason: &str) -> Result<String> {
+        ensure!(!reason.trim().is_empty(), "settlement reason is empty");
+        let home = self
+            .root
+            .parent()
+            .and_then(Path::parent)
+            .context("inquiry store has no home")?;
+        let (items, unreadable) = self.list_readable()?;
+        let reason = format!("owner closed stale decision without executing a choice: {reason}");
+        const REPORT_LIMIT: usize = 16;
+        let mut closed = 0;
+        let mut failed = 0;
+        let mut closed_ids = Vec::new();
+        let mut failures = Vec::new();
+        for inquiry in items.iter().filter(|item| unanswered_owner_choice(item)) {
+            match self.settle_stale_one(queue, home, inquiry, &reason) {
+                Ok(true) => {
+                    closed += 1;
+                    if closed_ids.len() < REPORT_LIMIT {
+                        closed_ids.push(inquiry.id.as_str());
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    failed += 1;
+                    if failures.len() < REPORT_LIMIT {
+                        let detail: String = format!("{error:#}").chars().take(256).collect();
+                        failures.push(format!("{}: {detail}", inquiry.id));
+                    }
+                }
+            }
+        }
+        let mut summary = format!(
+            "Closed {closed} stale decisions; {} could not be checked (including {unreadable} unreadable inquiries).",
+            failed + unreadable
+        );
+        if !closed_ids.is_empty() {
+            summary.push_str(&format!("\nClosed: {}", closed_ids.join(", ")));
+            if closed > closed_ids.len() {
+                summary.push_str(&format!(
+                    "\n{} additional closures",
+                    closed - closed_ids.len()
+                ));
+            }
+        }
+        if failed > failures.len() {
+            summary.push_str(&format!("\n{} additional errors", failed - failures.len()));
+        }
+        for failure in failures {
+            summary.push('\n');
+            summary.push_str(&failure);
+        }
+        Ok(summary)
+    }
+
+    fn settle_stale_one(
+        &self,
+        queue: &Queue,
+        home: &Path,
+        inquiry: &Inquiry,
+        reason: &str,
+    ) -> Result<bool> {
+        ensure!(valid_id(&inquiry.task), "invalid owning task id");
+        let task_is_stale = || -> Result<bool> {
+            if !queue.path_of(&inquiry.task).try_exists()? {
+                return Ok(true);
+            }
+            let task = queue.get(&inquiry.task)?;
+            ensure!(task.id == inquiry.task, "owning task identity changed");
+            Ok(task.status == crate::queue::TaskStatus::Done)
+        };
+        if !task_is_stale()? {
+            return Ok(false);
+        }
+        let _task = queue.claim(&inquiry.task)?;
+        if !task_is_stale()? {
+            return Ok(false);
+        }
+        let _execution = self.execution_claim(&inquiry.id)?;
+        let retire = || {
+            let lock = self.open_lock(&inquiry.id)?;
+            crate::pr_head::try_lock_file(&lock)?;
+            let mut current = self.get(&inquiry.id)?;
+            if current.task != inquiry.task || !unanswered_owner_choice(&current) {
+                return Ok(false);
+            }
+            // The watcher can still need its answer after the task is Done.
+            if current.is_release_watch() && crate::release_watch::has_question(home, &current.id)?
+            {
+                return Ok(false);
+            }
+            let decision = current.decision.as_mut().context("missing decision")?;
+            if decision.retire_target(reason)? {
+                self.save(&current)?;
+                return Ok(true);
+            }
+            Ok(false)
+        };
+        if inquiry.key.starts_with("question:") {
+            // Match the source writer's lock order: question before inquiry.
+            crate::ask::Questions::at(home.join("questions"))
+                .try_inspect_history(&inquiry.id, retire)
+        } else {
+            retire()
+        }
     }
 
     /// Read pending deliveries. Corrupt records are errors, never silently skipped.

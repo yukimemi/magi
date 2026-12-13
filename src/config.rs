@@ -1252,9 +1252,9 @@ pub struct Release {
     /// Files whose version a release bump rewrites, for repositories whose
     /// manifest is not a root `Cargo.toml` (a Tauri app keeps it under
     /// `src-tauri/`, with the app version repeated in `package.json` and
-    /// `tauri.conf.json`). Empty (default) means the root `Cargo.toml` and
-    /// nothing else. The first entry is the version of record - the file the
-    /// repository's own `auto-tag.yml` reads - and must be `kind = "cargo"`.
+    /// `tauri.conf.json`). Empty (default) means the root `Cargo.toml`.
+    /// The first entry is the version of record read by the repository's
+    /// release workflow: `kind = "cargo"` or `kind = "semver"`.
     /// Never detected: see [`crate::release_manifest`].
     pub version_files: Vec<VersionFile>,
 }
@@ -1267,6 +1267,8 @@ pub enum VersionKind {
     Cargo,
     /// A JSON file with a top-level `"version"` string.
     Json,
+    /// A single plain SemVer release version, optionally ending in LF or CRLF.
+    Semver,
 }
 
 /// One entry of [`Release::version_files`].
@@ -2805,12 +2807,11 @@ impl Config {
              # safe to repeat: a crash mid-command is treated as unfinished.\n\
              # commands = [\"cargo build --release\", \"gh release create \\\"$MAGI_RELEASE_TAG\\\" --generate-notes\"]\n\
              # timeout_minutes = 30\n\
-             # Repositories whose Cargo.toml is not at the root (e.g. a Tauri app).\n\
-             # The first entry is the version of record and must be the file the\n\
-             # repository's auto-tag.yml reads (kind \"cargo\"); the others are\n\
-             # rewritten to the same version. Paths are relative to the repository\n\
-             # root. Cargo.lock beside the first entry follows; package-lock.json\n\
-             # is not touched.\n\
+             # The first entry is the version of record read by auto-tag.yml\n\
+             # (kind \"cargo\" or \"semver\"); all paths are repository-relative.\n\
+             # For a plugin whose workflow reads a plain VERSION file:\n\
+             # version_files = [{ path = \"VERSION\", kind = \"semver\" }]\n\
+             # For Tauri, also synchronize the JSON mirrors and adjacent Cargo.lock:\n\
              # version_files = [\n\
              #   { path = \"src-tauri/Cargo.toml\", kind = \"cargo\" },\n\
              #   { path = \"package.json\", kind = \"json\" },\n\
@@ -4929,9 +4930,20 @@ lock_file = "{{ vars.bad }}"
         let files = Config::load(&path).unwrap().release.version_files;
         assert_eq!(files.len(), 2);
         assert_eq!(files[1].kind, VersionKind::Json);
+        std::fs::write(
+            &path,
+            "[release]\nversion_files = [{ path = \"VERSION\", kind = \"semver\" }]\n",
+        )
+        .unwrap();
+        let config = Config::load(&path).unwrap();
+        assert_eq!(
+            crate::release_manifest::primary(&config.release.version_files),
+            ("VERSION", VersionKind::Semver)
+        );
         for bad in [
             "{ path = \"package.json\", kind = \"json\" }",
             "{ path = \"../Cargo.toml\", kind = \"cargo\" }",
+            "{ path = \"../VERSION\", kind = \"semver\" }",
             "{ path = \"Cargo.toml\", kind = \"cargo\", extra = 1 }",
             "{ path = \"Cargo.toml\", kind = \"yaml\" }",
         ] {

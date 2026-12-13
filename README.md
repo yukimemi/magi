@@ -1353,9 +1353,9 @@ diagnostics surviving failure reporting and run serialization.
 ### Release bumps for repositories without a root `Cargo.toml`
 
 After a merge, magi opens a `chore/release-vX.Y.Z` pull request that raises the
-version; the repository's own `auto-tag.yml` then tags and `release.yml`
-publishes. By default magi reads and rewrites the root `Cargo.toml`. A Tauri
-application such as `yukimemi/shun` keeps it under `src-tauri/` and repeats the
+version; the repository's own workflow tags and publishes. By default magi reads
+and rewrites the root `Cargo.toml`. A Tauri app such as `yukimemi/shun` keeps
+it under `src-tauri/` and repeats the
 version in `package.json` and `tauri.conf.json`, so name the files in the
 repository's `magi.toml`:
 
@@ -1368,10 +1368,19 @@ version_files = [
 ]
 ```
 
-- **Nothing is detected.** The first entry is the version of record and must be
-  the `Cargo.toml` that `auto-tag.yml` reads. The others are rewritten to the
-  same version (one string replaced, formatting kept). The `Cargo.lock` beside
-  the first entry follows, edited as text. `package-lock.json` is not touched.
+For a Neovim plugin whose `auto-tag.yml` reads a plain `VERSION` file:
+
+```toml
+[release]
+version_files = [{ path = "VERSION", kind = "semver" }]
+```
+
+- **Nothing is detected.** The first entry is the version of record read by the
+  workflow; use `cargo` for a `Cargo.toml` or `semver` for a plain file containing
+  only `X.Y.Z` or `X.Y.Z-prerelease`, without a `v` prefix or `+build` metadata.
+  No final newline, LF, and CRLF are supported and preserved. The other files
+  are rewritten to the same version. Only a Cargo primary synchronizes its
+  adjacent `Cargo.lock`; `package-lock.json` is not touched.
 - Paths are relative to the repository root; absolute paths, `..` and symlinks
   that leave the repository are refused.
 - **A bump that does not happen says so.** The run records a `skipped` reason,
@@ -2426,6 +2435,13 @@ only if the exact intended task condition is already durably confirmed. External
 merge and check-rerun operations retain their own request-bound receipts. No exact owner phrase, quote fingerprint or button
 click is required; silence remains a hold and landing approval remains on by
 default.
+
+To clear old items from the **Pending decisions** badge, ask any open chat to run
+`magi task control settle-stale-decisions --reason '<reason>'`. It closes only
+unanswered choices whose exact task is `Done` or no longer exists, including
+choices delivered to closed chats. It preserves history, does not answer any
+choice, and leaves accepted effects, live tasks, and questions still owned by
+the release watcher alone. It reports records that could not be checked or closed.
 
 An imported inquiry with missing ownership can be explicitly settled from any
 existing authorized chat using `settle-decision <id> --reason <reason>` when the
