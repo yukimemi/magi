@@ -1,6 +1,6 @@
 //! Personas for the standing chat: a voice, never a behaviour.
 //!
-//! A persona is a short style instruction appended to [`crate::talk::briefing`]
+//! A persona is a short style instruction appended to the chat briefing
 //! as a clearly delimited section. It governs **tone only**: facts, commands,
 //! task ids, duplicate-warning handling and the write policy stay exactly as the
 //! briefing states them. The persona text is never copied into an instruction

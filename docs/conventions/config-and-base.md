@@ -127,5 +127,6 @@ changes: never a branch, HEAD, index or working tree (primary checkouts are
 detached and often dirty). It is its own task rather than part of the janitor
 because the janitor only runs on idle ticks, so `origin/main` would go stale
 during a long run, and a slow remote must not hold up the poll loop. Failures
-and the 30 s per-repo timeout are warnings; `talk::briefing` tells the Chat to
-read code from `origin/main`.
+and the 30 s per-repo timeout are warnings. Chat does not get the task
+launcher's pinned-base contract: a confirmed operator turn may fetch when
+its request needs current repository evidence.

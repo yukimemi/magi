@@ -662,7 +662,7 @@ async fn invoke_on_heap(
         writable.push(path.clone());
         prompt.push_str("\n\nUse the launcher-provided Cargo target and Cargo command. Do not set a different target or bypass the managed Cargo launcher.");
     }
-    if repository_writer(inv) {
+    if repository_writer(inv) && repository_seat(inv) {
         prompt.push_str("\n\n");
         prompt.push_str(&editing_access_note(inv.fetched_base));
     }
