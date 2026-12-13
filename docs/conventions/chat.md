@@ -22,10 +22,9 @@ confirmations, automatic reports, task notices, watch output, external input,
 goals, legacy records without explicit `Message.sender`, or multi-message /
 mixed batches, all of which stay `Discussion` (or `Disabled` when
 `allow_write = false`). `allow_write = false` always disables direct changes
-regardless of `write_confirmation` or `/apply`. The briefing describes the
-policy (`talk::briefing_for_policy`; `briefing` / `briefing_with` /
-`briefing_for` keep the default `"per-apply"` text byte-for-byte unchanged); a
-fresh seat and a resumed seat both get the current turn's authority, and a turn
+regardless of `write_confirmation` or `/apply`. The initial briefing does not
+repeat the write policy. Fresh and resumed seats both get the current turn's
+authority from `WriteGate::instruction`, and a turn
 authorized via `write_confirmation = "operator"` (`WriteGate::ConfirmedOperator`)
 never claims the operator wrote `/apply`. Confirmation is for the request in
 that single message only, with no size or operation allowlist and no mandatory
@@ -37,10 +36,10 @@ retain their own authorization.
 `src/persona.rs` holds the built-ins (`default`, `magi`, `rei`, `misato`,
 `ritsuko`, `shinji`, `asuka`, `kaworu`); the web Chat picks one per
 conversation (`Talk::persona`, `POST /api/talks/{id}/persona`, `#talk-persona`
-beside the agent select). `default` is empty, is the initial choice, and the
-briefing is byte-for-byte unchanged for it.
+beside the agent select). `default` is the initial choice and adds no
+persona section.
 
-- **Tone only.** `talk::briefing_with` appends a `# Persona (tone only)`
+- **Tone only.** The chat briefing appends a `# Persona (tone only)`
   section that says facts, commands, task ids, duplicate-warning handling, the
   write policy and "tell the operator the task id" stay exact. A persona is never
   copied into the `<instruction>` given to `magi task add`: implementers stay
