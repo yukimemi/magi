@@ -593,9 +593,11 @@ records an intentional closure, not a successful delivery. Investigations
 from landing holds and auditing, but require nonblank findings bound to the
 current instruction generation (`--result "<text>"`); editing the instruction
 invalidates earlier findings even if later reverted (title-only edits preserve
-them). Housekeeping also runs a bounded, timeout-guarded landing audit over
-completed change tasks (caching `landed` / `not_landed` / `unknown` without
-changing task state, alerting only on confirmed non-landings) and promotes
+them). A successful standalone `magi review <branch> --merge none` completes
+without requiring a landing and is excluded from missing-landing alerts.
+Housekeeping also runs a bounded, timeout-guarded landing audit over
+completed change tasks (without changing task state, alerting only on
+confirmed non-landings) and promotes
 awaiting-landing holds once landing is confirmed. Aggregated audit alerts
 are delivered to a dedicated conversation per repository, without changing
 any member task's chat association. Web **Mark done**
