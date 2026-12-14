@@ -1013,6 +1013,18 @@ impl Talks {
         crate::id_reserve::path_exists(&self.path_of(id).with_extension("deleted"))
     }
 
+    /// Release completion receipts survive deletion so a pending outbox
+    /// acknowledgement cannot replay the report in a different conversation.
+    pub(crate) fn deleted_notice_keys(&self, id: &str) -> Result<Vec<String>> {
+        let path = self.path_of(id).with_extension("deleted");
+        match std::fs::read_to_string(path) {
+            Ok(body) if body.is_empty() => Ok(Vec::new()), // Legacy deletion marker.
+            Ok(body) => Ok(serde_json::from_str(&body)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Every conversation on disk: open first, then newest first, so what the
     /// operator is still using belongs above what they are done with.
     pub fn list(&self) -> Vec<Talk> {
@@ -1163,7 +1175,25 @@ impl Talks {
         let _guard = self.guard()?;
         let resolved = self.resolve_id(id)?;
         let path = self.path_of(&resolved);
-        std::fs::write(path.with_extension("deleted"), "")?;
+        let mut receipts = self.deleted_notice_keys(&resolved)?;
+        #[derive(Deserialize)]
+        struct NoticeKeys {
+            #[serde(default)]
+            notified: Vec<String>,
+        }
+        let keys: NoticeKeys = serde_json::from_slice(&std::fs::read(&path)?)?;
+        receipts.extend(keys.notified.into_iter().filter(|key| {
+            key.strip_prefix("notice:")
+                .is_some_and(|key| key.starts_with(crate::notices::RELEASE_PR_COMPLETION_PREFIX))
+        }));
+        receipts.sort_unstable();
+        receipts.dedup();
+        let marker = path.with_extension("deleted");
+        write_atomic(
+            &marker.with_extension("deleted.tmp"),
+            &marker,
+            &serde_json::to_string(&receipts)?,
+        )?;
         std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
         let artifacts = self.artifacts_of(&resolved);
         if artifacts.is_dir() {

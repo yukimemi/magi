@@ -28,9 +28,9 @@
 //!   answer is applied once.
 //! - **An Actions watch reports its end once.** A tracked pull request that
 //!   merges or closes without merging gets a completion notice in the same
-//!   chat as its earlier reports, falling back to the recorded task or run,
-//!   then to the operations chat. If the earlier chat was deleted, use the
-//!   operations chat instead. A merge is not a release: details distinguish
+//!   chat as its earlier reports or in the operations chat if there was none.
+//!   If the earlier chat was deleted before delivery, use the operations chat
+//!   instead. A merge is not a release: details distinguish
 //!   a verified release or tag from pending. An already answered `leave it`
 //!   stays quiet even if the PR ends before the next lap applies the answer.
 //! - **`[release] mode = "local"` replaces all of the above for that
@@ -45,6 +45,7 @@
 //!   so a repeated poll never relights it; everything that varies (job names,
 //!   links) rides in the question or notice details.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -278,6 +279,20 @@ fn pr_identity(url: &str) -> Option<(&str, String)> {
     (!n.is_empty()).then(|| (host, format!("{owner}/{repo}#{n}")))
 }
 
+fn watch_key<'a>(pr: &'a str, url: &str) -> Cow<'a, str> {
+    match forge_host(url) {
+        Some(host) if !host.eq_ignore_ascii_case("github.com") => {
+            Cow::Owned(format!("{}/{pr}", host.to_ascii_lowercase()))
+        }
+        _ => Cow::Borrowed(pr),
+    }
+}
+
+fn forge_host(url: &str) -> Option<&str> {
+    let (_, path) = url.split_once("://")?;
+    path.split_once('/').map(|(host, _)| host)
+}
+
 fn notice_key(pr: &str) -> String {
     format!("release-pr:{pr}")
 }
@@ -443,7 +458,7 @@ pub(crate) fn register(home: &Path, repo: &Path, url: &str, run: &str) {
         return;
     };
     let w = Watcher::new(Box::new(GhForge), home.to_path_buf());
-    if w.state_path(&pr).exists() {
+    if w.load_watch(&pr, url).is_none() || w.state_path(&watch_key(&pr, url)).exists() {
         return;
     }
     let st = WatchState {
@@ -911,6 +926,25 @@ impl Watcher {
         self.dir().join(format!("{}.json", notices::id_of(pr)))
     }
 
+    /// Older watches used the short PR name on every forge. Move an existing
+    /// Enterprise record aside before either forge can load or overwrite it.
+    fn load_watch(&self, pr: &str, url: &str) -> Option<WatchState> {
+        let legacy = self.load(pr);
+        let previous = watch_key(pr, &legacy.url);
+        let current = watch_key(pr, url);
+        if previous != pr
+            && let Err(e) = std::fs::rename(self.state_path(pr), self.state_path(&previous))
+        {
+            tracing::warn!("could not migrate release watch {}: {e:#}", legacy.url);
+            return None;
+        }
+        Some(if current == previous {
+            legacy
+        } else {
+            self.load(&current)
+        })
+    }
+
     fn load(&self, pr: &str) -> WatchState {
         std::fs::read_to_string(self.state_path(pr))
             .ok()
@@ -921,7 +955,7 @@ impl Watcher {
     fn save(&self, pr: &str, st: &WatchState) -> bool {
         let write = || -> Result<()> {
             std::fs::create_dir_all(self.dir())?;
-            let path = self.state_path(pr);
+            let path = self.state_path(&watch_key(pr, &st.url));
             let tmp = path.with_extension("json.tmp");
             std::fs::write(&tmp, serde_json::to_string_pretty(st)?)?;
             std::fs::rename(&tmp, &path)?;
@@ -973,15 +1007,16 @@ impl Watcher {
     }
 
     fn raise(&self, pr: &str, url: &str, cause: String, message: String) {
+        let key = watch_key(pr, url);
         notices::raise_in(
             &self.home,
-            Notice::warn(&notice_key(pr), message)
+            Notice::warn(&notice_key(&key), message)
                 .cause(cause)
                 .link(Link::Url {
                     url: url.to_owned(),
                 })
-                .about(self.notice_subjects(pr))
-                .for_run(self.load(pr).run),
+                .about(self.notice_subjects(&key))
+                .for_run(self.load(&key).run),
         );
     }
 
@@ -1050,7 +1085,9 @@ impl Watcher {
             tracing::warn!("not a pull request url: {url}");
             return;
         };
-        let mut st = self.load(&pr);
+        let Some(mut st) = self.load_watch(&pr, url) else {
+            return;
+        };
         let _execution = if let Some(id) = &st.question {
             match crate::task_inquiry::Outbox::at(&self.home).execution_claim(id) {
                 Ok(claim) => Some(claim),
@@ -1236,7 +1273,7 @@ impl Watcher {
             let mut notice = Notice::info(&key, end.message(pr)).link(Link::Url {
                 url: st.url.clone(),
             });
-            let stage = match store.get_if_present(&notices::id_of(&notice_key(pr))) {
+            let stage = match self.stage_notices(pr, &st.url).next().transpose() {
                 Ok(stage) => stage,
                 Err(e) => {
                     tracing::warn!(
@@ -1246,22 +1283,10 @@ impl Watcher {
                     None
                 }
             };
-            if let Some(stage) = stage
-                && matches!(&stage.link, Some(Link::Url { url })
-                    if pr_identity(url).is_some_and(|(h, _)| h.eq_ignore_ascii_case(host)))
-            {
+            if let Some(stage) = stage {
                 notice.chat = stage.chat;
                 notice.subjects = stage.subjects;
                 notice.related_run = stage.related_run;
-            } else {
-                let task = st.held_task.clone().or_else(|| {
-                    self.questions()
-                        .get(st.question.as_deref()?)
-                        .ok()?
-                        .routed_task
-                });
-                notice.subjects = task.into_iter().collect();
-                notice.related_run = st.run.clone();
             }
             if end == Completion::Merged {
                 let published = match cfg {
@@ -1677,14 +1702,18 @@ impl Watcher {
     }
 
     fn raise_released(&self, pr: &str, url: &str, job: &Job) {
+        let key = watch_key(pr, url);
         notices::raise_in(
             &self.home,
-            Notice::info(&released_key(pr), format!("Released {} ({pr})", job.tag()))
-                .link(Link::Url {
-                    url: url.to_owned(),
-                })
-                .about(self.notice_subjects(pr))
-                .for_run(self.load(pr).run),
+            Notice::info(
+                &released_key(&key),
+                format!("Released {} ({pr})", job.tag()),
+            )
+            .link(Link::Url {
+                url: url.to_owned(),
+            })
+            .about(self.notice_subjects(&key))
+            .for_run(self.load(&key).run),
         );
     }
 
@@ -1739,8 +1768,7 @@ impl Watcher {
                             if !st.applied.contains(&q.id) {
                                 st.applied.push(q.id.clone());
                             }
-                            let _ = Notices::at(self.home.join("notifications"))
-                                .retire(&notices::id_of(&notice_key(pr)));
+                            self.retire_stage_notices(pr, &st.url);
                         }
                         // Abandoned or anything else: this failure stays held.
                         _ => st.held = Some(why),
@@ -1804,14 +1832,39 @@ impl Watcher {
             }
             Some(Answer::Choice(c)) if c == LEAVE_IT => {
                 st.ignored = true;
-                if let Err(e) = Notices::at(self.home.join("notifications"))
-                    .retire(&notices::id_of(&notice_key(pr)))
-                {
-                    tracing::warn!("could not retire the report for {pr}: {e:#}");
-                }
+                self.retire_stage_notices(pr, &st.url);
             }
             // `hold`, no answer, abandoned: quiet until something changes.
             _ => st.held = Some(fingerprint(snap)),
+        }
+    }
+
+    /// Include an older unqualified warning only if its link identifies this
+    /// forge. Keep the scoped warning first for completion routing.
+    fn stage_notices<'a>(
+        &'a self,
+        pr: &'a str,
+        url: &'a str,
+    ) -> impl Iterator<Item = Result<Notice>> + 'a {
+        let store = Notices::at(self.home.join("notifications"));
+        let key = watch_key(pr, url);
+        let legacy = (key != pr).then_some(pr);
+        std::iter::once(key).chain(legacy.map(Cow::Borrowed)).filter_map(move |key| {
+            match store.get_if_present(&notices::id_of(&notice_key(&key))) {
+                Ok(Some(notice)) if matches!(&notice.link, Some(Link::Url { url: linked })
+                    if forge_host(linked).zip(forge_host(url)).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))) => Some(Ok(notice)),
+                Ok(_) => None,
+                Err(e) => Some(Err(e)),
+            }
+        })
+    }
+
+    fn retire_stage_notices(&self, pr: &str, url: &str) {
+        let store = Notices::at(self.home.join("notifications"));
+        for result in self.stage_notices(pr, url) {
+            if let Err(e) = result.and_then(|notice| store.retire(&notice.id)) {
+                tracing::warn!("could not retire the report for {pr}: {e:#}");
+            }
         }
     }
 
@@ -1822,15 +1875,14 @@ impl Watcher {
         if !st.applied.is_empty() && !self.save(pr, st) {
             return;
         }
-        let _ =
-            Notices::at(self.home.join("notifications")).retire(&notices::id_of(&notice_key(pr)));
+        self.retire_stage_notices(pr, &st.url);
         if let Some(id) = &st.question {
             let _ = self.questions().update(id, |q| {
                 q.abandon("the release pull request is no longer open");
                 Ok(())
             });
         }
-        let _ = std::fs::remove_file(self.state_path(pr));
+        let _ = std::fs::remove_file(self.state_path(&watch_key(pr, &st.url)));
     }
 }
 
@@ -2516,76 +2568,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn completion_without_a_stage_notice_uses_saved_watch_or_question_routing() {
-        for owner in ["run", "held task", "routed task"] {
-            let (d, fake, w, id) = escalated().await;
-            let home = d.path();
-            let chats = crate::talk::Talks::at(home.join("talks"));
-            let queue = crate::queue::Queue::at(home.join("queue"));
-            let store = Notices::at(home.join("notifications"));
-            let pr = "o/r#7";
-            std::fs::remove_file(
-                store
-                    .root()
-                    .join(format!("{}.json", notices::id_of(&notice_key(pr)))),
-            )
-            .unwrap();
-            let mut st = w.load(pr);
-            let chat = if owner == "run" {
-                st.run = Some("release-run".into());
-                let run = home.join("runs/release-run");
-                std::fs::create_dir_all(&run).unwrap();
-                std::fs::write(
-                    run.join("run.json"),
-                    serde_json::json!({"repo": home}).to_string(),
-                )
-                .unwrap();
-                "notice-run-release-run"
-            } else {
-                let mut task = crate::queue::Task::new(
-                    "release".into(),
-                    "release".into(),
-                    home.to_path_buf(),
-                    crate::queue::Source::Human,
-                );
-                task.chat = Some("linked-chat".into());
-                queue.put(&mut task).unwrap();
-                if owner == "held task" {
-                    st.held_task = Some(task.id);
-                } else {
-                    w.questions()
-                        .update(&id, |q| {
-                            q.routed_task = Some(task.id);
-                            Ok(())
-                        })
-                        .unwrap();
-                }
-                "linked-chat"
-            };
-            w.save(pr, &st);
-            seed_completion_chat(&chats, home, chat);
-            seed_completion_chat(&chats, home, "notice-operations");
+    async fn completion_without_a_stage_notice_does_not_depend_on_a_pruned_run() {
+        let (d, fake, w) = rig();
+        let home = d.path();
+        let chats = crate::talk::Talks::at(home.join("talks"));
+        let queue = crate::queue::Queue::at(home.join("queue"));
+        seed_completion_chat(&chats, home, "notice-operations");
+        register(home, home, URL, "pruned-run");
+        // This installation now uses Actions; the registration predated the switch.
+        *fake.snap.lock().unwrap() = Some(snap(PrLifecycle::Merged, "h1", vec![]));
+        *fake.unlisted.lock().unwrap() = true;
+        w.lap(&[], 3600, 5000, &|| false).await;
+        crate::notice_delivery::sweep(&queue, &chats, home, home);
 
-            *fake.snap.lock().unwrap() = Some(snap(PrLifecycle::Merged, "h1", vec![]));
-            *fake.unlisted.lock().unwrap() = true;
-            w.lap(&[], 3600, 5000, &|| false).await;
-            crate::notice_delivery::sweep(&queue, &chats, home, home);
-            assert!(
-                chats
-                    .get(chat)
-                    .unwrap()
-                    .pending
-                    .contains("Release PR o/r#7 merged"),
-                "{owner}"
-            );
-            assert!(
-                chats
-                    .get("notice-operations")
-                    .unwrap()
-                    .pending_messages
-                    .is_empty()
-            );
-        }
+        let chat = chats.get("notice-operations").unwrap();
+        assert_eq!(chat.pending_messages.len(), 1);
+        assert!(
+            chat.pending_messages[0]
+                .body
+                .contains("Release PR o/r#7 merged")
+        );
+        assert!(chat.pending_messages[0].body.contains("Run: none"));
+        assert!(w.stored().is_empty());
     }
 
     fn seed_completion_chat(chats: &crate::talk::Talks, repo: &Path, id: &str) {
@@ -2796,6 +2800,42 @@ mod tests {
         assert_eq!(second.pending_messages.len(), 1);
         assert!(first.pending_messages[0].body.contains(URL));
         assert!(second.pending_messages[0].body.contains(enterprise));
+    }
+
+    #[tokio::test]
+    async fn an_ignored_watch_does_not_suppress_completion_on_another_forge() {
+        for (ignored, merged) in [
+            (URL, "https://forge.example.org/o/r/pull/7"),
+            ("https://forge.example.org/o/r/pull/7", URL),
+        ] {
+            let (d, fake, w) = rig();
+            let home = d.path();
+            let pr = "o/r#7";
+            let original = WatchState {
+                repo: home.to_string_lossy().into_owned(),
+                url: ignored.to_owned(),
+                ignored: true,
+                ..WatchState::default()
+            };
+            // Include a legacy hostless record for each possible ordering.
+            std::fs::create_dir_all(w.dir()).unwrap();
+            std::fs::write(w.state_path(pr), serde_json::to_vec(&original).unwrap()).unwrap();
+            *fake.snap.lock().unwrap() = Some(snap(PrLifecycle::Merged, "h1", vec![]));
+            w.watch(home, merged, true, 3600, 5000, &|| false).await;
+
+            let active = w.stored();
+            assert_eq!(active.len(), 1);
+            assert_eq!(active[0].url, ignored);
+            assert!(active[0].ignored);
+            let reports = Notices::at(home.join("notifications")).all();
+            assert_eq!(reports.len(), 1);
+            assert_eq!(
+                reports[0].link,
+                Some(Link::Url {
+                    url: merged.to_owned()
+                })
+            );
+        }
     }
 
     #[tokio::test]

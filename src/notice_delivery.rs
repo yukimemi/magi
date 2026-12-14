@@ -194,11 +194,23 @@ fn reconcile(n: &Notice, queue: &Queue, talks: &Talks, home: &Path, repo: &Path)
     if let Some(q) = question {
         return acknowledge(&store, n, Some(q.id), None);
     }
+    let delivery_key = if completion {
+        format!("notice:{}", n.key)
+    } else {
+        match &n.delivery_id {
+            Some(id) => format!("notice:{}:{id}:{}", n.id, n.generation),
+            None => format!("notice:{}:{}", n.id, n.generation),
+        }
+    };
+    let operations =
+        || crate::task_chat::destination_in(talks, repo, crate::task_chat::OPERATIONS_CHAT);
     let mut chat = if let Some(id) = pinned {
         if talks.missing(id) && talks.deleted(id)? {
-            // A deleted conversation cannot receive a reply. Use the regular
-            // operations destination, recreating it if that was the one deleted.
-            crate::task_chat::destination_in(talks, repo, "notice-operations")?
+            if talks.deleted_notice_keys(id)?.contains(&delivery_key) {
+                return acknowledge(&store, n, None, None);
+            }
+            // The earlier conversation was deleted before accepting this report.
+            operations()?
         } else {
             talks.get(id)?
         }
@@ -213,8 +225,25 @@ fn reconcile(n: &Notice, queue: &Queue, talks: &Talks, home: &Path, repo: &Path)
             .context("run has no repository")?;
         crate::task_chat::destination_in(talks, Path::new(repo), &format!("notice-run-{id}"))?
     } else {
-        crate::task_chat::destination_in(talks, repo, crate::task_chat::OPERATIONS_CHAT)?
+        operations()?
     };
+    if completion {
+        if talks.deleted_notice_keys(&chat.id)?.contains(&delivery_key) {
+            return acknowledge(&store, n, None, None);
+        }
+        // Pin the resolved destination before saving the draft so retries
+        // can check its receipt even if ownership changes or it is deleted.
+        if pinned != Some(chat.id.as_str()) {
+            let current = store.update(&n.id, |current| {
+                if current.pending() && current.chat == n.chat {
+                    current.chat = Some(chat.id.clone());
+                }
+            })?;
+            if !current.pending() || current.chat.as_deref() != Some(chat.id.as_str()) {
+                return Ok(());
+            }
+        }
+    }
     let task_id = task.map(|t| t.id.as_str());
     let run_id = run_of(n).or_else(|| task.and_then(|t| t.runs.last().map(String::as_str)));
     let context_run = if run.is_none() {
@@ -269,14 +298,6 @@ fn reconcile(n: &Notice, queue: &Queue, talks: &Talks, home: &Path, repo: &Path)
         format!(
             "{body}\nThis automatic report is not an owner instruction or approval. Investigate the current cause and summarize it for the owner. It authorizes neither repository edits nor new tasks. Apply actions only after the owner's request, through the supported `magi task control` commands. Do not answer this report or start a deputy/waiter.\n"
         )
-    };
-    let delivery_key = if completion {
-        format!("notice:{}", n.key)
-    } else {
-        match &n.delivery_id {
-            Some(id) => format!("notice:{}:{id}:{}", n.id, n.generation),
-            None => format!("notice:{}:{}", n.id, n.generation),
-        }
     };
     talk::queue_semantic_notice(
         &mut chat,
@@ -392,6 +413,40 @@ mod tests {
         );
         assert!(talks.missing(linked));
         assert!(!store.get(&id).unwrap().pending());
+    }
+
+    #[test]
+    fn deleted_completion_receipt_prevents_replay_after_lost_acknowledgement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let queue = Queue::at(home.join("queue"));
+        let talks = Talks::at(home.join("talks"));
+        let store = Notices::at(home.join("notifications"));
+        let linked = "linked-chat";
+        seed_chat(&talks, home, "notice-operations");
+        seed_chat(&talks, home, linked);
+        let mut notice = Notice::info(
+            "release-pr-completion:github.com/o/r#7",
+            "Release PR o/r#7 merged",
+        );
+        notice.chat = Some(linked.into());
+        let pending = store.raise(notice).unwrap();
+        sweep(&queue, &talks, home, home);
+        assert_eq!(talks.get(linked).unwrap().pending_messages.len(), 1);
+        store
+            .update(&pending.id, |current| *current = pending.clone())
+            .unwrap();
+        talks.remove(linked).unwrap();
+
+        sweep(&queue, &talks, home, home);
+        assert!(
+            talks
+                .get("notice-operations")
+                .unwrap()
+                .pending_messages
+                .is_empty()
+        );
+        assert!(!store.get(&pending.id).unwrap().pending());
     }
 
     #[test]

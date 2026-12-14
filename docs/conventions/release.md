@@ -185,17 +185,17 @@ new generation and retain the explicit `serve --config` layer.
   believed (trade-off: a very slow flip costs one early question).
 - **Escalation is a notice plus a question**: still red after the rerun, or no
   new head / check state for `[daemon] release_stall_minutes` (default 60, `0`
-  turns the watcher off). The notice key is `release-pr:<owner/repo>#<n>` and
-  its text is fixed per stage (no counts, times or job names, so a poll never
-  relights it); job names and links ride in the question. The question uses
+  turns the watcher off). Watch records and warning keys distinguish forge
+  hosts. The notice text is fixed per stage (no counts, times or job names,
+  so a poll never relights it); job names and links ride in the question. The question uses
   `bump::NOTICE_NODE`, no run and no `cwd`, so `settle_run`, the waiter, the
   deputies and `notices::covers` ignore it (a test pins that), and it pages
   once, through the notice.
 - **An Actions watch reports its end once.** A tracked PR that merges or closes
   without merging gets a short completion notice in the same chat as its earlier
-  reports. Without a stage notice, recorded task or run ownership determines
-  the destination; without such ownership, or if the earlier chat was deleted,
-  the operations chat is used. Completion is deduplicated per forge host and PR.
+  reports. With no earlier report, or if the chat was deleted before delivery,
+  the operations chat is used. Completion is deduplicated per forge host and
+  PR, including when the chat is deleted after accepting the report.
   A merge includes the verified tag and release URL (or just the tag if only
   that is visible); otherwise it says the release is pending, with no follow-up
   poll or notice. Only PRs seen open or already recorded are eligible. An
