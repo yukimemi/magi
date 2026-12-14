@@ -1,8 +1,7 @@
 //! Read-only landing evidence for change tasks.
 //!
 //! The housekeeping worker runs bounded passes ([`audit_pass`]) to cache a
-//! three-way verdict ([`State::Landed`], [`State::NotLanded`], [`State::Unknown`])
-//! on each completed change task without changing its status or activity
+//! landing verdict on each completed change task without changing its status or activity
 //! timestamp, and promotes a task held for [`crate::queue::MachineHoldCause::AwaitingLanding`]
 //! once its exact retained run is confirmed landed on its target base.
 
@@ -28,7 +27,7 @@ pub enum State {
     Landed,
     /// Confirmed absence of a landing.
     NotLanded,
-    /// Evidence was unavailable or inconclusive.
+    /// Evidence was unavailable or inconclusive, or landing was not evaluated.
     Unknown,
 }
 
@@ -43,6 +42,10 @@ pub struct LandingNote {
     pub run: String,
     /// When the audit finished.
     pub checked_at: Timestamp,
+    /// A successful review-only run was not asked to land.
+    /// Its verdict stays `Unknown` so older queue readers can read the task.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    not_required: bool,
 }
 
 /// Summary of one bounded [`audit_pass`].
@@ -626,6 +629,9 @@ fn current_target_note(task: &Task) -> Option<&LandingNote> {
 /// or the task is exempt.
 pub fn annotation(task: &Task) -> Option<String> {
     let note = current_note(task)?;
+    if note.not_required {
+        return None;
+    }
     match note.state {
         State::Landed => None,
         State::NotLanded => Some(format!("NOT LANDED: {}", note.reason)),
@@ -636,8 +642,9 @@ pub fn annotation(task: &Task) -> Option<String> {
 fn due(task: &Task, now: Timestamp) -> bool {
     target_run(task).is_some()
         && current_target_note(task).is_none_or(|note| {
-            let confirmed_done = task.status == TaskStatus::Done && note.state == State::Landed;
-            !confirmed_done && now.as_second() - note.checked_at.as_second() >= RECHECK_SECS
+            let settled = task.status == TaskStatus::Done
+                && (note.state == State::Landed || note.not_required);
+            !settled && now.as_second() - note.checked_at.as_second() >= RECHECK_SECS
         })
 }
 
@@ -734,7 +741,17 @@ pub async fn audit_pass(home: &Path, limits: Limits, max: usize) -> Summary {
         } else {
             load_run(home, &task, run)
         };
+        let not_required = task.status == TaskStatus::Done
+            && task.review_of.is_some()
+            && loaded.as_ref().is_ok_and(|run_state| {
+                run_state.status == RunStatus::Ready
+                    && run_state.config.merge.mode == MergeMode::None
+            });
         let (state, reason) = match &loaded {
+            Ok(_) if not_required => (
+                State::Unknown,
+                "the review finished without a landing request".into(),
+            ),
             Ok(run_state) => {
                 match tokio::time::timeout(limits.per_item, verdict(run_state, limits)).await {
                     Ok(result) => result,
@@ -766,6 +783,7 @@ pub async fn audit_pass(home: &Path, limits: Limits, max: usize) -> Summary {
             reason,
             run: run.to_owned(),
             checked_at: Timestamp::now(),
+            not_required,
         };
         if let Err(e) = queue.cache_landing(&task, note) {
             tracing::warn!("landing audit: save note for {}: {e:#}", task.id);
@@ -1289,6 +1307,7 @@ mod tests {
             reason: "the test head had no change".into(),
             run: audited_run(&snapshot).unwrap().to_owned(),
             checked_at: Timestamp::now(),
+            not_required: false,
         };
         queue
             .modify(&snapshot.id, |task| {
@@ -1367,6 +1386,85 @@ mod tests {
             .unwrap();
         audit_pass(&f.home, Limits::default(), MAX_PER_PASS).await;
         assert!(!notices.get(&seen[0].id).unwrap().pending());
+    }
+
+    #[tokio::test]
+    async fn audit_retires_old_review_alerts_without_hiding_unlanded_change_tasks() {
+        let f = Fixture::new();
+        let sha = f.head(true);
+        let queue = Queue::at(f.home.join("queue"));
+        let notices = Notices::at(f.home.join("notifications"));
+        let mut review = f.run(&sha);
+        review.config.merge.mode = MergeMode::None;
+        let mut exempt = f.done_task(&queue, review, false);
+        exempt.review_of = Some("reviewed-branch".into());
+        queue.put(&mut exempt).unwrap();
+        queue
+            .cache_landing(
+                &exempt,
+                LandingNote {
+                    state: State::NotLanded,
+                    reason: "previous audit".into(),
+                    run: audited_run(&exempt).unwrap().into(),
+                    checked_at: Timestamp::now()
+                        .checked_sub(jiff::SignedDuration::from_secs(RECHECK_SECS))
+                        .unwrap(),
+                    not_required: false,
+                },
+            )
+            .unwrap();
+        reconcile_notices(&f.home, &queue.list());
+        let alert = notices.all().pop().unwrap();
+        assert!(alert.pending());
+
+        let summary = audit_pass(&f.home, Limits::default(), MAX_PER_PASS).await;
+        assert_eq!(summary.not_landed, 0);
+        let exempt = queue.get(&exempt.id).unwrap();
+        assert!(annotation(&exempt).is_none());
+        assert!(!notices.get(&alert.id).unwrap().pending());
+        assert!(!due(&exempt, Timestamp::MAX));
+
+        // Project the saved task through the pre-exemption landing state type.
+        #[derive(Debug, PartialEq, Eq, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum LegacyState {
+            Landed,
+            NotLanded,
+            Unknown,
+        }
+
+        #[derive(Deserialize)]
+        struct LegacyLandingNote {
+            state: LegacyState,
+        }
+
+        #[derive(Deserialize)]
+        struct LegacyTask {
+            landing: Option<LegacyLandingNote>,
+        }
+
+        let saved = std::fs::read(queue.path_of(&exempt.id)).unwrap();
+        let legacy: LegacyTask = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(legacy.landing.unwrap().state, LegacyState::Unknown);
+
+        for (review_only, mode, status) in [
+            (false, MergeMode::None, RunStatus::Ready),
+            (true, MergeMode::Pr, RunStatus::Ready),
+            (true, MergeMode::None, RunStatus::Blocked),
+        ] {
+            let mut run = f.run(&sha);
+            run.config.merge.mode = mode;
+            run.status = status;
+            let mut task = f.done_task(&queue, run, false);
+            if review_only {
+                task.review_of = Some("reviewed-branch".into());
+                queue.put(&mut task).unwrap();
+            }
+            audit_pass(&f.home, Limits::default(), MAX_PER_PASS).await;
+            let task = queue.get(&task.id).unwrap();
+            assert!(annotation(&task).unwrap().starts_with("NOT LANDED"));
+            assert!(notices.get(&alert.id).unwrap().subjects.contains(&task.id));
+        }
     }
 
     #[tokio::test]
