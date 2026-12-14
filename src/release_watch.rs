@@ -27,8 +27,10 @@
 //!   answer is applied once.
 //! - **An Actions watch reports its end once.** A tracked pull request that
 //!   merges or closes without merging gets a completion notice in the same
-//!   chat as its earlier reports, or in the operations chat. A merge is not
-//!   a release: details distinguish a verified release or tag from pending.
+//!   chat as its earlier reports, falling back to the recorded task or run,
+//!   then to the operations chat. A merge is not a release: details distinguish
+//!   a verified release or tag from pending. An already answered `leave it`
+//!   stays quiet even if the PR ends before the next lap applies the answer.
 //! - **`[release] mode = "local"` replaces all of the above for that
 //!   repository's release pull requests.** No check is awaited, reran or
 //!   stalled on. The watcher asks the owner (`merge` / `hold`, bound to the
@@ -289,14 +291,14 @@ impl Completion {
 
 pub(crate) enum VisibleRelease {
     Tag(String),
-    Release(String),
+    Release { tag: String, url: String },
 }
 
 impl VisibleRelease {
     fn detail(self) -> String {
         match self {
             Self::Tag(tag) => format!("Release tag: {tag}"),
-            Self::Release(url) => format!("Release: {url}"),
+            Self::Release { tag, url } => format!("Release {tag}: {url}"),
         }
     }
 }
@@ -754,7 +756,10 @@ fn visible_tag(tag: String, release: Option<&serde_json::Value>) -> VisibleRelea
         && release["draft"].as_bool() == Some(false)
         && let Some(url) = release["html_url"].as_str().filter(|url| !url.is_empty())
     {
-        VisibleRelease::Release(url.to_owned())
+        VisibleRelease::Release {
+            tag,
+            url: url.to_owned(),
+        }
     } else {
         VisibleRelease::Tag(tag)
     }
@@ -1053,7 +1058,37 @@ impl Watcher {
                 None
             }
         };
-        let cfg = self.forge.config(repo).await;
+        let (cfg, local) = match self.forge.config(repo).await {
+            Ok(cfg) => {
+                st.local = cfg.release.is_local();
+                (Some(cfg), st.local)
+            }
+            Err(e) if st.is_local() => {
+                tracing::warn!(
+                    "could not read the config of {}: {e:#}; watching {url} as a local release without it",
+                    repo.display()
+                );
+                (None, true)
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "could not read the config of {}: {e:#}; watching {url} as an Actions release",
+                    repo.display()
+                );
+                (None, false)
+            }
+        };
+
+        // Apply a settled `leave it` even if the PR ended between laps.
+        if !local
+            && let Some(ended) = snap.as_ref().filter(|s| s.state != PrLifecycle::Open)
+            && let Some(id) = &st.question
+            && let Ok(q) = self.questions().get_for_effects(id)
+            && !q.status.open()
+            && matches!(&q.answer, Some(Answer::Choice(c)) if c == LEAVE_IT)
+        {
+            self.apply_answer(&pr, &mut st, ended, &q, now);
+        }
         // Only the saved watch or the forge's open list is evidence of tracking.
         if listed_open {
             st.url = url.to_owned();
@@ -1061,36 +1096,14 @@ impl Watcher {
         let ending = decide(snap.as_ref(), &st, now, stall_secs);
         st.repo = repo.to_string_lossy().into_owned();
         st.url = url.to_owned();
-        let cfg = match cfg {
-            Ok(cfg) if cfg.release.is_local() => {
-                st.local = true;
-                self.watch_local(repo, &pr, st, snap, Some(&cfg)).await;
-                return;
-            }
-            Ok(cfg) => {
-                st.local = false;
-                Some(cfg)
-            }
-            Err(e) if st.is_local() => {
-                tracing::warn!(
-                    "could not read the config of {}: {e:#}; watching {url} as a local release without it",
-                    repo.display()
-                );
-                self.watch_local(repo, &pr, st, snap, None).await;
-                return;
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "could not read the config of {}: {e:#}; watching {url} as an Actions release",
-                    repo.display()
-                );
-                None
-            }
-        };
+        if local {
+            self.watch_local(repo, &pr, st, snap, cfg.as_ref()).await;
+            return;
+        }
         if let Step::Ended(end) = ending {
             if let Some(end) = end
                 && let Err(e) = self
-                    .report_completion(repo, &pr, &st.url, end, cfg.as_ref())
+                    .report_completion(repo, &pr, &st, end, cfg.as_ref())
                     .await
             {
                 tracing::warn!("could not record completion for {pr}: {e:#}");
@@ -1187,7 +1200,7 @@ impl Watcher {
         &self,
         repo: &Path,
         pr: &str,
-        url: &str,
+        st: &WatchState,
         end: Completion,
         cfg: Option<&crate::config::Config>,
     ) -> Result<()> {
@@ -1202,16 +1215,25 @@ impl Watcher {
         let key = completion_key(pr);
         if store.get_if_present(&notices::id_of(&key))?.is_none() {
             let mut notice = Notice::info(&key, end.message(pr)).link(Link::Url {
-                url: url.to_owned(),
+                url: st.url.clone(),
             });
             if let Some(stage) = store.get_if_present(&notices::id_of(&notice_key(pr)))? {
                 notice.chat = stage.chat;
                 notice.subjects = stage.subjects;
                 notice.related_run = stage.related_run;
+            } else {
+                let task = st.held_task.clone().or_else(|| {
+                    self.questions()
+                        .get(st.question.as_deref()?)
+                        .ok()?
+                        .routed_task
+                });
+                notice.subjects = task.into_iter().collect();
+                notice.related_run = st.run.clone();
             }
             if end == Completion::Merged {
                 let published = match cfg {
-                    Some(cfg) => self.forge.visible_release(repo, url, cfg).await,
+                    Some(cfg) => self.forge.visible_release(repo, &st.url, cfg).await,
                     None => None,
                 };
                 notice.detail = Some(published.map_or_else(
@@ -2356,6 +2378,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn leave_it_answered_before_the_pr_ends_is_applied_without_a_completion_notice() {
+        for end in [PrLifecycle::Merged, PrLifecycle::Closed] {
+            let (d, fake, w, id) = escalated().await;
+            answer(&w, &id, LEAVE_IT);
+            let q = w.questions().get(&id).unwrap();
+            assert!(!quiet_effect_applied(d.path(), &q).unwrap());
+
+            *fake.snap.lock().unwrap() = Some(snap(end, "h1", vec![]));
+            *fake.unlisted.lock().unwrap() = true;
+            w.lap(&[], 3600, 5000, &|| false).await;
+
+            let store = Notices::at(d.path().join("notifications"));
+            assert!(
+                store
+                    .get_if_present(&notices::id_of(&completion_key("o/r#7")))
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                !store
+                    .get(&notices::id_of(&notice_key("o/r#7")))
+                    .unwrap()
+                    .pending()
+            );
+            assert!(w.stored().is_empty());
+            assert!(quiet_effect_applied(d.path(), &q).unwrap());
+            assert_eq!(fake.reruns.lock().unwrap().len(), 1);
+            assert!(fake.merges.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn the_task_of_a_release_question_comes_from_the_watch_record() {
         let (d, _f, w, id) = escalated().await;
         let q = w.questions().get(&id).unwrap();
@@ -2427,6 +2481,79 @@ mod tests {
         assert!(w.questions().list().iter().all(|q| !q.status.open()));
         assert!(w.stored().is_empty());
         assert!(fake.merges.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn completion_without_a_stage_notice_uses_saved_watch_or_question_routing() {
+        for owner in ["run", "held task", "routed task"] {
+            let (d, fake, w, id) = escalated().await;
+            let home = d.path();
+            let chats = crate::talk::Talks::at(home.join("talks"));
+            let queue = crate::queue::Queue::at(home.join("queue"));
+            let store = Notices::at(home.join("notifications"));
+            let pr = "o/r#7";
+            std::fs::remove_file(
+                store
+                    .root()
+                    .join(format!("{}.json", notices::id_of(&notice_key(pr)))),
+            )
+            .unwrap();
+            let mut st = w.load(pr);
+            let chat = if owner == "run" {
+                st.run = Some("release-run".into());
+                let run = home.join("runs/release-run");
+                std::fs::create_dir_all(&run).unwrap();
+                std::fs::write(
+                    run.join("run.json"),
+                    serde_json::json!({"repo": home}).to_string(),
+                )
+                .unwrap();
+                "notice-run-release-run"
+            } else {
+                let mut task = crate::queue::Task::new(
+                    "release".into(),
+                    "release".into(),
+                    home.to_path_buf(),
+                    crate::queue::Source::Human,
+                );
+                task.chat = Some("linked-chat".into());
+                queue.put(&mut task).unwrap();
+                if owner == "held task" {
+                    st.held_task = Some(task.id);
+                } else {
+                    w.questions()
+                        .update(&id, |q| {
+                            q.routed_task = Some(task.id);
+                            Ok(())
+                        })
+                        .unwrap();
+                }
+                "linked-chat"
+            };
+            w.save(pr, &st);
+            seed_completion_chat(&chats, home, chat);
+            seed_completion_chat(&chats, home, "notice-operations");
+
+            *fake.snap.lock().unwrap() = Some(snap(PrLifecycle::Merged, "h1", vec![]));
+            *fake.unlisted.lock().unwrap() = true;
+            w.lap(&[], 3600, 5000, &|| false).await;
+            crate::notice_delivery::sweep(&queue, &chats, home, home);
+            assert!(
+                chats
+                    .get(chat)
+                    .unwrap()
+                    .pending
+                    .contains("Release PR o/r#7 merged"),
+                "{owner}"
+            );
+            assert!(
+                chats
+                    .get("notice-operations")
+                    .unwrap()
+                    .pending_messages
+                    .is_empty()
+            );
+        }
     }
 
     fn seed_completion_chat(chats: &crate::talk::Talks, repo: &Path, id: &str) {
@@ -2545,7 +2672,7 @@ mod tests {
             (
                 "merge",
                 Some(r#"{"draft":false,"html_url":"https://example.org/release"}"#),
-                Some("Release: https://example.org/release"),
+                Some("Release v2.3.4: https://example.org/release"),
             ),
             ("other", None, None),
         ] {

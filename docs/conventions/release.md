@@ -191,10 +191,13 @@ new generation and retain the explicit `serve --config` layer.
   once, through the notice.
 - **An Actions watch reports its end once.** A tracked PR that merges or closes
   without merging gets a short completion notice in the same chat as its earlier
-  reports, or in the operations chat if none were sent. A merge names the
-  verified release URL or tag in its details if visible at that time; otherwise
-  it says the release is pending, with no follow-up poll or notice. Only PRs
-  seen open or already recorded are eligible, and `leave it` stays quiet.
+  reports. Without a stage notice, recorded task or run ownership determines
+  the destination; without such ownership, the operations chat is used.
+  A merge includes the verified tag and release URL (or just the tag if only
+  that is visible); otherwise it says the release is pending, with no follow-up
+  poll or notice. Only PRs seen open or already recorded are eligible. An
+  answered `leave it` stays quiet even if the PR ends before the answer is
+  applied, and its application is recorded before the watch is retired.
   Local mode keeps its existing release-success notice.
 - **The owner's choice is applied by the watcher on its next lap**, not by the
   daemon's task-bound action path: `rerun again` clears the failed runs'
