@@ -150,6 +150,16 @@ state (`Owner` = owner, `Paused` = attention, `Runnable` = waiting); a bare or
 - **Display only.** Nothing here approves, resolves or controls anything; the
   link is a plain route (`#/decisions`, `#/tasks/<id>`), a sibling of the card.
 
+## The owner's terminal stops a Goal of any chat
+
+`magi talk goal-stop <full-chat-id> <goal-id> --reason ...` (`chat_goal::stop_from_terminal`)
+stops one Goal of an open or closed conversation without opening a chat turn.
+The owner's trusted local terminal is the authority, guarded like `send-owner`
+(`talk::external::ensure_owner_terminal`: refused inside any seat, worker or
+control-bridge environment). It sets `State::Stopped`, bumps `wake` and clears
+`started` as the in-chat `Stop` does, and is idempotent. It never touches tasks,
+runs or the conversation status.
+
 ## Chat implementer count changes a command, not a tone
 
 `Talk::implementers` (1..=3, `#[serde(default)]` to 1 = Solo, `talk::SCHEMA`
