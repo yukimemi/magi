@@ -195,7 +195,13 @@ fn reconcile(n: &Notice, queue: &Queue, talks: &Talks, home: &Path, repo: &Path)
         return acknowledge(&store, n, Some(q.id), None);
     }
     let mut chat = if let Some(id) = pinned {
-        talks.get(id)?
+        if talks.missing(id) && talks.deleted(id)? {
+            // A deleted conversation cannot receive a reply. Use the regular
+            // operations destination, recreating it if that was the one deleted.
+            crate::task_chat::destination_in(talks, repo, "notice-operations")?
+        } else {
+            talks.get(id)?
+        }
     } else if let Some(repo) = landing_repo {
         crate::task_chat::destination_in(talks, Path::new(repo), &format!("notice-{}", n.id))?
     } else if let Some(task) = task {
@@ -346,6 +352,46 @@ mod tests {
         let mut chat = talk::seeded_for_test(id, repo.to_path_buf());
         talks.put(&mut chat).unwrap();
         talks.get(id).unwrap()
+    }
+
+    #[test]
+    fn completion_uses_operations_after_deletion_but_not_after_a_read_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let queue = Queue::at(home.join("queue"));
+        let talks = Talks::at(home.join("talks"));
+        let store = Notices::at(home.join("notifications"));
+        let ops = "notice-operations";
+        let linked = "linked-chat";
+        seed_chat(&talks, home, ops);
+        seed_chat(&talks, home, linked);
+
+        let mut notice = Notice::info(
+            "release-pr-completion:github.com/o/r#7",
+            "Release PR o/r#7 merged",
+        );
+        notice.chat = Some(linked.into());
+        let id = store.raise(notice).unwrap().id;
+        let path = talks.path_of(linked);
+        let saved = std::fs::read(&path).unwrap();
+        std::fs::write(&path, "{").unwrap();
+        sweep(&queue, &talks, home, home);
+        assert!(store.get(&id).unwrap().pending());
+        assert!(talks.get(ops).unwrap().pending_messages.is_empty());
+
+        std::fs::write(path, saved).unwrap();
+        talks.remove(linked).unwrap();
+        sweep(&queue, &talks, home, home);
+        sweep(&queue, &talks, home, home);
+        let chat = talks.get(ops).unwrap();
+        assert_eq!(chat.pending_messages.len(), 1);
+        assert!(
+            chat.pending_messages[0]
+                .body
+                .contains("Release PR o/r#7 merged")
+        );
+        assert!(talks.missing(linked));
+        assert!(!store.get(&id).unwrap().pending());
     }
 
     #[test]

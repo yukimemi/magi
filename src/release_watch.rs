@@ -15,7 +15,8 @@
 //!
 //! - **The decision is pure.** [`decide`] maps a checks snapshot and the
 //!   recorded [`WatchState`] to one [`Step`]. A forge answer that cannot be
-//!   read is `Unknown`: nothing moves, not even the stall clock.
+//!   read is `Unknown`: no action is taken and the stall clock does not move.
+//!   The open list can still register a watch when the checks are unreadable.
 //! - **A failed run is rerun once, durably.** The run id is written to the
 //!   state file *before* `gh run rerun <id> --failed` is called, so a restart
 //!   never reruns twice; if the call then fails, the cost is one escalation to
@@ -28,7 +29,8 @@
 //! - **An Actions watch reports its end once.** A tracked pull request that
 //!   merges or closes without merging gets a completion notice in the same
 //!   chat as its earlier reports, falling back to the recorded task or run,
-//!   then to the operations chat. A merge is not a release: details distinguish
+//!   then to the operations chat. If the earlier chat was deleted, use the
+//!   operations chat instead. A merge is not a release: details distinguish
 //!   a verified release or tag from pending. An already answered `leave it`
 //!   stays quiet even if the PR ends before the next lap applies the answer.
 //! - **`[release] mode = "local"` replaces all of the above for that
@@ -256,9 +258,13 @@ pub(crate) fn decide(
 
 /// `owner/repo#N` out of a pull request url, the stable name for notices.
 pub(crate) fn pr_key(url: &str) -> Option<String> {
+    pr_identity(url).map(|(_, pr)| pr)
+}
+
+fn pr_identity(url: &str) -> Option<(&str, String)> {
     let rest = url.split("://").nth(1)?;
     let mut it = rest.split('/');
-    let _host = it.next()?;
+    let host = it.next()?;
     let owner = it.next()?;
     let repo = it.next()?;
     if it.next()? != "pull" {
@@ -269,15 +275,20 @@ pub(crate) fn pr_key(url: &str) -> Option<String> {
         .chars()
         .take_while(char::is_ascii_digit)
         .collect();
-    (!n.is_empty()).then(|| format!("{owner}/{repo}#{n}"))
+    (!n.is_empty()).then(|| (host, format!("{owner}/{repo}#{n}")))
 }
 
 fn notice_key(pr: &str) -> String {
     format!("release-pr:{pr}")
 }
 
-fn completion_key(pr: &str) -> String {
-    format!("{}{pr}", notices::RELEASE_PR_COMPLETION_PREFIX)
+fn completion_key(host: &str, pr: &str) -> String {
+    format!(
+        "{}{}/{}",
+        notices::RELEASE_PR_COMPLETION_PREFIX,
+        host.to_ascii_lowercase(),
+        pr.to_ascii_lowercase(),
+    )
 }
 
 impl Completion {
@@ -1035,7 +1046,7 @@ impl Watcher {
         now: i64,
         halt: &(dyn Fn() -> bool + Sync),
     ) {
-        let Some(pr) = pr_key(url) else {
+        let Some((host, pr)) = pr_identity(url) else {
             tracing::warn!("not a pull request url: {url}");
             return;
         };
@@ -1090,7 +1101,8 @@ impl Watcher {
             self.apply_answer(&pr, &mut st, ended, &q, now);
         }
         // Only the saved watch or the forge's open list is evidence of tracking.
-        if listed_open {
+        let discovered = listed_open && st.url.is_empty();
+        if discovered {
             st.url = url.to_owned();
         }
         let ending = decide(snap.as_ref(), &st, now, stall_secs);
@@ -1103,7 +1115,7 @@ impl Watcher {
         if let Step::Ended(end) = ending {
             if let Some(end) = end
                 && let Err(e) = self
-                    .report_completion(repo, &pr, &st, end, cfg.as_ref())
+                    .report_completion(repo, host, &pr, &st, end, cfg.as_ref())
                     .await
             {
                 tracing::warn!("could not record completion for {pr}: {e:#}");
@@ -1116,6 +1128,11 @@ impl Watcher {
             return;
         }
         let Some(snap) = snap else {
+            if discovered {
+                // A successful open list establishes the watch independently
+                // of the checks read; do not advance its stall clock.
+                self.save(&pr, &st);
+            }
             return;
         };
 
@@ -1199,6 +1216,7 @@ impl Watcher {
     async fn report_completion(
         &self,
         repo: &Path,
+        host: &str,
         pr: &str,
         st: &WatchState,
         end: Completion,
@@ -1206,18 +1224,32 @@ impl Watcher {
     ) -> Result<()> {
         // Outbox history can be pruned. Keep a compact terminal watch marker
         // (not enumerated as an active watch), even if the PR is reopened.
+        let key = completion_key(host, pr);
+        let id = notices::id_of(&key);
         let completions = self.dir().join("completed");
-        let recorded = completions.join(notices::id_of(pr));
+        let recorded = completions.join(&id);
         if recorded.try_exists()? {
             return Ok(());
         }
         let store = Notices::at(self.home.join("notifications"));
-        let key = completion_key(pr);
-        if store.get_if_present(&notices::id_of(&key))?.is_none() {
+        if store.get_if_present(&id)?.is_none() {
             let mut notice = Notice::info(&key, end.message(pr)).link(Link::Url {
                 url: st.url.clone(),
             });
-            if let Some(stage) = store.get_if_present(&notices::id_of(&notice_key(pr)))? {
+            let stage = match store.get_if_present(&notices::id_of(&notice_key(pr))) {
+                Ok(stage) => stage,
+                Err(e) => {
+                    tracing::warn!(
+                        "could not read the earlier release report for {}: {e:#}",
+                        st.url
+                    );
+                    None
+                }
+            };
+            if let Some(stage) = stage
+                && matches!(&stage.link, Some(Link::Url { url })
+                    if pr_identity(url).is_some_and(|(h, _)| h.eq_ignore_ascii_case(host)))
+            {
                 notice.chat = stage.chat;
                 notice.subjects = stage.subjects;
                 notice.related_run = stage.related_run;
@@ -2371,7 +2403,7 @@ mod tests {
         assert!(w.stored().is_empty());
         assert!(
             Notices::at(d.path().join("notifications"))
-                .get_if_present(&notices::id_of(&completion_key("o/r#7")))
+                .get_if_present(&notices::id_of(&completion_key("github.com", "o/r#7")))
                 .unwrap()
                 .is_none()
         );
@@ -2392,7 +2424,7 @@ mod tests {
             let store = Notices::at(d.path().join("notifications"));
             assert!(
                 store
-                    .get_if_present(&notices::id_of(&completion_key("o/r#7")))
+                    .get_if_present(&notices::id_of(&completion_key("github.com", "o/r#7")))
                     .unwrap()
                     .is_none()
             );
@@ -2598,7 +2630,7 @@ mod tests {
 
             // Simulate a lost outbox acknowledgement (with a different
             // incarnation) and then history pruning after delivery.
-            let id = notices::id_of(&completion_key("o/r#7"));
+            let id = notices::id_of(&completion_key("github.com", "o/r#7"));
             store
                 .update(&id, |n| {
                     n.read_at = None;
@@ -2700,14 +2732,70 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unreadable_forge_changes_nothing() {
+    async fn a_pr_listed_open_stays_watched_when_its_first_snapshot_is_unreadable() {
         let (d, fake, w) = rig();
-        *fake.snap.lock().unwrap() = None;
-        w.lap(&[PathBuf::from("/nowhere")], 60, 99_999, &(|| false))
+        let store = Notices::at(d.path().join("notifications"));
+        w.lap(&[d.path().to_path_buf()], 60, 99_999, &|| false)
             .await;
         assert!(fake.reruns.lock().unwrap().is_empty());
         assert!(w.questions().list().is_empty());
-        assert!(!d.path().join("release-watch").exists());
+        assert!(store.all().is_empty());
+        assert_eq!(w.load("o/r#7").progress_at, 0);
+
+        *fake.snap.lock().unwrap() = Some(snap(PrLifecycle::Merged, "h1", vec![]));
+        *fake.unlisted.lock().unwrap() = true;
+        let restarted = Watcher::new(Box::new(fake), d.path().to_path_buf());
+        restarted.lap(&[], 60, 100_000, &|| false).await;
+
+        assert_eq!(store.all()[0].message, "Release PR o/r#7 merged");
+        assert!(restarted.stored().is_empty());
+    }
+
+    #[tokio::test]
+    async fn unreadable_warning_does_not_prevent_completion_or_retirement() {
+        let (d, fake, w, question) = escalated().await;
+        let store = Notices::at(d.path().join("notifications"));
+        let stage = notices::id_of(&notice_key("o/r#7"));
+        std::fs::write(store.root().join(format!("{stage}.json")), "{").unwrap();
+        *fake.snap.lock().unwrap() = Some(snap(PrLifecycle::Merged, "h1", vec![]));
+        *fake.unlisted.lock().unwrap() = true;
+        w.lap(&[], 3600, 5000, &|| false).await;
+
+        assert_eq!(store.all()[0].message, "Release PR o/r#7 merged");
+        assert!(!w.questions().get(&question).unwrap().status.open());
+        assert!(w.stored().is_empty());
+    }
+
+    #[tokio::test]
+    async fn completion_for_the_same_pr_number_on_two_forge_hosts_reaches_chat_twice() {
+        let (d, fake, w, _) = escalated().await;
+        let home = d.path();
+        let chats = crate::talk::Talks::at(home.join("talks"));
+        let queue = crate::queue::Queue::at(home.join("queue"));
+        let store = Notices::at(home.join("notifications"));
+        let stage = notices::id_of(&notice_key("o/r#7"));
+        let old_chat = "other-host-chat";
+        seed_completion_chat(&chats, home, old_chat);
+        seed_completion_chat(&chats, home, "notice-operations");
+        store
+            .update(&stage, |n| n.chat = Some(old_chat.into()))
+            .unwrap();
+        *fake.snap.lock().unwrap() = Some(snap(PrLifecycle::Merged, "h1", vec![]));
+        *fake.unlisted.lock().unwrap() = true;
+        w.lap(&[], 3600, 5000, &|| false).await;
+
+        let restarted = Watcher::new(Box::new(fake), home.to_path_buf());
+        let enterprise = "https://forge.example.org/o/r/pull/7";
+        restarted
+            .watch(home, enterprise, true, 3600, 5100, &|| false)
+            .await;
+        crate::notice_delivery::sweep(&queue, &chats, home, home);
+        let first = chats.get(old_chat).unwrap();
+        let second = chats.get("notice-operations").unwrap();
+        assert_eq!(first.pending_messages.len(), 1);
+        assert_eq!(second.pending_messages.len(), 1);
+        assert!(first.pending_messages[0].body.contains(URL));
+        assert!(second.pending_messages[0].body.contains(enterprise));
     }
 
     #[tokio::test]

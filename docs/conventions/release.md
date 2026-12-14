@@ -168,9 +168,11 @@ new generation and retain the explicit `serve --config` layer.
   `land`'s lifecycle read confirms merged / closed; only then are its warning
   dismissed, its question abandoned and its active record removed.
 - **`release_watch::decide` is pure.** An unreadable forge answer is
-  `Unknown`: nothing moves, not even the stall clock. It deliberately does not
-  reuse `land::rollup_verdict`, whose pending-anywhere rule would let another
-  run's pending job hide a failure; a failed check is judged by its own
+  `Unknown`: no action is taken and the stall clock does not move. A successful
+  open list still registers a new Actions watch even if its checks cannot be
+  read. The decision does not reuse `land::rollup_verdict`, whose
+  pending-anywhere rule would let another run's pending job hide a failure;
+  a failed check is judged by its own
   workflow run (`land::run_of`) being complete. A failure with no run id (an
   external status context) cannot be rerun and escalates once nothing is
   pending.
@@ -192,7 +194,8 @@ new generation and retain the explicit `serve --config` layer.
 - **An Actions watch reports its end once.** A tracked PR that merges or closes
   without merging gets a short completion notice in the same chat as its earlier
   reports. Without a stage notice, recorded task or run ownership determines
-  the destination; without such ownership, the operations chat is used.
+  the destination; without such ownership, or if the earlier chat was deleted,
+  the operations chat is used. Completion is deduplicated per forge host and PR.
   A merge includes the verified tag and release URL (or just the tag if only
   that is visible); otherwise it says the release is pending, with no follow-up
   poll or notice. Only PRs seen open or already recorded are eligible. An
