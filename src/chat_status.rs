@@ -100,7 +100,7 @@ impl Purpose {
                     id: id.to_owned(),
                 }),
             )
-        } else if chat == "notice-operations" {
+        } else if chat == crate::task_chat::OPERATIONS_CHAT {
             ("Operations".into(), "Operations attention reports", None)
         } else if chat.starts_with("notice-") {
             ("Landing attention report".into(), "Attention report", None)

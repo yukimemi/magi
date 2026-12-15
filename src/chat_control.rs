@@ -876,10 +876,7 @@ pub(crate) fn build_task(filing: Filing, immediate: bool) -> Task {
             ..Default::default()
         });
     }
-    if let Some(id) = task.filed_by_chat().map(str::to_owned) {
-        task.chat = Some(id);
-        task.chat_reservation = crate::queue::ChatReservation::Established;
-    }
+    crate::task_chat::reserve_filing_chat(&mut task);
     task
 }
 
@@ -891,6 +888,7 @@ fn file_task(queue: &Queue, filing: Filing) -> Result<Task> {
     } else {
         queue.attach_and_put(&mut task, &attach)?;
     }
+    crate::task_chat::finish_filing(queue, &mut task, None);
     Ok(task)
 }
 

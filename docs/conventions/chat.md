@@ -193,6 +193,9 @@ facts in the outbox; they do not execute external commands.
 - A run with no queue task uses `notice-run-<full-run-id>`. True global reports
   use `notice-operations`, one persistent conversation per home. Its first
   creation saves the daemon repo context; `begin_with_id` serializes creation.
+  New tasks filed from Operations get their own `task-<id>` chat for task
+  reports and consultation, even with `completion_chat` off. Operations remains
+  their filing provenance; existing links and history are not migrated.
 - Keys are kind + subject, never prose. `Notice::raise_again` alone decides
   whether to start another chat delivery generation: newer cause
   or severity rise, never wording changes. Stamp cause starts with `since`
@@ -270,7 +273,8 @@ own turn machinery runs it. No new seat, no new waiter, never a fresh agent.
   transition, never by load/save, so an upgrade replays no history and a
   reopened-then-completed task reports again under a new `done:<occurrence>`).
   Recipients for a completion key are the filing chat plus `Task::chat`,
-  deduplicated; each chat's own semantic receipt makes a retry a no-op, and the
+  deduplicated. For new Operations filings, only the companion receives task
+  notices. Each chat's own semantic receipt makes a retry a no-op, and the
   task-level key is recorded only once every recipient was served or skipped.
   With no chat, `sweep` reserves `task-<id>` through `task_chat::destination`
   outside the task lock. All shared task destinations persist

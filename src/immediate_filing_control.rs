@@ -429,6 +429,7 @@ pub(crate) async fn file(
                     verify_copied_attachments(queue, task, &binding)
                 })?;
                 let final_task = if created {
+                    crate::task_chat::finish_filing(queue, &mut task, None);
                     task
                 } else {
                     load_and_verify_stored(queue, &prior.task_id, &binding)?
@@ -503,6 +504,7 @@ pub(crate) async fn file(
         "uncertain immediate filing: reserved task id {task_id} appeared concurrently"
     );
 
+    crate::task_chat::finish_filing(queue, &mut task, None);
     receipt.phase = Phase::Applied;
     receipt.applied_at = Some(Timestamp::now());
     receipt.filed_task = Some(task.clone());

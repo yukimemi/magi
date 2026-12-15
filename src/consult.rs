@@ -36,7 +36,7 @@ pub fn origin_talk(tasks: &[Task], talks: &[Talk], q: &Question) -> Option<Talk>
         return None;
     }
     let task = crate::daemon::task_of_question(tasks, q)?;
-    let chat = chat_talk_of(tasks, task)?;
+    let chat = chat_talk_with(tasks, task, chat_hint)?;
     talks.iter().find(|talk| talk.id == chat).cloned()
 }
 
@@ -99,7 +99,7 @@ pub(crate) fn associated_talk_with_watches(
             owner = Some(task);
         }
     }
-    let chat = chat_talk_of(tasks, owner?)?;
+    let chat = chat_talk_with(tasks, owner?, chat_hint)?;
     talks.iter().find(|talk| talk.id == chat).cloned()
 }
 
@@ -115,13 +115,28 @@ pub(crate) fn associated_talk_with_watches(
 /// `FollowUp::run`. At most `MAX_FOLLOWUP_GENERATION + 1` tasks are looked at,
 /// each once, so a cycle ends in `None`.
 pub fn chat_talk_of(tasks: &[Task], start: &Task) -> Option<String> {
+    chat_talk_with(tasks, start, Task::chat_talk)
+}
+
+pub(crate) fn chat_hint(task: &Task) -> Option<&str> {
+    match task.chat_talk() {
+        Some(crate::task_chat::OPERATIONS_CHAT) => task.chat.as_deref(),
+        origin => origin,
+    }
+}
+
+fn chat_talk_with(
+    tasks: &[Task],
+    start: &Task,
+    hint: impl Fn(&Task) -> Option<&str>,
+) -> Option<String> {
     let mut seen = std::collections::HashSet::new();
     let mut cur = start;
     for _ in 0..=crate::followup::MAX_FOLLOWUP_GENERATION {
         if !seen.insert(cur.id.as_str()) {
             return None;
         }
-        if let Some(id) = cur.chat_talk() {
+        if let Some(id) = hint(cur) {
             return Some(id.to_owned());
         }
         let f = cur.followup.as_ref()?;

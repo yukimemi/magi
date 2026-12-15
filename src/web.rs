@@ -8695,7 +8695,7 @@ fn question_origin_inputs(ui: &Ui, questions: &[Question]) -> ApiResult<Question
                 if !seen.insert(task.id.clone()) {
                     break;
                 }
-                let chat = task.chat_talk().map(str::to_owned);
+                let chat = crate::consult::chat_hint(&task).map(str::to_owned);
                 let followup = task.followup.clone();
                 tasks.insert(task.id.clone(), task);
                 if let Some(chat) = chat {

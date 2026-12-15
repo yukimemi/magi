@@ -800,11 +800,17 @@ fn recovery_recurrence(home: &Path, task: &Task) -> Option<String> {
     (!task.chat_notices.contains(&key)).then_some(key)
 }
 
+fn filing_destination(task: &Task) -> Option<&str> {
+    match task.filed_by_chat() {
+        Some(crate::task_chat::OPERATIONS_CHAT) => task.chat.as_deref(),
+        other => other,
+    }
+}
+
 /// Chats owed the report for `key`: a completion also goes to the task's linked
-/// chat, deduplicated against the filing chat.
+/// chat, deduplicated against the filing destination.
 fn recipients(task: &Task, key: &str) -> Vec<String> {
-    let mut out: Vec<String> = task
-        .filed_by_chat()
+    let mut out: Vec<String> = filing_destination(task)
         .map(str::to_owned)
         .into_iter()
         .collect();
@@ -882,8 +888,7 @@ pub fn sweep(
         let recurrence = task.chat_notice_due().is_none()
             && task.filed_by_chat().is_some()
             && recovery_recurrence(home, &task).is_some()
-            && task
-                .filed_by_chat()
+            && filing_destination(&task)
                 .and_then(|id| talks.get(id).ok())
                 .is_some_and(|talk| {
                     talk.config()
@@ -1707,6 +1712,111 @@ mod tests {
         crate::task_chat::finish_filing(&h.queue, &mut filed, cfg.as_ref());
         assert_eq!(filed.chat.as_deref(), Some(id.as_str()));
         assert!(h.talks.missing(&format!("task-{}", filed.id)));
+    }
+
+    #[test]
+    fn operations_filing_keeps_task_reports_and_consultation_out_of_operations() {
+        use crate::notices::{Link, Notice, Notices};
+        let operations = crate::task_chat::OPERATIONS_CHAT;
+        for immediate in [false, true] {
+            let h = Home::new("[talk]\ncompletion_chat = false");
+            h.chat(operations);
+            let filing = crate::chat_control::Filing {
+                title: "Fix backend".into(),
+                instruction: "Fix backend".into(),
+                repo: h.repo(),
+                investigation: false,
+                source: Source::Agent {
+                    run: operations.into(),
+                    node: crate::queue::CHAT_NODE.into(),
+                },
+                issue: None,
+                sources: Default::default(),
+                hold: Some("Review plan first".into()),
+                priority: 0,
+                solo: true,
+                urgent: false,
+                implementers: None,
+                build_cache: None,
+                attach: Vec::new(),
+            };
+            let mut task = crate::chat_control::build_task(filing, immediate);
+            if immediate {
+                task.id = h.queue.reserve_unused_id().unwrap();
+                assert!(
+                    h.queue
+                        .file_with_exact_id(&mut task, &[], false, |_| Ok(()))
+                        .unwrap()
+                );
+            } else {
+                h.queue.put(&mut task).unwrap();
+            }
+
+            let id = format!("task-{}", task.id);
+            assert_eq!(task.origin_chat.as_deref(), Some(operations));
+            assert_eq!(task.chat.as_deref(), Some(id.as_str()));
+            assert_eq!(h.sweep(), [id.clone()]);
+            assert_eq!(h.drafts(operations), 0);
+
+            let notices = Notices::at(h.tmp.path().join("notifications"));
+            notices
+                .raise(
+                    Notice::warn("test:task", "Task-specific test report").link(Link::Task {
+                        id: task.id.clone(),
+                    }),
+                )
+                .unwrap();
+            notices
+                .raise(Notice::warn("test:global", "Global test report"))
+                .unwrap();
+            crate::notice_delivery::sweep(&h.queue, &h.talks, h.tmp.path(), &h.repo());
+            assert_eq!(h.drafts(&id), 2);
+            assert_eq!(h.drafts(operations), 1);
+            assert!(
+                h.talks
+                    .get(operations)
+                    .unwrap()
+                    .pending
+                    .contains("Global test report")
+            );
+
+            task.start("run-1".into());
+            let question = crate::ask::Question::new(
+                "run-1".into(),
+                "implement".into(),
+                "impl-A".into(),
+                "Which backend?".into(),
+                "Pick a backend.".into(),
+                vec!["SQLite".into(), "Redis".into()],
+            );
+            let talks = [h.talks.get(&id).unwrap(), h.talks.get(operations).unwrap()];
+            let tasks = std::slice::from_ref(&task);
+            assert_eq!(
+                crate::consult::origin_talk(tasks, &talks, &question)
+                    .unwrap()
+                    .id,
+                id
+            );
+            assert_eq!(
+                crate::consult::associated_talk(tasks, &talks, &question)
+                    .unwrap()
+                    .id,
+                id
+            );
+
+            let ctx = crate::queue::CompletionContext::new(
+                crate::queue::CompletionActor::DaemonSettle,
+                None,
+                h.tmp.path(),
+                &task,
+            );
+            task.succeed(ctx);
+            h.queue.put(&mut task).unwrap();
+            assert_eq!(h.sweep(), [id.clone()]);
+            assert_eq!(h.drafts(&id), 3);
+            assert_eq!(h.drafts(operations), 1);
+            assert!(h.sweep().is_empty());
+        }
     }
 
     #[test]
