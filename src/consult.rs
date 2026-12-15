@@ -120,7 +120,7 @@ pub fn chat_talk_of(tasks: &[Task], start: &Task) -> Option<String> {
 
 pub(crate) fn chat_hint(task: &Task) -> Option<&str> {
     match task.chat_talk() {
-        Some(crate::task_chat::OPERATIONS_CHAT) => task.chat.as_deref(),
+        Some(origin @ crate::task_chat::OPERATIONS_CHAT) => task.chat.as_deref().or(Some(origin)),
         origin => origin,
     }
 }

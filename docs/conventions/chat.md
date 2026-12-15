@@ -196,6 +196,9 @@ facts in the outbox; they do not execute external commands.
   New tasks filed from Operations get their own `task-<id>` chat for task
   reports and consultation, even with `completion_chat` off. Operations remains
   their filing provenance; existing links and history are not migrated.
+  Older Operations filings without a chat link still use Operations. If a new
+  filing's companion cannot be created, the filing succeeds and Operations
+  receives a warning; task reports wait for the companion.
 - Keys are kind + subject, never prose. `Notice::raise_again` alone decides
   whether to start another chat delivery generation: newer cause
   or severity rise, never wording changes. Stamp cause starts with `since`

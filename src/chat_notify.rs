@@ -800,17 +800,10 @@ fn recovery_recurrence(home: &Path, task: &Task) -> Option<String> {
     (!task.chat_notices.contains(&key)).then_some(key)
 }
 
-fn filing_destination(task: &Task) -> Option<&str> {
-    match task.filed_by_chat() {
-        Some(crate::task_chat::OPERATIONS_CHAT) => task.chat.as_deref(),
-        other => other,
-    }
-}
-
 /// Chats owed the report for `key`: a completion also goes to the task's linked
 /// chat, deduplicated against the filing destination.
 fn recipients(task: &Task, key: &str) -> Vec<String> {
-    let mut out: Vec<String> = filing_destination(task)
+    let mut out: Vec<String> = crate::task_chat::filing_destination(task)
         .map(str::to_owned)
         .into_iter()
         .collect();
@@ -888,7 +881,7 @@ pub fn sweep(
         let recurrence = task.chat_notice_due().is_none()
             && task.filed_by_chat().is_some()
             && recovery_recurrence(home, &task).is_some()
-            && filing_destination(&task)
+            && crate::task_chat::filing_destination(&task)
                 .and_then(|id| talks.get(id).ok())
                 .is_some_and(|talk| {
                     talk.config()
@@ -1817,6 +1810,122 @@ mod tests {
             assert_eq!(h.drafts(operations), 1);
             assert!(h.sweep().is_empty());
         }
+    }
+
+    #[test]
+    fn legacy_operations_filing_without_a_link_keeps_reports_and_consultation() {
+        let h = Home::new("[talk]\ncompletion_chat = false");
+        let operations = crate::task_chat::OPERATIONS_CHAT;
+        h.chat(operations);
+        let mut task = Task::new(
+            "legacy".into(),
+            "work".into(),
+            h.repo(),
+            Source::Agent {
+                run: operations.into(),
+                node: crate::queue::CHAT_NODE.into(),
+            },
+        );
+        task.start("legacy-run".into());
+        task.hold_manual(Some("Review first".into()));
+        h.queue.put(&mut task).unwrap();
+
+        assert_eq!(h.sweep(), [operations]);
+        let origin = h.talks.get(operations).unwrap();
+        let question = crate::ask::Question::new(
+            "legacy-run".into(),
+            "implement".into(),
+            "impl-A".into(),
+            "Which backend?".into(),
+            "Pick a backend.".into(),
+            vec!["SQLite".into(), "Redis".into()],
+        );
+        let tasks = std::slice::from_ref(&task);
+        let talks = std::slice::from_ref(&origin);
+        assert_eq!(
+            crate::consult::origin_talk(tasks, talks, &question)
+                .unwrap()
+                .id,
+            operations
+        );
+        assert_eq!(
+            crate::consult::associated_talk(tasks, talks, &question)
+                .unwrap()
+                .id,
+            operations
+        );
+
+        let ctx = crate::queue::CompletionContext::new(
+            crate::queue::CompletionActor::DaemonSettle,
+            None,
+            h.tmp.path(),
+            &task,
+        );
+        task.succeed(ctx);
+        h.queue.put(&mut task).unwrap();
+        assert_eq!(h.sweep(), [operations]);
+        assert_eq!(h.drafts(operations), 2);
+        assert!(h.sweep().is_empty());
+
+        let (_, destination) = crate::task_chat::destination(&h.queue, &h.talks, &task.id).unwrap();
+        assert_eq!(destination.id, operations);
+    }
+
+    #[test]
+    fn operations_filing_warns_the_origin_when_companion_creation_fails() {
+        let h = Home::new("");
+        let operations = crate::task_chat::OPERATIONS_CHAT;
+        h.chat(operations);
+        let other_repo = h.tmp.path().join("other-repo");
+        std::fs::create_dir(&other_repo).unwrap();
+        let config = other_repo.join("magi.toml");
+        let working = std::fs::read_to_string(h.repo().join("magi.toml")).unwrap();
+        std::fs::write(
+            &config,
+            working.replace("chatter = [\"w\"]", "chatter = [\"missing\"]"),
+        )
+        .unwrap();
+        let mut task = Task::new(
+            "cross-repo".into(),
+            "work".into(),
+            other_repo,
+            Source::Agent {
+                run: operations.into(),
+                node: crate::queue::CHAT_NODE.into(),
+            },
+        );
+        task.overrides = Some(crate::queue::RunOverrides {
+            config: Some(config.clone()),
+            ..Default::default()
+        });
+        task.hold_manual(Some("Review first".into()));
+        crate::task_chat::prepare_filing(&h.queue, &mut task);
+        h.queue.put(&mut task).unwrap();
+        crate::task_chat::finish_filing(&h.queue, &mut task, None);
+        crate::task_chat::finish_filing(&h.queue, &mut task, None);
+
+        let saved = h.queue.get(&task.id).unwrap();
+        assert_eq!(saved.chat_reservation, ChatReservation::Pending);
+        assert!(h.sweep().is_empty());
+        assert!(h.queue.get(&task.id).unwrap().chat_notice_due().is_some());
+        let origin = h.talks.get(operations).unwrap();
+        let [warning] = origin.pending_messages.as_slice() else {
+            panic!("expected exactly one filing warning");
+        };
+        assert!(
+            warning
+                .body
+                .contains(&format!("Task {} was filed", task.id))
+        );
+        assert!(warning.body.contains("dedicated chat could not be created"));
+        assert_eq!(warning.sender, Some(talk::Sender::Magi));
+        assert!(pending_is_only_notices(&origin));
+
+        std::fs::write(&config, working).unwrap();
+        let companion = saved.chat.unwrap();
+        assert_eq!(h.sweep(), [companion.clone()]);
+        assert_eq!(h.drafts(&companion), 1);
+        assert_eq!(h.drafts(operations), 1);
     }
 
     #[test]

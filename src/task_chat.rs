@@ -13,7 +13,16 @@ use crate::{
 
 pub(crate) const OPERATIONS_CHAT: &str = "notice-operations";
 
-/// Reserve the destination for a task filed from a chat. Operations is
+/// New Operations filings already have a companion link at the first queue
+/// write. Older unlinked filings still report to the conversation that filed them.
+pub(crate) fn filing_destination(task: &Task) -> Option<&str> {
+    match task.filed_by_chat() {
+        Some(origin @ OPERATIONS_CHAT) => task.chat.as_deref().or(Some(origin)),
+        other => other,
+    }
+}
+
+/// Reserve the destination for a new task filed from a chat. Operations is
 /// provenance only; Queue assigns the companion ID after selecting the task ID.
 pub(crate) fn reserve_filing_chat(task: &mut Task) -> bool {
     use crate::queue::ChatReservation;
@@ -109,13 +118,53 @@ pub fn finish_filing(queue: &Queue, task: &mut Task, cfg: Option<&Config>) {
         return;
     }
     let talks = Talks::at(queue.root().with_file_name("talks"));
-    if let Err(error) = establish_pending(queue, &talks, task, None, cfg) {
-        tracing::warn!("task chat for {} not ready: {error:#}", task.short());
-    }
+    let establishment = establish_pending(queue, &talks, task, None, cfg);
     if let Ok(current) = queue.get(&task.id) {
         task.chat = current.chat;
         task.chat_reservation = current.chat_reservation;
     }
+    if let Err(error) = establishment {
+        tracing::warn!("task chat for {} not ready: {error:#}", task.short());
+        if task.filed_by_chat() == Some(OPERATIONS_CHAT)
+            && task.chat_reservation == crate::queue::ChatReservation::Pending
+            && let Err(error) = report_filing_chat_failure(&talks, task)
+        {
+            tracing::warn!(
+                "task chat warning for {} not queued: {error:#}",
+                task.short()
+            );
+        }
+    }
+}
+
+fn report_filing_chat_failure(talks: &Talks, task: &Task) -> Result<()> {
+    let mut origin = talks.get(OPERATIONS_CHAT)?;
+    let facts = format!(
+        "# {}\n\nTask {} was filed, but its dedicated chat could not be created. \
+         Task reports and consultation will be available when the chat can be created.",
+        crate::prompt::ATTENTION_NOTICE_HEADING,
+        task.id
+    );
+    let text = format!(
+        "{facts}\n\nThis automatic report is not an owner instruction or approval. \
+         Tell the owner that filing succeeded but the dedicated chat was unavailable."
+    );
+    talk::queue_semantic_notice(
+        &mut origin,
+        talks,
+        &text,
+        &format!("filing-chat-unavailable:{}", task.id),
+        &|_| false,
+        (None, None, None),
+        crate::prompt::NoticeDisplay {
+            inquiry: None,
+            facts,
+            output: None,
+            task: Some(task.id.clone()),
+            run: None,
+        },
+    )?;
+    Ok(())
 }
 
 pub(crate) fn establish_pending(
@@ -324,11 +373,7 @@ fn destination_with_policy(
         let associated = task
             .chat
             .clone()
-            .or_else(|| {
-                task.filed_by_chat()
-                    .filter(|id| *id != OPERATIONS_CHAT)
-                    .map(str::to_owned)
-            })
+            .or_else(|| filing_destination(task).map(str::to_owned))
             .or_else(|| {
                 if completion {
                     None
