@@ -414,31 +414,27 @@ pub(crate) async fn file(
                 );
             }
             Phase::Prepared => {
-                if queue.path_of(&prior.task_id).try_exists()? {
-                    let stored = load_and_verify_stored(queue, &prior.task_id, &binding)?;
-                    prior.phase = Phase::Applied;
-                    prior.applied_at = Some(Timestamp::now());
-                    prior.filed_task = Some(stored.clone());
-                    save_receipt(&path, &prior)?;
-                    return Ok(stored);
-                }
-                let attach = filing.attach.clone();
-                let mut task = build_task(filing, true);
-                task.id = prior.task_id.clone();
-                let created = queue.file_with_exact_id(&mut task, &attach, true, |task| {
-                    verify_copied_attachments(queue, task, &binding)
-                })?;
-                let final_task = if created {
-                    crate::task_chat::finish_filing(queue, &mut task, None);
-                    task
-                } else {
+                let mut task = if queue.path_of(&prior.task_id).try_exists()? {
                     load_and_verify_stored(queue, &prior.task_id, &binding)?
+                } else {
+                    let attach = filing.attach.clone();
+                    let mut task = build_task(filing, true);
+                    task.id = prior.task_id.clone();
+                    let created = queue.file_with_exact_id(&mut task, &attach, true, |task| {
+                        verify_copied_attachments(queue, task, &binding)
+                    })?;
+                    if created {
+                        task
+                    } else {
+                        load_and_verify_stored(queue, &prior.task_id, &binding)?
+                    }
                 };
+                crate::task_chat::finish_filing(queue, &mut task, None);
                 prior.phase = Phase::Applied;
                 prior.applied_at = Some(Timestamp::now());
-                prior.filed_task = Some(final_task.clone());
+                prior.filed_task = Some(task.clone());
                 save_receipt(&path, &prior)?;
-                return Ok(final_task);
+                return Ok(task);
             }
         }
     }
@@ -659,6 +655,10 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
+            Self::with_chat_id(None)
+        }
+
+        fn with_chat_id(id: Option<&str>) -> Self {
             let tmp = tempfile::tempdir().unwrap();
             let repo_a = tmp.path().join("repo-a");
             let repo_b = tmp.path().join("repo-b");
@@ -677,7 +677,19 @@ mod tests {
             });
             let queue = Queue::at(tmp.path().join("queue"));
             let talks = Talks::at(tmp.path().join("talks"));
-            let talk = talk::begin(&talks, &cfg, repo_a.clone(), Some("fixture")).unwrap();
+            let talk = talk::begin_with_id(
+                &talks,
+                &cfg,
+                repo_a.clone(),
+                Some("fixture"),
+                &talk::Preferred::default(),
+                id.map(|id| talk::StableDestination {
+                    id: id.into(),
+                    respect_deleted: false,
+                    explicit_config: None,
+                }),
+            )
+            .unwrap();
             Self {
                 tmp,
                 queue,
@@ -1458,6 +1470,81 @@ mod tests {
                 .contains("different owner authorization boundary"),
             "{err:#}"
         );
+    }
+
+    #[tokio::test]
+    async fn recovering_a_saved_operations_filing_warns_if_its_companion_cannot_be_created() {
+        let operations = crate::task_chat::OPERATIONS_CHAT;
+        let mut fx = Fixture::with_chat_id(Some(operations));
+        let turn = fx.record_owner("File the cross-repo task immediately");
+        std::fs::write(
+            fx.repo_b.join("magi.toml"),
+            "[[agents]]\nid = \"worker\"\nkind = \"command\"\ncommand = [\"true\"]\n\
+             [roles]\nchatter = [\"missing\"]\n",
+        )
+        .unwrap();
+
+        let request = "recover-companion";
+        let filing = || fx.filing(&fx.repo_b, "cross-repo task", "Do the work");
+        let binding = normalize_binding(operations, &filing(), true).unwrap();
+        let mut task = build_task(filing(), true);
+        task.id = fx.queue.reserve_unused_id().unwrap();
+        let path = receipt_path(fx.home(), operations, request);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        save_receipt(
+            &path,
+            &Receipt {
+                schema: SCHEMA,
+                request: request.into(),
+                occurrence: verify_owner_occurrence_for_test(&fx.talks, operations, turn).await,
+                binding: binding.clone(),
+                task_id: task.id.clone(),
+                phase: Phase::Prepared,
+                created_at: Timestamp::now(),
+                applied_at: None,
+                filed_task: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            fx.queue
+                .file_with_exact_id(&mut task, &[], false, |task| {
+                    verify_copied_attachments(&fx.queue, task, &binding)
+                })
+                .unwrap()
+        );
+
+        // The interruption left the task durable, but finish_filing has not run.
+        for _ in 0..2 {
+            let response = execute_authenticated(
+                &fx.queue,
+                fx.home(),
+                &fx.talks,
+                operations,
+                TurnSource::Input { turn },
+                Operation::AddImmediate {
+                    request: request.into(),
+                    filing: Box::new(filing()),
+                    force: true,
+                },
+            )
+            .await
+            .unwrap();
+            let recovered: Task = serde_json::from_str(&response).unwrap();
+            assert_eq!(recovered.id, task.id);
+            assert!(recovered.immediate);
+            assert_eq!(
+                recovered.chat_reservation,
+                crate::queue::ChatReservation::Pending
+            );
+        }
+        assert_eq!(fx.queue.list().len(), 1);
+        let origin = fx.talks.get(operations).unwrap();
+        let [warning] = origin.pending_messages.as_slice() else {
+            panic!("expected one filing warning in Operations");
+        };
+        assert!(warning.body.contains(&task.id));
+        assert!(warning.body.contains("dedicated chat could not be created"));
     }
 
     #[test]
