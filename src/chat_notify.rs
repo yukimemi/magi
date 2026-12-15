@@ -1748,7 +1748,7 @@ mod tests {
             let id = format!("task-{}", task.id);
             assert_eq!(task.origin_chat.as_deref(), Some(operations));
             assert_eq!(task.chat.as_deref(), Some(id.as_str()));
-            assert_eq!(h.sweep(), [id.clone()]);
+            assert_eq!(h.sweep(), std::slice::from_ref(&id));
             assert_eq!(h.drafts(operations), 0);
 
             let notices = Notices::at(h.tmp.path().join("notifications"));
@@ -1805,7 +1805,7 @@ mod tests {
             );
             task.succeed(ctx);
             h.queue.put(&mut task).unwrap();
-            assert_eq!(h.sweep(), [id.clone()]);
+            assert_eq!(h.sweep(), std::slice::from_ref(&id));
             assert_eq!(h.drafts(&id), 3);
             assert_eq!(h.drafts(operations), 1);
             assert!(h.sweep().is_empty());
@@ -1923,7 +1923,7 @@ mod tests {
 
         std::fs::write(&config, working).unwrap();
         let companion = saved.chat.unwrap();
-        assert_eq!(h.sweep(), [companion.clone()]);
+        assert_eq!(h.sweep(), std::slice::from_ref(&companion));
         assert_eq!(h.drafts(&companion), 1);
         assert_eq!(h.drafts(operations), 1);
     }
