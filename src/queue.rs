@@ -4018,6 +4018,7 @@ impl Queue {
                 );
             }
         }
+        task.assign_chat_destination();
         if !wanted.is_empty() {
             let before = task.attachments.len();
             let names = self.copy_attachments(task, &wanted)?;

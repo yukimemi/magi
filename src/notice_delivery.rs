@@ -196,7 +196,7 @@ fn reconcile(n: &Notice, queue: &Queue, talks: &Talks, home: &Path, repo: &Path)
             .context("run has no repository")?;
         crate::task_chat::destination_in(talks, Path::new(repo), &format!("notice-run-{id}"))?
     } else {
-        crate::task_chat::destination_in(talks, repo, "notice-operations")?
+        crate::task_chat::destination_in(talks, repo, crate::task_chat::OPERATIONS_CHAT)?
     };
     let task_id = task.map(|t| t.id.as_str());
     let run_id = run_of(n).or_else(|| task.and_then(|t| t.runs.last().map(String::as_str)));

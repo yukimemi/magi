@@ -11,6 +11,35 @@ use crate::{
     talk::{self, Talks},
 };
 
+pub(crate) const OPERATIONS_CHAT: &str = "notice-operations";
+
+/// New Operations filings already have a companion link at the first queue
+/// write. Older unlinked filings still report to the conversation that filed them.
+pub(crate) fn filing_destination(task: &Task) -> Option<&str> {
+    match task.filed_by_chat() {
+        Some(origin @ OPERATIONS_CHAT) => task.chat.as_deref().or(Some(origin)),
+        other => other,
+    }
+}
+
+/// Reserve the destination for a new task filed from a chat. Operations is
+/// provenance only; Queue assigns the companion ID after selecting the task ID.
+pub(crate) fn reserve_filing_chat(task: &mut Task) -> bool {
+    use crate::queue::ChatReservation;
+    match task.filed_by_chat() {
+        Some(OPERATIONS_CHAT) => {
+            task.chat = None;
+            task.chat_reservation = ChatReservation::Pending;
+        }
+        Some(id) => {
+            task.chat = Some(id.to_owned());
+            task.chat_reservation = ChatReservation::Established;
+        }
+        None => return false,
+    }
+    true
+}
+
 /// Prepare a new filing before its first durable queue write. The final id is
 /// selected by Queue, so an unlinked Pending reservation is intentional here.
 pub fn prepare_filing(queue: &Queue, task: &mut Task) -> Option<Config> {
@@ -24,10 +53,8 @@ pub fn prepare_filing_with_config(
     cfg: Option<Config>,
 ) -> Option<Config> {
     use crate::queue::{ChatReservation, Source};
-    if let Some(id) = task.filed_by_chat().map(str::to_owned) {
-        task.chat = Some(id);
-        task.chat_reservation = ChatReservation::Established;
-        return None;
+    if reserve_filing_chat(task) {
+        return cfg;
     }
     if let Source::Agent { run, .. } = &task.source {
         let tasks = queue.list();
@@ -40,7 +67,12 @@ pub fn prepare_filing_with_config(
             .find(|t| parent_id.map_or_else(|| t.runs.contains(run), |id| t.id == id));
         for _ in 0..=crate::followup::MAX_FOLLOWUP_GENERATION {
             let Some(p) = parent else { break };
-            if let Some(id) = p.chat.as_deref().or_else(|| p.chat_talk()) {
+            if let Some(id) = p
+                .chat
+                .as_deref()
+                .or_else(|| p.chat_talk())
+                .filter(|id| *id != OPERATIONS_CHAT)
+            {
                 task.chat = Some(id.to_owned());
                 task.chat_reservation = p.chat_reservation;
                 return None;
@@ -54,8 +86,12 @@ pub fn prepare_filing_with_config(
             });
         }
     }
-    if let Some(id) = task.origin_chat.clone() {
-        task.chat = Some(id);
+    if let Some(id) = task
+        .origin_chat
+        .as_ref()
+        .filter(|id| *id != OPERATIONS_CHAT)
+    {
+        task.chat = Some(id.clone());
         return None;
     }
     let explicit = task.overrides.as_ref().and_then(|o| o.config.as_deref());
@@ -82,13 +118,53 @@ pub fn finish_filing(queue: &Queue, task: &mut Task, cfg: Option<&Config>) {
         return;
     }
     let talks = Talks::at(queue.root().with_file_name("talks"));
-    if let Err(error) = establish_pending(queue, &talks, task, None, cfg) {
-        tracing::warn!("task chat for {} not ready: {error:#}", task.short());
-    }
+    let establishment = establish_pending(queue, &talks, task, None, cfg);
     if let Ok(current) = queue.get(&task.id) {
         task.chat = current.chat;
         task.chat_reservation = current.chat_reservation;
     }
+    if let Err(error) = establishment {
+        tracing::warn!("task chat for {} not ready: {error:#}", task.short());
+        if task.filed_by_chat() == Some(OPERATIONS_CHAT)
+            && task.chat_reservation == crate::queue::ChatReservation::Pending
+            && let Err(error) = report_filing_chat_failure(&talks, task)
+        {
+            tracing::warn!(
+                "task chat warning for {} not queued: {error:#}",
+                task.short()
+            );
+        }
+    }
+}
+
+fn report_filing_chat_failure(talks: &Talks, task: &Task) -> Result<()> {
+    let mut origin = talks.get(OPERATIONS_CHAT)?;
+    let facts = format!(
+        "# {}\n\nTask {} was filed, but its dedicated chat could not be created. \
+         Task reports and consultation will be available when the chat can be created.",
+        crate::prompt::ATTENTION_NOTICE_HEADING,
+        task.id
+    );
+    let text = format!(
+        "{facts}\n\nThis automatic report is not an owner instruction or approval. \
+         Tell the owner that filing succeeded but the dedicated chat was unavailable."
+    );
+    talk::queue_semantic_notice(
+        &mut origin,
+        talks,
+        &text,
+        &format!("filing-chat-unavailable:{}", task.id),
+        &|_| false,
+        (None, None, None),
+        crate::prompt::NoticeDisplay {
+            inquiry: None,
+            facts,
+            output: None,
+            task: Some(task.id.clone()),
+            run: None,
+        },
+    )?;
+    Ok(())
 }
 
 pub(crate) fn establish_pending(
@@ -140,7 +216,7 @@ pub(crate) fn establish_pending(
             &discovered
         }
     };
-    if !cfg.talk.completion_chat {
+    if !cfg.talk.completion_chat && task.filed_by_chat() != Some(OPERATIONS_CHAT) {
         return Ok(());
     }
     let result = destination_with_policy(
@@ -297,12 +373,13 @@ fn destination_with_policy(
         let associated = task
             .chat
             .clone()
-            .or_else(|| task.filed_by_chat().map(str::to_owned))
+            .or_else(|| filing_destination(task).map(str::to_owned))
             .or_else(|| {
                 if completion {
                     None
                 } else {
                     crate::consult::chat_talk_of(&queue.list(), task)
+                        .filter(|id| id != OPERATIONS_CHAT)
                 }
             });
         // Persist ownership before any talk operation. A failed delivery keeps

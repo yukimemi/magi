@@ -801,10 +801,9 @@ fn recovery_recurrence(home: &Path, task: &Task) -> Option<String> {
 }
 
 /// Chats owed the report for `key`: a completion also goes to the task's linked
-/// chat, deduplicated against the filing chat.
+/// chat, deduplicated against the filing destination.
 fn recipients(task: &Task, key: &str) -> Vec<String> {
-    let mut out: Vec<String> = task
-        .filed_by_chat()
+    let mut out: Vec<String> = crate::task_chat::filing_destination(task)
         .map(str::to_owned)
         .into_iter()
         .collect();
@@ -882,8 +881,7 @@ pub fn sweep(
         let recurrence = task.chat_notice_due().is_none()
             && task.filed_by_chat().is_some()
             && recovery_recurrence(home, &task).is_some()
-            && task
-                .filed_by_chat()
+            && crate::task_chat::filing_destination(&task)
                 .and_then(|id| talks.get(id).ok())
                 .is_some_and(|talk| {
                     talk.config()
@@ -1707,6 +1705,227 @@ mod tests {
         crate::task_chat::finish_filing(&h.queue, &mut filed, cfg.as_ref());
         assert_eq!(filed.chat.as_deref(), Some(id.as_str()));
         assert!(h.talks.missing(&format!("task-{}", filed.id)));
+    }
+
+    #[test]
+    fn operations_filing_keeps_task_reports_and_consultation_out_of_operations() {
+        use crate::notices::{Link, Notice, Notices};
+        let operations = crate::task_chat::OPERATIONS_CHAT;
+        for immediate in [false, true] {
+            let h = Home::new("[talk]\ncompletion_chat = false");
+            h.chat(operations);
+            let filing = crate::chat_control::Filing {
+                title: "Fix backend".into(),
+                instruction: "Fix backend".into(),
+                repo: h.repo(),
+                investigation: false,
+                source: Source::Agent {
+                    run: operations.into(),
+                    node: crate::queue::CHAT_NODE.into(),
+                },
+                issue: None,
+                sources: Default::default(),
+                hold: Some("Review plan first".into()),
+                priority: 0,
+                solo: true,
+                urgent: false,
+                implementers: None,
+                build_cache: None,
+                attach: Vec::new(),
+            };
+            let mut task = crate::chat_control::build_task(filing, immediate);
+            if immediate {
+                task.id = h.queue.reserve_unused_id().unwrap();
+                assert!(
+                    h.queue
+                        .file_with_exact_id(&mut task, &[], false, |_| Ok(()))
+                        .unwrap()
+                );
+            } else {
+                h.queue.put(&mut task).unwrap();
+            }
+
+            let id = format!("task-{}", task.id);
+            assert_eq!(task.origin_chat.as_deref(), Some(operations));
+            assert_eq!(task.chat.as_deref(), Some(id.as_str()));
+            assert_eq!(h.sweep(), std::slice::from_ref(&id));
+            assert_eq!(h.drafts(operations), 0);
+
+            let notices = Notices::at(h.tmp.path().join("notifications"));
+            notices
+                .raise(
+                    Notice::warn("test:task", "Task-specific test report").link(Link::Task {
+                        id: task.id.clone(),
+                    }),
+                )
+                .unwrap();
+            notices
+                .raise(Notice::warn("test:global", "Global test report"))
+                .unwrap();
+            crate::notice_delivery::sweep(&h.queue, &h.talks, h.tmp.path(), &h.repo());
+            assert_eq!(h.drafts(&id), 2);
+            assert_eq!(h.drafts(operations), 1);
+            assert!(
+                h.talks
+                    .get(operations)
+                    .unwrap()
+                    .pending
+                    .contains("Global test report")
+            );
+
+            task.start("run-1".into());
+            let question = crate::ask::Question::new(
+                "run-1".into(),
+                "implement".into(),
+                "impl-A".into(),
+                "Which backend?".into(),
+                "Pick a backend.".into(),
+                vec!["SQLite".into(), "Redis".into()],
+            );
+            let talks = [h.talks.get(&id).unwrap(), h.talks.get(operations).unwrap()];
+            let tasks = std::slice::from_ref(&task);
+            assert_eq!(
+                crate::consult::origin_talk(tasks, &talks, &question)
+                    .unwrap()
+                    .id,
+                id
+            );
+            assert_eq!(
+                crate::consult::associated_talk(tasks, &talks, &question)
+                    .unwrap()
+                    .id,
+                id
+            );
+
+            let ctx = crate::queue::CompletionContext::new(
+                crate::queue::CompletionActor::DaemonSettle,
+                None,
+                h.tmp.path(),
+                &task,
+            );
+            task.succeed(ctx);
+            h.queue.put(&mut task).unwrap();
+            assert_eq!(h.sweep(), std::slice::from_ref(&id));
+            assert_eq!(h.drafts(&id), 3);
+            assert_eq!(h.drafts(operations), 1);
+            assert!(h.sweep().is_empty());
+        }
+    }
+
+    #[test]
+    fn legacy_operations_filing_without_a_link_keeps_reports_and_consultation() {
+        let h = Home::new("[talk]\ncompletion_chat = false");
+        let operations = crate::task_chat::OPERATIONS_CHAT;
+        h.chat(operations);
+        let mut task = Task::new(
+            "legacy".into(),
+            "work".into(),
+            h.repo(),
+            Source::Agent {
+                run: operations.into(),
+                node: crate::queue::CHAT_NODE.into(),
+            },
+        );
+        task.start("legacy-run".into());
+        task.hold_manual(Some("Review first".into()));
+        h.queue.put(&mut task).unwrap();
+
+        assert_eq!(h.sweep(), [operations]);
+        let origin = h.talks.get(operations).unwrap();
+        let question = crate::ask::Question::new(
+            "legacy-run".into(),
+            "implement".into(),
+            "impl-A".into(),
+            "Which backend?".into(),
+            "Pick a backend.".into(),
+            vec!["SQLite".into(), "Redis".into()],
+        );
+        let tasks = std::slice::from_ref(&task);
+        let talks = std::slice::from_ref(&origin);
+        assert_eq!(
+            crate::consult::origin_talk(tasks, talks, &question)
+                .unwrap()
+                .id,
+            operations
+        );
+        assert_eq!(
+            crate::consult::associated_talk(tasks, talks, &question)
+                .unwrap()
+                .id,
+            operations
+        );
+
+        let ctx = crate::queue::CompletionContext::new(
+            crate::queue::CompletionActor::DaemonSettle,
+            None,
+            h.tmp.path(),
+            &task,
+        );
+        task.succeed(ctx);
+        h.queue.put(&mut task).unwrap();
+        assert_eq!(h.sweep(), [operations]);
+        assert_eq!(h.drafts(operations), 2);
+        assert!(h.sweep().is_empty());
+
+        let (_, destination) = crate::task_chat::destination(&h.queue, &h.talks, &task.id).unwrap();
+        assert_eq!(destination.id, operations);
+    }
+
+    #[test]
+    fn operations_filing_warns_the_origin_when_companion_creation_fails() {
+        let h = Home::new("");
+        let operations = crate::task_chat::OPERATIONS_CHAT;
+        h.chat(operations);
+        let other_repo = h.tmp.path().join("other-repo");
+        std::fs::create_dir(&other_repo).unwrap();
+        let config = other_repo.join("magi.toml");
+        let working = std::fs::read_to_string(h.repo().join("magi.toml")).unwrap();
+        std::fs::write(
+            &config,
+            working.replace("chatter = [\"w\"]", "chatter = [\"missing\"]"),
+        )
+        .unwrap();
+        let mut task = Task::new(
+            "cross-repo".into(),
+            "work".into(),
+            other_repo,
+            Source::Agent {
+                run: operations.into(),
+                node: crate::queue::CHAT_NODE.into(),
+            },
+        );
+        task.overrides = Some(crate::queue::RunOverrides {
+            config: Some(config.clone()),
+            ..Default::default()
+        });
+        task.hold_manual(Some("Review first".into()));
+        crate::task_chat::prepare_filing(&h.queue, &mut task);
+        h.queue.put(&mut task).unwrap();
+        crate::task_chat::finish_filing(&h.queue, &mut task, None);
+        crate::task_chat::finish_filing(&h.queue, &mut task, None);
+
+        let saved = h.queue.get(&task.id).unwrap();
+        assert_eq!(saved.chat_reservation, ChatReservation::Pending);
+        assert!(h.sweep().is_empty());
+        assert!(h.queue.get(&task.id).unwrap().chat_notice_due().is_some());
+        let origin = h.talks.get(operations).unwrap();
+        let [warning] = origin.pending_messages.as_slice() else {
+            panic!("expected exactly one filing warning");
+        };
+        assert!(
+            warning
+                .body
+                .contains(&format!("Task {} was filed", task.id))
+        );
+        assert!(warning.body.contains("dedicated chat could not be created"));
+        assert_eq!(warning.sender, Some(talk::Sender::Magi));
+        assert!(pending_is_only_notices(&origin));
+
+        std::fs::write(&config, working).unwrap();
+        let companion = saved.chat.unwrap();
+        assert_eq!(h.sweep(), std::slice::from_ref(&companion));
+        assert_eq!(h.drafts(&companion), 1);
+        assert_eq!(h.drafts(operations), 1);
     }
 
     #[test]
