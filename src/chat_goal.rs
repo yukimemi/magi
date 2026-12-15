@@ -814,7 +814,11 @@ pub fn stop_from_terminal(
     goal_id: &str,
     reason: &str,
 ) -> Result<String> {
-    crate::talk::external::ensure_owner_terminal("talk goal-stop")?;
+    // A chat seat acts on an owner request made in that chat; only task
+    // seats (implementers, reviewers) and bare workers are refused.
+    if std::env::var("MAGI_NODE").as_deref() != Ok(crate::queue::CHAT_NODE) {
+        crate::talk::external::ensure_owner_terminal("talk goal-stop")?;
+    }
     stop_goal(talks, talk_id, goal_id, reason)
 }
 
