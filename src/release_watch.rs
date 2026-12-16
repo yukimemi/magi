@@ -297,6 +297,10 @@ fn notice_key(pr: &str) -> String {
     format!("release-pr:{pr}")
 }
 
+pub(crate) fn completion_marker(home: &Path, notice_id: &str) -> PathBuf {
+    home.join("release-watch").join("completed").join(notice_id)
+}
+
 fn completion_key(host: &str, pr: &str) -> String {
     format!(
         "{}{}/{}",
@@ -760,21 +764,36 @@ async fn visible_release_at<F: Future<Output = Option<String>>>(
     let tag = format!("v{version}");
     let segment = land::encode_path_segment(&tag);
     let mut endpoint = format!("git/ref/tags/{segment}");
-    loop {
+    let tagged_commit = loop {
         let answer: serde_json::Value = serde_json::from_str(&api(endpoint, false).await?).ok()?;
         let object = &answer["object"];
         let sha = object["sha"].as_str()?;
         match object["type"].as_str()? {
-            "commit" if sha == commit => {
-                let release = api(format!("releases/tags/{segment}"), false)
-                    .await
-                    .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok());
-                return Some(visible_tag(tag, release.as_ref()));
-            }
+            "commit" => break sha.to_owned(),
             "tag" => endpoint = format!("git/tags/{sha}"),
             _ => return None,
         }
+    };
+    if tagged_commit != commit {
+        let comparison = api(
+            format!("compare/{commit}...{tagged_commit}?per_page=1"),
+            false,
+        )
+        .await?;
+        let comparison: serde_json::Value = serde_json::from_str(&comparison).ok()?;
+        if comparison["status"].as_str() != Some("ahead") {
+            return None;
+        }
+        let tagged_contents = api(format!("contents/{path}?ref={tagged_commit}"), true).await?;
+        let tagged_version = crate::release_manifest::read_version(kind, &tagged_contents).ok()?;
+        if semver::Version::parse(&tagged_version).ok()? != version {
+            return None;
+        }
     }
+    let release = api(format!("releases/tags/{segment}"), false)
+        .await
+        .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok());
+    Some(visible_tag(tag, release.as_ref()))
 }
 
 fn visible_tag(tag: String, release: Option<&serde_json::Value>) -> VisibleRelease {
@@ -1278,9 +1297,8 @@ impl Watcher {
         // (not enumerated as an active watch), even if the PR is reopened.
         let key = completion_key(host, pr);
         let id = notices::id_of(&key);
-        let completions = self.dir().join("completed");
-        let recorded = completions.join(&id);
-        if recorded.try_exists()? {
+        let recorded = completion_marker(&self.home, &id);
+        if recorded.is_file() {
             return Ok(());
         }
         let store = Notices::at(self.home.join("notifications"));
@@ -1319,8 +1337,12 @@ impl Watcher {
             }
             store.raise(notice)?;
         }
-        std::fs::create_dir_all(completions)?;
-        std::fs::write(recorded, [])?;
+        if let Err(e) = std::fs::create_dir_all(recorded.parent().expect("marker directory"))
+            .and_then(|()| std::fs::write(&recorded, []))
+        {
+            // The outbox retains the receipt until the marker exists.
+            tracing::warn!("could not save the completion marker for {pr}: {e:#}");
+        }
         Ok(())
     }
 
@@ -2725,6 +2747,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_completion_marker_does_not_leave_the_warning_or_question_open() {
+        let (d, fake, w, question) = escalated().await;
+        let store = Notices::at(d.path().join("notifications"));
+        let stage = notices::id_of(&notice_key("o/r#7"));
+        std::fs::write(w.dir().join("completed"), "").unwrap();
+        *fake.snap.lock().unwrap() = Some(snap(PrLifecycle::Merged, "h1", vec![]));
+        *fake.unlisted.lock().unwrap() = true;
+
+        w.lap(&[], 3600, 5000, &|| false).await;
+
+        let completion = notices::id_of(&completion_key("github.com", "o/r#7"));
+        assert!(store.get(&completion).unwrap().pending());
+        assert!(!store.get(&stage).unwrap().pending());
+        assert!(!w.questions().get(&question).unwrap().status.open());
+        assert!(w.stored().is_empty());
+    }
+
+    #[tokio::test]
     async fn historical_ends_and_unreadable_lifecycle_do_not_report() {
         let (d, fake, w) = rig();
         let home = d.path();
@@ -2743,24 +2783,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn release_evidence_requires_the_version_of_record_and_a_tag_at_the_merge_commit() {
+    async fn release_evidence_requires_a_tag_on_the_merge_or_a_same_version_descendant() {
         let files = [crate::config::VersionFile {
             path: "plugin/VERSION".into(),
             kind: crate::config::VersionKind::Semver,
         }];
-        for (sha, release, expected) in [
-            ("merge", None, Some("Release tag: v2.3.4")),
+        let published = r#"{"draft":false,"html_url":"https://example.org/release"}"#;
+        let expected_release = "Release v2.3.4: https://example.org/release";
+        for (sha, comparison, tagged_version, release, expected) in [
+            ("merge", None, None, None, Some("Release tag: v2.3.4")),
             (
                 "merge",
+                None,
+                None,
                 Some(r#"{"draft":true,"html_url":"https://example.org/draft"}"#),
                 Some("Release tag: v2.3.4"),
             ),
+            ("merge", None, None, Some(published), Some(expected_release)),
             (
-                "merge",
-                Some(r#"{"draft":false,"html_url":"https://example.org/release"}"#),
-                Some("Release v2.3.4: https://example.org/release"),
+                "other",
+                Some("ahead"),
+                Some("2.3.4\n"),
+                Some(published),
+                Some(expected_release),
             ),
-            ("other", None, None),
+            ("other", Some("ahead"), Some("2.3.5\n"), None, None),
+            ("other", Some("diverged"), None, None, None),
+            ("other", Some("behind"), None, None, None),
+            ("other", None, None, None, None),
         ] {
             let api = |endpoint: String, raw| {
                 std::future::ready(match (endpoint.as_str(), raw) {
@@ -2771,7 +2821,15 @@ mod tests {
                     ("git/tags/annotated", false) => Some(
                         serde_json::json!({"object": {"type": "commit", "sha": sha}}).to_string(),
                     ),
-                    ("releases/tags/v2.3.4", false) if sha == "merge" => release.map(str::to_owned),
+                    ("compare/merge...other?per_page=1", false) => {
+                        comparison.map(|status| serde_json::json!({"status": status}).to_string())
+                    }
+                    ("contents/plugin/VERSION?ref=other", true) => {
+                        tagged_version.map(str::to_owned)
+                    }
+                    ("releases/tags/v2.3.4", false) if expected.is_some() => {
+                        release.map(str::to_owned)
+                    }
                     _ => panic!("unexpected release probe: {endpoint}"),
                 })
             };

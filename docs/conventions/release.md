@@ -199,9 +199,11 @@ new generation and retain the explicit `serve --config` layer.
   Completion is deduplicated per forge host and
   PR, including when the chat is deleted after accepting the report.
   A merge includes the verified tag and release URL (or just the tag if only
-  that is visible), using `[release] version_files` from `serve --config` when
-  supplied. Otherwise it says the release is pending, with no follow-up
-  poll or notice. Only PRs seen open or already recorded are eligible. An
+  that is visible). The tag must point to the merge commit or a descendant
+  with the same version of record, using `[release] version_files` from
+  `serve --config` when supplied. Otherwise the notice says the release is
+  pending, with no follow-up poll or notice. Only PRs seen open or already
+  recorded are eligible. An
   answered `leave it` stays quiet even if the PR ends before the answer is
   applied, and its application is recorded before the watch is retired.
   Local mode keeps its existing release-success notice.

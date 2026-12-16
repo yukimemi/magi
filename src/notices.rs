@@ -543,6 +543,14 @@ impl Notices {
         })
     }
 
+    fn can_prune(&self, n: &Notice) -> bool {
+        n.prunable()
+            && (!n.key.starts_with(RELEASE_PR_COMPLETION_PREFIX)
+                || self.root.parent().is_some_and(|home| {
+                    crate::release_watch::completion_marker(home, &n.id).is_file()
+                }))
+    }
+
     /// Bound retained history without evicting pending deliveries.
     fn prune(&self) {
         let mut all = self.all();
@@ -555,12 +563,12 @@ impl Notices {
                 .cmp(&a.keep_rank())
                 .then_with(|| b.last_at.cmp(&a.last_at))
         });
-        for n in all.into_iter().skip(CAP).filter(Notice::prunable) {
+        for n in all.into_iter().skip(CAP).filter(|n| self.can_prune(n)) {
             // A producer can reopen a cause between the directory scan and
             // eviction. Only remove it if it is still history under its lock.
             let _ = self.locked(&n.id, || {
                 let current = self.get(&n.id)?;
-                if current.prunable() {
+                if self.can_prune(&current) {
                     std::fs::remove_file(self.path_of(&n.id))?;
                 }
                 Ok(())
@@ -1134,6 +1142,30 @@ mod tests {
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].count, 5);
         assert!(all[0].pending());
+    }
+
+    #[test]
+    fn release_completion_outbox_receipt_survives_pruning_until_marked() {
+        let (d, s) = store();
+        let completion = s
+            .raise(Notice::info(
+                "release-pr-completion:github.com/o/r#7",
+                "Release PR o/r#7 merged",
+            ))
+            .unwrap();
+        s.update(&completion.id, Notice::acknowledge).unwrap();
+        for i in 0..CAP {
+            s.put(&Notice::info(&format!("pending:{i}"), "pending"))
+                .unwrap();
+        }
+        s.prune();
+        assert!(s.get(&completion.id).is_ok());
+
+        let marker = crate::release_watch::completion_marker(d.path(), &completion.id);
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(marker, []).unwrap();
+        s.prune();
+        assert!(s.get_if_present(&completion.id).unwrap().is_none());
     }
 
     #[test]
