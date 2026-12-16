@@ -769,7 +769,7 @@ enum TalkCmd {
     },
     /// Stop a Goal of any conversation, open or closed, from the owner's terminal.
     #[command(
-        long_about = "Stop one saved Goal of an existing chat on the owner's authority, from the owner's trusted local terminal and private MAGI_HOME. Unavailable inside a magi seat or worker. Idempotent: an already stopped Goal is reported, not changed. Goal ids are shown in the chat view; a wrong id is answered with the ids that chat has."
+        long_about = "Stop one saved Goal of an existing chat on the owner's authority, with the owner's private MAGI_HOME. Usable from the owner's terminal or a chat seat acting on an owner request; refused inside task seats and workers. Idempotent: an already stopped Goal is reported, not changed. Goal ids are shown in the chat view; a wrong id is answered with the ids that chat has."
     )]
     GoalStop {
         /// Full conversation ID from talk list.
