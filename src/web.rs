@@ -5508,13 +5508,16 @@ fn read_owner_goal(reader: impl std::io::Read) -> bool {
 
 fn page_ids(ui: &Ui, talks: bool, q: PageQuery) -> ApiResult<(Vec<String>, Option<String>)> {
     page_ids_with(ui, talks, q, |ui, ids| {
-        // A conversation owing the owner a decision is listed with the open
-        // ones even when closed, so the Needs owner filter never depends on
-        // walking closed history.
+        // Keep unresolved decisions and manual holds visible even when their
+        // conversations are closed.
         let mut open = open_talk_ids(ui, ids);
         let inventory = chat_inventory(ui);
-        let owing = inventory.needs_owner();
-        open.extend(ids.iter().filter(|id| owing.contains(id.as_str())).cloned());
+        let triage = inventory.decisions_and_holds();
+        open.extend(
+            ids.iter()
+                .filter(|id| triage.contains(id.as_str()))
+                .cloned(),
+        );
         let mut goals = ui
             .monitor
             .closed_goal_index
@@ -9736,6 +9739,7 @@ async fn talk_sections(
             .map(|task| {
                 serde_json::json!({
                     "id": task.id, "title": task.title, "status_str": task.status.as_str(),
+                    "hold_reason": task.hold_reason,
                 })
             })
             .collect();

@@ -129,8 +129,10 @@ still-open legacy `land-approval` questions not mirrored by a native
 `filed_by_chat`, then `origin_chat`. A decision whose `repo` no longer matches
 its task (a superseded assignment) is skipped; items are counted by id, so
 several tasks or decisions aggregate once each. `derive` is pure, precedence:
-needs owner, attention, working, waiting, unknown (unattributable unreadable
-inquiry), closed, completed, idle. A goal contributes only through its saved
+decision needed, manual hold, attention, unknown (unattributable unreadable
+inquiry), working, waiting, closed, completed, idle. Manual holds show the
+recorded reason (also available in Linked tasks) and do not count as
+decisions. A goal contributes only through its saved
 state (`Owner` = owner, `Paused` = attention, `Runnable` = waiting); a bare or
 `Waiting` goal and a `Done` task alone are never activity or approval.
 
@@ -140,11 +142,10 @@ state (`Owner` = owner, `Paused` = attention, `Runnable` = waiting); a bare or
   keeps only the goal counts.
 - **Refresh.** `app.js` reloads the Chat list whenever queue, question or
   decision revisions move, not only `talks_rev`.
-- **Needs owner filter.** `page_ids` lists a chat owing a decision with the open
-  ones even when closed, so the client filter over loaded rows never depends on
-  walking closed history for decisions. Closed goal headers are bounded reads;
-  older layouts with goals after turns are classified when their row is loaded.
-  Selecting Needs owner automatically enumerates history through the existing
+- **Decisions & holds filter.** `page_ids` lists chats with pending decisions
+  or manual holds with the open ones even when closed. Closed goal headers are
+  bounded reads; older layouts with goals after turns are classified when their
+  row is loaded. Selecting the filter enumerates history through the existing
   paginated row endpoint, not through transcript requests or a cold header scan.
   The ordinary unfiltered initial list remains bounded.
 - **Display only.** Nothing here approves, resolves or controls anything; the
