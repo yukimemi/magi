@@ -1521,7 +1521,7 @@ pub struct Daemon {
     /// [`crate::release_watch`]). Progress is a change of head commit or of any
     /// check's verdict. A required check that stays red after the one rerun the
     /// watcher is allowed escalates at once, whatever this says. **Sixty by
-    /// default**; `0` turns the watcher off.
+    /// default**; `0` turns the watcher off, including Actions completion notices.
     pub release_stall_minutes: u64,
 }
 
@@ -2790,7 +2790,9 @@ impl Config {
              # Minutes a release-bump pull request (chore/release-v*) may sit with\n\
              # no new commit and no check changing state before `magi serve`\n\
              # notices and asks you. A failed check is rerun once on its own;\n\
-             # still red after that escalates at once. 0 turns the watcher off.\n\
+             # still red after that escalates at once. In Actions mode, watched\n\
+             # PRs also report once when merged or closed without merging.\n\
+             # 0 turns the watcher off, including completion notices.\n\
              # release_stall_minutes = 60\n\n\
              [release]\n\
              # actions (default) | local. \"local\" is for repositories whose GitHub\n\

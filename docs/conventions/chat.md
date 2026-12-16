@@ -209,6 +209,10 @@ facts in the outbox; they do not execute external commands.
 - The talk saves `notice:<stable-id>:<delivery-id>:<generation>` with its automatic
   draft, then the outbox saves the receipt. The persisted delivery id distinguishes
   recurrences after history pruning; legacy records retain their old receipt key.
+  Release PR completion instead uses `notice:release-pr-completion:<owner/repo>#<n>`
+  in `Talk::notified`, independent of outcome, delivery id and generation.
+  The release tag and URL are detail, not part of the key. A new completion
+  can reopen a closed chat, but a duplicate never does.
   Retries cannot spend a second turn. Queue
   all drafts before starting talks so reports per conversation coalesce.
   Unsent owner drafts are never started by a report.

@@ -54,6 +54,8 @@ pub enum Link {
     },
 }
 
+pub(crate) const RELEASE_PR_COMPLETION_PREFIX: &str = "release-pr-completion:";
+
 /// One thing the operator should know.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Notice {
@@ -65,6 +67,13 @@ pub struct Notice {
     pub severity: Severity,
     /// What happened.
     pub message: String,
+    /// Additional evidence kept separate from the fixed summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Last chat that accepted the notice, or the inherited destination of
+    /// a release-watch completion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<String>,
     /// Where it points, when it points anywhere.
     #[serde(default)]
     pub link: Option<Link>,
@@ -131,6 +140,8 @@ impl Notice {
             key: key.to_owned(),
             severity,
             message: message.into(),
+            detail: None,
+            chat: None,
             link: None,
             first_at: now,
             last_at: now,
@@ -274,6 +285,14 @@ impl Notice {
         self.key.starts_with("deputy:")
     }
 
+    fn prunable(&self) -> bool {
+        self.obsolete()
+            || (!self.pending()
+                // The active release watch needs the warning's delivery
+                // destination until it queues completion and retires the warning.
+                && (!self.key.starts_with("release-pr:") || self.dismissed_at.is_some()))
+    }
+
     /// Pruning order: obsolete, dismissed, read, then unread.
     fn keep_rank(&self) -> u8 {
         if self.obsolete() {
@@ -382,6 +401,19 @@ impl Notices {
             bail!("`{id}` is not a notification id");
         }
         read_path(&self.path_of(id))
+    }
+
+    pub(crate) fn get_if_present(&self, id: &str) -> Result<Option<Notice>> {
+        match self.get(id) {
+            Ok(notice) => Ok(Some(notice)),
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Run a read-modify-write of one notice under its lock file.
@@ -511,6 +543,14 @@ impl Notices {
         })
     }
 
+    fn can_prune(&self, n: &Notice) -> bool {
+        n.prunable()
+            && (!n.key.starts_with(RELEASE_PR_COMPLETION_PREFIX)
+                || self.root.parent().is_some_and(|home| {
+                    crate::release_watch::completion_marker(home, &n.id).is_file()
+                }))
+    }
+
     /// Bound retained history without evicting pending deliveries.
     fn prune(&self) {
         let mut all = self.all();
@@ -523,16 +563,12 @@ impl Notices {
                 .cmp(&a.keep_rank())
                 .then_with(|| b.last_at.cmp(&a.last_at))
         });
-        for n in all
-            .into_iter()
-            .skip(CAP)
-            .filter(|n| n.obsolete() || !n.pending())
-        {
+        for n in all.into_iter().skip(CAP).filter(|n| self.can_prune(n)) {
             // A producer can reopen a cause between the directory scan and
             // eviction. Only remove it if it is still history under its lock.
             let _ = self.locked(&n.id, || {
                 let current = self.get(&n.id)?;
-                if current.obsolete() || !current.pending() {
+                if self.can_prune(&current) {
                     std::fs::remove_file(self.path_of(&n.id))?;
                 }
                 Ok(())
@@ -1106,6 +1142,30 @@ mod tests {
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].count, 5);
         assert!(all[0].pending());
+    }
+
+    #[test]
+    fn release_completion_outbox_receipt_survives_pruning_until_marked() {
+        let (d, s) = store();
+        let completion = s
+            .raise(Notice::info(
+                "release-pr-completion:github.com/o/r#7",
+                "Release PR o/r#7 merged",
+            ))
+            .unwrap();
+        s.update(&completion.id, Notice::acknowledge).unwrap();
+        for i in 0..CAP {
+            s.put(&Notice::info(&format!("pending:{i}"), "pending"))
+                .unwrap();
+        }
+        s.prune();
+        assert!(s.get(&completion.id).is_ok());
+
+        let marker = crate::release_watch::completion_marker(d.path(), &completion.id);
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(marker, []).unwrap();
+        s.prune();
+        assert!(s.get_if_present(&completion.id).unwrap().is_none());
     }
 
     #[test]

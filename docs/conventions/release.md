@@ -165,12 +165,14 @@ new generation and retain the explicit `serve --config` layer.
   with `chore/release-v`, in the checkouts under `[repos] roots` plus the
   serve repo. The pending marker is not read, so a missing one changes
   nothing. A pull request that leaves the open list stays watched until
-  `land`'s lifecycle read confirms merged / closed; only then are its notice
-  dismissed, its question abandoned and its record deleted.
+  `land`'s lifecycle read confirms merged / closed; only then are its warning
+  dismissed, its question abandoned and its active record removed.
 - **`release_watch::decide` is pure.** An unreadable forge answer is
-  `Unknown`: nothing moves, not even the stall clock. It deliberately does not
-  reuse `land::rollup_verdict`, whose pending-anywhere rule would let another
-  run's pending job hide a failure; a failed check is judged by its own
+  `Unknown`: no action is taken and the stall clock does not move. A successful
+  open list still registers a new Actions watch even if its checks cannot be
+  read. The decision does not reuse `land::rollup_verdict`, whose
+  pending-anywhere rule would let another run's pending job hide a failure;
+  a failed check is judged by its own
   workflow run (`land::run_of`) being complete. A failure with no run id (an
   external status context) cannot be rerun and escalates once nothing is
   pending.
@@ -183,12 +185,29 @@ new generation and retain the explicit `serve --config` layer.
   believed (trade-off: a very slow flip costs one early question).
 - **Escalation is a notice plus a question**: still red after the rerun, or no
   new head / check state for `[daemon] release_stall_minutes` (default 60, `0`
-  turns the watcher off). The notice key is `release-pr:<owner/repo>#<n>` and
-  its text is fixed per stage (no counts, times or job names, so a poll never
-  relights it); job names and links ride in the question. The question uses
+  turns the watcher off). Watch records and warning keys distinguish forge
+  hosts. The notice text is fixed per stage (no counts, times or job names,
+  so a poll never relights it); job names and links ride in the question. The question uses
   `bump::NOTICE_NODE`, no run and no `cwd`, so `settle_run`, the waiter, the
   deputies and `notices::covers` ignore it (a test pins that), and it pages
   once, through the notice.
+- **An Actions watch reports its end once.** A tracked PR that merges or closes
+  without merging gets a short completion notice in the same chat as its earlier
+  reports. With no earlier report, or if the chat was deleted before delivery,
+  the operations chat is used. For older reports without a saved destination,
+  a pruned run does not prevent delivery to its existing task or run chat.
+  Completion is deduplicated per forge host and PR, including when the chat is
+  deleted after accepting the report. A damaged completion record is preserved
+  without resending; the watcher still retires the warning and question.
+  A merge includes the verified tag and release URL (or just the tag if only
+  that is visible). The tag must point to the merge commit or a descendant
+  with the same version of record, using `[release] version_files` from
+  `serve --config` when supplied. Otherwise the notice says the release is
+  pending, with no follow-up poll or notice. Only PRs seen open or already
+  recorded are eligible. An
+  answered `leave it` stays quiet even if the PR ends before the answer is
+  applied, and its application is recorded before the watch is retired.
+  Local mode keeps its existing release-success notice.
 - **The owner's choice is applied by the watcher on its next lap**, not by the
   daemon's task-bound action path: `rerun again` clears the failed runs'
   records for one more rerun, `hold` (and silence or an abandoned question)
