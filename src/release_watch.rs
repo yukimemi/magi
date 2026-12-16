@@ -1302,7 +1302,21 @@ impl Watcher {
             return Ok(());
         }
         let store = Notices::at(self.home.join("notifications"));
-        if store.get_if_present(&id)?.is_none() {
+        let missing = match store.get_if_present(&id) {
+            Ok(existing) => existing.is_none(),
+            Err(e)
+                if e.downcast_ref::<serde_json::Error>().is_some()
+                    || e.downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::InvalidData) =>
+            {
+                // The report may already have reached chat. Preserve the
+                // damaged record rather than risking a second delivery.
+                tracing::warn!("cannot recover completion for {pr} from its damaged record: {e:#}");
+                false
+            }
+            Err(e) => return Err(e),
+        };
+        if missing {
             let mut notice = Notice::info(&key, end.message(pr)).link(Link::Url {
                 url: st.url.clone(),
             });
@@ -2762,6 +2776,34 @@ mod tests {
         assert!(!store.get(&stage).unwrap().pending());
         assert!(!w.questions().get(&question).unwrap().status.open());
         assert!(w.stored().is_empty());
+    }
+
+    #[tokio::test]
+    async fn damaged_completion_record_does_not_keep_an_ended_watch_open_or_replay() {
+        for damaged in [b"{".as_slice(), &[0xff]] {
+            let (d, fake, w, question) = escalated().await;
+            let store = Notices::at(d.path().join("notifications"));
+            let stage = notices::id_of(&notice_key("o/r#7"));
+            let completion = notices::id_of(&completion_key("github.com", "o/r#7"));
+            let path = store.root().join(format!("{completion}.json"));
+            std::fs::write(&path, damaged).unwrap();
+            *fake.snap.lock().unwrap() = Some(snap(PrLifecycle::Merged, "h1", vec![]));
+            *fake.unlisted.lock().unwrap() = true;
+
+            w.lap(&[], 3600, 5000, &|| false).await;
+
+            assert_eq!(std::fs::read(&path).unwrap(), damaged);
+            assert!(!store.get(&stage).unwrap().pending());
+            assert!(!w.questions().get(&question).unwrap().status.open());
+            assert!(w.stored().is_empty());
+
+            std::fs::remove_file(&path).unwrap();
+            let restarted = Watcher::new(Box::new(fake), d.path().to_path_buf());
+            restarted
+                .watch(d.path(), URL, true, 3600, 5100, &|| false)
+                .await;
+            assert!(store.get_if_present(&completion).unwrap().is_none());
+        }
     }
 
     #[tokio::test]

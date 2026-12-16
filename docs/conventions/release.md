@@ -196,8 +196,9 @@ new generation and retain the explicit `serve --config` layer.
   reports. With no earlier report, or if the chat was deleted before delivery,
   the operations chat is used. For older reports without a saved destination,
   a pruned run does not prevent delivery to its existing task or run chat.
-  Completion is deduplicated per forge host and
-  PR, including when the chat is deleted after accepting the report.
+  Completion is deduplicated per forge host and PR, including when the chat is
+  deleted after accepting the report. A damaged completion record is preserved
+  without resending; the watcher still retires the warning and question.
   A merge includes the verified tag and release URL (or just the tag if only
   that is visible). The tag must point to the merge commit or a descendant
   with the same version of record, using `[release] version_files` from
