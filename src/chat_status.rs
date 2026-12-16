@@ -22,8 +22,10 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
-    /// An unresolved owner decision or an explicit owner wait / manual hold.
+    /// An unresolved owner decision.
     NeedsOwner,
+    /// A task is held until the operator chooses to resume it.
+    OnHold,
     /// A failure or a decision effect that needs reconciliation.
     NeedsAttention,
     /// Evidence is unreadable or incomplete; nothing is assumed.
@@ -188,6 +190,7 @@ struct Item {
 #[derive(Debug, Clone, Default)]
 pub struct Evidence {
     owner: Vec<Item>,
+    holds: Vec<Item>,
     attention: Vec<Item>,
     working: Vec<Item>,
     waiting: Vec<Item>,
@@ -217,11 +220,11 @@ fn short(id: &str) -> &str {
 }
 
 impl Inventory {
-    /// Chats with an unresolved owner decision, whatever their open state.
-    pub fn needs_owner(&self) -> HashSet<&str> {
+    /// Chats with a pending decision or an operator hold, even when closed.
+    pub(crate) fn decisions_and_holds(&self) -> HashSet<&str> {
         self.chats
             .iter()
-            .filter(|(_, e)| !e.owner.is_empty())
+            .filter(|(_, e)| !e.owner.is_empty() || !e.holds.is_empty())
             .map(|(id, _)| id.as_str())
             .collect()
     }
@@ -441,7 +444,16 @@ impl Inventory {
                 TaskStatus::Queued | TaskStatus::Parked => ev.waiting.push(reason("queued")),
                 TaskStatus::Blocked => ev.waiting.push(reason("blocked")),
                 TaskStatus::Failed => ev.attention.push(reason("failed")),
-                TaskStatus::Held if task.operator_held() => ev.owner.push(reason("on hold")),
+                TaskStatus::Held if task.operator_held() => ev.holds.push(Item {
+                    reason: task
+                        .hold_reason
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|reason| !reason.is_empty())
+                        .unwrap_or("No hold reason recorded")
+                        .to_owned(),
+                    link: link.clone(),
+                }),
                 TaskStatus::Held
                     if task.has_disk_capacity_cause()
                         || task
@@ -485,7 +497,7 @@ fn pick(items: &[Item], label: &str) -> (String, Option<Link>) {
     (reason, first.and_then(|i| i.link.clone()))
 }
 
-/// Pure status decision. Precedence: needs owner, attention / unknown,
+/// Pure status decision. Precedence: needs owner, on hold, attention / unknown,
 /// working, waiting, closed, completed, idle.
 pub fn derive(
     open: bool,
@@ -516,6 +528,10 @@ pub fn derive(
             reason
         };
         return status(Kind::NeedsOwner, reason, owner, link);
+    }
+    if !ev.holds.is_empty() {
+        let (reason, link) = pick(&ev.holds, "tasks on hold");
+        return status(Kind::OnHold, reason, 0, link);
     }
     if !ev.attention.is_empty() || goals.paused > 0 {
         let (reason, link) = if ev.attention.is_empty() {
@@ -686,7 +702,8 @@ mod tests {
         let home = tempfile::TempDir::new().unwrap();
         let outbox = Outbox::at(home.path());
         let a = task("chat-a", "/repo", TaskStatus::Running);
-        let b = task("chat-a", "/repo", TaskStatus::Done);
+        let mut b = task("chat-a", "/repo", TaskStatus::Done);
+        b.hold_manual(Some("stopped by the owner".into()));
         let moved = task("chat-b", "/new", TaskStatus::Queued);
         outbox.file(&a, None, "s".into(), "one", "d").unwrap();
         outbox.file(&b, None, "s".into(), "two", "d").unwrap();
@@ -705,9 +722,22 @@ mod tests {
         let s = inv.status_of("chat-a", false, Goals::default(), false);
         assert_eq!((s.kind, s.owner_count), (Kind::NeedsOwner, 2), "{s:?}");
         assert_eq!(s.link.unwrap().kind, "decision");
-        assert!(inv.needs_owner().contains("chat-a"));
+        assert!(inv.decisions_and_holds().contains("chat-a"));
         let other = inv.status_of("chat-b", true, Goals::default(), false);
         assert_eq!(other.kind, Kind::Waiting, "{other:?}");
+    }
+
+    #[test]
+    fn closed_chat_with_manual_hold_stays_in_triage_without_owing_a_decision() {
+        let home = tempfile::TempDir::new().unwrap();
+        let mut held = task("held", "/repo", TaskStatus::Queued);
+        held.hold_manual(None);
+        let inv = Inventory::collect(home.path(), std::slice::from_ref(&held), &[]);
+        let s = inv.status_of("held", false, Goals::default(), false);
+        assert_eq!((s.kind, s.owner_count), (Kind::OnHold, 0));
+        assert_eq!(s.reason, "No hold reason recorded");
+        assert_eq!(s.link.unwrap().id, held.id);
+        assert!(inv.decisions_and_holds().contains("held"));
     }
 
     #[test]

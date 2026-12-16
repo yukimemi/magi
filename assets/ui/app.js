@@ -7549,7 +7549,8 @@ function createTalkCard() {
 /* Server-derived triage state. Words and a glyph carry the meaning; colour only
    reinforces it. Unknown is a state of its own, never rendered as idle. */
 const TALK_STATE = {
-  needs_owner: { label: "Needs owner", icon: "!", tone: "rust" },
+  needs_owner: { label: "Decision needed", icon: "!", tone: "rust" },
+  on_hold: { label: "On hold", icon: "Ⅱ", tone: "gold" },
   needs_attention: { label: "Needs attention", icon: "▲", tone: "rust" },
   unknown: { label: "Unknown", icon: "?", tone: "gold" },
   working: { label: "Working", icon: "●", tone: "blue" },
@@ -7562,6 +7563,10 @@ function talkState(talk) {
   const st = talk.chat_status;
   const known = st && TALK_STATE[st.kind];
   return known ? { ...st, ...known } : { kind: "unknown", ...TALK_STATE.unknown, reason: "status unavailable", owner_count: 0 };
+}
+function talkNeedsTriage(talk) {
+  const kind = talk.chat_status?.kind;
+  return kind === "needs_owner" || kind === "on_hold";
 }
 function talkStateHref(link) {
   if (!link || typeof link.id !== "string" || !link.id) return null;
@@ -7592,7 +7597,7 @@ function renderTalkState(r, talk) {
   setText(r.stateReason, st.reason || "");
   show(r.stateReason, Boolean(st.reason));
   setAttr(r.state, "aria-label", `${st.label}${count}${st.reason ? `: ${st.reason}` : ""}`);
-  const href = (st.kind === "needs_owner" || st.kind === "needs_attention") ? talkStateHref(st.link) : null;
+  const href = (talkNeedsTriage(talk) || st.kind === "needs_attention") ? talkStateHref(st.link) : null;
   show(r.stateLink, Boolean(href) && href !== talkStateHref(talk.purpose?.link));
   if (href) {
     setAttr(r.stateLink, "href", href);
@@ -7671,7 +7676,7 @@ function renderTalks() {
   const ownerToggle = $("talks-owner-only");
   if (ownerToggle && typeof ownerToggle.setAttribute === "function") {
     ownerToggle.setAttribute("aria-pressed", String(ownerOnly));
-    const owing = (talks || []).filter((t) => talkState(t).kind === "needs_owner").length;
+    const owing = (talks || []).filter(talkNeedsTriage).length;
     setText($("talks-owner-count"), owing ? String(owing) : "");
     show($("talks-owner-count"), owing > 0);
   }
@@ -7689,7 +7694,7 @@ function renderTalks() {
   }
 
   const hasOlder = typeof talksNext === "string" && talksNext !== "";
-  const ownerTalks = ownerOnly ? talks.filter((t) => talkState(t).kind === "needs_owner") : talks;
+  const ownerTalks = ownerOnly ? talks.filter(talkNeedsTriage) : talks;
   const unreadTalks = unreadOnly ? ownerTalks.filter((t) => talkUnreadCount(t) > 0) : ownerTalks;
   show($("talks-empty"), talks.length === 0);
   /* The box only makes sense once there is a conversation to search. While
@@ -7718,8 +7723,8 @@ function renderTalks() {
   if (unreadEmpty) {
     setText(
       $("talks-unread-empty-text"),
-      ownerOnly && hasOlder ? "Searching older conversations for owner decisions…" :
-      ownerOnly && !unreadOnly ? "No conversations need your decision." : searching
+      ownerOnly && hasOlder ? "Searching older conversations for decisions and holds…" :
+      ownerOnly && !unreadOnly ? "No conversations with pending decisions or manual holds." : searching
         ? "No unread conversations match this search."
         : hasOlder
           ? "No unread conversations among loaded conversations. Older conversations are not loaded yet."
@@ -8213,8 +8218,9 @@ function createTalkTaskRow() {
   const chipSlot = el("span");
   const title = el("span");
   const link = el("a", { class: "talk-task-link" }, chipSlot, title);
-  const row = el("li", {}, link);
-  row.refs = { link, chipSlot, title };
+  const reason = el("p", { class: "talk-state-reason" });
+  const row = el("li", {}, link, reason);
+  row.refs = { link, chipSlot, title, reason };
   return row;
 }
 
@@ -8223,6 +8229,9 @@ function updateTalkTaskRow(row, task) {
   const status = String(task.status_str || task.status || "");
   setChip(r.chipSlot, status, TASK_STATUS);
   setText(r.title, `${task.title || task.id} · ${shortId(task.id)}`);
+  const reason = status === "held" ? task.hold_reason?.trim() : "";
+  setText(r.reason, reason ? `Hold reason: ${reason}` : "");
+  show(r.reason, Boolean(reason));
   /* Every row opens the task detail page, whether or not a run exists yet:
      it reaches all of the task's attempts and runs, and its target does not
      change as the task progresses. task.id is immutable, so writing the href

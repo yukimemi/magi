@@ -461,7 +461,7 @@ async fn pages_render_with_visible_titles_and_no_console_errors() {
         talk::record(&mut t, &talks, text, Vec::new()).expect("seed turn");
         talk_ids.push(t.id.clone());
     }
-    // One conversation owes the owner a decision; the others owe nothing.
+    // A live decision, a manual stop, and an idle chat are different cases.
     let mut owed = Task::new(
         "Pick a storage engine".into(),
         "decide".into(),
@@ -473,6 +473,15 @@ async fn pages_render_with_visible_titles_and_no_console_errors() {
     magi::task_inquiry::Outbox::at(&home)
         .file(&owed, None, "test".into(), "Pick a database", "details")
         .expect("seed decision");
+    let mut held = Task::new(
+        "Review keyboard shortcuts".into(),
+        "review".into(),
+        fx.repo.clone(),
+        Source::Human,
+    );
+    held.chat = Some(talk_ids[2].clone());
+    held.hold_manual(Some("stopped by the owner".into()));
+    queue.put(&mut held).expect("seed manual hold");
 
     // --- serve on an OS-chosen port ---------------------------------------
     let base = serve(&home, queue, talks, runs_root, &fx.repo).await;
@@ -555,6 +564,7 @@ async fn pages_render_with_visible_titles_and_no_console_errors() {
                         "JSON.stringify([...document.querySelectorAll('#talks-list li')].map(li => ({ \
                            id: li.querySelector('a.card').dataset.talkId, \
                            label: li.querySelector('.talk-state-label').textContent, \
+                           reason: li.querySelector('.talk-state-reason').innerText, \
                            visible: li.querySelector('.talk-state').getClientRects().length > 0, \
                            width: li.querySelector('.talk-state').getBoundingClientRect().right \
                              <= document.documentElement.clientWidth })))",
@@ -567,7 +577,10 @@ async fn pages_render_with_visible_titles_and_no_console_errors() {
                     let id = st["id"].as_str().unwrap_or("");
                     let label = st["label"].as_str().unwrap_or("");
                     let want = if id == talk_ids[1] {
-                        "Needs owner"
+                        "Decision needed"
+                    } else if id == talk_ids[2] {
+                        assert_eq!(st["reason"], "stopped by the owner", "{tag}");
+                        "On hold"
                     } else {
                         "Idle"
                     };
@@ -581,6 +594,58 @@ async fn pages_render_with_visible_titles_and_no_console_errors() {
                 if states.len() < talk_ids.len() {
                     failures.push(format!("{tag}: only {} status badges", states.len()));
                 }
+                browser
+                    .eval(&page, "document.getElementById('talks-owner-only').click()")
+                    .await
+                    .expect("filter decisions and holds");
+                browser
+                    .wait_for(
+                        &page,
+                        &format!(
+                            "document.querySelectorAll('#talks-list li').length === 2 && \
+                             !!document.querySelector('[data-talk-id=\"{}\"]') && \
+                             !!document.querySelector('[data-talk-id=\"{}\"]')",
+                            talk_ids[1], talk_ids[2]
+                        ),
+                        Duration::from_secs(10),
+                    )
+                    .await
+                    .expect("decision and hold stay visible; idle is filtered out");
+                browser
+                    .eval(
+                        &page,
+                        &format!(
+                            "document.querySelector('[data-talk-id=\"{}\"]').click()",
+                            talk_ids[2]
+                        ),
+                    )
+                    .await
+                    .expect("open held conversation");
+                browser
+                    .wait_for(
+                        &page,
+                        "!document.getElementById('talk-task-progress-open').hidden",
+                        Duration::from_secs(10),
+                    )
+                    .await
+                    .expect("linked tasks loaded");
+                browser
+                    .eval(
+                        &page,
+                        "document.getElementById('talk-task-progress-open').click()",
+                    )
+                    .await
+                    .expect("expand linked tasks");
+                browser
+                    .wait_for(
+                        &page,
+                        "document.querySelector('#talk-tasks .talk-state-reason')?.innerText \
+                         === 'Hold reason: stopped by the owner' && \
+                         document.querySelector('#talk-tasks .talk-state-reason').getClientRects().length > 0",
+                        Duration::from_secs(10),
+                    )
+                    .await
+                    .expect("hold reason visible in conversation");
             }
 
             let rows = out["rows"].as_u64().unwrap_or(0);
