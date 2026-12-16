@@ -665,7 +665,7 @@ pub(crate) trait ReleaseForge: Send + Sync {
         &'a self,
         _repo: &'a Path,
         _url: &'a str,
-        _cfg: &'a crate::config::Config,
+        _files: &'a [crate::config::VersionFile],
     ) -> Fut<'a, Option<VisibleRelease>> {
         Box::pin(async { None })
     }
@@ -717,7 +717,7 @@ async fn release_probe(
     repo: &Path,
     url: &str,
     commit: &str,
-    cfg: &crate::config::Config,
+    files: &[crate::config::VersionFile],
 ) -> Option<VisibleRelease> {
     let (_, rest) = url.split_once("://")?;
     let (host, path) = rest.split_once('/')?;
@@ -740,7 +740,7 @@ async fn release_probe(
             out.ok.then_some(out.stdout)
         }
     };
-    visible_release_at(commit, &cfg.release.version_files, api).await
+    visible_release_at(commit, files, api).await
 }
 
 async fn visible_release_at<F: Future<Output = Option<String>>>(
@@ -866,11 +866,11 @@ impl ReleaseForge for GhForge {
         &'a self,
         repo: &'a Path,
         url: &'a str,
-        cfg: &'a crate::config::Config,
+        files: &'a [crate::config::VersionFile],
     ) -> Fut<'a, Option<VisibleRelease>> {
         Box::pin(async move {
             let commit = self.info(repo, url).await.ok()?.merge_commit?;
-            release_probe(repo, url, &commit, cfg).await
+            release_probe(repo, url, &commit, files).await
         })
     }
 
@@ -907,15 +907,30 @@ impl ReleaseForge for GhForge {
     }
 }
 
-/// The watcher: a forge, a magi home, and nothing else.
+/// The watcher and its release evidence configuration.
 pub(crate) struct Watcher {
     forge: Box<dyn ReleaseForge>,
     home: PathBuf,
+    explicit_version_files: Option<Vec<crate::config::VersionFile>>,
 }
 
 impl Watcher {
     pub(crate) fn new(forge: Box<dyn ReleaseForge>, home: PathBuf) -> Self {
-        Self { forge, home }
+        Self {
+            forge,
+            home,
+            explicit_version_files: None,
+        }
+    }
+
+    /// An explicit serve layer replaces discovery for release evidence only.
+    /// Per-repository mode and merge approval are unchanged.
+    pub(crate) fn with_version_files(
+        mut self,
+        files: Option<Vec<crate::config::VersionFile>>,
+    ) -> Self {
+        self.explicit_version_files = files;
+        self
     }
 
     fn dir(&self) -> PathBuf {
@@ -1289,8 +1304,12 @@ impl Watcher {
                 notice.related_run = stage.related_run;
             }
             if end == Completion::Merged {
-                let published = match cfg {
-                    Some(cfg) => self.forge.visible_release(repo, &st.url, cfg).await,
+                let files = self
+                    .explicit_version_files
+                    .as_deref()
+                    .or_else(|| cfg.map(|cfg| cfg.release.version_files.as_slice()));
+                let published = match files {
+                    Some(files) => self.forge.visible_release(repo, &st.url, files).await,
                     None => None,
                 };
                 notice.detail = Some(published.map_or_else(
@@ -2139,8 +2158,19 @@ mod tests {
             &'a self,
             _: &'a Path,
             _: &'a str,
-            _: &'a crate::config::Config,
+            files: &'a [crate::config::VersionFile],
         ) -> Fut<'a, Option<VisibleRelease>> {
+            if !files.is_empty() {
+                return Box::pin(visible_release_at("merge", files, |endpoint, raw| {
+                    std::future::ready(match (endpoint.as_str(), raw) {
+                        ("contents/VERSION?ref=merge", true) => Some("2.3.4\n".into()),
+                        ("git/ref/tags/v2.3.4", false) => {
+                            Some(r#"{"object":{"type":"commit","sha":"merge"}}"#.into())
+                        }
+                        _ => None,
+                    })
+                }));
+            }
             let release = self
                 .visible_tag
                 .lock()
@@ -2565,6 +2595,26 @@ mod tests {
         assert!(w.questions().list().iter().all(|q| !q.status.open()));
         assert!(w.stored().is_empty());
         assert!(fake.merges.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn completion_uses_the_version_file_from_the_explicit_serve_layer() {
+        let (d, fake, w) = rig();
+        let home = d.path();
+        let path = home.join("explicit.toml");
+        std::fs::write(
+            &path,
+            "[release]\nversion_files = [{ path = \"VERSION\", kind = \"semver\" }]\n",
+        )
+        .unwrap();
+        let (cfg, _) = crate::config::Config::discover(home, Some(&path)).unwrap();
+        let w = w.with_version_files(Some(cfg.release.version_files));
+        *fake.snap.lock().unwrap() = Some(snap(PrLifecycle::Merged, "h1", vec![]));
+
+        w.lap(&[home.to_owned()], 3600, 5000, &|| false).await;
+
+        let reports = Notices::at(home.join("notifications")).all();
+        assert_eq!(reports[0].detail.as_deref(), Some("Release tag: v2.3.4"));
     }
 
     #[tokio::test]

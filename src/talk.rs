@@ -1181,11 +1181,13 @@ impl Talks {
             #[serde(default)]
             notified: Vec<String>,
         }
-        let keys: NoticeKeys = serde_json::from_slice(&std::fs::read(&path)?)?;
-        receipts.extend(keys.notified.into_iter().filter(|key| {
-            key.strip_prefix("notice:")
-                .is_some_and(|key| key.starts_with(crate::notices::RELEASE_PR_COMPLETION_PREFIX))
-        }));
+        if let Ok(keys) = serde_json::from_slice::<NoticeKeys>(&std::fs::read(&path)?) {
+            receipts.extend(keys.notified.into_iter().filter(|key| {
+                key.strip_prefix("notice:").is_some_and(|key| {
+                    key.starts_with(crate::notices::RELEASE_PR_COMPLETION_PREFIX)
+                })
+            }));
+        }
         receipts.sort_unstable();
         receipts.dedup();
         let marker = path.with_extension("deleted");
@@ -8134,6 +8136,29 @@ mod tests {
             .expect_err("unknown id refused");
         assert!(err.to_string().contains("no talk matches"), "{err}");
         let _ = &cfg; // config kept only to build the agent above
+    }
+
+    #[test]
+    fn removing_a_malformed_talk_preserves_earlier_deletion_receipts() {
+        let (_tmp, talks) = store();
+        let id = "notice-operations";
+        let path = talks.path_of(id);
+        std::fs::create_dir_all(talks.root()).unwrap();
+        std::fs::write(&path, "{").unwrap();
+        let keys = vec!["notice:release-pr-completion:github.com/o/r#7".to_owned()];
+        std::fs::write(
+            path.with_extension("deleted"),
+            serde_json::to_vec(&keys).unwrap(),
+        )
+        .unwrap();
+        let artifacts = talks.artifacts_of(id);
+        std::fs::create_dir_all(&artifacts).unwrap();
+
+        talks.remove(id).unwrap();
+
+        assert!(talks.missing(id));
+        assert!(!artifacts.exists());
+        assert_eq!(talks.deleted_notice_keys(id).unwrap(), keys);
     }
 
     #[tokio::test]

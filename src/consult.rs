@@ -474,6 +474,7 @@ pub async fn run_service_worker(home: &std::path::Path, payload: serde_json::Val
                         Box::new(crate::release_watch::GhForge),
                         home.to_path_buf(),
                     )
+                    .with_version_files(request.explicit_config.map(|_| cfg.release.version_files))
                     .lap(
                         &repos,
                         (minutes as i64).saturating_mul(60),

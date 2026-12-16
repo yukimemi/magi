@@ -194,10 +194,13 @@ new generation and retain the explicit `serve --config` layer.
 - **An Actions watch reports its end once.** A tracked PR that merges or closes
   without merging gets a short completion notice in the same chat as its earlier
   reports. With no earlier report, or if the chat was deleted before delivery,
-  the operations chat is used. Completion is deduplicated per forge host and
+  the operations chat is used. For older reports without a saved destination,
+  a pruned run does not prevent delivery to its existing task or run chat.
+  Completion is deduplicated per forge host and
   PR, including when the chat is deleted after accepting the report.
   A merge includes the verified tag and release URL (or just the tag if only
-  that is visible); otherwise it says the release is pending, with no follow-up
+  that is visible), using `[release] version_files` from `serve --config` when
+  supplied. Otherwise it says the release is pending, with no follow-up
   poll or notice. Only PRs seen open or already recorded are eligible. An
   answered `leave it` stays quiet even if the PR ends before the answer is
   applied, and its application is recorded before the watch is retired.

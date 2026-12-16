@@ -165,10 +165,17 @@ fn reconcile(n: &Notice, queue: &Queue, talks: &Talks, home: &Path, repo: &Path)
         return acknowledge(&store, n, None, None);
     }
     let run = run_of(n).map(|id| read_run(home, id)).transpose();
-    let run = if pinned.is_some() {
-        run.unwrap_or_default()
-    } else {
-        run?
+    let run = match run {
+        Ok(run) => run,
+        Err(_) if pinned.is_some() => None,
+        Err(e)
+            if completion
+                && e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            None
+        }
+        Err(e) => return Err(e),
     };
     if n.key.starts_with("merged-unrecorded:")
         && let (Some(id), Some(run)) = (run_of(n), run.as_ref())
@@ -219,11 +226,20 @@ fn reconcile(n: &Notice, queue: &Queue, talks: &Talks, home: &Path, repo: &Path)
     } else if let Some(task) = task {
         crate::task_chat::destination(queue, talks, &task.id)?.1
     } else if let Some(id) = run_of(n) {
-        let repo = run
-            .as_ref()
-            .and_then(|r| r["repo"].as_str())
-            .context("run has no repository")?;
-        crate::task_chat::destination_in(talks, Path::new(repo), &format!("notice-run-{id}"))?
+        let chat_id = format!("notice-run-{id}");
+        if completion && run.is_none() {
+            if talks.missing(&chat_id) {
+                operations()?
+            } else {
+                talks.get(&chat_id)?
+            }
+        } else {
+            let repo = run
+                .as_ref()
+                .and_then(|r| r["repo"].as_str())
+                .context("run has no repository")?;
+            crate::task_chat::destination_in(talks, Path::new(repo), &chat_id)?
+        }
     } else {
         operations()?
     };
@@ -447,6 +463,65 @@ mod tests {
                 .is_empty()
         );
         assert!(!store.get(&pending.id).unwrap().pending());
+    }
+
+    #[test]
+    fn completion_from_a_legacy_warning_survives_run_pruning() {
+        for destination in ["run chat", "task chat", "operations"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path();
+            let queue = Queue::at(home.join("queue"));
+            let talks = Talks::at(home.join("talks"));
+            let store = Notices::at(home.join("notifications"));
+            let ops = "notice-operations";
+            let linked = "notice-run-pruned";
+            seed_chat(&talks, home, ops);
+            let expected = match destination {
+                "run chat" => {
+                    seed_chat(&talks, home, linked);
+                    linked
+                }
+                "task chat" => {
+                    let mut task = Task::new(
+                        "release".into(),
+                        "release".into(),
+                        home.into(),
+                        crate::queue::Source::Human,
+                    );
+                    task.runs.push("pruned".into());
+                    task.chat = Some("linked-task".into());
+                    queue.put(&mut task).unwrap();
+                    seed_chat(&talks, home, "linked-task");
+                    "linked-task"
+                }
+                _ => ops,
+            };
+            let notice = Notice::info(
+                "release-pr-completion:github.com/o/r#7",
+                "Release PR o/r#7 merged",
+            )
+            .for_run(Some("pruned".into()));
+            let id = store.raise(notice).unwrap().id;
+            let run = home.join("runs/pruned");
+            std::fs::create_dir_all(&run).unwrap();
+            std::fs::write(run.join("run.json"), "{").unwrap();
+            sweep(&queue, &talks, home, home);
+            assert!(store.get(&id).unwrap().pending(), "{destination}");
+            assert!(talks.get(expected).unwrap().pending_messages.is_empty());
+            std::fs::remove_file(run.join("run.json")).unwrap();
+
+            sweep(&queue, &talks, home, home);
+            sweep(&queue, &talks, home, home);
+            assert!(!store.get(&id).unwrap().pending(), "{destination}");
+            assert!(
+                talks
+                    .get(expected)
+                    .unwrap()
+                    .pending
+                    .contains("Release PR o/r#7 merged")
+            );
+            assert_eq!(talks.get(expected).unwrap().pending_messages.len(), 1);
+        }
     }
 
     #[test]
