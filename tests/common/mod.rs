@@ -803,6 +803,7 @@ fn configure_git_identity(repo: &Path) {
 pub fn fixture(home: HomeGuard, judges: Judges, require_fix: bool) -> Fixture {
     // Pin and verify the matching CLI binary before creating any fixture state.
     let _ = cli::magi_executable();
+    magi::test_root::note_if_ambient("test fixtures");
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo = tmp.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();

@@ -2735,7 +2735,7 @@ mod tests {
             "PATH",
             crate::build_target::command::standalone_fixture_path().unwrap(),
         );
-        for key in ["HOME", "RUSTUP_HOME"] {
+        for key in ["HOME", "RUSTUP_HOME", "TMP", "TEMP", "TMPDIR"] {
             if let Some(value) = std::env::var_os(key) {
                 cargo.env(key, value);
             }
@@ -2838,8 +2838,19 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn relative_admission_home_matches_absolute_home_and_retains_symlink_checks() {
-        let temp = tempfile::tempdir_in(".").unwrap();
-        let home = PathBuf::from(temp.path().file_name().unwrap()).join("state");
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let absolute = temp.path().canonicalize().unwrap();
+        let common = cwd
+            .ancestors()
+            .find(|ancestor| absolute.starts_with(ancestor))
+            .unwrap();
+        let mut home = PathBuf::new();
+        for _ in cwd.strip_prefix(common).unwrap().components() {
+            home.push("..");
+        }
+        home.push(absolute.strip_prefix(common).unwrap());
+        home.push("state");
         assert!(home.is_relative());
         let paths = vec![std::env::current_dir().unwrap()];
         let gib = 1024 * 1024 * 1024;
@@ -2949,7 +2960,7 @@ mod tests {
             "PATH",
             crate::build_target::command::standalone_fixture_path().unwrap(),
         );
-        for key in ["HOME", "RUSTUP_HOME"] {
+        for key in ["HOME", "RUSTUP_HOME", "TMP", "TEMP", "TMPDIR"] {
             if let Some(value) = std::env::var_os(key) {
                 cargo.env(key, value);
             }
