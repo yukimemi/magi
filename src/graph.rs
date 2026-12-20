@@ -15467,12 +15467,8 @@ async fn verify_fold_worktree_status(path: &Path, confirmed_merge: bool) -> Resu
         ],
     )
     .await?;
-    if status.is_empty() {
-        return if confirmed_merge {
-            ensure_fold_index_visible(path).await
-        } else {
-            Ok(())
-        };
+    if status.is_empty() && !confirmed_merge {
+        return Ok(());
     }
 
     if confirmed_merge
@@ -15482,6 +15478,7 @@ async fn verify_fold_worktree_status(path: &Path, confirmed_merge: bool) -> Resu
     {
         ensure_fold_index_visible(path).await?;
         let mut safe = true;
+        let mut inspected_parents = BTreeSet::new();
         for entry in status.split_terminator('\0') {
             let entry = &entry[3..];
             let relative = Path::new(entry.trim_end_matches('/'));
@@ -15490,13 +15487,14 @@ async fn verify_fold_worktree_status(path: &Path, confirmed_merge: bool) -> Resu
                 || !relative
                     .components()
                     .all(|c| matches!(c, std::path::Component::Normal(_)))
+                || ignored_fold_path_has_bare_ancestor(path, relative, &mut inspected_parents)?
                 || !ignored_fold_path_is_disposable(path.join(relative)).await?
             {
                 safe = false;
                 break;
             }
         }
-        if safe {
+        if safe && fold_tracked_contents_match(path, &[]).await? {
             return Ok(());
         }
     }
@@ -15521,6 +15519,30 @@ async fn ensure_fold_index_visible(path: &Path) -> Result<()> {
         path.display()
     );
     Ok(())
+}
+
+fn ignored_fold_path_has_bare_ancestor<'a>(
+    root: &Path,
+    relative: &'a Path,
+    inspected: &mut BTreeSet<&'a Path>,
+) -> Result<bool> {
+    // A rule like `scratch/recovery.git/*` makes status list the
+    // administrative entries individually, not their common parent.
+    for parent in relative.ancestors().skip(1) {
+        if parent.as_os_str().is_empty() || !inspected.insert(parent) {
+            break;
+        }
+        let dir = root.join(parent);
+        let exists = |name| match std::fs::symlink_metadata(dir.join(name)) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        };
+        if exists("HEAD")? && exists("objects")? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 async fn ignored_fold_path_is_disposable(path: PathBuf) -> Result<bool> {
@@ -15654,14 +15676,66 @@ async fn nested_fold_checkout_is_clean(repo: &Path) -> Result<bool> {
     for value in &filters {
         args.extend(["-c", value.as_str()]);
     }
-    args.extend([
+    let mut status_args = args.clone();
+    status_args.extend([
         "status",
         "--porcelain=v1",
         "--ignore-submodules=all",
         "--untracked-files=all",
         "--ignored",
     ]);
-    Ok(git::git(repo, &args).await?.is_empty())
+    Ok(git::git(repo, &status_args).await?.is_empty()
+        && fold_tracked_contents_match(repo, &args).await?)
+}
+
+async fn fold_tracked_contents_match(repo: &Path, git_options: &[&str]) -> Result<bool> {
+    // A clean status on the real index can merely mean the stat cache
+    // matched. Seed a private index from HEAD, with no cached file metadata,
+    // so Git compares contents using the usual working-tree conversions.
+    let scratch = tempfile::tempdir()?;
+    let hooks = format!("core.hooksPath={}", git::path_arg(scratch.path()));
+    let index = scratch.path().join("index");
+    let git = |args: &[&str]| {
+        let mut command = tokio::process::Command::new("git");
+        command
+            .args(["--no-optional-locks", "--no-lazy-fetch"])
+            .args(git_options)
+            .args([
+                "-c",
+                &hooks,
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.splitIndex=false",
+                "-c",
+                "core.sparseCheckout=false",
+                "-c",
+                "core.ignoreStat=false",
+            ])
+            .args(args)
+            .env("GIT_INDEX_FILE", &index)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .current_dir(repo)
+            .quiet()
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        command
+    };
+    let seed = git(&["read-tree", "HEAD"]).output().await?;
+    anyhow::ensure!(
+        seed.status.success(),
+        "could not seed fold content check: {}",
+        String::from_utf8_lossy(&seed.stderr).trim_end()
+    );
+    let status = git(&["status", "--porcelain=v1", "--untracked-files=no"])
+        .output()
+        .await?;
+    anyhow::ensure!(
+        status.status.success(),
+        "could not check tracked fold contents: {}",
+        String::from_utf8_lossy(&status.stderr).trim_end()
+    );
+    Ok(status.stdout.is_empty())
 }
 
 /// Remove `dir` if it exists and has nothing in it.
@@ -22691,11 +22765,14 @@ esac
     #[tokio::test]
     async fn merged_fold_keeps_an_ignored_bare_repository() {
         let tmp = tempfile::tempdir().unwrap();
-        let bare = tmp.path().join("deps.git");
         let source = tmp.path().join("source");
+        let outer = tmp.path().join("outer");
         std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&outer).unwrap();
         init_repo(&source);
-        git::git(tmp.path(), &["init", "--bare", "deps.git"])
+        init_repo(&outer);
+        let bare = outer.join("scratch/recovery.git");
+        git::git(&outer, &["init", "--bare", "scratch/recovery.git"])
             .await
             .unwrap();
         git::git(
@@ -22704,7 +22781,91 @@ esac
         )
         .await
         .unwrap();
-        assert!(!ignored_fold_path_is_disposable(bare).await.unwrap());
+
+        for (rule, ignored_entry) in [
+            ("/scratch/recovery.git/\n", "scratch/recovery.git/"),
+            ("/scratch/recovery.git/*\n", "scratch/recovery.git/HEAD"),
+        ] {
+            std::fs::write(outer.join(".git/info/exclude"), rule).unwrap();
+            let status = git::git(
+                &outer,
+                &[
+                    "status",
+                    "--porcelain=v1",
+                    "-z",
+                    "-uall",
+                    "--ignored=matching",
+                ],
+            )
+            .await
+            .unwrap();
+            assert!(
+                status
+                    .split_terminator('\0')
+                    .any(|entry| entry.strip_prefix("!! ") == Some(ignored_entry)),
+                "{status:?}"
+            );
+            let error = verify_fold_worktree_status(&outer, true).await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("ignored recovery files retained")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn merged_fold_checks_tracked_contents_with_matching_stat_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        init_repo(repo);
+        git::git(repo, &["config", "core.trustctime", "false"])
+            .await
+            .unwrap();
+
+        let readme = repo.join("README.md");
+        let original = std::fs::read(&readme).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&readme)
+            .unwrap();
+        let old_time = std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        file.set_modified(old_time).unwrap();
+        git::git(repo, &["update-index", "--refresh"])
+            .await
+            .unwrap();
+        assert!(nested_fold_checkout_is_clean(repo).await.unwrap());
+
+        std::fs::write(repo.join(".git/info/exclude"), "/scratch/\n").unwrap();
+        std::fs::create_dir(repo.join("scratch")).unwrap();
+        std::fs::write(repo.join("scratch/output"), "ignored").unwrap();
+        verify_fold_worktree_status(repo, true).await.unwrap();
+
+        // Overwrite in place and restore the cached mtime without changing size.
+        use std::io::Write as _;
+        file.write_all(&vec![b'x'; original.len()]).unwrap();
+        file.set_modified(old_time).unwrap();
+        drop(file);
+        let status = git::git(
+            repo,
+            &[
+                "--no-optional-locks",
+                "-c",
+                "core.fsmonitor=false",
+                "status",
+                "--porcelain=v1",
+                "--ignored=matching",
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, "!! scratch/");
+        let error = verify_fold_worktree_status(repo, true).await.unwrap_err();
+        assert!(error.to_string().contains("source changes"));
+
+        std::fs::remove_file(repo.join("scratch/output")).unwrap();
+        assert!(verify_fold_worktree_status(repo, true).await.is_err());
+        assert!(!nested_fold_checkout_is_clean(repo).await.unwrap());
     }
 
     #[tokio::test]
