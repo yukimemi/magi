@@ -173,7 +173,8 @@ housekeeping is not (never beside a housekeeping worker).
   reachable from reflogs or `ORIG_HEAD`, are covered by remote-tracking refs.
   Linked nested worktrees and nested checkouts with Git recovery checkpoints
   or stored submodule repositories (including deinitialized submodules) are
-  retained, as are non-ignored untracked files and tracked edits. Cargo's
+  retained, as are non-ignored untracked files and tracked edits. Nested Git
+  inspection does not run fsmonitor or external content filters. Cargo's
   `target/` still requires its own residue proof. Before removal Magi rechecks
   the worktree against the captured recovery evidence and removes candidate
   refs only at the proven tip. External writers are not excluded.

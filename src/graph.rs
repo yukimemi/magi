@@ -15519,6 +15519,13 @@ async fn ignored_fold_path_is_disposable(path: PathBuf) -> Result<bool> {
     let mut pending = vec![path];
     while let Some(path) = pending.pop() {
         let meta = std::fs::symlink_metadata(&path)?;
+        #[cfg(windows)]
+        if meta.is_dir() {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 {
+                return Ok(false);
+            }
+        }
         if path
             .file_name()
             .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
@@ -15539,27 +15546,16 @@ async fn ignored_fold_path_is_disposable(path: PathBuf) -> Result<bool> {
                 }
             }
             let repo = path.parent().context("nested Git checkout has no parent")?;
-            // Inspect the worktree without invoking its fsmonitor or writing
-            // an optionally refreshed index.
-            if !git::git(
-                repo,
-                &[
-                    "--no-optional-locks",
-                    "-c",
-                    "core.fsmonitor=false",
-                    "status",
-                    "--porcelain=v1",
-                    "--ignore-submodules=none",
-                    "--untracked-files=all",
-                    "--ignored",
-                ],
-            )
-            .await?
-            .is_empty()
-            {
+            if !nested_fold_checkout_is_clean(repo).await? {
                 return Ok(false);
             }
-            let revisions = [
+            // Ask the ref backend directly: --all omits ORIG_HEAD and it
+            // need not be stored as a loose file.
+            let orig =
+                git::git_raw(repo, &["rev-parse", "--verify", "--quiet", "ORIG_HEAD"]).await?;
+            let mut revisions = vec![
+                "--no-lazy-fetch",
+                "--no-replace-objects",
                 "rev-list",
                 "-1",
                 "HEAD",
@@ -15567,35 +15563,87 @@ async fn ignored_fold_path_is_disposable(path: PathBuf) -> Result<bool> {
                 "--reflog",
                 "--not",
                 "--remotes",
-                "--not",
-                "ORIG_HEAD",
             ];
-            // ORIG_HEAD is a pseudoref and is not selected by --all.
-            let revisions = match std::fs::symlink_metadata(path.join("ORIG_HEAD")) {
-                Ok(_) => &revisions[..],
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => &revisions[..7],
-                Err(error) => return Err(error.into()),
-            };
-            if !git::git(repo, revisions).await?.is_empty() {
+            match orig.code {
+                Some(0) => revisions.extend(["--not", orig.stdout.as_str()]),
+                Some(1) if !path.join("ORIG_HEAD").try_exists()? => {}
+                _ => return Ok(false),
+            }
+            if !git::git(repo, &revisions).await?.is_empty() {
                 return Ok(false);
             }
-            ensure_fold_index_visible(repo).await?;
             continue;
         }
         if meta.is_dir() {
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                if meta.file_attributes() & 0x400 != 0 {
-                    return Ok(false);
-                }
-            }
             for entry in std::fs::read_dir(path)? {
                 pending.push(entry?.path());
             }
         }
     }
     Ok(true)
+}
+
+async fn nested_fold_checkout_is_clean(repo: &Path) -> Result<bool> {
+    let git_dir = git::path_arg(&repo.join(".git"));
+    let worktree = git::path_arg(repo);
+    let mut args = vec![
+        "--no-optional-locks",
+        "--no-lazy-fetch",
+        "--git-dir",
+        &git_dir,
+        "--work-tree",
+        &worktree,
+        "-c",
+        "core.fsmonitor=false",
+    ];
+    let mut index_args = args.clone();
+    index_args.extend(["ls-files", "-v", "--stage", "-z"]);
+    let tracked = git::git(repo, &index_args).await?;
+    if tracked.split_terminator('\0').any(|entry| {
+        entry.get(2..9) == Some("160000 ")
+            || entry
+                .as_bytes()
+                .first()
+                .is_some_and(|tag| *tag == b'S' || tag.is_ascii_lowercase())
+    }) {
+        return Ok(false);
+    }
+
+    // Disable every configured command filter before Git can examine file
+    // contents. An inspection without a filter may conservatively see edits.
+    let mut config_args = args.clone();
+    config_args.extend(["config", "--null", "--name-only", "--list"]);
+    let config = git::git(repo, &config_args).await?;
+    let mut overrides = BTreeSet::new();
+    for key in config.split_terminator('\0') {
+        if let Some((driver, command)) = key.rsplit_once('.')
+            && driver.starts_with("filter.")
+            && matches!(command, "clean" | "smudge" | "process" | "required")
+        {
+            if driver.contains(['=', '\u{fffd}']) {
+                return Ok(false);
+            }
+            overrides.insert(driver);
+        }
+    }
+    let filters: Vec<_> = overrides
+        .into_iter()
+        .flat_map(|driver| {
+            ["clean=", "smudge=", "process=", "required=false"]
+                .map(|setting| format!("{driver}.{setting}"))
+        })
+        .collect();
+    for value in &filters {
+        args.extend(["-c", value.as_str()]);
+    }
+    args.extend([
+        "status",
+        "--porcelain=v1",
+        "--ignore-submodules=all",
+        "--untracked-files=all",
+        "--ignored",
+    ]);
+    Ok(git::git(repo, &args).await?.is_empty())
 }
 
 /// Remove `dir` if it exists and has nothing in it.
@@ -22624,9 +22672,27 @@ esac
 
     #[tokio::test]
     async fn merged_fold_keeps_nested_history_reachable_only_from_orig_head() {
+        for format in ["files", "reftable"] {
+            check_nested_orig_head(format).await;
+        }
+    }
+
+    async fn check_nested_orig_head(format: &str) {
         let tmp = tempfile::tempdir().unwrap();
         let nested = tmp.path().to_path_buf();
-        init_repo(&nested);
+        git::git(&nested, &["init", "-b", "main", "--ref-format", format])
+            .await
+            .unwrap();
+        for (key, value) in [
+            ("user.name", "Fixture"),
+            ("user.email", "fixture@example.invalid"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git::git(&nested, &["config", key, value]).await.unwrap();
+        }
+        git::git(&nested, &["commit", "--allow-empty", "-m", "base"])
+            .await
+            .unwrap();
         git::git(&nested, &["update-ref", "refs/remotes/origin/main", "HEAD"])
             .await
             .unwrap();
