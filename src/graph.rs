@@ -15282,7 +15282,7 @@ async fn remove_preserved_branch(repo: &Path, branch: &str, tip: &str) -> Result
         for (file, name) in [
             ("rebase-merge/head-name", reference.as_str()),
             ("rebase-apply/head-name", reference.as_str()),
-            ("sequencer/update-refs", reference.as_str()),
+            ("rebase-merge/update-refs", reference.as_str()),
             ("BISECT_START", branch),
         ] {
             let state = match std::fs::read(admin.join(file)) {
@@ -22717,6 +22717,45 @@ esac
         assert_eq!(git::rev_parse(&repo, reference).await.unwrap(), late);
         git::git(&repo, &["bisect", "reset"]).await.unwrap();
         git::git(&repo, &["switch", "main"]).await.unwrap();
+
+        let other = tmp.path().join("other");
+        git::worktree_add_branch(&repo, &other, "rebase-onto", "main")
+            .await
+            .unwrap();
+        std::fs::write(other.join("package.json"), "{\"private\":true}").unwrap();
+        git::commit_all(&other, "change package on new base")
+            .await
+            .unwrap();
+        git::git(&other, &["switch", "-c", "rebase-in-progress", &late])
+            .await
+            .unwrap();
+        std::fs::write(other.join("new-file"), "topic change").unwrap();
+        git::commit_all(&other, "extend candidate").await.unwrap();
+        let rebase = git::git_raw(
+            &other,
+            &["rebase", "--update-refs", "--onto", "rebase-onto", "main"],
+        )
+        .await
+        .unwrap();
+        assert!(!rebase.ok(), "expected a modify/delete conflict");
+        let pending = git::git(&other, &["ls-files", "--unmerged", "--", "package.json"])
+            .await
+            .unwrap();
+        assert!(!pending.is_empty(), "{}", rebase.stderr);
+
+        let error = fold_run_when(&mut state, &home, &|_| Ok(true))
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("is in use by a Git operation"));
+        assert_eq!(git::rev_parse(&repo, reference).await.unwrap(), late);
+        git::git(&other, &["rm", "--", "package.json"])
+            .await
+            .unwrap();
+        git::git(&other, &["rebase", "--continue"]).await.unwrap();
+        assert_eq!(
+            git::rev_parse(&repo, reference).await.unwrap(),
+            git::rev_parse(&other, "HEAD^").await.unwrap()
+        );
 
         let removed = fold_run_when(&mut state, &home, &|_| Ok(true))
             .await
