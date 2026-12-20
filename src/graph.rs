@@ -15698,7 +15698,7 @@ async fn fold_tracked_contents_match(repo: &Path, git_options: &[&str]) -> Resul
     let git = |args: &[&str]| {
         let mut command = tokio::process::Command::new("git");
         command
-            .args(["--no-optional-locks", "--no-lazy-fetch"])
+            .arg("--no-optional-locks")
             .args(git_options)
             .args([
                 "-c",
@@ -15714,6 +15714,9 @@ async fn fold_tracked_contents_match(repo: &Path, git_options: &[&str]) -> Resul
             ])
             .args(args)
             .env("GIT_INDEX_FILE", &index)
+            // Older Git lacks --no-lazy-fetch and may ignore GIT_NO_LAZY_FETCH.
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_ALLOW_PROTOCOL", "")
             .env("GIT_TERMINAL_PROMPT", "0")
             .current_dir(repo)
             .quiet()
@@ -22812,6 +22815,13 @@ esac
                     .contains("ignored recovery files retained")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn merged_fold_accepts_a_clean_checkout_without_ignored_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_repo(tmp.path());
+        verify_fold_worktree_status(tmp.path(), true).await.unwrap();
     }
 
     #[tokio::test]
