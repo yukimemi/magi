@@ -169,14 +169,14 @@ housekeeping is not (never beside a housekeeping worker).
   locks is `unreadable` and counts in the idle pass's unreadable counter.
 - **Confirmed merges can discard Git-ignored files.** Do not keep recovery
   files among ignored contents of Magi worktrees. Nested standalone Git
-  checkouts are disposable only if clean and their commits, including reflog
-  entries, are covered by remote-tracking refs. Linked nested worktrees and
-  nested checkouts with Git recovery checkpoints or stored submodule repositories
-  (including deinitialized submodules) are retained, as are non-ignored untracked
-  files and tracked edits. Cargo's `target/`
-  still requires its own residue proof. Before removal Magi rechecks the
-  worktree against the captured recovery evidence and removes candidate refs
-  only at the proven tip. External writers are not excluded.
+  checkouts are disposable only if clean and their commits, including those
+  reachable from reflogs or `ORIG_HEAD`, are covered by remote-tracking refs.
+  Linked nested worktrees and nested checkouts with Git recovery checkpoints
+  or stored submodule repositories (including deinitialized submodules) are
+  retained, as are non-ignored untracked files and tracked edits. Cargo's
+  `target/` still requires its own residue proof. Before removal Magi rechecks
+  the worktree against the captured recovery evidence and removes candidate
+  refs only at the proven tip. External writers are not excluded.
 - **A cycle covers a fixed range.** A pass works through `(cursor, high_water]` of
   `<home>/fold-turn-cursor` (JSON `{cursor, high_water}`; `high_water` is the last
   run id when the cycle began, absent file = no cycle) and the pass that finds the

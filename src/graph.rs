@@ -15499,7 +15499,11 @@ async fn verify_fold_worktree_status(path: &Path, confirmed_merge: bool) -> Resu
 }
 
 async fn ensure_fold_index_visible(path: &Path) -> Result<()> {
-    let tracked = git::git(path, &["ls-files", "-v", "-z"]).await?;
+    let tracked = git::git(
+        path,
+        &["-c", "core.fsmonitor=false", "ls-files", "-v", "-z"],
+    )
+    .await?;
     anyhow::ensure!(
         !tracked.split_terminator('\0').any(|entry| entry
             .as_bytes()
@@ -15535,9 +15539,14 @@ async fn ignored_fold_path_is_disposable(path: PathBuf) -> Result<bool> {
                 }
             }
             let repo = path.parent().context("nested Git checkout has no parent")?;
+            // Inspect the worktree without invoking its fsmonitor or writing
+            // an optionally refreshed index.
             if !git::git(
                 repo,
                 &[
+                    "--no-optional-locks",
+                    "-c",
+                    "core.fsmonitor=false",
                     "status",
                     "--porcelain=v1",
                     "--ignore-submodules=none",
@@ -15547,21 +15556,27 @@ async fn ignored_fold_path_is_disposable(path: PathBuf) -> Result<bool> {
             )
             .await?
             .is_empty()
-                || !git::git(
-                    repo,
-                    &[
-                        "rev-list",
-                        "-1",
-                        "HEAD",
-                        "--all",
-                        "--reflog",
-                        "--not",
-                        "--remotes",
-                    ],
-                )
-                .await?
-                .is_empty()
             {
+                return Ok(false);
+            }
+            let revisions = [
+                "rev-list",
+                "-1",
+                "HEAD",
+                "--all",
+                "--reflog",
+                "--not",
+                "--remotes",
+                "--not",
+                "ORIG_HEAD",
+            ];
+            // ORIG_HEAD is a pseudoref and is not selected by --all.
+            let revisions = match std::fs::symlink_metadata(path.join("ORIG_HEAD")) {
+                Ok(_) => &revisions[..],
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => &revisions[..7],
+                Err(error) => return Err(error.into()),
+            };
+            if !git::git(repo, revisions).await?.is_empty() {
                 return Ok(false);
             }
             ensure_fold_index_visible(repo).await?;
@@ -22605,6 +22620,41 @@ esac
             .join(format!("{head}.patch"));
         let patch = std::fs::read_to_string(patch).unwrap();
         assert!(patch.contains("+late detached edit"));
+    }
+
+    #[tokio::test]
+    async fn merged_fold_keeps_nested_history_reachable_only_from_orig_head() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nested = tmp.path().to_path_buf();
+        init_repo(&nested);
+        git::git(&nested, &["update-ref", "refs/remotes/origin/main", "HEAD"])
+            .await
+            .unwrap();
+        git::git(&nested, &["commit", "--allow-empty", "-m", "local tip"])
+            .await
+            .unwrap();
+        let local = git::rev_parse(&nested, "HEAD").await.unwrap();
+        git::git(&nested, &["reset", "--hard", "origin/main"])
+            .await
+            .unwrap();
+        git::git(&nested, &["reflog", "expire", "--expire=all", "--all"])
+            .await
+            .unwrap();
+
+        assert_eq!(git::rev_parse(&nested, "ORIG_HEAD").await.unwrap(), local);
+        assert!(
+            !ignored_fold_path_is_disposable(nested.clone())
+                .await
+                .unwrap()
+        );
+
+        git::git(
+            &nested,
+            &["update-ref", "refs/remotes/origin/recovered", &local],
+        )
+        .await
+        .unwrap();
+        assert!(ignored_fold_path_is_disposable(nested).await.unwrap());
     }
 
     #[tokio::test]
