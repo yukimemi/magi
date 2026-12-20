@@ -2065,6 +2065,82 @@ fn spawn_successor(home: &FsPath, port: u16, exe: &FsPath) -> Result<u32> {
 /// File under `<home>` the successor's output is appended to.
 const WEB_LOG: &str = "web.log";
 
+/// A local discovery record scoped to this process, so a retiring listener
+/// cannot remove its successor's record.
+struct ListenerAdvertisement(PathBuf);
+
+#[derive(Clone, Serialize)]
+struct ListenerIdentity {
+    pid: u32,
+    instance: String,
+}
+
+impl ListenerIdentity {
+    fn new() -> Self {
+        Self {
+            pid: std::process::id(),
+            instance: format!("{:016x}", crate::rng::entropy()),
+        }
+    }
+}
+
+impl ListenerAdvertisement {
+    fn publish(home: &FsPath, mut bound: SocketAddr, identity: &ListenerIdentity) -> Result<Self> {
+        if bound.ip().is_unspecified() {
+            bound.set_ip(match bound {
+                SocketAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
+                SocketAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
+            });
+        }
+        let dir = home.join("web-listeners");
+        std::fs::create_dir_all(&dir).context("create web listener directory")?;
+        let advertisement = Self(dir.join(format!("{}.json", identity.pid)));
+        let record = serde_json::json!({
+            "version": 1,
+            "pid": identity.pid,
+            "instance": identity.instance,
+            "url": format!("http://{bound}"),
+        });
+        crate::fold_evidence::atomic_write(&advertisement.0, &serde_json::to_vec(&record)?)
+            .with_context(|| format!("write web listener record {}", advertisement.0.display()))?;
+        Ok(advertisement)
+    }
+}
+
+impl Drop for ListenerAdvertisement {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn spawn_web_listener(
+    listener: tokio::net::TcpListener,
+    router: Router,
+    publish: impl FnOnce(&ListenerIdentity) -> Result<ListenerAdvertisement> + Send + 'static,
+) -> tokio::task::JoinHandle<std::io::Result<()>> {
+    tokio::spawn(async move {
+        let identity = ListenerIdentity::new();
+        let discovery_identity = identity.clone();
+        let (_listening, stopped) = tokio::sync::oneshot::channel::<()>();
+        // Keep both publication and removal off the HTTP task. Dropping its
+        // sender also signals a write that finishes after the listener stops.
+        tokio::task::spawn_blocking(move || match publish(&discovery_identity) {
+            Ok(_advertisement) => {
+                let _ = stopped.blocking_recv();
+            }
+            Err(error) => tracing::warn!("local web discovery unavailable: {error:#}"),
+        });
+        let router = router.route(
+            "/api/local-listener",
+            get(move || {
+                let identity = identity.clone();
+                async move { Json(identity) }
+            }),
+        );
+        axum::serve(listener, router).await
+    })
+}
+
 /// Resolves when [`HANDOVER`] is signalled. The only waiter on it: a permit
 /// stored by an earlier `notify_one` is consumed by the first poll, so the
 /// signal is never missed and never wakes a second time.
@@ -2153,7 +2229,10 @@ pub async fn serve(opts: Opts) -> Result<()> {
     // On its own task, so nothing this function awaits can stop the address
     // being answered. `hand_over` is where it is given up.
     let recheck_ui = ui.clone();
-    let mut served = tokio::spawn(axum::serve(listener, ui.shared_router()).into_future());
+    let discovery_home = home.clone();
+    let mut served = spawn_web_listener(listener, ui.shared_router(), move |identity| {
+        ListenerAdvertisement::publish(&discovery_home, bound, identity)
+    });
     let recheck = tokio::spawn(run_update_recheck(recheck_ui));
     let interrupted = async {
         if tokio::signal::ctrl_c().await.is_err() {
@@ -23003,6 +23082,89 @@ mod tests {
             observed.talks_rev, after,
             "health exposes the same revision"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn web_listener_discovery_advertises_without_blocking_http() {
+        let home = TempDir::new().unwrap();
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pid = std::process::id();
+        let dir = home.path().join("web-listeners");
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join(format!("{pid}.json"));
+        std::fs::write(&path, "stale publication from a recycled PID").unwrap();
+        let other = dir.join("other.json");
+        std::fs::write(&other, "another listener").unwrap();
+
+        let discovery_home = home.path().to_owned();
+        let (started, publishing) = tokio::sync::oneshot::channel();
+        let (release, stalled) = std::sync::mpsc::channel();
+        let (finished, published) = tokio::sync::oneshot::channel();
+        let serving = spawn_web_listener(listener, Router::new(), move |identity| {
+            started.send(()).unwrap();
+            stalled.recv_timeout(Duration::from_secs(15)).unwrap();
+            let result = ListenerAdvertisement::publish(&discovery_home, addr, identity);
+            finished.send(()).unwrap();
+            result
+        });
+
+        let identity = tokio::time::timeout(Duration::from_secs(5), async {
+            publishing.await.unwrap();
+            let response = request(addr, "GET", "/api/local-listener", None).await;
+            assert_eq!(response.status, 200);
+            response.json()
+        })
+        .await
+        .expect("HTTP responds while publication is stalled");
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), published)
+            .await
+            .expect("publication finishes")
+            .unwrap();
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let instance = record["instance"].as_str().unwrap();
+        assert_eq!(instance.len(), 16);
+        assert_eq!(
+            record,
+            serde_json::json!({"version": 1, "pid": pid, "instance": instance, "url": format!("http://{addr}")})
+        );
+        assert_eq!(
+            identity,
+            serde_json::json!({"pid": pid, "instance": instance})
+        );
+
+        serving.abort();
+        assert!(serving.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while path.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the stopped listener's record is removed");
+        assert_eq!(std::fs::read_to_string(other).unwrap(), "another listener");
+    }
+
+    #[test]
+    fn web_listener_discovery_uses_a_connectable_address_for_wildcard_binds() {
+        let home = TempDir::new().unwrap();
+        for (bound, url) in [
+            ("0.0.0.0:12345", "http://127.0.0.1:12345"),
+            ("[::]:12345", "http://[::1]:12345"),
+            ("100.64.0.1:12345", "http://100.64.0.1:12345"),
+        ] {
+            let identity = ListenerIdentity::new();
+            let advertisement =
+                ListenerAdvertisement::publish(home.path(), bound.parse().unwrap(), &identity)
+                    .unwrap();
+            let record: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&advertisement.0).unwrap()).unwrap();
+            assert_eq!(record["url"], url);
+        }
     }
 
     #[test]

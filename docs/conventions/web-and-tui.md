@@ -112,6 +112,33 @@ fetched.
   `say` and `resume` both take minutes; a held connection on a phone is a coin
   flip, and the change stream is how every other moving part reports itself.
 
+## Local web client discovery
+
+After binding, `magi web` atomically publishes
+`<magi home>/web-listeners/<pid>.json` with
+`{"version":1,"pid":1234,"instance":"8899aabbccddeeff","url":"http://127.0.0.1:7878"}`.
+The URL uses the actual IP and port, including Tailscale or an OS-assigned
+port (`--port 0`).
+An explicitly requested wildcard bind is advertised as loopback of the same
+address family. HTTP requests do not wait for publication. Publication failure
+is logged and does not stop the server.
+
+Use `MAGI_HOME` when set; otherwise use `dirs::data_local_dir()/magi`
+(`%LOCALAPPDATA%/magi` on Windows, `$XDG_DATA_HOME/magi` or
+`~/.local/share/magi` on Linux, `~/Library/Application Support/magi` on macOS).
+An empty or relative value is resolved from the process's working directory;
+use an absolute value to share an override across different working directories.
+Read only `*.json` records from that trusted local directory. The publisher
+removes its own record when the listener stops; a killed process can leave a
+stale one. Before using an address, require a live PID matching the filename,
+a version-1 record with a numeric-IP HTTP URL, and a direct
+`/api/local-listener` response (no redirects) with matching `pid` and `instance`
+values. The instance changes on restart. The identity route does not expose the
+home path or read the worker or chat stores. If more than one listener
+matches, require an explicit URL rather than picking one arbitrarily.
+Rediscover on reconnect; the upgrade successor publishes under its own PID.
+This is discovery, not authentication; it does not broaden the bind.
+
 ## Bare `magi` must not raise a screen in a pipe
 
 `main` resolves an absent subcommand to `Tui` only when `stdout` is a terminal,
