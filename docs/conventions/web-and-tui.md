@@ -120,7 +120,8 @@ After binding, `magi web` atomically publishes
 The URL uses the actual IP and port, including Tailscale or an OS-assigned
 port (`--port 0`).
 An explicitly requested wildcard bind is advertised as loopback of the same
-address family. Publication failure is logged and does not stop the server.
+address family. HTTP requests do not wait for publication. Publication failure
+is logged and does not stop the server.
 
 Use `MAGI_HOME` when set; otherwise use `dirs::data_local_dir()/magi`
 (`%LOCALAPPDATA%/magi` on Windows, `$XDG_DATA_HOME/magi` or

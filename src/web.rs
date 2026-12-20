@@ -2116,18 +2116,20 @@ impl Drop for ListenerAdvertisement {
 fn spawn_web_listener(
     listener: tokio::net::TcpListener,
     router: Router,
-    home: PathBuf,
-    bound: SocketAddr,
+    publish: impl FnOnce(&ListenerIdentity) -> Result<ListenerAdvertisement> + Send + 'static,
 ) -> tokio::task::JoinHandle<std::io::Result<()>> {
     tokio::spawn(async move {
         let identity = ListenerIdentity::new();
-        let _advertisement = match ListenerAdvertisement::publish(&home, bound, &identity) {
-            Ok(record) => Some(record),
-            Err(error) => {
-                tracing::warn!("local web discovery unavailable: {error:#}");
-                None
+        let discovery_identity = identity.clone();
+        let (_listening, stopped) = tokio::sync::oneshot::channel::<()>();
+        // Keep both publication and removal off the HTTP task. Dropping its
+        // sender also signals a write that finishes after the listener stops.
+        tokio::task::spawn_blocking(move || match publish(&discovery_identity) {
+            Ok(_advertisement) => {
+                let _ = stopped.blocking_recv();
             }
-        };
+            Err(error) => tracing::warn!("local web discovery unavailable: {error:#}"),
+        });
         let router = router.route(
             "/api/local-listener",
             get(move || {
@@ -2227,7 +2229,10 @@ pub async fn serve(opts: Opts) -> Result<()> {
     // On its own task, so nothing this function awaits can stop the address
     // being answered. `hand_over` is where it is given up.
     let recheck_ui = ui.clone();
-    let mut served = spawn_web_listener(listener, ui.shared_router(), home.clone(), bound);
+    let discovery_home = home.clone();
+    let mut served = spawn_web_listener(listener, ui.shared_router(), move |identity| {
+        ListenerAdvertisement::publish(&discovery_home, bound, identity)
+    });
     let recheck = tokio::spawn(run_update_recheck(recheck_ui));
     let interrupted = async {
         if tokio::signal::ctrl_c().await.is_err() {
@@ -23079,8 +23084,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn web_listener_discovery_advertises_the_bound_socket_and_replaces_stale_records() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn web_listener_discovery_advertises_without_blocking_http() {
         let home = TempDir::new().unwrap();
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
@@ -23094,10 +23099,31 @@ mod tests {
         let other = dir.join("other.json");
         std::fs::write(&other, "another listener").unwrap();
 
-        let serving = spawn_web_listener(listener, Router::new(), home.path().into(), addr);
-        let identity = request(addr, "GET", "/api/local-listener", None)
+        let discovery_home = home.path().to_owned();
+        let (started, publishing) = tokio::sync::oneshot::channel();
+        let (release, stalled) = std::sync::mpsc::channel();
+        let (finished, published) = tokio::sync::oneshot::channel();
+        let serving = spawn_web_listener(listener, Router::new(), move |identity| {
+            started.send(()).unwrap();
+            stalled.recv_timeout(Duration::from_secs(15)).unwrap();
+            let result = ListenerAdvertisement::publish(&discovery_home, addr, identity);
+            finished.send(()).unwrap();
+            result
+        });
+
+        let identity = tokio::time::timeout(Duration::from_secs(5), async {
+            publishing.await.unwrap();
+            let response = request(addr, "GET", "/api/local-listener", None).await;
+            assert_eq!(response.status, 200);
+            response.json()
+        })
+        .await
+        .expect("HTTP responds while publication is stalled");
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), published)
             .await
-            .json();
+            .expect("publication finishes")
+            .unwrap();
         let record: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         let instance = record["instance"].as_str().unwrap();
@@ -23113,7 +23139,13 @@ mod tests {
 
         serving.abort();
         assert!(serving.await.unwrap_err().is_cancelled());
-        assert!(!path.exists());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while path.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the stopped listener's record is removed");
         assert_eq!(std::fs::read_to_string(other).unwrap(), "another listener");
     }
 
