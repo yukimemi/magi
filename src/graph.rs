@@ -15380,10 +15380,16 @@ async fn verify_fold_worktree_status(path: &Path, confirmed_merge: bool) -> Resu
         return Ok(());
     }
 
-    // Treat the two tool-owned directories as disposable as a whole, not as
-    // proof of each ignored file's provenance. Never extend this to other paths.
+    // Ignore only the tool outputs this policy marks disposable. This is not
+    // proof of the provenance of individual ignored files.
     let items = || status.split_terminator('\0');
-    if confirmed_merge && items().all(|item| matches!(item, "!! node_modules/" | "!! .svelte-kit/"))
+    if confirmed_merge
+        && items().all(|item| {
+            matches!(
+                item,
+                "!! node_modules/" | "!! .svelte-kit/" | "!! src-tauri/gen/schemas/"
+            )
+        })
     {
         let tracked = git::git(
             path,
@@ -15394,6 +15400,7 @@ async fn verify_fold_worktree_status(path: &Path, confirmed_merge: bool) -> Resu
                 "package.json",
                 "svelte.config.js",
                 "svelte.config.ts",
+                "src-tauri/tauri.conf.json",
             ],
         )
         .await?;
@@ -15416,6 +15423,9 @@ async fn verify_fold_worktree_status(path: &Path, confirmed_merge: bool) -> Resu
                 (tracks("svelte.config.js") || tracks("svelte.config.ts"))
                     && generated(".svelte-kit/tsconfig.json")
                     && no_nested_checkout(&path.join(".svelte-kit"))
+            }
+            "!! src-tauri/gen/schemas/" => {
+                tracks("src-tauri/tauri.conf.json") && tauri_schema_outputs(path)
             }
             _ => false,
         }) {
@@ -15447,6 +15457,35 @@ fn plain_generated_file(root: &Path, relative: &Path) -> bool {
                 } else {
                     meta.is_dir()
                 }
+            })
+        })
+}
+
+fn tauri_schema_outputs(root: &Path) -> bool {
+    let dir = Path::new("src-tauri/gen/schemas");
+    // A schema marker also proves that every ancestor is a plain directory.
+    ["desktop-schema.json", "mobile-schema.json"]
+        .iter()
+        .any(|name| plain_generated_file(root, &dir.join(name)))
+        && std::fs::read_dir(root.join(dir)).is_ok_and(|mut entries| {
+            entries.all(|entry| {
+                entry.is_ok_and(|entry| {
+                    let name = entry.file_name();
+                    matches!(
+                        name.to_str(),
+                        Some(
+                            "acl-manifests.json"
+                                | "capabilities.json"
+                                | "desktop-schema.json"
+                                | "mobile-schema.json"
+                                | "windows-schema.json"
+                                | "linux-schema.json"
+                                | "macOS-schema.json"
+                                | "android-schema.json"
+                                | "iOS-schema.json"
+                        )
+                    ) && plain_generated_file(root, &dir.join(name))
+                })
             })
         })
 }
@@ -22362,6 +22401,11 @@ esac
         assert!(wt.join("node_modules/example/index.js").exists());
         write("node_modules/.package-lock.json", "{}");
         write(".svelte-kit/generated/client/app.js", "generated");
+        write("src-tauri/gen/schemas/desktop-schema.json", "{}");
+        write(
+            "src-tauri/gen/schemas/windows-schema.json",
+            "local schema edit",
+        );
         write(
             "node_modules/local-note.txt",
             "disposable inside the output root",
@@ -22370,7 +22414,7 @@ esac
         for file in [
             "node_modules/example/.git",
             "scratch/recovery.patch",
-            "src-tauri/gen/schemas/windows-schema.json",
+            "src-tauri/gen/schemas/recovery.patch",
             "new-source",
             "README.md",
         ] {
@@ -22390,7 +22434,6 @@ esac
             }
         }
         std::fs::remove_dir(wt.join("scratch")).unwrap();
-        std::fs::remove_dir(wt.join("src-tauri/gen/schemas")).unwrap();
         for output in ["node_modules", ".svelte-kit"] {
             let nested = wt.join(output).join("late-checkout");
             AFTER_FOLD_PREFLIGHT.with(|hook| {
