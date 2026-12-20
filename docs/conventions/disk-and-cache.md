@@ -174,7 +174,8 @@ housekeeping is not (never beside a housekeeping worker).
   ignored files there go too. Nested Git checkouts prevent removal. The entire
   run passes source proof and recovery-evidence capture before checkout removal
   starts; each merged worktree is checked again immediately before removal.
-  The locks do not exclude external writers during deletion.
+  A HEAD not covered by that pass's evidence keeps the worktree for a later
+  pass. The locks do not exclude external writers during deletion.
   Other ignored content (including Tauri schemas), untracked source outside
   disposable roots, and tracked changes still prevent folding. Cargo's `target/`
   has its own residue proof.

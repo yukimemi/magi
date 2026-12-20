@@ -2663,12 +2663,12 @@ impl Runner {
         }
         let seats = self.roles.judges.len().max(self.state.config.graph.judges);
         for j in 1..=seats {
-            remove_read_seat_worktree(&mut self.state, &root.join(format!("judge-{j}")), false)
+            remove_read_seat_worktree(&mut self.state, &root.join(format!("judge-{j}")), None)
                 .await
                 .ok();
         }
         for k in 1..=self.state.config.graph.advisors {
-            remove_read_seat_worktree(&mut self.state, &root.join(format!("advisor-{k}")), false)
+            remove_read_seat_worktree(&mut self.state, &root.join(format!("advisor-{k}")), None)
                 .await
                 .ok();
         }
@@ -5703,7 +5703,7 @@ impl Runner {
             }
             let (wt, branch, label) = (c.worktree.clone(), c.branch.clone(), c.label);
             let target = fold_target(&home, &root, &wt, isolated);
-            remove_preserved_worktree(&repo, &wt, false).await?;
+            remove_preserved_worktree(&repo, &wt, None).await?;
             reclaim_fold_target(&home, target);
             if git::branch_exists(&repo, &branch).await?
                 && !git::branch_delete(&repo, &branch).await?
@@ -5719,7 +5719,7 @@ impl Runner {
             let wt = root.join(format!("judge-{j}"));
             if wt.exists() {
                 let target = fold_target(&home, &root, &wt, isolated);
-                remove_read_seat_worktree(&mut self.state, &wt, false).await?;
+                remove_read_seat_worktree(&mut self.state, &wt, None).await?;
                 reclaim_fold_target(&home, target);
                 self.state.save()?;
             }
@@ -5731,7 +5731,7 @@ impl Runner {
                 let wt = root.join(format!("advisor-{k}"));
                 if wt.exists() {
                     let target = fold_target(&home, &root, &wt, isolated);
-                    remove_read_seat_worktree(&mut self.state, &wt, false).await?;
+                    remove_read_seat_worktree(&mut self.state, &wt, None).await?;
                     reclaim_fold_target(&home, target);
                     self.state.save()?;
                 }
@@ -14685,7 +14685,11 @@ pub(crate) async fn gh_pr_create(
 }
 
 /// Never force deletion of uncommitted work, including unknown legacy trees.
-async fn remove_preserved_worktree(repo: &Path, path: &Path, confirmed_merge: bool) -> Result<()> {
+async fn remove_preserved_worktree(
+    repo: &Path,
+    path: &Path,
+    proven_heads: Option<&BTreeSet<String>>,
+) -> Result<()> {
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             // A previous cleanup may have removed the tree before a branch
@@ -14696,10 +14700,8 @@ async fn remove_preserved_worktree(repo: &Path, path: &Path, confirmed_merge: bo
         Err(e) => return Err(e.into()),
         Ok(_) => {}
     }
-    if confirmed_merge {
-        verify_fold_worktree_status(path, true)
-            .await
-            .map_err(source_proof_failure)?;
+    if let Some(heads) = proven_heads {
+        recheck_merged_fold_source(path, heads).await?;
     } else if !git::is_clean(path).await? {
         bail!(
             "worktree has uncommitted work; refusing removal: {}",
@@ -14717,10 +14719,10 @@ async fn remove_preserved_worktree(repo: &Path, path: &Path, confirmed_merge: bo
 async fn remove_read_seat_worktree(
     state: &mut RunState,
     path: &Path,
-    confirmed_merge: bool,
+    proven_heads: Option<&BTreeSet<String>>,
 ) -> Result<()> {
     if !crate::retention::read_seat(path) || !path.exists() {
-        return remove_preserved_worktree(&state.repo, path, confirmed_merge).await;
+        return remove_preserved_worktree(&state.repo, path, proven_heads).await;
     }
     let owned = std::fs::symlink_metadata(path)?.is_dir()
         && path.parent().map(Path::canonicalize).transpose()?
@@ -14737,13 +14739,11 @@ async fn remove_read_seat_worktree(
             .ok()
         || state.candidates.iter().any(|c| c.worktree == path)
     {
-        return remove_preserved_worktree(&state.repo, path, confirmed_merge).await;
+        return remove_preserved_worktree(&state.repo, path, proven_heads).await;
     }
     let changes = git::status_porcelain(path).await?;
-    if confirmed_merge {
-        verify_fold_worktree_status(path, true)
-            .await
-            .map_err(source_proof_failure)?;
+    if let Some(heads) = proven_heads {
+        recheck_merged_fold_source(path, heads).await?;
     }
     let removal = git::worktree_remove_raw(&state.repo, path).await?;
     if !removal.ok() {
@@ -15141,14 +15141,14 @@ async fn fold_run_with_policy(
     // it is only a lock somebody else holds.
     let confirmed_merge =
         state.status == RunStatus::Merged && state.merge.as_ref().is_some_and(|merge| merge.ok);
-    let _source_outputs = if retention_reason.is_some() || confirmed_merge {
-        match verify_merged_fold_sources(state, drop_winner, home, confirmed_merge).await {
-            Ok(held) => held,
-            Err(e) => return Err(source_proof_failure(e)),
-        }
+    let (heads, _source_outputs) = if retention_reason.is_some() || confirmed_merge {
+        verify_merged_fold_sources(state, drop_winner, home, confirmed_merge)
+            .await
+            .map_err(source_proof_failure)?
     } else {
-        Vec::new()
+        (BTreeSet::new(), Vec::new())
     };
+    let proven_heads = confirmed_merge.then_some(&heads);
     if let Some(reason) = retention_reason {
         state.event(
             "fold",
@@ -15180,7 +15180,7 @@ async fn fold_run_with_policy(
         let target = fold_target(home, &root, &c.worktree, isolated);
         // A vanished directory can still have a Git registration that keeps
         // its branch checked out. Remove that registration before the branch.
-        remove_preserved_worktree(&repo, &c.worktree, confirmed_merge).await?;
+        remove_preserved_worktree(&repo, &c.worktree, proven_heads).await?;
         reclaim_fold_target(home, target);
         if existed {
             removed.push(c.worktree.to_string_lossy().into_owned());
@@ -15208,7 +15208,7 @@ async fn fold_run_with_policy(
             continue;
         }
         let target = fold_target(home, &root, &path, isolated);
-        remove_read_seat_worktree(state, &path, confirmed_merge).await?;
+        remove_read_seat_worktree(state, &path, proven_heads).await?;
         reclaim_fold_target(home, target);
         removed.push(path.to_string_lossy().into_owned());
     }
@@ -15245,7 +15245,7 @@ async fn verify_merged_fold_sources(
     drop_winner: bool,
     home: &Path,
     confirmed_merge: bool,
-) -> Result<Vec<std::fs::File>> {
+) -> Result<(BTreeSet<String>, Vec<std::fs::File>)> {
     let winner = state.tally.as_ref().map(|t| t.winner);
     let mut heads = BTreeSet::new();
     for candidate in &state.candidates {
@@ -15335,7 +15335,24 @@ async fn verify_merged_fold_sources(
     }
     crate::fold_evidence::preserve(state, home, &heads).await?;
 
-    Ok(cargo_guards)
+    Ok((heads, cargo_guards))
+}
+
+async fn recheck_merged_fold_source(path: &Path, proven_heads: &BTreeSet<String>) -> Result<()> {
+    verify_fold_worktree_status(path, true)
+        .await
+        .map_err(source_proof_failure)?;
+    let head = git::rev_parse(path, "HEAD")
+        .await
+        .map_err(source_proof_failure)?;
+    if !proven_heads.contains(&head) {
+        return Err(FoldRefusal::ProofIncomplete(format!(
+            "HEAD {head} not covered by recovery evidence; worktree retained: {}",
+            path.display()
+        ))
+        .into());
+    }
+    Ok(())
 }
 
 async fn verify_fold_worktree_status(path: &Path, confirmed_merge: bool) -> Result<()> {
@@ -17855,7 +17872,7 @@ pub(crate) mod tests {
                 .unwrap();
             std::fs::write(path.join("README.md"), "uncommitted edit").unwrap();
             std::fs::write(path.join("design_proposal.json"), "{}").unwrap();
-            remove_read_seat_worktree(&mut runner.state, &path, false)
+            remove_read_seat_worktree(&mut runner.state, &path, None)
                 .await
                 .unwrap();
             assert!(!path.exists());
@@ -17883,7 +17900,7 @@ pub(crate) mod tests {
         for path in [outside, unknown, attached, wrong_repo, candidate] {
             std::fs::write(path.join("uncommitted"), "keep").unwrap();
             assert!(
-                remove_read_seat_worktree(&mut runner.state, &path, false)
+                remove_read_seat_worktree(&mut runner.state, &path, None)
                     .await
                     .is_err()
             );
@@ -18766,7 +18783,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         std::fs::write(wt.join("uncommitted"), "keep").unwrap();
-        assert!(remove_preserved_worktree(&repo, &wt, false).await.is_err());
+        assert!(remove_preserved_worktree(&repo, &wt, None).await.is_err());
         assert!(wt.join("uncommitted").exists());
         assert!(git::branch_exists(&repo, "candidate").await.unwrap());
         std::fs::remove_file(wt.join("uncommitted")).unwrap();
@@ -22401,6 +22418,39 @@ esac
             std::fs::remove_dir_all(nested).unwrap();
         }
 
+        AFTER_FOLD_PREFLIGHT.with(|hook| {
+            let wt = wt.clone();
+            *hook.borrow_mut() = Some(Box::new(move || {
+                std::fs::write(wt.join("README.md"), "late detached edit\n").unwrap();
+                let commit = std::process::Command::new("git")
+                    .args(["commit", "-am", "late detached edit"])
+                    .current_dir(&wt)
+                    .output()
+                    .unwrap();
+                assert!(
+                    commit.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&commit.stderr)
+                );
+            }));
+        });
+        let error = fold_run_when(&mut state, &home, &|_| Ok(true))
+            .await
+            .unwrap_err();
+        let head = git::rev_parse(&wt, "HEAD").await.unwrap();
+        assert!(matches!(
+            error.downcast_ref::<FoldRefusal>(),
+            Some(FoldRefusal::ProofIncomplete(detail)) if detail.contains(&head)
+                && detail.contains("not covered by recovery evidence")
+        ));
+        assert_eq!(
+            git::git(&wt, &["show", "HEAD:README.md"])
+                .await
+                .unwrap()
+                .trim(),
+            "late detached edit"
+        );
+
         let turn = crate::clean::fold_turn(
             &home.join("runs"),
             &home,
@@ -22411,6 +22461,13 @@ esac
         .await;
         assert_eq!(turn.folded, 1, "{turn:?}");
         assert!(!state.worktree_root().exists());
+        let patch = home
+            .join("runs")
+            .join(&state.id)
+            .join("artifacts/fold-evidence")
+            .join(format!("{head}.patch"));
+        let patch = std::fs::read_to_string(patch).unwrap();
+        assert!(patch.contains("+late detached edit"));
     }
 
     /// A branch handed to a later run is that run's (and its pull request's):
