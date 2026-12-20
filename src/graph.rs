@@ -15312,6 +15312,20 @@ struct FoldSourceProof {
     _cargo_guards: Vec<std::fs::File>,
 }
 
+const FOLD_GIT_CHECKPOINTS: &[&str] = &[
+    "rebase-merge",
+    "rebase-apply",
+    "sequencer",
+    "CHERRY_PICK_HEAD",
+    "MERGE_HEAD",
+    "MERGE_AUTOSTASH",
+    "REBASE_HEAD",
+    "REVERT_HEAD",
+    "BISECT_LOG",
+    "AUTO_MERGE",
+    "MERGE_MSG",
+];
+
 async fn verify_merged_fold_sources(
     state: &RunState,
     drop_winner: bool,
@@ -15379,18 +15393,7 @@ async fn verify_merged_fold_sources(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        for checkpoint in [
-            "rebase-merge",
-            "rebase-apply",
-            "sequencer",
-            "CHERRY_PICK_HEAD",
-            "MERGE_HEAD",
-            "REBASE_HEAD",
-            "REVERT_HEAD",
-            "BISECT_LOG",
-            "AUTO_MERGE",
-            "MERGE_MSG",
-        ] {
+        for &checkpoint in FOLD_GIT_CHECKPOINTS {
             let location = git::git(
                 &path,
                 &[
@@ -15519,20 +15522,31 @@ async fn ignored_fold_path_is_disposable(path: PathBuf) -> Result<bool> {
             if !meta.is_dir() {
                 return Ok(false);
             }
+            // Neither active autostashes nor deinitialized submodule refs
+            // are necessarily visible in the checkout's status or rev-list.
+            for admin in ["worktrees", "modules", "commondir"]
+                .into_iter()
+                .chain(FOLD_GIT_CHECKPOINTS.iter().copied())
+            {
+                match std::fs::symlink_metadata(path.join(admin)) {
+                    Ok(_) => return Ok(false),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
             let repo = path.parent().context("nested Git checkout has no parent")?;
-            if path.join("worktrees").try_exists()?
-                || !git::git(
-                    repo,
-                    &[
-                        "status",
-                        "--porcelain=v1",
-                        "--ignore-submodules=none",
-                        "--untracked-files=all",
-                        "--ignored",
-                    ],
-                )
-                .await?
-                .is_empty()
+            if !git::git(
+                repo,
+                &[
+                    "status",
+                    "--porcelain=v1",
+                    "--ignore-submodules=none",
+                    "--untracked-files=all",
+                    "--ignored",
+                ],
+            )
+            .await?
+            .is_empty()
                 || !git::git(
                     repo,
                     &[
@@ -22591,6 +22605,137 @@ esac
             .join(format!("{head}.patch"));
         let patch = std::fs::read_to_string(patch).unwrap();
         assert!(patch.contains("+late detached edit"));
+    }
+
+    #[tokio::test]
+    async fn merged_fold_keeps_an_autostashed_nested_rebase() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nested = tmp.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        init_repo(&nested);
+        git::git(&nested, &["commit", "--allow-empty", "-m", "topic"])
+            .await
+            .unwrap();
+        git::git(&nested, &["update-ref", "refs/remotes/origin/main", "HEAD"])
+            .await
+            .unwrap();
+
+        let readme = nested.join("README.md");
+        std::fs::write(&readme, "autostashed edit\n").unwrap();
+        let rebase = std::process::Command::new("git")
+            .args(["rebase", "--interactive", "--autostash", "HEAD~"])
+            .env(
+                "GIT_SEQUENCE_EDITOR",
+                r#"f() { { echo break; cat "$1"; } > "$1.new" && mv "$1.new" "$1"; }; f"#,
+            )
+            .current_dir(&nested)
+            .quiet()
+            .output()
+            .unwrap();
+        assert!(
+            rebase.status.success(),
+            "{}",
+            String::from_utf8_lossy(&rebase.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&readme).unwrap().trim(),
+            "# fixture"
+        );
+        let autostash =
+            std::fs::read_to_string(nested.join(".git/rebase-merge/autostash")).unwrap();
+        assert_eq!(
+            git::git(
+                &nested,
+                &["show", &format!("{}:README.md", autostash.trim())]
+            )
+            .await
+            .unwrap()
+            .trim(),
+            "autostashed edit"
+        );
+
+        assert!(
+            !ignored_fold_path_is_disposable(nested.clone())
+                .await
+                .unwrap()
+        );
+        git::git(&nested, &["rebase", "--abort"]).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&readme).unwrap().trim(),
+            "autostashed edit"
+        );
+    }
+
+    #[tokio::test]
+    async fn merged_fold_keeps_unpublished_history_in_a_deinitialized_submodule() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nested = tmp.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        init_repo(&nested);
+        git::git(
+            &nested,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "./",
+                "dep",
+            ],
+        )
+        .await
+        .unwrap();
+        git::commit_all(&nested, "record submodule").await.unwrap();
+        git::git(&nested, &["update-ref", "refs/remotes/origin/main", "HEAD"])
+            .await
+            .unwrap();
+
+        let dep = nested.join("dep");
+        git::git(&dep, &["switch", "-c", "unpublished"])
+            .await
+            .unwrap();
+        git::git(
+            &dep,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "local submodule commit",
+            ],
+        )
+        .await
+        .unwrap();
+        let unpublished = git::rev_parse(&dep, "HEAD").await.unwrap();
+        git::git(&dep, &["switch", "--detach", "HEAD~"])
+            .await
+            .unwrap();
+        git::git(&nested, &["submodule", "deinit", "--", "dep"])
+            .await
+            .unwrap();
+        assert!(!dep.join(".git").exists());
+
+        assert!(
+            !ignored_fold_path_is_disposable(nested.clone())
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            git::git(
+                &nested,
+                &[
+                    "--git-dir=.git/modules/dep",
+                    "rev-parse",
+                    "refs/heads/unpublished"
+                ]
+            )
+            .await
+            .unwrap(),
+            unpublished
+        );
     }
 
     #[tokio::test]
