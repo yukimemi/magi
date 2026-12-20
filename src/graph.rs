@@ -14741,10 +14741,12 @@ async fn remove_read_seat_worktree(
     {
         return remove_preserved_worktree(&state.repo, path, proven_heads).await;
     }
-    let changes = git::status_porcelain(path).await?;
-    if let Some(heads) = proven_heads {
+    let changes = if let Some(heads) = proven_heads {
         recheck_merged_fold_source(path, heads).await?;
-    }
+        String::new()
+    } else {
+        git::status_porcelain(path).await?
+    };
     let removal = git::worktree_remove_raw(&state.repo, path).await?;
     if !removal.ok() {
         bail!(
@@ -15324,6 +15326,9 @@ const FOLD_GIT_CHECKPOINTS: &[&str] = &[
     "BISECT_LOG",
     "AUTO_MERGE",
     "MERGE_MSG",
+    "NOTES_MERGE_WORKTREE",
+    "NOTES_MERGE_PARTIAL",
+    "NOTES_MERGE_REF",
 ];
 
 async fn verify_merged_fold_sources(
@@ -15447,6 +15452,9 @@ async fn verify_fold_worktree_status(path: &Path, confirmed_merge: bool) -> Resu
     let status = git::git(
         path,
         &[
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
             "status",
             "--porcelain=v1",
             "-z",
@@ -15535,7 +15543,7 @@ async fn ignored_fold_path_is_disposable(path: PathBuf) -> Result<bool> {
             }
             // Neither active autostashes nor deinitialized submodule refs
             // are necessarily visible in the checkout's status or rev-list.
-            for admin in ["worktrees", "modules", "commondir"]
+            for admin in ["worktrees", "modules", "commondir", "info/grafts"]
                 .into_iter()
                 .chain(FOLD_GIT_CHECKPOINTS.iter().copied())
             {
@@ -15557,6 +15565,8 @@ async fn ignored_fold_path_is_disposable(path: PathBuf) -> Result<bool> {
                 "--no-lazy-fetch",
                 "--no-replace-objects",
                 "rev-list",
+                "--objects",
+                "--no-object-names",
                 "-1",
                 "HEAD",
                 "--all",
@@ -22747,7 +22757,19 @@ esac
         )
         .await
         .unwrap();
-        assert!(ignored_fold_path_is_disposable(nested).await.unwrap());
+        assert!(
+            ignored_fold_path_is_disposable(nested.clone())
+                .await
+                .unwrap()
+        );
+        std::fs::write(nested.join(".git/blob-source"), "local only blob").unwrap();
+        let blob = git::git(&nested, &["hash-object", "-w", ".git/blob-source"])
+            .await
+            .unwrap();
+        git::git(&nested, &["update-ref", "refs/tags/local-blob", &blob])
+            .await
+            .unwrap();
+        assert!(!ignored_fold_path_is_disposable(nested).await.unwrap());
     }
 
     #[tokio::test]

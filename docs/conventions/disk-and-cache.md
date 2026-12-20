@@ -169,12 +169,12 @@ housekeeping is not (never beside a housekeeping worker).
   locks is `unreadable` and counts in the idle pass's unreadable counter.
 - **Confirmed merges can discard Git-ignored files.** Do not keep recovery
   files among ignored contents of Magi worktrees. Nested standalone Git
-  checkouts are disposable only if clean and their commits, including those
-  reachable from reflogs or `ORIG_HEAD`, are covered by remote-tracking refs.
+  checkouts are disposable only if clean and the Git objects reachable from
+  local refs, reflogs or `ORIG_HEAD` are covered by remote-tracking refs.
   Bare repositories, linked nested worktrees, and nested checkouts with Git
-  recovery checkpoints or stored submodule repositories are retained, as are
-  non-ignored untracked files and tracked edits. Nested Git
-  inspection does not run fsmonitor or external content filters. Cargo's
+  recovery checkpoints, stored submodule repositories, or grafted history
+  are retained, as are non-ignored untracked files and tracked edits.
+  Inspection does not use fsmonitor or run nested content filters. Cargo's
   `target/` still requires its own residue proof. Before removal Magi rechecks
   the worktree against the captured recovery evidence and removes candidate
   refs only at the proven tip. External writers are not excluded.
