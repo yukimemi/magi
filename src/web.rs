@@ -2070,6 +2070,20 @@ const WEB_LOG: &str = "web.log";
 /// cannot remove its successor's record.
 struct ListenerAdvertisement(PathBuf);
 
+fn listener_home(home: &FsPath) -> Result<PathBuf> {
+    let home = if home.as_os_str().is_empty() {
+        FsPath::new(".")
+    } else {
+        home
+    };
+    let home = std::path::absolute(home).context("resolve web listener home")?;
+    anyhow::ensure!(
+        home.to_str().is_some(),
+        "web listener home is not valid UTF-8"
+    );
+    Ok(home)
+}
+
 impl ListenerAdvertisement {
     fn publish(home: &FsPath, mut bound: SocketAddr) -> Result<Self> {
         if bound.ip().is_unspecified() {
@@ -2078,18 +2092,18 @@ impl ListenerAdvertisement {
                 SocketAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
             });
         }
-        let dir = home.join("web-listeners");
+        let dir = listener_home(home)?.join("web-listeners");
         std::fs::create_dir_all(&dir).context("create web listener directory")?;
         let pid = std::process::id();
-        let path = dir.join(format!("{pid}.json"));
+        let advertisement = Self(dir.join(format!("{pid}.json")));
         let record = serde_json::json!({
             "version": 1,
             "pid": pid,
             "url": format!("http://{bound}"),
         });
-        crate::fold_evidence::atomic_write(&path, &serde_json::to_vec(&record)?)
-            .with_context(|| format!("write web listener record {}", path.display()))?;
-        Ok(Self(path))
+        crate::fold_evidence::atomic_write(&advertisement.0, &serde_json::to_vec(&record)?)
+            .with_context(|| format!("write web listener record {}", advertisement.0.display()))?;
+        Ok(advertisement)
     }
 }
 
@@ -3295,11 +3309,17 @@ fn health_counts(ui: &Ui, fallback_questions_rev: u64) -> (usize, usize, usize) 
     (unreadable, questions.open, questions.owner)
 }
 
-async fn local_listener(State(ui): State<Arc<Ui>>) -> ApiResult<Json<serde_json::Value>> {
-    let home = std::path::absolute(&ui.home).context("resolve web listener home")?;
-    Ok(Json(
-        serde_json::json!({"pid": std::process::id(), "home": home}),
-    ))
+#[derive(Serialize)]
+struct LocalListener {
+    pid: u32,
+    home: PathBuf,
+}
+
+async fn local_listener(State(ui): State<Arc<Ui>>) -> ApiResult<Json<LocalListener>> {
+    Ok(Json(LocalListener {
+        pid: std::process::id(),
+        home: listener_home(&ui.home)?,
+    }))
 }
 
 async fn health(State(ui): State<Arc<Ui>>) -> ApiResult<Json<HealthView>> {
@@ -23080,6 +23100,30 @@ mod tests {
         drop(advertisement);
         assert!(!path.exists());
         assert_eq!(std::fs::read_to_string(other).unwrap(), "another listener");
+    }
+
+    #[test]
+    fn web_listener_discovery_resolves_empty_and_relative_homes() {
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(listener_home(FsPath::new("")).unwrap(), cwd);
+        assert_eq!(
+            listener_home(FsPath::new("relative-home")).unwrap(),
+            cwd.join("relative-home")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn web_listener_discovery_does_not_publish_a_non_utf8_home() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let temp = TempDir::new().unwrap();
+        let home = temp.path().join(std::ffi::OsStr::from_bytes(b"\xff"));
+        let error = ListenerAdvertisement::publish(&home, "127.0.0.1:12345".parse().unwrap())
+            .err()
+            .expect("non-UTF-8 homes cannot be matched by clients");
+        assert!(error.to_string().contains("not valid UTF-8"));
+        assert!(!home.join("web-listeners").exists());
     }
 
     #[test]
