@@ -1439,6 +1439,11 @@ back to loopback and says so.
 deliberate choice for a single-operator tool on a private network, and it is the
 reason the default bind is not `0.0.0.0`.
 
+Local editor clients can discover a running server without a configured URL.
+Magi publishes its address under `MAGI_HOME/web-listeners/`; discovery does not
+start a server or change its bind address. See the
+[local discovery contract](docs/conventions/web-and-tui.md#local-web-client-discovery).
+
 Typefaces are local system fonts only and split by purpose: ordinary text
 (titles, prose, controls, Markdown) uses a system sans-serif stack with
 Japanese Gothic fallbacks; technical content (code, logs, identifiers, SHAs,

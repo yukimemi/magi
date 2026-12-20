@@ -1731,6 +1731,7 @@ impl Ui {
             .route("/app.css", get(app_css))
             .route("/app.js", get(app_js))
             .route("/api/health", get(health))
+            .route("/api/local-listener", get(local_listener))
             .route("/api/references", post(id_links::resolve_text))
             .route("/api/loop", get(loop_get).post(loop_post))
             .route("/api/upgrade", post(upgrade_post))
@@ -2065,6 +2066,39 @@ fn spawn_successor(home: &FsPath, port: u16, exe: &FsPath) -> Result<u32> {
 /// File under `<home>` the successor's output is appended to.
 const WEB_LOG: &str = "web.log";
 
+/// A local discovery record scoped to this process, so a retiring listener
+/// cannot remove its successor's record.
+struct ListenerAdvertisement(PathBuf);
+
+impl ListenerAdvertisement {
+    fn publish(home: &FsPath, mut bound: SocketAddr) -> Result<Self> {
+        if bound.ip().is_unspecified() {
+            bound.set_ip(match bound {
+                SocketAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
+                SocketAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
+            });
+        }
+        let dir = home.join("web-listeners");
+        std::fs::create_dir_all(&dir).context("create web listener directory")?;
+        let pid = std::process::id();
+        let path = dir.join(format!("{pid}.json"));
+        let record = serde_json::json!({
+            "version": 1,
+            "pid": pid,
+            "url": format!("http://{bound}"),
+        });
+        crate::fold_evidence::atomic_write(&path, &serde_json::to_vec(&record)?)
+            .with_context(|| format!("write web listener record {}", path.display()))?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for ListenerAdvertisement {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Resolves when [`HANDOVER`] is signalled. The only waiter on it: a permit
 /// stored by an earlier `notify_one` is consumed by the first poll, so the
 /// signal is never missed and never wakes a second time.
@@ -2154,6 +2188,13 @@ pub async fn serve(opts: Opts) -> Result<()> {
     // being answered. `hand_over` is where it is given up.
     let recheck_ui = ui.clone();
     let mut served = tokio::spawn(axum::serve(listener, ui.shared_router()).into_future());
+    let advertisement = match ListenerAdvertisement::publish(&home, bound) {
+        Ok(record) => Some(record),
+        Err(error) => {
+            tracing::warn!("local web discovery unavailable: {error:#}");
+            None
+        }
+    };
     let recheck = tokio::spawn(run_update_recheck(recheck_ui));
     let interrupted = async {
         if tokio::signal::ctrl_c().await.is_err() {
@@ -2184,6 +2225,7 @@ pub async fn serve(opts: Opts) -> Result<()> {
             hand_over(&home, &admissions, served, move || spawn_successor(&successor_home, port, &executable)).await
         }
     };
+    drop(advertisement);
     recheck.abort();
     let _ = recheck.await;
     updater::log_step(
@@ -3251,6 +3293,13 @@ fn health_counts(ui: &Ui, fallback_questions_rev: u64) -> (usize, usize, usize) 
     }
     let questions = index.questions.as_ref().unwrap();
     (unreadable, questions.open, questions.owner)
+}
+
+async fn local_listener(State(ui): State<Arc<Ui>>) -> ApiResult<Json<serde_json::Value>> {
+    let home = std::path::absolute(&ui.home).context("resolve web listener home")?;
+    Ok(Json(
+        serde_json::json!({"pid": std::process::id(), "home": home}),
+    ))
 }
 
 async fn health(State(ui): State<Arc<Ui>>) -> ApiResult<Json<HealthView>> {
@@ -23003,6 +23052,50 @@ mod tests {
             observed.talks_rev, after,
             "health exposes the same revision"
         );
+    }
+
+    #[tokio::test]
+    async fn web_listener_discovery_advertises_the_bound_socket_and_replaces_stale_records() {
+        let fixture = Fixture::start().await;
+        let pid = std::process::id();
+        let dir = fixture.home.path().join("web-listeners");
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join(format!("{pid}.json"));
+        std::fs::write(&path, "stale publication from a recycled PID").unwrap();
+        let other = dir.join("other.json");
+        std::fs::write(&other, "another listener").unwrap();
+
+        let advertisement =
+            ListenerAdvertisement::publish(fixture.home.path(), fixture.addr).unwrap();
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            record,
+            serde_json::json!({"version": 1, "pid": pid, "url": format!("http://{}", fixture.addr)})
+        );
+        let identity = fixture.get("/api/local-listener").await.json();
+        assert_eq!(identity["pid"], pid);
+        assert_eq!(identity["home"], fixture.home.path().display().to_string());
+
+        drop(advertisement);
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_to_string(other).unwrap(), "another listener");
+    }
+
+    #[test]
+    fn web_listener_discovery_uses_a_connectable_address_for_wildcard_binds() {
+        let home = TempDir::new().unwrap();
+        for (bound, url) in [
+            ("0.0.0.0:12345", "http://127.0.0.1:12345"),
+            ("[::]:12345", "http://[::1]:12345"),
+            ("100.64.0.1:12345", "http://100.64.0.1:12345"),
+        ] {
+            let advertisement =
+                ListenerAdvertisement::publish(home.path(), bound.parse().unwrap()).unwrap();
+            let record: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&advertisement.0).unwrap()).unwrap();
+            assert_eq!(record["url"], url);
+        }
     }
 
     #[test]
