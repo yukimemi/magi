@@ -167,6 +167,23 @@ housekeeping is not (never beside a housekeeping worker).
   is `ProofIncomplete` by what that stage is for; `failed` is left for the deletion
   itself (git, filesystem). A record readable at the first look and not under the
   locks is `unreadable` and counts in the idle pass's unreadable counter.
+- **Only confirmed merges can discard ignored frontend tool output.**
+  Root `node_modules/` and `.svelte-kit/` are disposable in their entirety when
+  Git ignores the directory and tracked tool configuration and generated
+  markers match. Do not keep recovery files in those roots: manually added
+  ignored files there go too. Nested Git checkouts prevent removal. With tracked
+  Tauri configuration, the known generated filenames under ignored
+  `src-tauri/gen/schemas/` are also disposable, including manual edits to those
+  generated schemas. Additional filenames there prevent removal. The entire
+  run passes source proof and recovery-evidence capture before checkout removal
+  starts; each merged worktree is checked again immediately before removal.
+  A HEAD not covered by that pass's evidence keeps the worktree for a later
+  pass. A candidate branch is removed only at its tip from that proof.
+  The locks do not exclude external writers during deletion.
+  Other ignored content, untracked source outside disposable roots, and tracked
+  changes still prevent folding. Index flags that can hide tracked changes
+  also prevent use of the generated-output exception. Cargo's `target/` has
+  its own residue proof.
 - **A cycle covers a fixed range.** A pass works through `(cursor, high_water]` of
   `<home>/fold-turn-cursor` (JSON `{cursor, high_water}`; `high_water` is the last
   run id when the cycle began, absent file = no cycle) and the pass that finds the
