@@ -2663,12 +2663,12 @@ impl Runner {
         }
         let seats = self.roles.judges.len().max(self.state.config.graph.judges);
         for j in 1..=seats {
-            remove_read_seat_worktree(&mut self.state, &root.join(format!("judge-{j}")))
+            remove_read_seat_worktree(&mut self.state, &root.join(format!("judge-{j}")), false)
                 .await
                 .ok();
         }
         for k in 1..=self.state.config.graph.advisors {
-            remove_read_seat_worktree(&mut self.state, &root.join(format!("advisor-{k}")))
+            remove_read_seat_worktree(&mut self.state, &root.join(format!("advisor-{k}")), false)
                 .await
                 .ok();
         }
@@ -5703,7 +5703,7 @@ impl Runner {
             }
             let (wt, branch, label) = (c.worktree.clone(), c.branch.clone(), c.label);
             let target = fold_target(&home, &root, &wt, isolated);
-            remove_preserved_worktree(&repo, &wt).await?;
+            remove_preserved_worktree(&repo, &wt, false).await?;
             reclaim_fold_target(&home, target);
             if git::branch_exists(&repo, &branch).await?
                 && !git::branch_delete(&repo, &branch).await?
@@ -5719,7 +5719,7 @@ impl Runner {
             let wt = root.join(format!("judge-{j}"));
             if wt.exists() {
                 let target = fold_target(&home, &root, &wt, isolated);
-                remove_read_seat_worktree(&mut self.state, &wt).await?;
+                remove_read_seat_worktree(&mut self.state, &wt, false).await?;
                 reclaim_fold_target(&home, target);
                 self.state.save()?;
             }
@@ -5731,7 +5731,7 @@ impl Runner {
                 let wt = root.join(format!("advisor-{k}"));
                 if wt.exists() {
                     let target = fold_target(&home, &root, &wt, isolated);
-                    remove_read_seat_worktree(&mut self.state, &wt).await?;
+                    remove_read_seat_worktree(&mut self.state, &wt, false).await?;
                     reclaim_fold_target(&home, target);
                     self.state.save()?;
                 }
@@ -14685,7 +14685,7 @@ pub(crate) async fn gh_pr_create(
 }
 
 /// Never force deletion of uncommitted work, including unknown legacy trees.
-async fn remove_preserved_worktree(repo: &Path, path: &Path) -> Result<()> {
+async fn remove_preserved_worktree(repo: &Path, path: &Path, confirmed_merge: bool) -> Result<()> {
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             // A previous cleanup may have removed the tree before a branch
@@ -14696,7 +14696,11 @@ async fn remove_preserved_worktree(repo: &Path, path: &Path) -> Result<()> {
         Err(e) => return Err(e.into()),
         Ok(_) => {}
     }
-    if !git::is_clean(path).await? {
+    if confirmed_merge {
+        verify_fold_worktree_status(path, true)
+            .await
+            .map_err(source_proof_failure)?;
+    } else if !git::is_clean(path).await? {
         bail!(
             "worktree has uncommitted work; refusing removal: {}",
             path.display()
@@ -14710,9 +14714,13 @@ async fn remove_preserved_worktree(repo: &Path, path: &Path) -> Result<()> {
 
 /// Read seats return replies, not working-tree changes. Only registered,
 /// detached seats directly inside this run's root may discard those changes.
-async fn remove_read_seat_worktree(state: &mut RunState, path: &Path) -> Result<()> {
+async fn remove_read_seat_worktree(
+    state: &mut RunState,
+    path: &Path,
+    confirmed_merge: bool,
+) -> Result<()> {
     if !crate::retention::read_seat(path) || !path.exists() {
-        return remove_preserved_worktree(&state.repo, path).await;
+        return remove_preserved_worktree(&state.repo, path, confirmed_merge).await;
     }
     let owned = std::fs::symlink_metadata(path)?.is_dir()
         && path.parent().map(Path::canonicalize).transpose()?
@@ -14729,9 +14737,14 @@ async fn remove_read_seat_worktree(state: &mut RunState, path: &Path) -> Result<
             .ok()
         || state.candidates.iter().any(|c| c.worktree == path)
     {
-        return remove_preserved_worktree(&state.repo, path).await;
+        return remove_preserved_worktree(&state.repo, path, confirmed_merge).await;
     }
     let changes = git::status_porcelain(path).await?;
+    if confirmed_merge {
+        verify_fold_worktree_status(path, true)
+            .await
+            .map_err(source_proof_failure)?;
+    }
     let removal = git::worktree_remove_raw(&state.repo, path).await?;
     if !removal.ok() {
         bail!(
@@ -14941,6 +14954,8 @@ type BeforeLocks = Box<dyn FnOnce(&Path, &str)>;
 thread_local! {
     static BEFORE_LOCKS: std::cell::RefCell<Option<BeforeLocks>> =
         const { std::cell::RefCell::new(None) };
+    static AFTER_FOLD_PREFLIGHT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Tear a run's worktrees and branches down.
@@ -15144,6 +15159,12 @@ async fn fold_run_with_policy(
         );
         state.save_under(home)?;
     }
+    #[cfg(test)]
+    if let Some(hook) = AFTER_FOLD_PREFLIGHT.with(|hook| hook.borrow_mut().take()) {
+        hook();
+    }
+    // External Git operations do not take magi's locks. Recheck each merged
+    // worktree at removal rather than relying on the earlier source snapshot.
     let root = state.worktree_root();
     let winner = state.tally.as_ref().map(|t| t.winner);
     let mut removed = Vec::new();
@@ -15159,7 +15180,7 @@ async fn fold_run_with_policy(
         let target = fold_target(home, &root, &c.worktree, isolated);
         // A vanished directory can still have a Git registration that keeps
         // its branch checked out. Remove that registration before the branch.
-        remove_preserved_worktree(&repo, &c.worktree).await?;
+        remove_preserved_worktree(&repo, &c.worktree, confirmed_merge).await?;
         reclaim_fold_target(home, target);
         if existed {
             removed.push(c.worktree.to_string_lossy().into_owned());
@@ -15187,7 +15208,7 @@ async fn fold_run_with_policy(
             continue;
         }
         let target = fold_target(home, &root, &path, isolated);
-        remove_read_seat_worktree(state, &path).await?;
+        remove_read_seat_worktree(state, &path, confirmed_merge).await?;
         reclaim_fold_target(home, target);
         removed.push(path.to_string_lossy().into_owned());
     }
@@ -15345,13 +15366,7 @@ async fn verify_fold_worktree_status(path: &Path, confirmed_merge: bool) -> Resu
     // Treat the two tool-owned directories as disposable as a whole, not as
     // proof of each ignored file's provenance. Never extend this to other paths.
     let items = || status.split_terminator('\0');
-    if confirmed_merge
-        && items().all(|item| {
-            matches!(
-                item,
-                "!! node_modules/" | "!! .svelte-kit/" | "!! src-tauri/gen/schemas/"
-            )
-        })
+    if confirmed_merge && items().all(|item| matches!(item, "!! node_modules/" | "!! .svelte-kit/"))
     {
         let tracked = git::git(
             path,
@@ -15362,12 +15377,11 @@ async fn verify_fold_worktree_status(path: &Path, confirmed_merge: bool) -> Resu
                 "package.json",
                 "svelte.config.js",
                 "svelte.config.ts",
-                "src-tauri/tauri.conf.json",
             ],
         )
         .await?;
         let tracks = |name| tracked.split_terminator('\0').any(|file| file == name);
-        let generated = |file| plain_generated_path(path, Path::new(file), false);
+        let generated = |file| plain_generated_file(path, Path::new(file));
         if items().all(|item| match item {
             "!! node_modules/" => {
                 tracks("package.json")
@@ -15386,9 +15400,6 @@ async fn verify_fold_worktree_status(path: &Path, confirmed_merge: bool) -> Resu
                     && generated(".svelte-kit/tsconfig.json")
                     && no_nested_checkout(&path.join(".svelte-kit"))
             }
-            "!! src-tauri/gen/schemas/" => {
-                tracks("src-tauri/tauri.conf.json") && tauri_generated_schemas(path)
-            }
             _ => false,
         }) {
             return Ok(());
@@ -15400,7 +15411,7 @@ async fn verify_fold_worktree_status(path: &Path, confirmed_merge: bool) -> Resu
     );
 }
 
-fn plain_generated_path(root: &Path, relative: &Path, directory: bool) -> bool {
+fn plain_generated_file(root: &Path, relative: &Path) -> bool {
     relative
         .ancestors()
         .take_while(|part| !part.as_os_str().is_empty())
@@ -15414,7 +15425,7 @@ fn plain_generated_path(root: &Path, relative: &Path, directory: bool) -> bool {
                         return false;
                     }
                 }
-                if part == relative && !directory {
+                if part == relative {
                     meta.is_file()
                 } else {
                     meta.is_dir()
@@ -15434,31 +15445,6 @@ fn no_nested_checkout(dir: &Path) -> bool {
             })
         })
     })
-}
-
-fn tauri_generated_schemas(root: &Path) -> bool {
-    let relative = Path::new("src-tauri/gen/schemas");
-    plain_generated_path(root, relative, true)
-        && std::fs::read_dir(root.join(relative)).is_ok_and(|mut entries| {
-            entries.all(|entry| {
-                entry.is_ok_and(|entry| {
-                    matches!(
-                        entry.file_name().to_str(),
-                        Some(
-                            "acl-manifests.json"
-                                | "capabilities.json"
-                                | "desktop-schema.json"
-                                | "mobile-schema.json"
-                                | "windows-schema.json"
-                                | "linux-schema.json"
-                                | "macOS-schema.json"
-                                | "android-schema.json"
-                                | "iOS-schema.json"
-                        )
-                    ) && plain_generated_path(root, &relative.join(entry.file_name()), false)
-                })
-            })
-        })
 }
 
 /// Remove `dir` if it exists and has nothing in it.
@@ -17869,7 +17855,7 @@ pub(crate) mod tests {
                 .unwrap();
             std::fs::write(path.join("README.md"), "uncommitted edit").unwrap();
             std::fs::write(path.join("design_proposal.json"), "{}").unwrap();
-            remove_read_seat_worktree(&mut runner.state, &path)
+            remove_read_seat_worktree(&mut runner.state, &path, false)
                 .await
                 .unwrap();
             assert!(!path.exists());
@@ -17897,7 +17883,7 @@ pub(crate) mod tests {
         for path in [outside, unknown, attached, wrong_repo, candidate] {
             std::fs::write(path.join("uncommitted"), "keep").unwrap();
             assert!(
-                remove_read_seat_worktree(&mut runner.state, &path)
+                remove_read_seat_worktree(&mut runner.state, &path, false)
                     .await
                     .is_err()
             );
@@ -18780,7 +18766,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         std::fs::write(wt.join("uncommitted"), "keep").unwrap();
-        assert!(remove_preserved_worktree(&repo, &wt).await.is_err());
+        assert!(remove_preserved_worktree(&repo, &wt, false).await.is_err());
         assert!(wt.join("uncommitted").exists());
         assert!(git::branch_exists(&repo, "candidate").await.unwrap());
         std::fs::remove_file(wt.join("uncommitted")).unwrap();
@@ -22346,11 +22332,7 @@ esac
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, contents).unwrap();
         };
-        for file in [
-            "node_modules/example/index.js",
-            ".svelte-kit/tsconfig.json",
-            "src-tauri/gen/schemas/windows-schema.json",
-        ] {
+        for file in ["node_modules/example/index.js", ".svelte-kit/tsconfig.json"] {
             write(file, "{}");
         }
         let error = fold_run_when(&mut state, &home, &|_| Ok(true))
@@ -22371,7 +22353,7 @@ esac
         for file in [
             "node_modules/example/.git",
             "scratch/recovery.patch",
-            "src-tauri/gen/schemas/notes.txt",
+            "src-tauri/gen/schemas/windows-schema.json",
             "new-source",
             "README.md",
         ] {
@@ -22391,6 +22373,33 @@ esac
             }
         }
         std::fs::remove_dir(wt.join("scratch")).unwrap();
+        std::fs::remove_dir(wt.join("src-tauri/gen/schemas")).unwrap();
+        for output in ["node_modules", ".svelte-kit"] {
+            let nested = wt.join(output).join("late-checkout");
+            AFTER_FOLD_PREFLIGHT.with(|hook| {
+                let nested = nested.clone();
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    std::fs::create_dir(&nested).unwrap();
+                    init_repo(&nested);
+                }));
+            });
+            let error = fold_run_when(&mut state, &home, &|_| Ok(true))
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<FoldRefusal>(),
+                Some(FoldRefusal::ProofIncomplete(detail)) if detail.contains("ignored recovery files retained")
+            ));
+            assert!(nested.join(".git").is_dir(), "{output}: {error:#}");
+            assert_eq!(
+                git::git(&nested, &["show", "HEAD:README.md"])
+                    .await
+                    .unwrap()
+                    .trim(),
+                "# fixture"
+            );
+            std::fs::remove_dir_all(nested).unwrap();
+        }
 
         let turn = crate::clean::fold_turn(
             &home.join("runs"),
