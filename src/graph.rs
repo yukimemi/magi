@@ -15124,10 +15124,10 @@ async fn fold_run_with_policy(
     // capture. Preflight every source before removing anything. A failure of
     // this stage is, by what the stage is for, an incomplete proof - unless
     // it is only a lock somebody else holds.
-    let _source_outputs = if retention_reason.is_some()
-        || (state.status == RunStatus::Merged && state.merge.as_ref().is_some_and(|merge| merge.ok))
-    {
-        match verify_merged_fold_sources(state, drop_winner, home).await {
+    let confirmed_merge =
+        state.status == RunStatus::Merged && state.merge.as_ref().is_some_and(|merge| merge.ok);
+    let _source_outputs = if retention_reason.is_some() || confirmed_merge {
+        match verify_merged_fold_sources(state, drop_winner, home, confirmed_merge).await {
             Ok(held) => held,
             Err(e) => return Err(source_proof_failure(e)),
         }
@@ -15223,6 +15223,7 @@ async fn verify_merged_fold_sources(
     state: &RunState,
     drop_winner: bool,
     home: &Path,
+    confirmed_merge: bool,
 ) -> Result<Vec<std::fs::File>> {
     let winner = state.tally.as_ref().map(|t| t.winner);
     let mut heads = BTreeSet::new();
@@ -15273,24 +15274,7 @@ async fn verify_merged_fold_sources(
             "unregistered recovery source retained: {}",
             path.display()
         );
-        anyhow::ensure!(
-            git::git(
-                &path,
-                &[
-                    "status",
-                    "--porcelain",
-                    "--untracked-files=all",
-                    "--ignored",
-                    "--",
-                    ".",
-                    ":(exclude)target"
-                ]
-            )
-            .await?
-            .is_empty(),
-            "source changes or ignored recovery files retained: {}",
-            path.display()
-        );
+        verify_fold_worktree_status(&path, confirmed_merge).await?;
         match std::fs::symlink_metadata(path.join("target")) {
             Ok(_) => {
                 cargo_guards.extend(crate::retention::verify_residue(home, &state.id, &path).await?)
@@ -15331,6 +15315,150 @@ async fn verify_merged_fold_sources(
     crate::fold_evidence::preserve(state, home, &heads).await?;
 
     Ok(cargo_guards)
+}
+
+async fn verify_fold_worktree_status(path: &Path, confirmed_merge: bool) -> Result<()> {
+    let ignored = if confirmed_merge {
+        "--ignored=matching"
+    } else {
+        "--ignored=traditional"
+    };
+    let status = git::git(
+        path,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--ignore-submodules=none",
+            "--untracked-files=all",
+            ignored,
+            "--",
+            ".",
+            ":(exclude)target",
+        ],
+    )
+    .await?;
+    if status.is_empty() {
+        return Ok(());
+    }
+
+    // Treat the two tool-owned directories as disposable as a whole, not as
+    // proof of each ignored file's provenance. Never extend this to other paths.
+    let items = || status.split_terminator('\0');
+    if confirmed_merge
+        && items().all(|item| {
+            matches!(
+                item,
+                "!! node_modules/" | "!! .svelte-kit/" | "!! src-tauri/gen/schemas/"
+            )
+        })
+    {
+        let tracked = git::git(
+            path,
+            &[
+                "ls-files",
+                "-z",
+                "--",
+                "package.json",
+                "svelte.config.js",
+                "svelte.config.ts",
+                "src-tauri/tauri.conf.json",
+            ],
+        )
+        .await?;
+        let tracks = |name| tracked.split_terminator('\0').any(|file| file == name);
+        let generated = |file| plain_generated_path(path, Path::new(file), false);
+        if items().all(|item| match item {
+            "!! node_modules/" => {
+                tracks("package.json")
+                    && [
+                        "node_modules/.package-lock.json",
+                        "node_modules/.modules.yaml",
+                        "node_modules/.yarn-integrity",
+                        "node_modules/.yarn-state.yml",
+                    ]
+                    .into_iter()
+                    .any(generated)
+                    && no_nested_checkout(&path.join("node_modules"))
+            }
+            "!! .svelte-kit/" => {
+                (tracks("svelte.config.js") || tracks("svelte.config.ts"))
+                    && generated(".svelte-kit/tsconfig.json")
+                    && no_nested_checkout(&path.join(".svelte-kit"))
+            }
+            "!! src-tauri/gen/schemas/" => {
+                tracks("src-tauri/tauri.conf.json") && tauri_generated_schemas(path)
+            }
+            _ => false,
+        }) {
+            return Ok(());
+        }
+    }
+    bail!(
+        "source changes or ignored recovery files retained: {}",
+        path.display()
+    );
+}
+
+fn plain_generated_path(root: &Path, relative: &Path, directory: bool) -> bool {
+    relative
+        .ancestors()
+        .take_while(|part| !part.as_os_str().is_empty())
+        .all(|part| {
+            std::fs::symlink_metadata(root.join(part)).is_ok_and(|meta| {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    const REPARSE_POINT: u32 = 0x400;
+                    if meta.file_attributes() & REPARSE_POINT != 0 {
+                        return false;
+                    }
+                }
+                if part == relative && !directory {
+                    meta.is_file()
+                } else {
+                    meta.is_dir()
+                }
+            })
+        })
+}
+
+fn no_nested_checkout(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|mut entries| {
+        entries.all(|entry| {
+            entry.is_ok_and(|entry| {
+                !entry.file_name().eq_ignore_ascii_case(".git")
+                    && entry
+                        .file_type()
+                        .is_ok_and(|kind| !kind.is_dir() || no_nested_checkout(&entry.path()))
+            })
+        })
+    })
+}
+
+fn tauri_generated_schemas(root: &Path) -> bool {
+    let relative = Path::new("src-tauri/gen/schemas");
+    plain_generated_path(root, relative, true)
+        && std::fs::read_dir(root.join(relative)).is_ok_and(|mut entries| {
+            entries.all(|entry| {
+                entry.is_ok_and(|entry| {
+                    matches!(
+                        entry.file_name().to_str(),
+                        Some(
+                            "acl-manifests.json"
+                                | "capabilities.json"
+                                | "desktop-schema.json"
+                                | "mobile-schema.json"
+                                | "windows-schema.json"
+                                | "linux-schema.json"
+                                | "macOS-schema.json"
+                                | "android-schema.json"
+                                | "iOS-schema.json"
+                        )
+                    ) && plain_generated_path(root, &relative.join(entry.file_name()), false)
+                })
+            })
+        })
 }
 
 /// Remove `dir` if it exists and has nothing in it.
@@ -22163,6 +22291,117 @@ esac
             .unwrap();
         assert!(removed.contains(&branch));
         assert!(!candidate.exists());
+    }
+
+    #[tokio::test]
+    async fn merged_fold_reclaims_generated_outputs_but_keeps_unknown_or_changed_sources() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let repo = root.join("repo");
+        let home = root.join("home");
+        let bay = root.join("wt");
+        std::fs::create_dir(&repo).unwrap();
+        init_repo(&repo);
+        std::fs::write(
+            repo.join(".gitignore"),
+            "/node_modules/\n/.svelte-kit/\n/src-tauri/gen/schemas/\n/scratch/\n",
+        )
+        .unwrap();
+        std::fs::create_dir(repo.join("src-tauri")).unwrap();
+        for file in [
+            "package.json",
+            "svelte.config.js",
+            "src-tauri/tauri.conf.json",
+        ] {
+            std::fs::write(repo.join(file), "{}").unwrap();
+        }
+        git::git(&repo, &["add", "."]).await.unwrap();
+        git::git(&repo, &["commit", "-m", "tool configuration"])
+            .await
+            .unwrap();
+        git::git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"])
+            .await
+            .unwrap();
+        let mut config = Config::default();
+        config.graph.worktree_root = Some(bay.clone());
+        config.disk.fold_grace_secs = 0;
+        let base = git::rev_parse(&repo, "HEAD").await.unwrap();
+        let mut state = RunState::new(repo.clone(), "main".into(), base, "task".into(), config);
+        let wt = state.worktree_root().join("review-1");
+        git::worktree_add_detached(&repo, &wt, "main")
+            .await
+            .unwrap();
+        state.status = RunStatus::Merged;
+        state.driver_exited = true;
+        state.merge = Some(crate::run::MergeOutcome {
+            mode: MergeMode::Pr,
+            ok: true,
+            detail: "confirmed merged".into(),
+            empty: false,
+        });
+        state.save_under(&home).unwrap();
+
+        let write = |file, contents| {
+            let path = wt.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        };
+        for file in [
+            "node_modules/example/index.js",
+            ".svelte-kit/tsconfig.json",
+            "src-tauri/gen/schemas/windows-schema.json",
+        ] {
+            write(file, "{}");
+        }
+        let error = fold_run_when(&mut state, &home, &|_| Ok(true))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<FoldRefusal>(),
+            Some(FoldRefusal::ProofIncomplete(detail)) if detail.contains("ignored recovery files retained")
+        ));
+        assert!(wt.join("node_modules/example/index.js").exists());
+        write("node_modules/.package-lock.json", "{}");
+        write(".svelte-kit/generated/client/app.js", "generated");
+        write(
+            "node_modules/local-note.txt",
+            "disposable inside the output root",
+        );
+
+        for file in [
+            "node_modules/example/.git",
+            "scratch/recovery.patch",
+            "src-tauri/gen/schemas/notes.txt",
+            "new-source",
+            "README.md",
+        ] {
+            write(file, "keep");
+            let error = fold_run_when(&mut state, &home, &|_| Ok(true))
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<FoldRefusal>(),
+                Some(FoldRefusal::ProofIncomplete(detail)) if detail.contains("source changes or ignored recovery files retained")
+            ));
+            assert_eq!(std::fs::read_to_string(wt.join(file)).unwrap(), "keep");
+            if file == "README.md" {
+                git::git(&wt, &["restore", "--", file]).await.unwrap();
+            } else {
+                std::fs::remove_file(wt.join(file)).unwrap();
+            }
+        }
+        std::fs::remove_dir(wt.join("scratch")).unwrap();
+
+        let turn = crate::clean::fold_turn(
+            &home.join("runs"),
+            &home,
+            &state.config.disk,
+            Timestamp::now() + Duration::from_secs(10),
+            crate::clean::BUSY_FOLD_BOUNDS,
+        )
+        .await;
+        assert_eq!(turn.folded, 1, "{turn:?}");
+        assert!(!state.worktree_root().exists());
     }
 
     /// A branch handed to a later run is that run's (and its pull request's):
