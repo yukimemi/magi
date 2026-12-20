@@ -1731,7 +1731,6 @@ impl Ui {
             .route("/app.css", get(app_css))
             .route("/app.js", get(app_js))
             .route("/api/health", get(health))
-            .route("/api/local-listener", get(local_listener))
             .route("/api/references", post(id_links::resolve_text))
             .route("/api/loop", get(loop_get).post(loop_post))
             .route("/api/upgrade", post(upgrade_post))
@@ -2070,35 +2069,36 @@ const WEB_LOG: &str = "web.log";
 /// cannot remove its successor's record.
 struct ListenerAdvertisement(PathBuf);
 
-fn listener_home(home: &FsPath) -> Result<PathBuf> {
-    let home = if home.as_os_str().is_empty() {
-        FsPath::new(".")
-    } else {
-        home
-    };
-    let home = std::path::absolute(home).context("resolve web listener home")?;
-    anyhow::ensure!(
-        home.to_str().is_some(),
-        "web listener home is not valid UTF-8"
-    );
-    Ok(home)
+#[derive(Clone, Serialize)]
+struct ListenerIdentity {
+    pid: u32,
+    instance: String,
+}
+
+impl ListenerIdentity {
+    fn new() -> Self {
+        Self {
+            pid: std::process::id(),
+            instance: format!("{:016x}", crate::rng::entropy()),
+        }
+    }
 }
 
 impl ListenerAdvertisement {
-    fn publish(home: &FsPath, mut bound: SocketAddr) -> Result<Self> {
+    fn publish(home: &FsPath, mut bound: SocketAddr, identity: &ListenerIdentity) -> Result<Self> {
         if bound.ip().is_unspecified() {
             bound.set_ip(match bound {
                 SocketAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
                 SocketAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
             });
         }
-        let dir = listener_home(home)?.join("web-listeners");
+        let dir = home.join("web-listeners");
         std::fs::create_dir_all(&dir).context("create web listener directory")?;
-        let pid = std::process::id();
-        let advertisement = Self(dir.join(format!("{pid}.json")));
+        let advertisement = Self(dir.join(format!("{}.json", identity.pid)));
         let record = serde_json::json!({
             "version": 1,
-            "pid": pid,
+            "pid": identity.pid,
+            "instance": identity.instance,
             "url": format!("http://{bound}"),
         });
         crate::fold_evidence::atomic_write(&advertisement.0, &serde_json::to_vec(&record)?)
@@ -2111,6 +2111,32 @@ impl Drop for ListenerAdvertisement {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
+}
+
+fn spawn_web_listener(
+    listener: tokio::net::TcpListener,
+    router: Router,
+    home: PathBuf,
+    bound: SocketAddr,
+) -> tokio::task::JoinHandle<std::io::Result<()>> {
+    tokio::spawn(async move {
+        let identity = ListenerIdentity::new();
+        let _advertisement = match ListenerAdvertisement::publish(&home, bound, &identity) {
+            Ok(record) => Some(record),
+            Err(error) => {
+                tracing::warn!("local web discovery unavailable: {error:#}");
+                None
+            }
+        };
+        let router = router.route(
+            "/api/local-listener",
+            get(move || {
+                let identity = identity.clone();
+                async move { Json(identity) }
+            }),
+        );
+        axum::serve(listener, router).await
+    })
 }
 
 /// Resolves when [`HANDOVER`] is signalled. The only waiter on it: a permit
@@ -2201,14 +2227,7 @@ pub async fn serve(opts: Opts) -> Result<()> {
     // On its own task, so nothing this function awaits can stop the address
     // being answered. `hand_over` is where it is given up.
     let recheck_ui = ui.clone();
-    let mut served = tokio::spawn(axum::serve(listener, ui.shared_router()).into_future());
-    let advertisement = match ListenerAdvertisement::publish(&home, bound) {
-        Ok(record) => Some(record),
-        Err(error) => {
-            tracing::warn!("local web discovery unavailable: {error:#}");
-            None
-        }
-    };
+    let mut served = spawn_web_listener(listener, ui.shared_router(), home.clone(), bound);
     let recheck = tokio::spawn(run_update_recheck(recheck_ui));
     let interrupted = async {
         if tokio::signal::ctrl_c().await.is_err() {
@@ -2239,7 +2258,6 @@ pub async fn serve(opts: Opts) -> Result<()> {
             hand_over(&home, &admissions, served, move || spawn_successor(&successor_home, port, &executable)).await
         }
     };
-    drop(advertisement);
     recheck.abort();
     let _ = recheck.await;
     updater::log_step(
@@ -3307,19 +3325,6 @@ fn health_counts(ui: &Ui, fallback_questions_rev: u64) -> (usize, usize, usize) 
     }
     let questions = index.questions.as_ref().unwrap();
     (unreadable, questions.open, questions.owner)
-}
-
-#[derive(Serialize)]
-struct LocalListener {
-    pid: u32,
-    home: PathBuf,
-}
-
-async fn local_listener(State(ui): State<Arc<Ui>>) -> ApiResult<Json<LocalListener>> {
-    Ok(Json(LocalListener {
-        pid: std::process::id(),
-        home: listener_home(&ui.home)?,
-    }))
 }
 
 async fn health(State(ui): State<Arc<Ui>>) -> ApiResult<Json<HealthView>> {
@@ -23076,54 +23081,40 @@ mod tests {
 
     #[tokio::test]
     async fn web_listener_discovery_advertises_the_bound_socket_and_replaces_stale_records() {
-        let fixture = Fixture::start().await;
+        let home = TempDir::new().unwrap();
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
         let pid = std::process::id();
-        let dir = fixture.home.path().join("web-listeners");
+        let dir = home.path().join("web-listeners");
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join(format!("{pid}.json"));
         std::fs::write(&path, "stale publication from a recycled PID").unwrap();
         let other = dir.join("other.json");
         std::fs::write(&other, "another listener").unwrap();
 
-        let advertisement =
-            ListenerAdvertisement::publish(fixture.home.path(), fixture.addr).unwrap();
+        let serving = spawn_web_listener(listener, Router::new(), home.path().into(), addr);
+        let identity = request(addr, "GET", "/api/local-listener", None)
+            .await
+            .json();
         let record: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let instance = record["instance"].as_str().unwrap();
+        assert_eq!(instance.len(), 16);
         assert_eq!(
             record,
-            serde_json::json!({"version": 1, "pid": pid, "url": format!("http://{}", fixture.addr)})
+            serde_json::json!({"version": 1, "pid": pid, "instance": instance, "url": format!("http://{addr}")})
         );
-        let identity = fixture.get("/api/local-listener").await.json();
-        assert_eq!(identity["pid"], pid);
-        assert_eq!(identity["home"], fixture.home.path().display().to_string());
+        assert_eq!(
+            identity,
+            serde_json::json!({"pid": pid, "instance": instance})
+        );
 
-        drop(advertisement);
+        serving.abort();
+        assert!(serving.await.unwrap_err().is_cancelled());
         assert!(!path.exists());
         assert_eq!(std::fs::read_to_string(other).unwrap(), "another listener");
-    }
-
-    #[test]
-    fn web_listener_discovery_resolves_empty_and_relative_homes() {
-        let cwd = std::env::current_dir().unwrap();
-        assert_eq!(listener_home(FsPath::new("")).unwrap(), cwd);
-        assert_eq!(
-            listener_home(FsPath::new("relative-home")).unwrap(),
-            cwd.join("relative-home")
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn web_listener_discovery_does_not_publish_a_non_utf8_home() {
-        use std::os::unix::ffi::OsStrExt as _;
-
-        let temp = TempDir::new().unwrap();
-        let home = temp.path().join(std::ffi::OsStr::from_bytes(b"\xff"));
-        let error = ListenerAdvertisement::publish(&home, "127.0.0.1:12345".parse().unwrap())
-            .err()
-            .expect("non-UTF-8 homes cannot be matched by clients");
-        assert!(error.to_string().contains("not valid UTF-8"));
-        assert!(!home.join("web-listeners").exists());
     }
 
     #[test]
@@ -23134,8 +23125,10 @@ mod tests {
             ("[::]:12345", "http://[::1]:12345"),
             ("100.64.0.1:12345", "http://100.64.0.1:12345"),
         ] {
+            let identity = ListenerIdentity::new();
             let advertisement =
-                ListenerAdvertisement::publish(home.path(), bound.parse().unwrap()).unwrap();
+                ListenerAdvertisement::publish(home.path(), bound.parse().unwrap(), &identity)
+                    .unwrap();
             let record: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(&advertisement.0).unwrap()).unwrap();
             assert_eq!(record["url"], url);
