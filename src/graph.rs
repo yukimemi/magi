@@ -15457,57 +15457,35 @@ async fn verify_fold_worktree_status(path: &Path, confirmed_merge: bool) -> Resu
     )
     .await?;
     if status.is_empty() {
-        return Ok(());
+        return if confirmed_merge {
+            ensure_fold_index_visible(path).await
+        } else {
+            Ok(())
+        };
     }
 
-    // Ignore only the tool outputs this policy marks disposable. This is not
-    // proof of the provenance of individual ignored files.
-    let items = || status.split_terminator('\0');
     if confirmed_merge
-        && items().all(|item| {
-            matches!(
-                item,
-                "!! node_modules/" | "!! .svelte-kit/" | "!! src-tauri/gen/schemas/"
-            )
-        })
+        && status
+            .split_terminator('\0')
+            .all(|entry| entry.starts_with("!! "))
     {
-        // Porcelain can omit tracked edits when the index tells Git not to
-        // examine a path. Do not grant the output exception in that case.
-        let tracked = git::git(path, &["ls-files", "-v", "-z"]).await?;
-        let entries = || tracked.split_terminator('\0');
-        anyhow::ensure!(
-            !entries().any(|entry| entry
-                .as_bytes()
-                .first()
-                .is_some_and(|tag| *tag == b'S' || tag.is_ascii_lowercase())),
-            "tracked index flags may hide source changes; worktree retained: {}",
-            path.display()
-        );
-        let tracks = |name| entries().any(|entry| entry.strip_prefix("H ") == Some(name));
-        let generated = |file| plain_generated_file(path, Path::new(file));
-        if items().all(|item| match item {
-            "!! node_modules/" => {
-                tracks("package.json")
-                    && [
-                        "node_modules/.package-lock.json",
-                        "node_modules/.modules.yaml",
-                        "node_modules/.yarn-integrity",
-                        "node_modules/.yarn-state.yml",
-                    ]
-                    .into_iter()
-                    .any(generated)
-                    && no_nested_checkout(&path.join("node_modules"))
+        ensure_fold_index_visible(path).await?;
+        let mut safe = true;
+        for entry in status.split_terminator('\0') {
+            let entry = &entry[3..];
+            let relative = Path::new(entry.trim_end_matches('/'));
+            if relative.as_os_str().is_empty()
+                || entry.contains('\u{fffd}')
+                || !relative
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+                || !ignored_fold_path_is_disposable(path.join(relative)).await?
+            {
+                safe = false;
+                break;
             }
-            "!! .svelte-kit/" => {
-                (tracks("svelte.config.js") || tracks("svelte.config.ts"))
-                    && generated(".svelte-kit/tsconfig.json")
-                    && no_nested_checkout(&path.join(".svelte-kit"))
-            }
-            "!! src-tauri/gen/schemas/" => {
-                tracks("src-tauri/tauri.conf.json") && tauri_schema_outputs(path)
-            }
-            _ => false,
-        }) {
+        }
+        if safe {
             return Ok(());
         }
     }
@@ -15517,69 +15495,78 @@ async fn verify_fold_worktree_status(path: &Path, confirmed_merge: bool) -> Resu
     );
 }
 
-fn plain_generated_file(root: &Path, relative: &Path) -> bool {
-    relative
-        .ancestors()
-        .take_while(|part| !part.as_os_str().is_empty())
-        .all(|part| {
-            std::fs::symlink_metadata(root.join(part)).is_ok_and(|meta| {
-                #[cfg(windows)]
-                {
-                    use std::os::windows::fs::MetadataExt;
-                    const REPARSE_POINT: u32 = 0x400;
-                    if meta.file_attributes() & REPARSE_POINT != 0 {
-                        return false;
-                    }
-                }
-                if part == relative {
-                    meta.is_file()
-                } else {
-                    meta.is_dir()
-                }
-            })
-        })
+async fn ensure_fold_index_visible(path: &Path) -> Result<()> {
+    let tracked = git::git(path, &["ls-files", "-v", "-z"]).await?;
+    anyhow::ensure!(
+        !tracked.split_terminator('\0').any(|entry| entry
+            .as_bytes()
+            .first()
+            .is_some_and(|tag| *tag == b'S' || tag.is_ascii_lowercase())),
+        "tracked index flags may hide source changes; worktree retained: {}",
+        path.display()
+    );
+    Ok(())
 }
 
-fn tauri_schema_outputs(root: &Path) -> bool {
-    let dir = Path::new("src-tauri/gen/schemas");
-    // A schema marker also proves that every ancestor is a plain directory.
-    ["desktop-schema.json", "mobile-schema.json"]
-        .iter()
-        .any(|name| plain_generated_file(root, &dir.join(name)))
-        && std::fs::read_dir(root.join(dir)).is_ok_and(|mut entries| {
-            entries.all(|entry| {
-                entry.is_ok_and(|entry| {
-                    let name = entry.file_name();
-                    matches!(
-                        name.to_str(),
-                        Some(
-                            "acl-manifests.json"
-                                | "capabilities.json"
-                                | "desktop-schema.json"
-                                | "mobile-schema.json"
-                                | "windows-schema.json"
-                                | "linux-schema.json"
-                                | "macOS-schema.json"
-                                | "android-schema.json"
-                                | "iOS-schema.json"
-                        )
-                    ) && plain_generated_file(root, &dir.join(name))
-                })
-            })
-        })
-}
-
-fn no_nested_checkout(dir: &Path) -> bool {
-    std::fs::read_dir(dir).is_ok_and(|mut entries| {
-        entries.all(|entry| {
-            entry.is_ok_and(|entry| {
-                !entry.file_name().eq_ignore_ascii_case(".git")
-                    && entry
-                        .file_type()
-                        .is_ok_and(|kind| !kind.is_dir() || no_nested_checkout(&entry.path()))
-            })
-        })
-    })
+async fn ignored_fold_path_is_disposable(path: PathBuf) -> Result<bool> {
+    let mut pending = vec![path];
+    while let Some(path) = pending.pop() {
+        let meta = std::fs::symlink_metadata(&path)?;
+        if path
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
+        {
+            if !meta.is_dir() {
+                return Ok(false);
+            }
+            let repo = path.parent().context("nested Git checkout has no parent")?;
+            if path.join("worktrees").try_exists()?
+                || !git::git(
+                    repo,
+                    &[
+                        "status",
+                        "--porcelain=v1",
+                        "--ignore-submodules=none",
+                        "--untracked-files=all",
+                        "--ignored",
+                    ],
+                )
+                .await?
+                .is_empty()
+                || !git::git(
+                    repo,
+                    &[
+                        "rev-list",
+                        "-1",
+                        "HEAD",
+                        "--all",
+                        "--reflog",
+                        "--not",
+                        "--remotes",
+                    ],
+                )
+                .await?
+                .is_empty()
+            {
+                return Ok(false);
+            }
+            ensure_fold_index_visible(repo).await?;
+            continue;
+        }
+        if meta.is_dir() {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if meta.file_attributes() & 0x400 != 0 {
+                    return Ok(false);
+                }
+            }
+            for entry in std::fs::read_dir(path)? {
+                pending.push(entry?.path());
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Remove `dir` if it exists and has nothing in it.
@@ -22470,14 +22457,7 @@ esac
         for file in ["node_modules/example/index.js", ".svelte-kit/tsconfig.json"] {
             write(file, "{}");
         }
-        let error = fold_run_when(&mut state, &home, &|_| Ok(true))
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            error.downcast_ref::<FoldRefusal>(),
-            Some(FoldRefusal::ProofIncomplete(detail)) if detail.contains("ignored recovery files retained")
-        ));
-        assert!(wt.join("node_modules/example/index.js").exists());
+        write("scratch/recovery.patch", "disposable ignored file");
         write("node_modules/.package-lock.json", "{}");
         write(".svelte-kit/generated/client/app.js", "generated");
         write("src-tauri/gen/schemas/desktop-schema.json", "{}");
@@ -22490,13 +22470,7 @@ esac
             "disposable inside the output root",
         );
 
-        for file in [
-            "node_modules/example/.git",
-            "scratch/recovery.patch",
-            "src-tauri/gen/schemas/recovery.patch",
-            "new-source",
-            "README.md",
-        ] {
+        for file in ["node_modules/example/.git", "new-source", "README.md"] {
             write(file, "keep");
             let error = fold_run_when(&mut state, &home, &|_| Ok(true))
                 .await
@@ -22512,7 +22486,6 @@ esac
                 std::fs::remove_file(wt.join(file)).unwrap();
             }
         }
-        std::fs::remove_dir(wt.join("scratch")).unwrap();
         for (set, clear) in [
             ("--assume-unchanged", "--no-assume-unchanged"),
             ("--skip-worktree", "--no-skip-worktree"),
@@ -22563,7 +22536,9 @@ esac
                     .trim(),
                 "# fixture"
             );
-            std::fs::remove_dir_all(nested).unwrap();
+            git::git(&nested, &["update-ref", "refs/remotes/origin/main", "HEAD"])
+                .await
+                .unwrap();
         }
 
         AFTER_FOLD_PREFLIGHT.with(|hook| {
