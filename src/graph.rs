@@ -15575,8 +15575,16 @@ async fn ignored_fold_path_is_disposable(path: PathBuf) -> Result<bool> {
             continue;
         }
         if meta.is_dir() {
+            let (mut head, mut objects) = (false, false);
             for entry in std::fs::read_dir(path)? {
-                pending.push(entry?.path());
+                let entry = entry?;
+                let name = entry.file_name();
+                head |= name.eq_ignore_ascii_case("HEAD");
+                objects |= name.eq_ignore_ascii_case("objects");
+                pending.push(entry.path());
+            }
+            if head && objects {
+                return Ok(false);
             }
         }
     }
@@ -22668,6 +22676,25 @@ esac
             .join(format!("{head}.patch"));
         let patch = std::fs::read_to_string(patch).unwrap();
         assert!(patch.contains("+late detached edit"));
+    }
+
+    #[tokio::test]
+    async fn merged_fold_keeps_an_ignored_bare_repository() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("deps.git");
+        let source = tmp.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        init_repo(&source);
+        git::git(tmp.path(), &["init", "--bare", "deps.git"])
+            .await
+            .unwrap();
+        git::git(
+            &source,
+            &["push", &git::path_arg(&bare), "HEAD:refs/heads/main"],
+        )
+        .await
+        .unwrap();
+        assert!(!ignored_fold_path_is_disposable(bare).await.unwrap());
     }
 
     #[tokio::test]

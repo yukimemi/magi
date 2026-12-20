@@ -171,9 +171,9 @@ housekeeping is not (never beside a housekeeping worker).
   files among ignored contents of Magi worktrees. Nested standalone Git
   checkouts are disposable only if clean and their commits, including those
   reachable from reflogs or `ORIG_HEAD`, are covered by remote-tracking refs.
-  Linked nested worktrees and nested checkouts with Git recovery checkpoints
-  or stored submodule repositories (including deinitialized submodules) are
-  retained, as are non-ignored untracked files and tracked edits. Nested Git
+  Bare repositories, linked nested worktrees, and nested checkouts with Git
+  recovery checkpoints or stored submodule repositories are retained, as are
+  non-ignored untracked files and tracked edits. Nested Git
   inspection does not run fsmonitor or external content filters. Cargo's
   `target/` still requires its own residue proof. Before removal Magi rechecks
   the worktree against the captured recovery evidence and removes candidate
