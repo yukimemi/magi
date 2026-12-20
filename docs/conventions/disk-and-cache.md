@@ -178,9 +178,12 @@ housekeeping is not (never beside a housekeeping worker).
   run passes source proof and recovery-evidence capture before checkout removal
   starts; each merged worktree is checked again immediately before removal.
   A HEAD not covered by that pass's evidence keeps the worktree for a later
-  pass. The locks do not exclude external writers during deletion.
+  pass. A candidate branch is removed only at its tip from that proof.
+  The locks do not exclude external writers during deletion.
   Other ignored content, untracked source outside disposable roots, and tracked
-  changes still prevent folding. Cargo's `target/` has its own residue proof.
+  changes still prevent folding. Index flags that can hide tracked changes
+  also prevent use of the generated-output exception. Cargo's `target/` has
+  its own residue proof.
 - **A cycle covers a fixed range.** A pass works through `(cursor, high_water]` of
   `<home>/fold-turn-cursor` (JSON `{cursor, high_water}`; `high_water` is the last
   run id when the cycle began, absent file = no cycle) and the pass that finds the

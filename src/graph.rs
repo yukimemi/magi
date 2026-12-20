@@ -15141,14 +15141,19 @@ async fn fold_run_with_policy(
     // it is only a lock somebody else holds.
     let confirmed_merge =
         state.status == RunStatus::Merged && state.merge.as_ref().is_some_and(|merge| merge.ok);
-    let (heads, _source_outputs) = if retention_reason.is_some() || confirmed_merge {
-        verify_merged_fold_sources(state, drop_winner, home, confirmed_merge)
-            .await
-            .map_err(source_proof_failure)?
+    let source_proof = if retention_reason.is_some() || confirmed_merge {
+        Some(
+            verify_merged_fold_sources(state, drop_winner, home, confirmed_merge)
+                .await
+                .map_err(source_proof_failure)?,
+        )
     } else {
-        (BTreeSet::new(), Vec::new())
+        None
     };
-    let proven_heads = confirmed_merge.then_some(&heads);
+    let proven_heads = source_proof
+        .as_ref()
+        .filter(|_| confirmed_merge)
+        .map(|proof| &proof.heads);
     if let Some(reason) = retention_reason {
         state.event(
             "fold",
@@ -15189,7 +15194,15 @@ async fn fold_run_with_policy(
         // run's to delete.
         let handed_over = state.released_branches.contains(&c.branch);
         if !handed_over && git::branch_exists(&repo, &c.branch).await? {
-            if !git::branch_delete(&repo, &c.branch).await? {
+            if let Some(proof) = &source_proof {
+                let tip = proof.branch_tips.get(&c.branch).ok_or_else(|| {
+                    FoldRefusal::ProofIncomplete(format!(
+                        "candidate branch {} not covered by recovery evidence; branch retained",
+                        c.branch
+                    ))
+                })?;
+                remove_preserved_branch(&repo, &c.branch, tip).await?;
+            } else if !git::branch_delete(&repo, &c.branch).await? {
                 bail!("candidate branch removal refused");
             }
             removed.push(c.branch.clone());
@@ -15240,14 +15253,74 @@ async fn fold_run_with_policy(
     Ok(removed)
 }
 
+async fn remove_preserved_branch(repo: &Path, branch: &str, tip: &str) -> Result<()> {
+    anyhow::ensure!(
+        git::worktree_holding(repo, branch).await?.is_none(),
+        "candidate branch removal refused: {branch} is checked out"
+    );
+    let reference = format!("refs/heads/{branch}");
+    // update-ref guards the tip under the ref lock but not branch use. Keep
+    // the branch -D safeguards for in-progress operations on detached seats.
+    let common = git::git(
+        repo,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .await?;
+    let common = Path::new(&common);
+    let linked = match std::fs::read_dir(common.join("worktrees")) {
+        Ok(entries) => Some(entries),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    for admin in std::iter::once(Ok(common.to_path_buf())).chain(
+        linked
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.map(|e| e.path())),
+    ) {
+        let admin = admin?;
+        for (file, name) in [
+            ("rebase-merge/head-name", reference.as_str()),
+            ("rebase-apply/head-name", reference.as_str()),
+            ("sequencer/update-refs", reference.as_str()),
+            ("BISECT_START", branch),
+        ] {
+            let state = match std::fs::read(admin.join(file)) {
+                Ok(state) => state,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            anyhow::ensure!(
+                !state
+                    .split(|&b| b == b'\n')
+                    .any(|line| line.strip_suffix(b"\r").unwrap_or(line) == name.as_bytes()),
+                "candidate branch removal refused: {branch} is in use by a Git operation"
+            );
+        }
+    }
+    git::git(repo, &["update-ref", "--no-deref", "-d", &reference, tip])
+        .await
+        .with_context(|| {
+            format!("candidate branch {branch} could not be removed at preserved tip {tip}")
+        })?;
+    Ok(())
+}
+
+struct FoldSourceProof {
+    heads: BTreeSet<String>,
+    branch_tips: BTreeMap<String, String>,
+    _cargo_guards: Vec<std::fs::File>,
+}
+
 async fn verify_merged_fold_sources(
     state: &RunState,
     drop_winner: bool,
     home: &Path,
     confirmed_merge: bool,
-) -> Result<(BTreeSet<String>, Vec<std::fs::File>)> {
+) -> Result<FoldSourceProof> {
     let winner = state.tally.as_ref().map(|t| t.winner);
     let mut heads = BTreeSet::new();
+    let mut branch_tips = BTreeMap::new();
     for candidate in &state.candidates {
         if Some(candidate.label) == winner && !drop_winner {
             continue;
@@ -15265,7 +15338,10 @@ async fn verify_merged_fold_sources(
         if !state.released_branches.contains(&candidate.branch)
             && git::branch_exists(&state.repo, &candidate.branch).await?
         {
-            heads.insert(git::rev_parse(&state.repo, &candidate.branch).await?);
+            let reference = format!("refs/heads/{}", candidate.branch);
+            let tip = git::rev_parse(&state.repo, &reference).await?;
+            heads.insert(tip.clone());
+            branch_tips.insert(candidate.branch.clone(), tip);
         }
     }
     let mut cargo_guards = Vec::new();
@@ -15335,7 +15411,11 @@ async fn verify_merged_fold_sources(
     }
     crate::fold_evidence::preserve(state, home, &heads).await?;
 
-    Ok((heads, cargo_guards))
+    Ok(FoldSourceProof {
+        heads,
+        branch_tips,
+        _cargo_guards: cargo_guards,
+    })
 }
 
 async fn recheck_merged_fold_source(path: &Path, proven_heads: &BTreeSet<String>) -> Result<()> {
@@ -15391,20 +15471,19 @@ async fn verify_fold_worktree_status(path: &Path, confirmed_merge: bool) -> Resu
             )
         })
     {
-        let tracked = git::git(
-            path,
-            &[
-                "ls-files",
-                "-z",
-                "--",
-                "package.json",
-                "svelte.config.js",
-                "svelte.config.ts",
-                "src-tauri/tauri.conf.json",
-            ],
-        )
-        .await?;
-        let tracks = |name| tracked.split_terminator('\0').any(|file| file == name);
+        // Porcelain can omit tracked edits when the index tells Git not to
+        // examine a path. Do not grant the output exception in that case.
+        let tracked = git::git(path, &["ls-files", "-v", "-z"]).await?;
+        let entries = || tracked.split_terminator('\0');
+        anyhow::ensure!(
+            !entries().any(|entry| entry
+                .as_bytes()
+                .first()
+                .is_some_and(|tag| *tag == b'S' || tag.is_ascii_lowercase())),
+            "tracked index flags may hide source changes; worktree retained: {}",
+            path.display()
+        );
+        let tracks = |name| entries().any(|entry| entry.strip_prefix("H ") == Some(name));
         let generated = |file| plain_generated_file(path, Path::new(file));
         if items().all(|item| match item {
             "!! node_modules/" => {
@@ -22434,6 +22513,32 @@ esac
             }
         }
         std::fs::remove_dir(wt.join("scratch")).unwrap();
+        for (set, clear) in [
+            ("--assume-unchanged", "--no-assume-unchanged"),
+            ("--skip-worktree", "--no-skip-worktree"),
+        ] {
+            git::git(&wt, &["update-index", set, "README.md"])
+                .await
+                .unwrap();
+            write("README.md", "hidden local edit");
+            let error = fold_run_when(&mut state, &home, &|_| Ok(true))
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<FoldRefusal>(),
+                Some(FoldRefusal::ProofIncomplete(detail)) if detail.contains("tracked index flags")
+            ));
+            assert_eq!(
+                std::fs::read_to_string(wt.join("README.md")).unwrap(),
+                "hidden local edit"
+            );
+            git::git(&wt, &["update-index", clear, "README.md"])
+                .await
+                .unwrap();
+            git::git(&wt, &["restore", "--", "README.md"])
+                .await
+                .unwrap();
+        }
         for output in ["node_modules", ".svelte-kit"] {
             let nested = wt.join(output).join("late-checkout");
             AFTER_FOLD_PREFLIGHT.with(|hook| {
@@ -22511,6 +22616,113 @@ esac
             .join(format!("{head}.patch"));
         let patch = std::fs::read_to_string(patch).unwrap();
         assert!(patch.contains("+late detached edit"));
+    }
+
+    #[tokio::test]
+    async fn merged_fold_preserves_a_candidate_branch_moved_after_preflight() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let home = tmp.path().join("home");
+        std::fs::create_dir(&repo).unwrap();
+        init_repo(&repo);
+        std::fs::write(repo.join(".gitignore"), "/node_modules/\n").unwrap();
+        std::fs::write(repo.join("package.json"), "{}").unwrap();
+        git::commit_all(&repo, "frontend configuration")
+            .await
+            .unwrap();
+        let base = git::rev_parse(&repo, "HEAD").await.unwrap();
+        git::git(&repo, &["update-ref", "refs/remotes/origin/main", &base])
+            .await
+            .unwrap();
+        let mut config = Config::default();
+        config.graph.worktree_root = Some(tmp.path().join("wt"));
+        config.disk.fold_grace_secs = 0;
+        let mut state = RunState::new(repo.clone(), "main".into(), base, "task".into(), config);
+        let wt = state.worktree_root().join("cand-A");
+        let branch = "candidate";
+        let reference = "refs/heads/candidate";
+        git::git(&repo, &["branch", branch, "main"]).await.unwrap();
+        git::worktree_add_detached(&repo, &wt, "main")
+            .await
+            .unwrap();
+        std::fs::create_dir(wt.join("node_modules")).unwrap();
+        std::fs::write(wt.join("node_modules/.package-lock.json"), "{}").unwrap();
+        state.candidates.push(Candidate {
+            index: 0,
+            label: 'A',
+            agent: "fixture".into(),
+            branch: branch.into(),
+            worktree: wt,
+            summary: String::new(),
+            stat: String::new(),
+            files: 0,
+            commits: 0,
+            empty: false,
+            failed: None,
+            verified_noop: None,
+            duration_ms: 0,
+            folded: false,
+        });
+        state.status = RunStatus::Merged;
+        state.driver_exited = true;
+        state.merge = Some(crate::run::MergeOutcome {
+            mode: MergeMode::Pr,
+            ok: true,
+            detail: "confirmed merged".into(),
+            empty: false,
+        });
+        state.save_under(&home).unwrap();
+
+        let late = git::git(
+            &repo,
+            &[
+                "commit-tree",
+                "HEAD~^{tree}",
+                "-p",
+                "HEAD",
+                "-m",
+                "late branch tip",
+            ],
+        )
+        .await
+        .unwrap();
+        AFTER_FOLD_PREFLIGHT.with(|hook| {
+            let (repo, late) = (repo.clone(), late.clone());
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let result = std::process::Command::new("git")
+                    .args(["update-ref", reference, &late])
+                    .current_dir(repo)
+                    .output()
+                    .unwrap();
+                assert!(result.status.success(), "{:?}", result.stderr);
+            }));
+        });
+        let error = fold_run_when(&mut state, &home, &|_| Ok(true))
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("could not be removed at preserved tip"));
+        assert_eq!(git::rev_parse(&repo, reference).await.unwrap(), late);
+
+        git::git(&repo, &["switch", branch]).await.unwrap();
+        let error = fold_run_when(&mut state, &home, &|_| Ok(true))
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("is checked out"));
+        git::git(&repo, &["bisect", "start"]).await.unwrap();
+        git::git(&repo, &["switch", "--detach"]).await.unwrap();
+        let error = fold_run_when(&mut state, &home, &|_| Ok(true))
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("is in use by a Git operation"));
+        assert_eq!(git::rev_parse(&repo, reference).await.unwrap(), late);
+        git::git(&repo, &["bisect", "reset"]).await.unwrap();
+        git::git(&repo, &["switch", "main"]).await.unwrap();
+
+        let removed = fold_run_when(&mut state, &home, &|_| Ok(true))
+            .await
+            .unwrap();
+        assert!(removed.iter().any(|name| name == branch));
+        assert!(!git::branch_exists(&repo, branch).await.unwrap());
     }
 
     /// A branch handed to a later run is that run's (and its pull request's):
