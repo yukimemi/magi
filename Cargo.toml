@@ -77,6 +77,7 @@ comrak = { version = "1.4.0", default-features = false }
 # Process liveness and start time (`proc`). Only the process table: no CPU,
 # disk, network or component probing, and no subprocess to shell out to.
 sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
+tempfile = "3.27.0"
 
 # `kill(pid, 0)`: an existence witness independent of `sysinfo` (`proc`).
 [target.'cfg(unix)'.dependencies]
@@ -84,7 +85,6 @@ libc = "0.2.191"
 
 [dev-dependencies]
 pretty_assertions = "1.4.1"
-tempfile = "3.27.0"
 # `tests/web_render.rs` drives headless Chrome over the DevTools protocol with a
 # small hand-written client (`tests/web_render/cdp.rs`). Dev-only: the shipped
 # binary gains no dependency and no browser requirement.

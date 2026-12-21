@@ -14741,10 +14741,12 @@ async fn remove_read_seat_worktree(
     {
         return remove_preserved_worktree(&state.repo, path, proven_heads).await;
     }
-    let changes = git::status_porcelain(path).await?;
-    if let Some(heads) = proven_heads {
+    let changes = if let Some(heads) = proven_heads {
         recheck_merged_fold_source(path, heads).await?;
-    }
+        String::new()
+    } else {
+        git::status_porcelain(path).await?
+    };
     let removal = git::worktree_remove_raw(&state.repo, path).await?;
     if !removal.ok() {
         bail!(
@@ -15312,6 +15314,23 @@ struct FoldSourceProof {
     _cargo_guards: Vec<std::fs::File>,
 }
 
+const FOLD_GIT_CHECKPOINTS: &[&str] = &[
+    "rebase-merge",
+    "rebase-apply",
+    "sequencer",
+    "CHERRY_PICK_HEAD",
+    "MERGE_HEAD",
+    "MERGE_AUTOSTASH",
+    "REBASE_HEAD",
+    "REVERT_HEAD",
+    "BISECT_LOG",
+    "AUTO_MERGE",
+    "MERGE_MSG",
+    "NOTES_MERGE_WORKTREE",
+    "NOTES_MERGE_PARTIAL",
+    "NOTES_MERGE_REF",
+];
+
 async fn verify_merged_fold_sources(
     state: &RunState,
     drop_winner: bool,
@@ -15379,18 +15398,7 @@ async fn verify_merged_fold_sources(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        for checkpoint in [
-            "rebase-merge",
-            "rebase-apply",
-            "sequencer",
-            "CHERRY_PICK_HEAD",
-            "MERGE_HEAD",
-            "REBASE_HEAD",
-            "REVERT_HEAD",
-            "BISECT_LOG",
-            "AUTO_MERGE",
-            "MERGE_MSG",
-        ] {
+        for &checkpoint in FOLD_GIT_CHECKPOINTS {
             let location = git::git(
                 &path,
                 &[
@@ -15444,6 +15452,9 @@ async fn verify_fold_worktree_status(path: &Path, confirmed_merge: bool) -> Resu
     let status = git::git(
         path,
         &[
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
             "status",
             "--porcelain=v1",
             "-z",
@@ -15456,58 +15467,34 @@ async fn verify_fold_worktree_status(path: &Path, confirmed_merge: bool) -> Resu
         ],
     )
     .await?;
-    if status.is_empty() {
+    if status.is_empty() && !confirmed_merge {
         return Ok(());
     }
 
-    // Ignore only the tool outputs this policy marks disposable. This is not
-    // proof of the provenance of individual ignored files.
-    let items = || status.split_terminator('\0');
     if confirmed_merge
-        && items().all(|item| {
-            matches!(
-                item,
-                "!! node_modules/" | "!! .svelte-kit/" | "!! src-tauri/gen/schemas/"
-            )
-        })
+        && status
+            .split_terminator('\0')
+            .all(|entry| entry.starts_with("!! "))
     {
-        // Porcelain can omit tracked edits when the index tells Git not to
-        // examine a path. Do not grant the output exception in that case.
-        let tracked = git::git(path, &["ls-files", "-v", "-z"]).await?;
-        let entries = || tracked.split_terminator('\0');
-        anyhow::ensure!(
-            !entries().any(|entry| entry
-                .as_bytes()
-                .first()
-                .is_some_and(|tag| *tag == b'S' || tag.is_ascii_lowercase())),
-            "tracked index flags may hide source changes; worktree retained: {}",
-            path.display()
-        );
-        let tracks = |name| entries().any(|entry| entry.strip_prefix("H ") == Some(name));
-        let generated = |file| plain_generated_file(path, Path::new(file));
-        if items().all(|item| match item {
-            "!! node_modules/" => {
-                tracks("package.json")
-                    && [
-                        "node_modules/.package-lock.json",
-                        "node_modules/.modules.yaml",
-                        "node_modules/.yarn-integrity",
-                        "node_modules/.yarn-state.yml",
-                    ]
-                    .into_iter()
-                    .any(generated)
-                    && no_nested_checkout(&path.join("node_modules"))
+        ensure_fold_index_visible(path).await?;
+        let mut safe = true;
+        let mut inspected_parents = BTreeSet::new();
+        for entry in status.split_terminator('\0') {
+            let entry = &entry[3..];
+            let relative = Path::new(entry.trim_end_matches('/'));
+            if relative.as_os_str().is_empty()
+                || entry.contains('\u{fffd}')
+                || !relative
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+                || ignored_fold_path_has_bare_ancestor(path, relative, &mut inspected_parents)?
+                || !ignored_fold_path_is_disposable(path.join(relative)).await?
+            {
+                safe = false;
+                break;
             }
-            "!! .svelte-kit/" => {
-                (tracks("svelte.config.js") || tracks("svelte.config.ts"))
-                    && generated(".svelte-kit/tsconfig.json")
-                    && no_nested_checkout(&path.join(".svelte-kit"))
-            }
-            "!! src-tauri/gen/schemas/" => {
-                tracks("src-tauri/tauri.conf.json") && tauri_schema_outputs(path)
-            }
-            _ => false,
-        }) {
+        }
+        if safe && fold_tracked_contents_match(path, &[]).await? {
             return Ok(());
         }
     }
@@ -15517,69 +15504,241 @@ async fn verify_fold_worktree_status(path: &Path, confirmed_merge: bool) -> Resu
     );
 }
 
-fn plain_generated_file(root: &Path, relative: &Path) -> bool {
-    relative
-        .ancestors()
-        .take_while(|part| !part.as_os_str().is_empty())
-        .all(|part| {
-            std::fs::symlink_metadata(root.join(part)).is_ok_and(|meta| {
-                #[cfg(windows)]
-                {
-                    use std::os::windows::fs::MetadataExt;
-                    const REPARSE_POINT: u32 = 0x400;
-                    if meta.file_attributes() & REPARSE_POINT != 0 {
-                        return false;
-                    }
-                }
-                if part == relative {
-                    meta.is_file()
-                } else {
-                    meta.is_dir()
-                }
-            })
-        })
+async fn ensure_fold_index_visible(path: &Path) -> Result<()> {
+    let tracked = git::git(
+        path,
+        &["-c", "core.fsmonitor=false", "ls-files", "-v", "-z"],
+    )
+    .await?;
+    anyhow::ensure!(
+        !tracked.split_terminator('\0').any(|entry| entry
+            .as_bytes()
+            .first()
+            .is_some_and(|tag| *tag == b'S' || tag.is_ascii_lowercase())),
+        "tracked index flags may hide source changes; worktree retained: {}",
+        path.display()
+    );
+    Ok(())
 }
 
-fn tauri_schema_outputs(root: &Path) -> bool {
-    let dir = Path::new("src-tauri/gen/schemas");
-    // A schema marker also proves that every ancestor is a plain directory.
-    ["desktop-schema.json", "mobile-schema.json"]
-        .iter()
-        .any(|name| plain_generated_file(root, &dir.join(name)))
-        && std::fs::read_dir(root.join(dir)).is_ok_and(|mut entries| {
-            entries.all(|entry| {
-                entry.is_ok_and(|entry| {
-                    let name = entry.file_name();
-                    matches!(
-                        name.to_str(),
-                        Some(
-                            "acl-manifests.json"
-                                | "capabilities.json"
-                                | "desktop-schema.json"
-                                | "mobile-schema.json"
-                                | "windows-schema.json"
-                                | "linux-schema.json"
-                                | "macOS-schema.json"
-                                | "android-schema.json"
-                                | "iOS-schema.json"
-                        )
-                    ) && plain_generated_file(root, &dir.join(name))
-                })
-            })
-        })
+fn ignored_fold_path_has_bare_ancestor<'a>(
+    root: &Path,
+    relative: &'a Path,
+    inspected: &mut BTreeSet<&'a Path>,
+) -> Result<bool> {
+    // A rule like `scratch/recovery.git/*` makes status list the
+    // administrative entries individually, not their common parent.
+    for parent in relative.ancestors().skip(1) {
+        if parent.as_os_str().is_empty() || !inspected.insert(parent) {
+            break;
+        }
+        let dir = root.join(parent);
+        let exists = |name| match std::fs::symlink_metadata(dir.join(name)) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        };
+        if exists("HEAD")? && exists("objects")? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
-fn no_nested_checkout(dir: &Path) -> bool {
-    std::fs::read_dir(dir).is_ok_and(|mut entries| {
-        entries.all(|entry| {
-            entry.is_ok_and(|entry| {
-                !entry.file_name().eq_ignore_ascii_case(".git")
-                    && entry
-                        .file_type()
-                        .is_ok_and(|kind| !kind.is_dir() || no_nested_checkout(&entry.path()))
-            })
+async fn ignored_fold_path_is_disposable(path: PathBuf) -> Result<bool> {
+    let mut pending = vec![path];
+    while let Some(path) = pending.pop() {
+        let meta = std::fs::symlink_metadata(&path)?;
+        #[cfg(windows)]
+        if meta.is_dir() {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 {
+                return Ok(false);
+            }
+        }
+        if path
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
+        {
+            if !meta.is_dir() {
+                return Ok(false);
+            }
+            // Neither active autostashes nor deinitialized submodule refs
+            // are necessarily visible in the checkout's status or rev-list.
+            for admin in ["worktrees", "modules", "commondir", "info/grafts"]
+                .into_iter()
+                .chain(FOLD_GIT_CHECKPOINTS.iter().copied())
+            {
+                match std::fs::symlink_metadata(path.join(admin)) {
+                    Ok(_) => return Ok(false),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            let repo = path.parent().context("nested Git checkout has no parent")?;
+            if !nested_fold_checkout_is_clean(repo).await? {
+                return Ok(false);
+            }
+            // Ask the ref backend directly: --all omits ORIG_HEAD and it
+            // need not be stored as a loose file.
+            let orig =
+                git::git_raw(repo, &["rev-parse", "--verify", "--quiet", "ORIG_HEAD"]).await?;
+            let mut revisions = vec![
+                "--no-lazy-fetch",
+                "--no-replace-objects",
+                "rev-list",
+                "--objects",
+                "--no-object-names",
+                "-1",
+                "HEAD",
+                "--all",
+                "--reflog",
+                "--not",
+                "--remotes",
+            ];
+            match orig.code {
+                Some(0) => revisions.extend(["--not", orig.stdout.as_str()]),
+                Some(1) if !path.join("ORIG_HEAD").try_exists()? => {}
+                _ => return Ok(false),
+            }
+            if !git::git(repo, &revisions).await?.is_empty() {
+                return Ok(false);
+            }
+            continue;
+        }
+        if meta.is_dir() {
+            let (mut head, mut objects) = (false, false);
+            for entry in std::fs::read_dir(path)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                head |= name.eq_ignore_ascii_case("HEAD");
+                objects |= name.eq_ignore_ascii_case("objects");
+                pending.push(entry.path());
+            }
+            if head && objects {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+async fn nested_fold_checkout_is_clean(repo: &Path) -> Result<bool> {
+    let git_dir = git::path_arg(&repo.join(".git"));
+    let worktree = git::path_arg(repo);
+    let mut args = vec![
+        "--no-optional-locks",
+        "--no-lazy-fetch",
+        "--git-dir",
+        &git_dir,
+        "--work-tree",
+        &worktree,
+        "-c",
+        "core.fsmonitor=false",
+    ];
+    let mut index_args = args.clone();
+    index_args.extend(["ls-files", "-v", "--stage", "-z"]);
+    let tracked = git::git(repo, &index_args).await?;
+    if tracked.split_terminator('\0').any(|entry| {
+        entry.get(2..9) == Some("160000 ")
+            || entry
+                .as_bytes()
+                .first()
+                .is_some_and(|tag| *tag == b'S' || tag.is_ascii_lowercase())
+    }) {
+        return Ok(false);
+    }
+
+    // Disable every configured command filter before Git can examine file
+    // contents. An inspection without a filter may conservatively see edits.
+    let mut config_args = args.clone();
+    config_args.extend(["config", "--null", "--name-only", "--list"]);
+    let config = git::git(repo, &config_args).await?;
+    let mut overrides = BTreeSet::new();
+    for key in config.split_terminator('\0') {
+        if let Some((driver, command)) = key.rsplit_once('.')
+            && driver.starts_with("filter.")
+            && matches!(command, "clean" | "smudge" | "process" | "required")
+        {
+            if driver.contains(['=', '\u{fffd}']) {
+                return Ok(false);
+            }
+            overrides.insert(driver);
+        }
+    }
+    let filters: Vec<_> = overrides
+        .into_iter()
+        .flat_map(|driver| {
+            ["clean=", "smudge=", "process=", "required=false"]
+                .map(|setting| format!("{driver}.{setting}"))
         })
-    })
+        .collect();
+    for value in &filters {
+        args.extend(["-c", value.as_str()]);
+    }
+    let mut status_args = args.clone();
+    status_args.extend([
+        "status",
+        "--porcelain=v1",
+        "--ignore-submodules=all",
+        "--untracked-files=all",
+        "--ignored",
+    ]);
+    Ok(git::git(repo, &status_args).await?.is_empty()
+        && fold_tracked_contents_match(repo, &args).await?)
+}
+
+async fn fold_tracked_contents_match(repo: &Path, git_options: &[&str]) -> Result<bool> {
+    // A clean status on the real index can merely mean the stat cache
+    // matched. Seed a private index from HEAD, with no cached file metadata,
+    // so Git compares contents using the usual working-tree conversions.
+    let scratch = tempfile::tempdir()?;
+    let hooks = format!("core.hooksPath={}", git::path_arg(scratch.path()));
+    let index = scratch.path().join("index");
+    let git = |args: &[&str]| {
+        let mut command = tokio::process::Command::new("git");
+        command
+            .arg("--no-optional-locks")
+            .args(git_options)
+            .args([
+                "-c",
+                &hooks,
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.splitIndex=false",
+                "-c",
+                "core.sparseCheckout=false",
+                "-c",
+                "core.ignoreStat=false",
+            ])
+            .args(args)
+            .env("GIT_INDEX_FILE", &index)
+            // Older Git lacks --no-lazy-fetch and may ignore GIT_NO_LAZY_FETCH.
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_ALLOW_PROTOCOL", "")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .current_dir(repo)
+            .quiet()
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        command
+    };
+    let seed = git(&["read-tree", "HEAD"]).output().await?;
+    anyhow::ensure!(
+        seed.status.success(),
+        "could not seed fold content check: {}",
+        String::from_utf8_lossy(&seed.stderr).trim_end()
+    );
+    let status = git(&["status", "--porcelain=v1", "--untracked-files=no"])
+        .output()
+        .await?;
+    anyhow::ensure!(
+        status.status.success(),
+        "could not check tracked fold contents: {}",
+        String::from_utf8_lossy(&status.stderr).trim_end()
+    );
+    Ok(status.stdout.is_empty())
 }
 
 /// Remove `dir` if it exists and has nothing in it.
@@ -22470,14 +22629,7 @@ esac
         for file in ["node_modules/example/index.js", ".svelte-kit/tsconfig.json"] {
             write(file, "{}");
         }
-        let error = fold_run_when(&mut state, &home, &|_| Ok(true))
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            error.downcast_ref::<FoldRefusal>(),
-            Some(FoldRefusal::ProofIncomplete(detail)) if detail.contains("ignored recovery files retained")
-        ));
-        assert!(wt.join("node_modules/example/index.js").exists());
+        write("scratch/recovery.patch", "disposable ignored file");
         write("node_modules/.package-lock.json", "{}");
         write(".svelte-kit/generated/client/app.js", "generated");
         write("src-tauri/gen/schemas/desktop-schema.json", "{}");
@@ -22490,13 +22642,7 @@ esac
             "disposable inside the output root",
         );
 
-        for file in [
-            "node_modules/example/.git",
-            "scratch/recovery.patch",
-            "src-tauri/gen/schemas/recovery.patch",
-            "new-source",
-            "README.md",
-        ] {
+        for file in ["node_modules/example/.git", "new-source", "README.md"] {
             write(file, "keep");
             let error = fold_run_when(&mut state, &home, &|_| Ok(true))
                 .await
@@ -22512,7 +22658,6 @@ esac
                 std::fs::remove_file(wt.join(file)).unwrap();
             }
         }
-        std::fs::remove_dir(wt.join("scratch")).unwrap();
         for (set, clear) in [
             ("--assume-unchanged", "--no-assume-unchanged"),
             ("--skip-worktree", "--no-skip-worktree"),
@@ -22563,7 +22708,9 @@ esac
                     .trim(),
                 "# fixture"
             );
-            std::fs::remove_dir_all(nested).unwrap();
+            git::git(&nested, &["update-ref", "refs/remotes/origin/main", "HEAD"])
+                .await
+                .unwrap();
         }
 
         AFTER_FOLD_PREFLIGHT.with(|hook| {
@@ -22616,6 +22763,315 @@ esac
             .join(format!("{head}.patch"));
         let patch = std::fs::read_to_string(patch).unwrap();
         assert!(patch.contains("+late detached edit"));
+    }
+
+    #[tokio::test]
+    async fn merged_fold_keeps_an_ignored_bare_repository() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        let outer = tmp.path().join("outer");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&outer).unwrap();
+        init_repo(&source);
+        init_repo(&outer);
+        let bare = outer.join("scratch/recovery.git");
+        git::git(&outer, &["init", "--bare", "scratch/recovery.git"])
+            .await
+            .unwrap();
+        git::git(
+            &source,
+            &["push", &git::path_arg(&bare), "HEAD:refs/heads/main"],
+        )
+        .await
+        .unwrap();
+
+        for (rule, ignored_entry) in [
+            ("/scratch/recovery.git/\n", "scratch/recovery.git/"),
+            ("/scratch/recovery.git/*\n", "scratch/recovery.git/HEAD"),
+        ] {
+            std::fs::write(outer.join(".git/info/exclude"), rule).unwrap();
+            let status = git::git(
+                &outer,
+                &[
+                    "status",
+                    "--porcelain=v1",
+                    "-z",
+                    "-uall",
+                    "--ignored=matching",
+                ],
+            )
+            .await
+            .unwrap();
+            assert!(
+                status
+                    .split_terminator('\0')
+                    .any(|entry| entry.strip_prefix("!! ") == Some(ignored_entry)),
+                "{status:?}"
+            );
+            let error = verify_fold_worktree_status(&outer, true).await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("ignored recovery files retained")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn merged_fold_accepts_a_clean_checkout_without_ignored_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_repo(tmp.path());
+        verify_fold_worktree_status(tmp.path(), true).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn merged_fold_checks_tracked_contents_with_matching_stat_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        init_repo(repo);
+        git::git(repo, &["config", "core.trustctime", "false"])
+            .await
+            .unwrap();
+
+        let readme = repo.join("README.md");
+        let original = std::fs::read(&readme).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&readme)
+            .unwrap();
+        let old_time = std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        file.set_modified(old_time).unwrap();
+        git::git(repo, &["update-index", "--refresh"])
+            .await
+            .unwrap();
+        assert!(nested_fold_checkout_is_clean(repo).await.unwrap());
+
+        std::fs::write(repo.join(".git/info/exclude"), "/scratch/\n").unwrap();
+        std::fs::create_dir(repo.join("scratch")).unwrap();
+        std::fs::write(repo.join("scratch/output"), "ignored").unwrap();
+        verify_fold_worktree_status(repo, true).await.unwrap();
+
+        // Overwrite in place and restore the cached mtime without changing size.
+        use std::io::Write as _;
+        file.write_all(&vec![b'x'; original.len()]).unwrap();
+        file.set_modified(old_time).unwrap();
+        drop(file);
+        let status = git::git(
+            repo,
+            &[
+                "--no-optional-locks",
+                "-c",
+                "core.fsmonitor=false",
+                "status",
+                "--porcelain=v1",
+                "--ignored=matching",
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, "!! scratch/");
+        let error = verify_fold_worktree_status(repo, true).await.unwrap_err();
+        assert!(error.to_string().contains("source changes"));
+
+        std::fs::remove_file(repo.join("scratch/output")).unwrap();
+        assert!(verify_fold_worktree_status(repo, true).await.is_err());
+        assert!(!nested_fold_checkout_is_clean(repo).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn merged_fold_keeps_nested_history_reachable_only_from_orig_head() {
+        for format in ["files", "reftable"] {
+            check_nested_orig_head(format).await;
+        }
+    }
+
+    async fn check_nested_orig_head(format: &str) {
+        let tmp = tempfile::tempdir().unwrap();
+        let nested = tmp.path().to_path_buf();
+        git::git(&nested, &["init", "-b", "main", "--ref-format", format])
+            .await
+            .unwrap();
+        for (key, value) in [
+            ("user.name", "Fixture"),
+            ("user.email", "fixture@example.invalid"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git::git(&nested, &["config", key, value]).await.unwrap();
+        }
+        git::git(&nested, &["commit", "--allow-empty", "-m", "base"])
+            .await
+            .unwrap();
+        git::git(&nested, &["update-ref", "refs/remotes/origin/main", "HEAD"])
+            .await
+            .unwrap();
+        git::git(&nested, &["commit", "--allow-empty", "-m", "local tip"])
+            .await
+            .unwrap();
+        let local = git::rev_parse(&nested, "HEAD").await.unwrap();
+        git::git(&nested, &["reset", "--hard", "origin/main"])
+            .await
+            .unwrap();
+        git::git(&nested, &["reflog", "expire", "--expire=all", "--all"])
+            .await
+            .unwrap();
+
+        assert_eq!(git::rev_parse(&nested, "ORIG_HEAD").await.unwrap(), local);
+        assert!(
+            !ignored_fold_path_is_disposable(nested.clone())
+                .await
+                .unwrap()
+        );
+
+        git::git(
+            &nested,
+            &["update-ref", "refs/remotes/origin/recovered", &local],
+        )
+        .await
+        .unwrap();
+        assert!(
+            ignored_fold_path_is_disposable(nested.clone())
+                .await
+                .unwrap()
+        );
+        std::fs::write(nested.join(".git/blob-source"), "local only blob").unwrap();
+        let blob = git::git(&nested, &["hash-object", "-w", ".git/blob-source"])
+            .await
+            .unwrap();
+        git::git(&nested, &["update-ref", "refs/tags/local-blob", &blob])
+            .await
+            .unwrap();
+        assert!(!ignored_fold_path_is_disposable(nested).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn merged_fold_keeps_an_autostashed_nested_rebase() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nested = tmp.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        init_repo(&nested);
+        git::git(&nested, &["commit", "--allow-empty", "-m", "topic"])
+            .await
+            .unwrap();
+        git::git(&nested, &["update-ref", "refs/remotes/origin/main", "HEAD"])
+            .await
+            .unwrap();
+
+        let readme = nested.join("README.md");
+        std::fs::write(&readme, "autostashed edit\n").unwrap();
+        let rebase = std::process::Command::new("git")
+            .args(["rebase", "--interactive", "--autostash", "HEAD~"])
+            .env(
+                "GIT_SEQUENCE_EDITOR",
+                r#"f() { { echo break; cat "$1"; } > "$1.new" && mv "$1.new" "$1"; }; f"#,
+            )
+            .current_dir(&nested)
+            .quiet()
+            .output()
+            .unwrap();
+        assert!(
+            rebase.status.success(),
+            "{}",
+            String::from_utf8_lossy(&rebase.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&readme).unwrap().trim(),
+            "# fixture"
+        );
+        let autostash =
+            std::fs::read_to_string(nested.join(".git/rebase-merge/autostash")).unwrap();
+        assert_eq!(
+            git::git(
+                &nested,
+                &["show", &format!("{}:README.md", autostash.trim())]
+            )
+            .await
+            .unwrap()
+            .trim(),
+            "autostashed edit"
+        );
+
+        assert!(
+            !ignored_fold_path_is_disposable(nested.clone())
+                .await
+                .unwrap()
+        );
+        git::git(&nested, &["rebase", "--abort"]).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&readme).unwrap().trim(),
+            "autostashed edit"
+        );
+    }
+
+    #[tokio::test]
+    async fn merged_fold_keeps_unpublished_history_in_a_deinitialized_submodule() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nested = tmp.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        init_repo(&nested);
+        git::git(
+            &nested,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "./",
+                "dep",
+            ],
+        )
+        .await
+        .unwrap();
+        git::commit_all(&nested, "record submodule").await.unwrap();
+        git::git(&nested, &["update-ref", "refs/remotes/origin/main", "HEAD"])
+            .await
+            .unwrap();
+
+        let dep = nested.join("dep");
+        git::git(&dep, &["switch", "-c", "unpublished"])
+            .await
+            .unwrap();
+        git::git(
+            &dep,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "local submodule commit",
+            ],
+        )
+        .await
+        .unwrap();
+        let unpublished = git::rev_parse(&dep, "HEAD").await.unwrap();
+        git::git(&dep, &["switch", "--detach", "HEAD~"])
+            .await
+            .unwrap();
+        git::git(&nested, &["submodule", "deinit", "--", "dep"])
+            .await
+            .unwrap();
+        assert!(!dep.join(".git").exists());
+
+        assert!(
+            !ignored_fold_path_is_disposable(nested.clone())
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            git::git(
+                &nested,
+                &[
+                    "--git-dir=.git/modules/dep",
+                    "rev-parse",
+                    "refs/heads/unpublished"
+                ]
+            )
+            .await
+            .unwrap(),
+            unpublished
+        );
     }
 
     #[tokio::test]

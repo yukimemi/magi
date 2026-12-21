@@ -4845,17 +4845,16 @@ mod tests {
             refused(&mut state, &f.home).await;
             assert!(reviewer.exists());
             std::fs::remove_file(oversized).unwrap();
-            // Ignored recovery files and unfinished Git operations still hold
-            // all sources, even for a confirmed merge.
+            // The Git checkpoint protects the worktree even when all remaining
+            // untracked content is ignored and otherwise disposable.
             std::fs::create_dir_all(reviewer.join("scratch")).unwrap();
-            std::fs::write(reviewer.join("scratch/recovery"), "keep").unwrap();
-            refused(&mut state, &f.home).await;
-            std::fs::remove_dir_all(reviewer.join("scratch")).unwrap();
+            std::fs::write(reviewer.join("scratch/build-output"), "generated").unwrap();
             let checkpoint = git::git(&reviewer, &["rev-parse", "--git-path", "CHERRY_PICK_HEAD"])
                 .await
                 .unwrap();
             std::fs::write(&checkpoint, &head).unwrap();
             refused(&mut state, &f.home).await;
+            assert!(reviewer.join("scratch/build-output").is_file());
             std::fs::remove_file(checkpoint).unwrap();
             let (folded, unreadable) = crate::clean::fold_due(
                 &f.home.join("runs"),
