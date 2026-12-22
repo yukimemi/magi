@@ -15176,6 +15176,18 @@ async fn fold_run_with_policy(
     let winner = state.tally.as_ref().map(|t| t.winner);
     let mut removed = Vec::new();
     let isolated = crate::build_target::isolated(&state.config);
+    if let Some(proof) = &source_proof {
+        verify_empty_fold_dirs_unregistered(&repo, &proof.empty_dirs)
+            .await
+            .map_err(source_proof_failure)?;
+        for path in &proof.empty_dirs {
+            match std::fs::remove_dir(path) {
+                Ok(()) => removed.push(path.to_string_lossy().into_owned()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).context("remove empty merged worktree directory"),
+            }
+        }
+    }
 
     for i in 0..state.candidates.len() {
         let c = state.candidates[i].clone();
@@ -15186,8 +15198,14 @@ async fn fold_run_with_policy(
         let existed = c.worktree.exists();
         let target = fold_target(home, &root, &c.worktree, isolated);
         // A vanished directory can still have a Git registration that keeps
-        // its branch checked out. Remove that registration before the branch.
-        remove_preserved_worktree(&repo, &c.worktree, proven_heads).await?;
+        // its branch checked out. Only skip Git removal for directories
+        // already handled above as unregistered leftovers.
+        if !source_proof
+            .as_ref()
+            .is_some_and(|proof| proof.empty_dirs.contains(&c.worktree))
+        {
+            remove_preserved_worktree(&repo, &c.worktree, proven_heads).await?;
+        }
         reclaim_fold_target(home, target);
         if existed {
             removed.push(c.worktree.to_string_lossy().into_owned());
@@ -15309,6 +15327,7 @@ async fn remove_preserved_branch(repo: &Path, branch: &str, tip: &str) -> Result
 }
 
 struct FoldSourceProof {
+    empty_dirs: Vec<PathBuf>,
     heads: BTreeSet<String>,
     branch_tips: BTreeMap<String, String>,
     _cargo_guards: Vec<std::fs::File>,
@@ -15364,6 +15383,7 @@ async fn verify_merged_fold_sources(
         }
     }
     let mut cargo_guards = Vec::new();
+    let mut empty_dirs = Vec::new();
     let entries = match std::fs::read_dir(state.worktree_root()) {
         Ok(entries) => Some(entries),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -15383,6 +15403,10 @@ async fn verify_merged_fold_sources(
                     .is_some_and(|name| name == format!("cand-{w}").as_str())
             })
         {
+            continue;
+        }
+        if confirmed_merge && empty_fold_directory(&path)? {
+            empty_dirs.push(path);
             continue;
         }
         anyhow::ensure!(
@@ -15417,13 +15441,61 @@ async fn verify_merged_fold_sources(
         }
         heads.insert(git::rev_parse(&path, "HEAD").await?);
     }
+    verify_empty_fold_dirs_unregistered(&state.repo, &empty_dirs).await?;
     crate::fold_evidence::preserve(state, home, &heads).await?;
 
     Ok(FoldSourceProof {
+        empty_dirs,
         heads,
         branch_tips,
         _cargo_guards: cargo_guards,
     })
+}
+
+async fn verify_empty_fold_dirs_unregistered(repo: &Path, paths: &[PathBuf]) -> Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let paths = paths
+        .iter()
+        .map(|path| path.canonicalize())
+        .collect::<std::io::Result<BTreeSet<_>>>()?;
+    // Git lists registrations even if the checkout's .git file is missing.
+    let listing = git::git(repo, &["worktree", "list", "--porcelain", "-z"]).await?;
+    for registered in listing
+        .split('\0')
+        .filter_map(|field| field.strip_prefix("worktree "))
+    {
+        anyhow::ensure!(
+            !registered.contains('\u{fffd}'),
+            "unreadable Git worktree registration path"
+        );
+        match Path::new(registered).canonicalize() {
+            Ok(path) => anyhow::ensure!(
+                !paths.contains(&path),
+                "registered worktree has an empty directory; recovery source retained: {}",
+                path.display()
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("inspect Git worktree registration"),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn empty_fold_directory(path: &Path) -> Result<bool> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_dir() {
+        return Ok(false);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Ok(false);
+        }
+    }
+    Ok(std::fs::read_dir(path)?.next().transpose()?.is_none())
 }
 
 async fn recheck_merged_fold_source(path: &Path, proven_heads: &BTreeSet<String>) -> Result<()> {
@@ -22630,6 +22702,19 @@ esac
             write(file, "{}");
         }
         write("scratch/recovery.patch", "disposable ignored file");
+        let empty_seat = state.worktree_root().join("review-2");
+        std::fs::create_dir(&empty_seat).unwrap();
+        std::fs::write(empty_seat.join("local.txt"), "keep").unwrap();
+        let error = fold_run_when(&mut state, &home, &|_| Ok(true))
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("unregistered recovery source retained")
+        );
+        assert!(wt.exists());
+        std::fs::remove_file(empty_seat.join("local.txt")).unwrap();
         write("node_modules/.package-lock.json", "{}");
         write(".svelte-kit/generated/client/app.js", "generated");
         write("src-tauri/gen/schemas/desktop-schema.json", "{}");
@@ -22763,6 +22848,79 @@ esac
             .join(format!("{head}.patch"));
         let patch = std::fs::read_to_string(patch).unwrap();
         assert!(patch.contains("+late detached edit"));
+    }
+
+    #[tokio::test]
+    async fn merged_fold_keeps_an_empty_registered_candidate_with_a_detached_commit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let home = tmp.path().join("home");
+        std::fs::create_dir(&repo).unwrap();
+        init_repo(&repo);
+        let base = git::rev_parse(&repo, "HEAD").await.unwrap();
+        git::git(&repo, &["update-ref", "refs/remotes/origin/main", &base])
+            .await
+            .unwrap();
+        let mut config = Config::default();
+        config.graph.worktree_root = Some(tmp.path().join("wt"));
+        let mut state = RunState::new(
+            repo.clone(),
+            "main".into(),
+            base.clone(),
+            "task".into(),
+            config,
+        );
+        let wt = state.worktree_root().join("cand-A");
+        git::git(&repo, &["branch", "candidate", &base])
+            .await
+            .unwrap();
+        git::worktree_add_detached(&repo, &wt, &base).await.unwrap();
+        std::fs::write(wt.join("README.md"), "detached work\n").unwrap();
+        git::commit_all(&wt, "detached work").await.unwrap();
+        let head = git::rev_parse(&wt, "HEAD").await.unwrap();
+        std::fs::remove_file(wt.join("README.md")).unwrap();
+        std::fs::remove_file(wt.join(".git")).unwrap();
+
+        state.candidates.push(Candidate {
+            index: 0,
+            label: 'A',
+            agent: "fixture".into(),
+            branch: "candidate".into(),
+            worktree: wt.clone(),
+            summary: String::new(),
+            stat: String::new(),
+            files: 0,
+            commits: 0,
+            empty: false,
+            failed: None,
+            verified_noop: None,
+            duration_ms: 0,
+            folded: false,
+        });
+        state.status = RunStatus::Merged;
+        state.merge = Some(crate::run::MergeOutcome {
+            mode: MergeMode::Pr,
+            ok: true,
+            detail: "confirmed merged".into(),
+            empty: false,
+        });
+        state.save_under(&home).unwrap();
+
+        let error = fold_run_when(&mut state, &home, &|_| Ok(true))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<FoldRefusal>(),
+            Some(FoldRefusal::ProofIncomplete(detail)) if detail.contains("registered worktree has an empty directory")
+        ));
+        assert!(wt.is_dir());
+        assert_eq!(
+            git::rev_parse(&repo, "worktrees/cand-A/HEAD")
+                .await
+                .unwrap(),
+            head
+        );
+        assert_eq!(git::rev_parse(&repo, "candidate").await.unwrap(), base);
     }
 
     #[tokio::test]
