@@ -15176,6 +15176,15 @@ async fn fold_run_with_policy(
     let winner = state.tally.as_ref().map(|t| t.winner);
     let mut removed = Vec::new();
     let isolated = crate::build_target::isolated(&state.config);
+    if let Some(proof) = &source_proof {
+        for path in &proof.empty_dirs {
+            match std::fs::remove_dir(path) {
+                Ok(()) => removed.push(path.to_string_lossy().into_owned()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).context("remove empty merged worktree directory"),
+            }
+        }
+    }
 
     for i in 0..state.candidates.len() {
         let c = state.candidates[i].clone();
@@ -15309,6 +15318,7 @@ async fn remove_preserved_branch(repo: &Path, branch: &str, tip: &str) -> Result
 }
 
 struct FoldSourceProof {
+    empty_dirs: Vec<PathBuf>,
     heads: BTreeSet<String>,
     branch_tips: BTreeMap<String, String>,
     _cargo_guards: Vec<std::fs::File>,
@@ -15364,6 +15374,7 @@ async fn verify_merged_fold_sources(
         }
     }
     let mut cargo_guards = Vec::new();
+    let mut empty_dirs = Vec::new();
     let entries = match std::fs::read_dir(state.worktree_root()) {
         Ok(entries) => Some(entries),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -15383,6 +15394,10 @@ async fn verify_merged_fold_sources(
                     .is_some_and(|name| name == format!("cand-{w}").as_str())
             })
         {
+            continue;
+        }
+        if confirmed_merge && empty_fold_directory(&path)? {
+            empty_dirs.push(path);
             continue;
         }
         anyhow::ensure!(
@@ -15420,10 +15435,26 @@ async fn verify_merged_fold_sources(
     crate::fold_evidence::preserve(state, home, &heads).await?;
 
     Ok(FoldSourceProof {
+        empty_dirs,
         heads,
         branch_tips,
         _cargo_guards: cargo_guards,
     })
+}
+
+pub(crate) fn empty_fold_directory(path: &Path) -> Result<bool> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_dir() {
+        return Ok(false);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Ok(false);
+        }
+    }
+    Ok(std::fs::read_dir(path)?.next().transpose()?.is_none())
 }
 
 async fn recheck_merged_fold_source(path: &Path, proven_heads: &BTreeSet<String>) -> Result<()> {
@@ -22630,6 +22661,19 @@ esac
             write(file, "{}");
         }
         write("scratch/recovery.patch", "disposable ignored file");
+        let empty_seat = state.worktree_root().join("review-2");
+        std::fs::create_dir(&empty_seat).unwrap();
+        std::fs::write(empty_seat.join("local.txt"), "keep").unwrap();
+        let error = fold_run_when(&mut state, &home, &|_| Ok(true))
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("unregistered recovery source retained")
+        );
+        assert!(wt.exists());
+        std::fs::remove_file(empty_seat.join("local.txt")).unwrap();
         write("node_modules/.package-lock.json", "{}");
         write(".svelte-kit/generated/client/app.js", "generated");
         write("src-tauri/gen/schemas/desktop-schema.json", "{}");

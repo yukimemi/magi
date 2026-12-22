@@ -130,6 +130,9 @@ pub(crate) async fn preserve(
         };
         for entry in entries.into_iter().flatten() {
             let entry = entry?;
+            if crate::graph::empty_fold_directory(&entry.path())? {
+                continue;
+            }
             sources.push(json!({
                 "worktree": entry.file_name().to_string_lossy(),
                 "head": git::rev_parse(&entry.path(), "HEAD").await?,
