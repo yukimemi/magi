@@ -81,7 +81,7 @@ tempfile = "3.27.0"
 
 # `kill(pid, 0)`: an existence witness independent of `sysinfo` (`proc`).
 [target.'cfg(unix)'.dependencies]
-libc = "0.2.191"
+libc = "0.2.192"
 
 [dev-dependencies]
 pretty_assertions = "1.4.1"
