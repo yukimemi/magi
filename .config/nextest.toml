@@ -4,6 +4,9 @@
 # integration tests one process per test in parallel; examples, benches, and
 # doc tests run through `cargo test`.
 
+# Setup scripts are an opt-in nextest feature (see `[scripts.setup.test-root]`).
+experimental = ["setup-scripts"]
+
 [profile.default]
 # Local runs (`cargo make test`, the magi `verify.e2e`) retry a failed lib,
 # bin, or integration test twice. The suite always runs under load (several
@@ -41,3 +44,21 @@ test-group = "chrome"
 [[profile.default.overrides]]
 filter = "kind(test) & not binary(web_render) & not binary(cli_help_color)"
 test-group = "e2e"
+
+# One owned temp root per run (`src/test_root.rs`, `examples/test_root.rs`).
+# The setup script reclaims the roots of runs that are proven dead, owns a new
+# root for this run, and exports it as TMP / TEMP / TMPDIR to every test
+# process (so `tempfile`, git, cargo, the `magi` binary and Chromium all keep
+# their directories inside it). A detached monitor removes it when nextest
+# exits. It never fails the run: when it cannot own a root it says so and the
+# tests keep the ambient temp directory.
+[scripts.setup.test-root]
+command = "cargo run --quiet --locked --example test_root -- setup"
+
+[[profile.default.scripts]]
+filter = "all()"
+setup = "test-root"
+
+[[profile.ci.scripts]]
+filter = "all()"
+setup = "test-root"
