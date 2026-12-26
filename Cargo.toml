@@ -37,7 +37,7 @@ semver = "1.0.28"
 sha2 = "0.11.3"
 toml = "1.2.3"
 anyhow = "1.0.105"
-thiserror = "2.0.21"
+thiserror = "2.0.24"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 tokio = { version = "1.55.0", features = [
