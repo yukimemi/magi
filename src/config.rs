@@ -4004,7 +4004,7 @@ fn materialize_remote_layers(
             .map(|(rel, _)| join_rel_path(&final_dir, rel))
             .collect())
     };
-    let layers = match primary_root.as_deref().map(&build) {
+    let layers = match primary_root.as_deref().map(build) {
         Some(Ok(layers)) => layers,
         _ => {
             let root = fallback_root

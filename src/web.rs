@@ -7404,7 +7404,7 @@ struct RateView {
 
 impl RateView {
     fn of(numerator: usize, denominator: usize) -> Option<Self> {
-        (denominator > 0).then(|| Self {
+        (denominator > 0).then_some(Self {
             pct: 100.0 * numerator as f64 / denominator as f64,
             denominator,
         })
