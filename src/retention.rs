@@ -5801,7 +5801,7 @@ mod tests {
                 )
                 .unwrap(),
             );
-            let mut running = crate::seat_process::Running::spawn(cmd, None, leases).unwrap();
+            let mut running = crate::seat_process::Running::spawn(cmd, None, leases, None).unwrap();
             assert!(
                 tokio::time::timeout(std::time::Duration::from_secs(5), running.child().wait())
                     .await
@@ -5913,6 +5913,7 @@ mod tests {
                 OutputLease::borrow(wt).unwrap().unwrap(),
                 OutputLease::cache(&f.home, &cache, false).unwrap(),
             ],
+            None,
         )
         .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {

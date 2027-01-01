@@ -250,12 +250,13 @@ pub(crate) fn reconsumed_without_new_verification(state: &RunState, stop: &Stop)
 }
 
 fn git_rev_parse_sync(dir: &Path, rev: &str) -> Result<String, String> {
-    let output = std::process::Command::new("git")
-        .current_dir(dir)
-        .args(["rev-parse", "--verify", "--quiet", rev])
-        .quiet()
-        .output()
-        .map_err(|e| format!("git rev-parse {rev} in {}: {e}", dir.display()))?;
+    let output = crate::proc::output(
+        std::process::Command::new("git")
+            .current_dir(dir)
+            .args(["rev-parse", "--verify", "--quiet", rev])
+            .quiet(),
+    )
+    .map_err(|e| format!("git rev-parse {rev} in {}: {e}", dir.display()))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         return Err(if stderr.is_empty() {

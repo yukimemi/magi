@@ -63,6 +63,247 @@ impl Quiet for tokio::process::Command {
     }
 }
 
+/// Resolve a helper's owning checkout. A Git worktree operation can run in
+/// the primary repository while its checkout and hooks write the destination.
+fn command_scope(
+    cwd: Option<&std::path::Path>,
+    destination: Option<&std::path::Path>,
+) -> std::io::Result<Option<crate::writer_intent::OwnedWriterScope>> {
+    if let Some(path) = destination {
+        let joined;
+        let path = if path.is_relative()
+            && let Some(cwd) = cwd
+        {
+            joined = cwd.join(path);
+            &joined
+        } else {
+            path
+        };
+        if let Some(scope) = crate::writer_intent::resolve(path)? {
+            return Ok(Some(scope));
+        }
+    }
+    match cwd {
+        Some(path) => crate::writer_intent::resolve(path),
+        None => crate::writer_intent::resolve(std::path::Path::new(".")),
+    }
+}
+
+#[cfg(windows)]
+tokio::task_local! {
+    static OPERATION_SCOPE: std::sync::Arc<(std::path::PathBuf, std::path::PathBuf)>;
+}
+
+/// Some multi-command operations name their checkout long before it exists,
+/// and run steps in the primary repository as well. Carry that operation's
+/// explicit owner through nested Git calls, not into independent tasks.
+pub(crate) async fn in_writer_scope<F: Future>(
+    scope: crate::writer_intent::WriterScope<'_>,
+    operation: F,
+) -> F::Output {
+    #[cfg(windows)]
+    {
+        let paths = (scope.run_dir.to_owned(), scope.worktree.to_owned());
+        OPERATION_SCOPE
+            .scope(std::sync::Arc::new(paths), operation)
+            .await
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = scope;
+        operation.await
+    }
+}
+
+/// Capture a launcher command, accounting for its managed checkout on Windows.
+pub async fn async_output(
+    command: &mut tokio::process::Command,
+) -> std::io::Result<std::process::Output> {
+    async_output_at(command, None).await
+}
+
+pub(crate) async fn async_output_at(
+    command: &mut tokio::process::Command,
+    destination: Option<&std::path::Path>,
+) -> std::io::Result<std::process::Output> {
+    #[cfg(windows)]
+    if let Ok(paths) = OPERATION_SCOPE.try_with(std::sync::Arc::clone) {
+        let scope = crate::writer_intent::WriterScope {
+            run_dir: &paths.0,
+            worktree: &paths.1,
+        };
+        return crate::writer_process::async_output(command, Some(scope)).await;
+    }
+    let scope = command_scope(command.as_std().get_current_dir(), destination)?;
+    crate::writer_process::async_output(command, scope.as_ref().map(|s| s.scope())).await
+}
+
+pub(crate) fn output(command: &mut std::process::Command) -> std::io::Result<std::process::Output> {
+    let scope = command_scope(command.get_current_dir(), None)?;
+    crate::writer_process::output(command, scope.as_ref().map(|s| s.scope()))
+}
+
+pub(crate) fn status(
+    command: &mut std::process::Command,
+) -> std::io::Result<std::process::ExitStatus> {
+    let scope = command_scope(command.get_current_dir(), None)?;
+    crate::writer_process::status(command, scope.as_ref().map(|s| s.scope()))
+}
+
+/// A streaming child: callers keep their existing pipe bounds, while a
+/// Windows wait stops descendants before the readers wait for EOF.
+pub(crate) struct AsyncHelper {
+    child: tokio::process::Child,
+    #[cfg(windows)]
+    job: HelperJob,
+}
+
+impl AsyncHelper {
+    #[cfg(windows)]
+    pub(crate) fn from_writer(
+        child: tokio::process::Child,
+        job: crate::win_job::WriterJob,
+    ) -> Self {
+        Self {
+            child,
+            job: HelperJob(Some(job)),
+        }
+    }
+
+    pub(crate) fn spawn(cmd: &mut tokio::process::Command) -> std::io::Result<Self> {
+        #[cfg(windows)]
+        {
+            let scope = command_scope(cmd.as_std().get_current_dir(), None)?;
+            let (child, job) =
+                crate::win_job::WriterJob::spawn_async(cmd, scope.as_ref().map(|s| s.scope()))?;
+            Ok(Self::from_writer(child, job))
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(Self {
+                child: cmd.spawn()?,
+            })
+        }
+    }
+
+    pub(crate) fn child(&mut self) -> &mut tokio::process::Child {
+        &mut self.child
+    }
+
+    pub(crate) async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let result = self.child().wait().await;
+        #[cfg(windows)]
+        self.job.finish();
+        result
+    }
+
+    pub(crate) async fn wait_with_output(self) -> std::io::Result<std::process::Output> {
+        #[cfg(not(windows))]
+        return self.child.wait_with_output().await;
+        #[cfg(windows)]
+        {
+            use tokio::io::AsyncReadExt;
+            async fn read(
+                pipe: Option<impl tokio::io::AsyncRead + Unpin>,
+            ) -> std::io::Result<Vec<u8>> {
+                let mut bytes = Vec::new();
+                if let Some(mut pipe) = pipe {
+                    pipe.read_to_end(&mut bytes).await?;
+                }
+                Ok(bytes)
+            }
+            let mut helper = self;
+            let out = helper.child().stdout.take();
+            let err = helper.child().stderr.take();
+            let (status, stdout, stderr) = tokio::try_join!(helper.wait(), read(out), read(err))?;
+            Ok(std::process::Output {
+                status,
+                stdout,
+                stderr,
+            })
+        }
+    }
+}
+
+/// Synchronous pipelines retain their streaming handles rather than buffering
+/// the entire archive or launching a shell to connect the processes.
+pub(crate) struct SyncHelper {
+    pub(crate) child: std::process::Child,
+    #[cfg(windows)]
+    job: HelperJob,
+}
+
+#[cfg(windows)]
+struct HelperJob(Option<crate::win_job::WriterJob>);
+
+#[cfg(windows)]
+impl HelperJob {
+    fn finish(&mut self) {
+        if let Some(job) = self.0.take() {
+            job.finish();
+        }
+    }
+}
+
+// A cancelled helper may borrow an outer caller's cache reservation. Do
+// not return to that caller's Drop until the Job witnesses zero writers.
+#[cfg(windows)]
+impl Drop for HelperJob {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+impl SyncHelper {
+    pub(crate) fn spawn(cmd: &mut std::process::Command) -> std::io::Result<Self> {
+        Self::spawn_at(cmd, None)
+    }
+
+    pub(crate) fn spawn_at(
+        cmd: &mut std::process::Command,
+        destination: Option<&std::path::Path>,
+    ) -> std::io::Result<Self> {
+        #[cfg(windows)]
+        {
+            let scope = command_scope(cmd.get_current_dir(), destination)?;
+            let (child, job) =
+                crate::win_job::WriterJob::spawn_sync(cmd, scope.as_ref().map(|s| s.scope()))?;
+            Ok(Self {
+                child,
+                job: HelperJob(Some(job)),
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = destination;
+            Ok(Self {
+                child: cmd.spawn()?,
+            })
+        }
+    }
+
+    pub(crate) fn wait_with_output(self) -> std::io::Result<std::process::Output> {
+        #[cfg(windows)]
+        {
+            let mut guard = self.job;
+            crate::writer_process::collect(self.child, guard.0.take().expect("live helper Job"))
+        }
+        #[cfg(not(windows))]
+        return self.child.wait_with_output();
+    }
+
+    pub(crate) fn finish(&mut self) {
+        #[cfg(windows)]
+        self.job.finish();
+    }
+
+    pub(crate) fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let result = self.child.wait();
+        self.finish();
+        result
+    }
+}
+
 /// Best-effort liveness check for a process id, read through `sysinfo`'s
 /// process table - read-only, and no helper process is spawned.
 ///

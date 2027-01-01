@@ -147,8 +147,14 @@ async fn lock_worktree_config(repo: &Path) -> Result<std::fs::File> {
 async fn git_output(cwd: &Path, args: &[&str], kill_on_drop: bool) -> Result<std::process::Output> {
     #[cfg(test)]
     crate::web::request_cost::git();
-    Command::new("git")
-        .args(args)
+    // Checkout hooks run in the destination, not in the repository that
+    // receives `git worktree add`. Resolve it even before it exists.
+    #[cfg(windows)]
+    let destination = worktree_destination(args)?;
+    #[cfg(not(windows))]
+    let destination = None;
+    let mut cmd = Command::new("git");
+    cmd.args(args)
         .current_dir(cwd)
         .quiet()
         // A hook that opens an editor or a credential prompt would hang a
@@ -156,10 +162,42 @@ async fn git_output(cwd: &Path, args: &[&str], kill_on_drop: bool) -> Result<std
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_EDITOR", "true")
         .stdin(Stdio::null())
-        .kill_on_drop(kill_on_drop)
-        .output()
+        .kill_on_drop(kill_on_drop);
+    crate::proc::async_output_at(&mut cmd, destination)
         .await
         .with_context(|| format!("spawn git {}", args.join(" ")))
+}
+
+#[cfg(windows)]
+fn worktree_destination<'a>(args: &[&'a str]) -> Result<Option<&'a Path>> {
+    let ["worktree", "add" | "remove", rest @ ..] = args else {
+        return Ok(None);
+    };
+    let mut rest = rest;
+    loop {
+        rest = match rest {
+            [] | ["-h" | "--help", ..] => return Ok(None),
+            ["--", path, ..] => return Ok(Some(Path::new(*path))),
+            ["-b" | "-B" | "--reason", _, tail @ ..]
+            | [
+                "-f"
+                | "--force"
+                | "-d"
+                | "--detach"
+                | "-q"
+                | "--quiet"
+                | "--relative-paths"
+                | "--no-relative-paths"
+                | "--lock"
+                | "--no-checkout"
+                | "--checkout"
+                | "--orphan",
+                tail @ ..,
+            ] => tail,
+            [path, ..] if !path.starts_with('-') => return Ok(Some(Path::new(*path))),
+            [option, ..] => bail!("cannot identify Git worktree writer destination after {option}"),
+        };
+    }
 }
 
 async fn git_raw_unlocked(cwd: &Path, args: &[&str], kill_on_drop: bool) -> Result<GitOut> {
@@ -307,24 +345,23 @@ pub async fn fetch_origin(cwd: &Path, timeout: std::time::Duration) -> Result<()
     let url = git(cwd, &["remote", "get-url", "origin"]).await?;
     #[cfg(test)]
     crate::web::request_cost::git();
-    let fut = Command::new("git")
-        .args([
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "--no-recurse-submodules",
-            "--no-write-fetch-head",
-            "--",
-            url.as_str(),
-            "+refs/heads/*:refs/remotes/origin/*",
-        ])
-        .current_dir(cwd)
-        .quiet()
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output();
-    let out = tokio::time::timeout(timeout, fut)
+    let mut cmd = Command::new("git");
+    cmd.args([
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-recurse-submodules",
+        "--no-write-fetch-head",
+        "--",
+        url.as_str(),
+        "+refs/heads/*:refs/remotes/origin/*",
+    ])
+    .current_dir(cwd)
+    .quiet()
+    .env("GIT_TERMINAL_PROMPT", "0")
+    .stdin(Stdio::null())
+    .kill_on_drop(true);
+    let out = tokio::time::timeout(timeout, crate::proc::async_output(&mut cmd))
         .await
         .map_err(|_| anyhow::anyhow!("git fetch timed out after {}s", timeout.as_secs()))?
         .context("spawn git fetch")?;
@@ -1082,13 +1119,14 @@ pub async fn snapshot_uncommitted(worktree: &Path, destination: &Path) -> Result
     ] {
         // GitOut trims stdout for display. Recovery patches need exact bytes,
         // including trailing whitespace and no-final-newline markers.
-        let out = Command::new("git")
-            .args(&args)
-            .current_dir(worktree)
-            .quiet()
-            .stdin(Stdio::null())
-            .output()
-            .await?;
+        let out = crate::proc::async_output(
+            Command::new("git")
+                .args(&args)
+                .current_dir(worktree)
+                .quiet()
+                .stdin(Stdio::null()),
+        )
+        .await?;
         if !out.status.success() {
             bail!(
                 "recovery snapshot failed: {}",

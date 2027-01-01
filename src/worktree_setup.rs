@@ -39,7 +39,15 @@ const TAIL: usize = 4000;
 /// A no-op for the default empty list. Idempotent, since a reviewer's worktree
 /// is wiped and set up again every round.
 pub async fn prepare(cfg: &Config, repo: &Path, wt: &Path) -> Result<()> {
-    prepare_with(cfg, repo, wt, crate::build_target::Coordination::Acquire).await
+    let owner = crate::writer_intent::resolve(wt)?;
+    prepare_with(
+        cfg,
+        repo,
+        wt,
+        crate::build_target::Coordination::Acquire,
+        owner.as_ref().map(|s| s.scope().run_dir),
+    )
+    .await
 }
 
 pub(crate) async fn prepare_with(
@@ -47,6 +55,7 @@ pub(crate) async fn prepare_with(
     repo: &Path,
     wt: &Path,
     coordination: crate::build_target::Coordination<'_>,
+    run_dir: Option<&Path>,
 ) -> Result<()> {
     let steps = &cfg.worktree.setup;
     if steps.is_empty() {
@@ -119,8 +128,10 @@ pub(crate) async fn prepare_with(
                 } else {
                     (None, Vec::new(), None)
                 };
-                let result =
-                    run_command(shell, command, wt, timeout, lease, outputs, false, target).await;
+                let result = run_command(
+                    shell, command, wt, timeout, lease, outputs, false, target, run_dir,
+                )
+                .await;
                 result
                     .with_context(|| format!("worktree setup step {n}/{total} ({what}) failed"))?;
             }
@@ -251,6 +262,7 @@ pub(crate) async fn run_command(
     outputs: Vec<crate::retention::OutputLease>,
     pre_clean: bool,
     target: Option<(&Path, u64)>,
+    run_dir: Option<&Path>,
 ) -> Result<()> {
     let plan = target
         .map(|_| crate::build_target::command::plan(command))
@@ -298,7 +310,11 @@ pub(crate) async fn run_command(
         crate::build_target::command::clear(&mut cmd)?;
         crate::seat_process::Running::spawn_operation
     };
-    let mut running = spawn(cmd, lease, outputs)
+    let scope = run_dir.map(|run_dir| crate::writer_intent::WriterScope {
+        run_dir,
+        worktree: wt,
+    });
+    let mut running = spawn(cmd, lease, outputs, scope)
         .with_context(|| format!("spawn `{}` for `{command}`", shell[0]))?;
     let pressure = async {
         match target {
@@ -567,6 +583,7 @@ mod tests {
                 &repo,
                 &wt,
                 crate::build_target::Coordination::Held(Some(&repository)),
+                None,
             ),
         )
         .await

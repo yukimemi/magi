@@ -214,16 +214,17 @@ async fn tree_unchanged(repo: &Path, base: &str, head: &str) -> bool {
 /// Patch-ids of every non-merge commit in `range`, as `(patch_id, commit)`.
 async fn patch_ids(repo: &Path, range: &str) -> Result<Vec<(String, String)>> {
     let log = git::git(repo, &["log", "-p", "--no-merges", "--no-color", range]).await?;
-    let mut child = Command::new("git")
-        .args(["patch-id", "--stable"])
-        .current_dir(repo)
-        .quiet()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("spawn git patch-id")?;
-    let mut stdin = child.stdin.take().context("git patch-id stdin")?;
+    let mut child = crate::proc::AsyncHelper::spawn(
+        Command::new("git")
+            .args(["patch-id", "--stable"])
+            .current_dir(repo)
+            .quiet()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )
+    .context("spawn git patch-id")?;
+    let mut stdin = child.child().stdin.take().context("git patch-id stdin")?;
     let feed = tokio::spawn(async move {
         let _ = stdin.write_all(log.as_bytes()).await;
         let _ = stdin.write_all(b"\n").await;

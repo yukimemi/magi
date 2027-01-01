@@ -2786,14 +2786,15 @@ async fn find_external_merge_with(
 /// notice — "this looks merged, go check" — never an automatic rewrite of
 /// `status`/`merge`.
 pub async fn branch_is_ancestor(repo: &Path, branch: &str, base_branch: &str) -> Result<bool> {
-    let out = tokio::process::Command::new("git")
-        .args(["merge-base", "--is-ancestor", branch, base_branch])
-        .current_dir(repo)
-        .quiet()
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await
-        .context("spawn git merge-base --is-ancestor")?;
+    let out = crate::proc::async_output(
+        tokio::process::Command::new("git")
+            .args(["merge-base", "--is-ancestor", branch, base_branch])
+            .current_dir(repo)
+            .quiet()
+            .stdin(std::process::Stdio::null()),
+    )
+    .await
+    .context("spawn git merge-base --is-ancestor")?;
     Ok(out.status.success())
 }
 
@@ -4415,6 +4416,7 @@ async fn restore_landing_worktree(
         &state.repo,
         &winner.worktree,
         crate::build_target::Coordination::Held(_coordination.as_ref()),
+        Some(&state.dir()),
     )
     .await?;
     if let Some(checkpoint) = checkpoint {
@@ -6907,15 +6909,16 @@ pub(crate) async fn gh(cwd: &Path, args: &[String]) -> Result<GhOutput> {
 }
 
 pub(crate) async fn gh_with(program: &Path, cwd: &Path, args: &[String]) -> Result<GhOutput> {
-    let out = tokio::process::Command::new(program)
-        .args(args)
-        .current_dir(cwd)
-        .env_remove("GH_REPO")
-        .quiet()
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await
-        .with_context(|| format!("spawn gh {}", args.join(" ")))?;
+    let out = crate::proc::async_output(
+        tokio::process::Command::new(program)
+            .args(args)
+            .current_dir(cwd)
+            .env_remove("GH_REPO")
+            .quiet()
+            .stdin(std::process::Stdio::null()),
+    )
+    .await
+    .with_context(|| format!("spawn gh {}", args.join(" ")))?;
     Ok(GhOutput::from_output(out))
 }
 

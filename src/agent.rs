@@ -818,7 +818,32 @@ async fn invoke_on_heap(
         crate::seat_process::Running::spawn
     };
     *spawn_attempted = true;
-    let spawned = spawn(cmd, lease, outputs).with_context(|| {
+    // Graph artifacts belong to <run>/artifacts; standalone seats have their
+    // own artifact store. A chat visiting a retained checkout must instead
+    // record its writer against the checkout's owning run.
+    let store = if inv.artifacts.file_name().is_some_and(|n| n == "artifacts") {
+        inv.artifacts.parent().unwrap_or(inv.artifacts)
+    } else {
+        inv.artifacts
+    };
+    let graph_run = store.file_name().is_some_and(|name| name == inv.run)
+        && store
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == "runs");
+    let owned = if graph_run {
+        None
+    } else {
+        crate::writer_intent::resolve(inv.cwd)?
+    };
+    let scope = owned
+        .as_ref()
+        .map(|s| s.scope())
+        .unwrap_or(crate::writer_intent::WriterScope {
+            run_dir: store,
+            worktree: inv.cwd,
+        });
+    let spawned = spawn(cmd, lease, outputs, Some(scope)).with_context(|| {
         format!(
             "spawn `{}` for seat {} in {}",
             plan.argv[0],
@@ -910,7 +935,23 @@ async fn invoke_on_heap(
             let Some(driver) = rpc_driver.take() else {
                 return running.child().wait().await;
             };
-            rpc_outcome = Some(driver.await);
+            #[cfg(windows)]
+            {
+                let mut driver = driver;
+                tokio::select! {
+                    outcome = &mut driver => rpc_outcome = Some(outcome),
+                    status = running.child().wait() => {
+                        // Finish the Job before awaiting EOF on an inherited
+                        // RPC pipe. Keep the driver to consume buffered frames.
+                        rpc_driver = Some(driver);
+                        return status;
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                rpc_outcome = Some(driver.await);
+            }
             // The driver closed omp's stdin; give the session time to dispose.
             match tokio::time::timeout(RPC_EXIT_GRACE, running.child().wait()).await {
                 Ok(status) => status,
@@ -948,6 +989,10 @@ async fn invoke_on_heap(
         }
     };
     running.finish().await;
+    #[cfg(windows)]
+    if let Some(driver) = rpc_driver {
+        rpc_outcome = Some(driver.await);
+    }
     drop(shared_guard);
 
     // The child is gone either way, so the readers are bounded now. A grace

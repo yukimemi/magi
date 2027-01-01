@@ -190,17 +190,18 @@ impl QuestionDecision {
             }
             QuestionTarget::Source { reference } => {
                 use crate::proc::Quiet as _;
-                let output = std::process::Command::new("git")
-                    .args([
-                        "rev-parse",
-                        "--verify",
-                        "--end-of-options",
-                        &format!("{reference}^{{commit}}"),
-                    ])
-                    .current_dir(&task.repo)
-                    .quiet()
-                    .output()
-                    .context("resolve question source")?;
+                let output = crate::proc::output(
+                    std::process::Command::new("git")
+                        .args([
+                            "rev-parse",
+                            "--verify",
+                            "--end-of-options",
+                            &format!("{reference}^{{commit}}"),
+                        ])
+                        .current_dir(&task.repo)
+                        .quiet(),
+                )
+                .context("resolve question source")?;
                 anyhow::ensure!(
                     output.status.success(),
                     "question source cannot be resolved"

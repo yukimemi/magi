@@ -2,6 +2,7 @@
 //! After descendant termination and witness EOF, release this owner's output
 //! reservations before handing repository coordination to the next operation.
 use crate::repo_lock::SeatLease;
+use crate::writer_intent::WriterScope;
 use std::sync::{Arc, Mutex};
 use tokio::process::Child;
 
@@ -13,7 +14,7 @@ pub(crate) struct Running {
     witness: Option<std::fs::File>,
     owner: Option<std::ffi::OsString>,
     #[cfg(windows)]
-    job: Option<crate::win_job::Containment>,
+    job: Option<crate::win_job::WriterJob>,
 }
 
 impl Running {
@@ -35,16 +36,18 @@ impl Running {
         command: tokio::process::Command,
         lease: Option<SeatLease>,
         outputs: Vec<crate::retention::OutputLease>,
+        scope: Option<WriterScope<'_>>,
     ) -> std::io::Result<Self> {
-        Self::spawn_inner(command, lease, outputs, false, false)
+        Self::spawn_inner(command, lease, outputs, false, scope)
     }
 
     pub(crate) fn spawn_build(
         command: tokio::process::Command,
         lease: Option<SeatLease>,
         outputs: Vec<crate::retention::OutputLease>,
+        scope: Option<WriterScope<'_>>,
     ) -> std::io::Result<Self> {
-        Self::spawn_inner(command, lease, outputs, true, true)
+        Self::spawn_inner(command, lease, outputs, true, scope)
     }
 
     /// Launcher Git operations need descendant cleanup even without a registered repository.
@@ -52,9 +55,10 @@ impl Running {
         command: tokio::process::Command,
         lease: Option<SeatLease>,
         outputs: Vec<crate::retention::OutputLease>,
+        scope: Option<WriterScope<'_>>,
     ) -> std::io::Result<Self> {
         // SeatLease enforces registered-repository platform limits before spawn.
-        Self::spawn_inner(command, lease, outputs, true, false)
+        Self::spawn_inner(command, lease, outputs, true, scope)
     }
 
     fn spawn_inner(
@@ -62,7 +66,7 @@ impl Running {
         lease: Option<SeatLease>,
         outputs: Vec<crate::retention::OutputLease>,
         supervised: bool,
-        isolated: bool,
+        scope: Option<WriterScope<'_>>,
     ) -> std::io::Result<Self> {
         #[cfg(unix)]
         let mut witness = None;
@@ -116,35 +120,11 @@ impl Running {
             None
         };
         #[cfg(windows)]
-        if isolated {
-            command.creation_flags(0x0800_0004); // CREATE_NO_WINDOW | CREATE_SUSPENDED
-        }
+        let (child, job) = crate::win_job::WriterJob::spawn_async(&mut command, scope)?;
         #[cfg(not(windows))]
-        let _ = isolated;
-        let child = command.spawn()?;
-        #[cfg(windows)]
-        let job = if isolated {
-            let result = (|| {
-                let pid = child
-                    .id()
-                    .ok_or_else(|| std::io::Error::other("missing build PID"))?;
-                let handle = child
-                    .raw_handle()
-                    .ok_or_else(|| std::io::Error::other("missing build handle"))?;
-                let job = crate::win_job::Containment::assign_handle(handle)?;
-                job.resume_suspended(pid)?;
-                Ok::<_, std::io::Error>(job)
-            })();
-            match result {
-                Ok(job) => Some(job),
-                Err(error) => {
-                    let mut child = child;
-                    let _ = child.start_kill();
-                    return Err(error);
-                }
-            }
-        } else {
-            None
+        let child = {
+            let _ = scope;
+            command.spawn()?
         };
         let mut running = Self::new(child, lease);
         if supervised || !outputs.is_empty() {
@@ -155,7 +135,7 @@ impl Running {
         running.owner = owner;
         #[cfg(windows)]
         {
-            running.job = job;
+            running.job = Some(job);
         }
         Ok(running)
     }
@@ -165,6 +145,10 @@ impl Running {
     }
 
     pub(crate) fn coordinated(&self) -> bool {
+        #[cfg(windows)]
+        if self.job.is_some() {
+            return true;
+        }
         self.group.is_some() || self.lease.is_some() || !self.outputs.is_empty()
     }
 
@@ -227,7 +211,7 @@ fn cleanup(
     group: Option<u32>,
     witness: Option<std::fs::File>,
     owner: Option<std::ffi::OsString>,
-    #[cfg(windows)] job: Option<crate::win_job::Containment>,
+    #[cfg(windows)] job: Option<crate::win_job::WriterJob>,
 ) -> tokio::sync::oneshot::Receiver<()> {
     let (done, receiver) = tokio::sync::oneshot::channel();
     // Retain a fallback owner if the OS cannot start a cleanup thread. Losing
@@ -244,7 +228,7 @@ fn cleanup(
             };
             #[cfg(windows)]
             if let Some(job) = job {
-                job.stop_and_wait();
+                job.finish();
             }
             stop(&mut child, group, owner.as_deref());
             if let Some(mut witness) = witness {
@@ -415,6 +399,9 @@ fn stop(child: &mut Child, group: Option<u32>, owner: Option<&std::ffi::OsStr>) 
     let _ = child.start_kill();
 }
 
+#[cfg(all(test, windows))]
+mod windows_tests;
+
 #[cfg(all(test, unix))]
 mod tests {
     use crate::proc::Quiet as _;
@@ -449,7 +436,7 @@ mod tests {
         // the launcher deliberately never polls or drops the running process.
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _entered = runtime.enter();
-        let _running = super::Running::spawn(command, None, outputs).unwrap();
+        let _running = super::Running::spawn(command, None, outputs, None).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !pid_file.exists() {
             assert!(std::time::Instant::now() < deadline);

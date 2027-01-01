@@ -765,8 +765,13 @@ async fn wrapper_inner(args: Vec<OsString>) -> Result<i32> {
         command
     };
     command.quiet();
-    let mut running =
-        crate::seat_process::Running::spawn_operation(command.into(), None, Vec::new())?;
+    let owner = crate::writer_intent::resolve(&worktree)?;
+    let mut running = crate::seat_process::Running::spawn_operation(
+        command.into(),
+        None,
+        Vec::new(),
+        owner.as_ref().map(|s| s.scope()),
+    )?;
     let result: Result<_> = async {
         loop {
             if let Some(status) = running.child().try_wait()? {

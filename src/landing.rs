@@ -170,28 +170,29 @@ fn remote(run: &RunState) -> &str {
 }
 
 async fn probe(program: &str, args: &[&str], repo: &Path) -> Result<Output, String> {
-    tokio::process::Command::new(program)
-        .quiet()
-        .args(args)
-        .current_dir(repo)
-        .env_remove("GH_REPO")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_NAMESPACE")
-        .env_remove("GIT_OBJECT_DIRECTORY")
-        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
-        .env_remove("GIT_INDEX_FILE")
-        .env("GH_PROMPT_DISABLED", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(|e| format!("{program}: {e}"))
+    crate::proc::async_output(
+        tokio::process::Command::new(program)
+            .quiet()
+            .args(args)
+            .current_dir(repo)
+            .env_remove("GH_REPO")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_NAMESPACE")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            .env_remove("GIT_INDEX_FILE")
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .stdin(Stdio::null())
+            .kill_on_drop(true),
+    )
+    .await
+    .map_err(|e| format!("{program}: {e}"))
 }
 
 fn stdout(out: &Output) -> Result<&str, String> {

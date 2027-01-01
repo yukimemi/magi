@@ -53,6 +53,7 @@ pub(crate) async fn repair(state: &mut RunState, dispatch: bool) -> Result<()> {
             &state.repo,
             &scratch,
             crate::build_target::Coordination::Held(_lease.as_ref()),
+            Some(&state.dir()),
         )
         .await?;
         let merged = git::git_raw(

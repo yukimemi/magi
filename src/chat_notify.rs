@@ -295,10 +295,13 @@ pub(crate) async fn current_pr(repo: &Path, url: &str) -> Result<serde_json::Val
         .quiet()
         .kill_on_drop(true)
         .stdin(std::process::Stdio::null());
-    let output = tokio::time::timeout(std::time::Duration::from_secs(8), command.output())
-        .await
-        .context("gh pr view timed out after 8 seconds")?
-        .context("spawn gh pr view")?;
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        crate::proc::async_output(&mut command),
+    )
+    .await
+    .context("gh pr view timed out after 8 seconds")?
+    .context("spawn gh pr view")?;
     if !output.status.success() {
         bail!(
             "gh pr view failed: {}",

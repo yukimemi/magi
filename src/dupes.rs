@@ -809,15 +809,16 @@ pub fn without_superseded(queue: &Queue, hits: Vec<Hit>, superseded: &[Supersede
 
 /// `git merge-base --is-ancestor`: `None` when git could not tell.
 fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> Option<bool> {
-    let status = Command::new("git")
-        .quiet()
-        .args(["merge-base", "--is-ancestor", ancestor, descendant])
-        .current_dir(repo)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .ok()?;
+    let status = crate::proc::status(
+        Command::new("git")
+            .quiet()
+            .args(["merge-base", "--is-ancestor", ancestor, descendant])
+            .current_dir(repo)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    )
+    .ok()?;
     match status.code() {
         Some(0) => Some(true),
         Some(1) => Some(false),
@@ -848,17 +849,19 @@ fn gh_pr_state(repo: &Path, n: u64) -> Option<PrLifecycle> {
 }
 
 fn gh_pr_view(repo: &Path, n: u64, fields: &str) -> Option<serde_json::Value> {
-    let mut child = Command::new("gh")
-        .quiet()
-        .args(["pr", "view", &n.to_string(), "--json", fields])
-        .current_dir(repo)
-        .env_remove("GH_REPO")
-        .env("GH_PROMPT_DISABLED", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+    let mut helper = crate::proc::SyncHelper::spawn(
+        Command::new("gh")
+            .quiet()
+            .args(["pr", "view", &n.to_string(), "--json", fields])
+            .current_dir(repo)
+            .env_remove("GH_REPO")
+            .env("GH_PROMPT_DISABLED", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )
+    .ok()?;
+    let child = &mut helper.child;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         match child.try_wait().ok()? {
@@ -872,8 +875,9 @@ fn gh_pr_view(repo: &Path, n: u64, fields: &str) -> Option<serde_json::Value> {
             None => std::thread::sleep(std::time::Duration::from_millis(50)),
         }
     }
+    helper.finish();
     let mut raw = String::new();
-    std::io::Read::read_to_string(&mut child.stdout.take()?, &mut raw).ok()?;
+    std::io::Read::read_to_string(&mut helper.child.stdout.take()?, &mut raw).ok()?;
     serde_json::from_str(&raw).ok()
 }
 
@@ -1118,15 +1122,16 @@ impl Idents {
 }
 
 fn git(cwd: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
-        .quiet()
-        .args(args)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .ok()?;
+    let out = crate::proc::output(
+        Command::new("git")
+            .quiet()
+            .args(args)
+            .current_dir(cwd)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .env("GIT_TERMINAL_PROMPT", "0"),
+    )
+    .ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())

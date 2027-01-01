@@ -1055,14 +1055,15 @@ fn parse_pr_state(json: &str) -> Result<bool> {
 /// uses - because guessing "closed" wrongly opens a second, competing pull
 /// request, while guessing "open" wrongly only costs one more merge's wait.
 async fn pr_is_open(repo: &Path, pr_url: &str) -> Result<bool> {
-    let out = tokio::process::Command::new("gh")
-        .args(["pr", "view", pr_url, "--json", "state"])
-        .current_dir(repo)
-        .quiet()
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await
-        .context("spawn gh pr view")?;
+    let out = crate::proc::async_output(
+        tokio::process::Command::new("gh")
+            .args(["pr", "view", pr_url, "--json", "state"])
+            .current_dir(repo)
+            .quiet()
+            .stdin(std::process::Stdio::null()),
+    )
+    .await
+    .context("spawn gh pr view")?;
     if !out.status.success() {
         bail!(
             "gh pr view {pr_url}: {}",
@@ -1274,24 +1275,25 @@ pub(crate) fn parse_open_release_prs(json: &str) -> Result<Vec<(String, String)>
 
 /// [`find_open_release_pr`], but every match rather than the first.
 pub(crate) async fn list_open_release_prs(repo: &Path) -> Result<Vec<(String, String)>> {
-    let out = tokio::process::Command::new("gh")
-        .args([
-            "pr",
-            "list",
-            "--state",
-            "open",
-            "--limit",
-            "100",
-            "--json",
-            "url,headRefName",
-        ])
-        .current_dir(repo)
-        .env_remove("GH_REPO")
-        .quiet()
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await
-        .context("spawn gh pr list")?;
+    let out = crate::proc::async_output(
+        tokio::process::Command::new("gh")
+            .args([
+                "pr",
+                "list",
+                "--state",
+                "open",
+                "--limit",
+                "100",
+                "--json",
+                "url,headRefName",
+            ])
+            .current_dir(repo)
+            .env_remove("GH_REPO")
+            .quiet()
+            .stdin(std::process::Stdio::null()),
+    )
+    .await
+    .context("spawn gh pr list")?;
     if !out.status.success() {
         bail!(
             "gh pr list: {}",
@@ -1316,22 +1318,23 @@ pub(crate) async fn list_open_release_prs(repo: &Path) -> Result<Vec<(String, St
 /// because turning that into a real distributed lock would need coordination
 /// this crate has no dependency for.
 async fn find_open_release_pr(repo: &Path, kind: VersionKind) -> Result<Option<OpenReleasePr>> {
-    let out = tokio::process::Command::new("gh")
-        .args([
-            "pr",
-            "list",
-            "--state",
-            "open",
-            "--json",
-            "url,headRefName,headRefOid,isCrossRepository",
-        ])
-        .current_dir(repo)
-        .env_remove("GH_REPO")
-        .quiet()
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await
-        .context("spawn gh pr list")?;
+    let out = crate::proc::async_output(
+        tokio::process::Command::new("gh")
+            .args([
+                "pr",
+                "list",
+                "--state",
+                "open",
+                "--json",
+                "url,headRefName,headRefOid,isCrossRepository",
+            ])
+            .current_dir(repo)
+            .env_remove("GH_REPO")
+            .quiet()
+            .stdin(std::process::Stdio::null()),
+    )
+    .await
+    .context("spawn gh pr list")?;
     if !out.status.success() {
         bail!(
             "gh pr list: {}",
@@ -1574,15 +1577,16 @@ async fn merged_change(repo: &Path, pr_url: &str) -> Result<MergedChange> {
 }
 
 async fn merged_pr_json(repo: &Path, args: &[&str]) -> Result<String> {
-    let out = tokio::process::Command::new("gh")
-        .args(args)
-        .current_dir(repo)
-        .env_remove("GH_REPO")
-        .quiet()
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await
-        .context("read merged PR evidence")?;
+    let out = crate::proc::async_output(
+        tokio::process::Command::new("gh")
+            .args(args)
+            .current_dir(repo)
+            .env_remove("GH_REPO")
+            .quiet()
+            .stdin(std::process::Stdio::null()),
+    )
+    .await
+    .context("read merged PR evidence")?;
     anyhow::ensure!(
         out.status.success(),
         "read merged PR evidence: {}",
@@ -2232,14 +2236,15 @@ async fn report_problem_in(
 pub(crate) async fn gh_pr_comment(state: &mut RunState, pr_url: &str, body: &str) -> Result<()> {
     let (_, body) = crate::github_text::prepare(state, "", body);
     let cwd = &state.repo;
-    let out = tokio::process::Command::new("gh")
-        .args(["pr", "comment", pr_url, "--body", &body])
-        .current_dir(cwd)
-        .quiet()
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await
-        .context("spawn gh pr comment")?;
+    let out = crate::proc::async_output(
+        tokio::process::Command::new("gh")
+            .args(["pr", "comment", pr_url, "--body", &body])
+            .current_dir(cwd)
+            .quiet()
+            .stdin(std::process::Stdio::null()),
+    )
+    .await
+    .context("spawn gh pr comment")?;
     if out.status.success() {
         Ok(())
     } else {
@@ -2364,16 +2369,17 @@ async fn escalate_pending(
 /// Does an open pull request have `branch` as its head? Any head repository
 /// counts: the question is only whether the branch name is spoken for.
 async fn gh_open_pr_for_head(repo: &Path, branch: &str) -> Result<bool> {
-    let out = tokio::process::Command::new("gh")
-        .args([
-            "pr", "list", "--head", branch, "--state", "open", "--json", "url",
-        ])
-        .current_dir(repo)
-        .quiet()
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await
-        .context("spawn gh pr list")?;
+    let out = crate::proc::async_output(
+        tokio::process::Command::new("gh")
+            .args([
+                "pr", "list", "--head", branch, "--state", "open", "--json", "url",
+            ])
+            .current_dir(repo)
+            .quiet()
+            .stdin(std::process::Stdio::null()),
+    )
+    .await
+    .context("spawn gh pr list")?;
     if !out.status.success() {
         bail!(
             "gh pr list --head {branch}: {}",
@@ -2674,13 +2680,14 @@ async fn gh_merge_directly(
     refusal: String,
 ) -> AutomergeOutcome {
     let argv = bump_merge_argv(pr_url, subject);
-    let out = match tokio::process::Command::new("gh")
-        .args(&argv)
-        .current_dir(cwd)
-        .quiet()
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await
+    let out = match crate::proc::async_output(
+        tokio::process::Command::new("gh")
+            .args(&argv)
+            .current_dir(cwd)
+            .quiet()
+            .stdin(std::process::Stdio::null()),
+    )
+    .await
     {
         Ok(o) => o,
         Err(e) => {
@@ -2739,10 +2746,11 @@ async fn write_release_files(state: &RunState, worktree: &Path, version: &str) -
             std::mem::take(&mut build.outputs),
             false,
             Some((&build.target, state.config.disk.min_free_bytes)),
+            Some(&state.dir()),
         )
         .await;
     }
-    sync_lockfile(worktree, state.config.cache_dir().as_deref()).await
+    sync_lockfile(&state.dir(), worktree, state.config.cache_dir().as_deref()).await
 }
 
 /// Run `cargo build` so `Cargo.lock` follows the version bump, the same step
@@ -2752,18 +2760,18 @@ async fn write_release_files(state: &RunState, worktree: &Path, version: &str) -
 /// real `cargo`, which the constraints on this change rule out doing from a
 /// test (no network, no writing outside a throwaway worktree the test itself
 /// does not have).
-async fn sync_lockfile(worktree: &Path, cache_dir: Option<&Path>) -> Result<()> {
+async fn sync_lockfile(run_dir: &Path, worktree: &Path, cache_dir: Option<&Path>) -> Result<()> {
     let mut cmd = tokio::process::Command::new("cargo");
     cmd.arg("build").current_dir(worktree).quiet();
     crate::incremental::configure(&mut cmd, worktree)?;
     if let Some(dir) = cache_dir {
         cmd.env("CARGO_TARGET_DIR", dir);
     }
-    let out = cmd
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await
-        .context("spawn cargo build")?;
+    let scope = crate::writer_intent::WriterScope { run_dir, worktree };
+    let out =
+        crate::writer_process::async_output(cmd.stdin(std::process::Stdio::null()), Some(scope))
+            .await
+            .context("spawn cargo build")?;
     if !out.status.success() {
         bail!(
             "cargo build failed while syncing Cargo.lock: {}",
@@ -2804,14 +2812,15 @@ fn release_pr(
 
 /// The merged pull request's title, for [`land::merge_subject`].
 async fn pr_title(repo: &Path, pr_url: &str) -> Result<String> {
-    let out = tokio::process::Command::new("gh")
-        .args(["pr", "view", pr_url, "--json", "title"])
-        .current_dir(repo)
-        .quiet()
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await
-        .context("spawn gh pr view")?;
+    let out = crate::proc::async_output(
+        tokio::process::Command::new("gh")
+            .args(["pr", "view", pr_url, "--json", "title"])
+            .current_dir(repo)
+            .quiet()
+            .stdin(std::process::Stdio::null()),
+    )
+    .await
+    .context("spawn gh pr view")?;
     if !out.status.success() {
         bail!(
             "gh pr view {pr_url}: {}",
@@ -2834,16 +2843,17 @@ async fn gh_pr_create(
     title: &str,
     body: &str,
 ) -> Result<String> {
-    let out = tokio::process::Command::new("gh")
-        .args([
-            "pr", "create", "--base", base, "--head", head, "--title", title, "--body", body,
-        ])
-        .current_dir(cwd)
-        .quiet()
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await
-        .context("spawn gh pr create")?;
+    let out = crate::proc::async_output(
+        tokio::process::Command::new("gh")
+            .args([
+                "pr", "create", "--base", base, "--head", head, "--title", title, "--body", body,
+            ])
+            .current_dir(cwd)
+            .quiet()
+            .stdin(std::process::Stdio::null()),
+    )
+    .await
+    .context("spawn gh pr create")?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
     } else {
@@ -2858,21 +2868,22 @@ async fn gh_pr_create(
 /// --delete-branch`. Never `git tag`: `auto-tag.yml` mints the tag once this
 /// merges, and a manual tag would collide with its push.
 async fn gh_enable_automerge(cwd: &Path, pr_url: &str) -> Result<()> {
-    let out = tokio::process::Command::new("gh")
-        .args([
-            "pr",
-            "merge",
-            pr_url,
-            "--auto",
-            "--squash",
-            "--delete-branch",
-        ])
-        .current_dir(cwd)
-        .quiet()
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await
-        .context("spawn gh pr merge --auto")?;
+    let out = crate::proc::async_output(
+        tokio::process::Command::new("gh")
+            .args([
+                "pr",
+                "merge",
+                pr_url,
+                "--auto",
+                "--squash",
+                "--delete-branch",
+            ])
+            .current_dir(cwd)
+            .quiet()
+            .stdin(std::process::Stdio::null()),
+    )
+    .await
+    .context("spawn gh pr merge --auto")?;
     if out.status.success() {
         Ok(())
     } else {
@@ -2887,14 +2898,15 @@ async fn gh_enable_automerge(cwd: &Path, pr_url: &str) -> Result<()> {
 /// second commit: `gh pr merge --squash` only prefers a single commit's own
 /// message over the title, so once there are two the title is what lands.
 async fn gh_pr_edit_title(cwd: &Path, pr_url: &str, title: &str) -> Result<()> {
-    let out = tokio::process::Command::new("gh")
-        .args(["pr", "edit", pr_url, "--title", title])
-        .current_dir(cwd)
-        .quiet()
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await
-        .context("spawn gh pr edit")?;
+    let out = crate::proc::async_output(
+        tokio::process::Command::new("gh")
+            .args(["pr", "edit", pr_url, "--title", title])
+            .current_dir(cwd)
+            .quiet()
+            .stdin(std::process::Stdio::null()),
+    )
+    .await
+    .context("spawn gh pr edit")?;
     if out.status.success() {
         Ok(())
     } else {

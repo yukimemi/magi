@@ -115,7 +115,7 @@ pub async fn clone_github_with_gh(
         "--json".into(),
         "nameWithOwner".into(),
     ];
-    let output = acquisition_command(&view).await?;
+    let output = acquisition_command(&view, None).await?;
     let value: serde_json::Value = serde_json::from_slice(&output).with_context(|| {
         format!(
             "command {view:?} returned invalid JSON: {}",
@@ -168,7 +168,7 @@ pub async fn clone_github_with_gh(
     // Cancellation/process exit must keep the marker: the child may still run.
     // A completed failure can safely clear it only when no destination exists.
     let acquired: anyhow::Result<PathBuf> = async {
-        acquisition_command(&argv).await?;
+        acquisition_command(&argv, Some(&dest)).await?;
         let canonical = dest
             .canonicalize()
             .with_context(|| format!("command {argv:?} did not create {}", dest.display()))?;
@@ -208,13 +208,17 @@ pub async fn clone_github_with_gh(
     Ok(canonical)
 }
 
-async fn acquisition_command(argv: &[String]) -> anyhow::Result<Vec<u8>> {
+async fn acquisition_command(
+    argv: &[String],
+    destination: Option<&Path>,
+) -> anyhow::Result<Vec<u8>> {
     use anyhow::{Context, ensure};
-    let output = tokio::process::Command::new(&argv[0])
-        .args(&argv[1..])
-        .output()
-        .await
-        .with_context(|| format!("could not execute command {argv:?}"))?;
+    let output = crate::proc::async_output_at(
+        tokio::process::Command::new(&argv[0]).args(&argv[1..]),
+        destination,
+    )
+    .await
+    .with_context(|| format!("could not execute command {argv:?}"))?;
     ensure!(
         output.status.success(),
         "command {argv:?} failed ({}):\nstdout: {}\nstderr: {}",

@@ -3107,20 +3107,21 @@ async fn task_text(words: &[String], file: Option<&Path>, issue: Option<u64>) ->
         return Ok(body);
     }
     if let Some(number) = issue {
-        let out = tokio::process::Command::new("gh")
-            .args([
-                "issue",
-                "view",
-                &number.to_string(),
-                "--json",
-                "title,body",
-                "--template",
-                "{{.title}}\n\n{{.body}}",
-            ])
-            .quiet()
-            .output()
-            .await
-            .context("spawn gh (is the GitHub CLI installed?)")?;
+        let out = magi::proc::async_output(
+            tokio::process::Command::new("gh")
+                .args([
+                    "issue",
+                    "view",
+                    &number.to_string(),
+                    "--json",
+                    "title,body",
+                    "--template",
+                    "{{.title}}\n\n{{.body}}",
+                ])
+                .quiet(),
+        )
+        .await
+        .context("spawn gh (is the GitHub CLI installed?)")?;
         if !out.status.success() {
             bail!(
                 "gh issue view {number}: {}",
@@ -5568,23 +5569,24 @@ fn task_source() -> Source {
 
 async fn task_issue(issue: Option<u64>) -> Option<queue::IssueRef> {
     if let Some(number) = issue {
-        let repo = tokio::process::Command::new("gh")
-            .args([
-                "repo",
-                "view",
-                "--json",
-                "nameWithOwner",
-                "-q",
-                ".nameWithOwner",
-            ])
-            .quiet()
-            .output()
-            .await
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "unknown".to_owned());
+        let repo = magi::proc::async_output(
+            tokio::process::Command::new("gh")
+                .args([
+                    "repo",
+                    "view",
+                    "--json",
+                    "nameWithOwner",
+                    "-q",
+                    ".nameWithOwner",
+                ])
+                .quiet(),
+        )
+        .await
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_owned());
         return Some(queue::IssueRef { number, repo });
     }
     None
@@ -6418,13 +6420,14 @@ fn doctor_queue_and_loop(home: &Path) -> String {
 async fn probe(program: &str, args: &[&str]) -> String {
     let resolved = magi::config::find_program(program)
         .map_or_else(|| program.into(), std::path::PathBuf::into_os_string);
-    match tokio::process::Command::new(resolved)
-        .args(args)
-        // `magi doctor` probes every agent CLI in the roster; unquieted that is
-        // one console window per kind blinking past on Windows.
-        .quiet()
-        .output()
-        .await
+    match magi::proc::async_output(
+        tokio::process::Command::new(resolved)
+            .args(args)
+            // `magi doctor` probes every agent CLI in the roster; unquieted that is
+            // one console window per kind blinking past on Windows.
+            .quiet(),
+    )
+    .await
     {
         Ok(out) => String::from_utf8_lossy(&out.stdout)
             .lines()

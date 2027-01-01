@@ -1995,10 +1995,13 @@ async fn observe_decision_pr(repo: &Path, pr: &str) -> Option<(String, String)> 
         .env_remove("GH_REPO")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
-    let output = tokio::time::timeout(std::time::Duration::from_secs(5), command.output())
-        .await
-        .ok()?
-        .ok()?;
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        crate::proc::async_output(&mut command),
+    )
+    .await
+    .ok()?
+    .ok()?;
     if !output.status.success() {
         return None;
     }

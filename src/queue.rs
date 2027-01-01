@@ -1079,12 +1079,13 @@ fn recovery_progress(state: &crate::run::RunState) -> Option<String> {
     use std::hash::{Hash, Hasher};
     let mut patches = Vec::new();
     for candidate in state.candidates.iter().filter(|c| c.commits > 0) {
-        let output = std::process::Command::new("git")
-            .current_dir(&state.repo)
-            .args(["diff", "--binary", &state.base_commit, &candidate.branch])
-            .quiet()
-            .output()
-            .ok()?;
+        let output = crate::proc::output(
+            std::process::Command::new("git")
+                .current_dir(&state.repo)
+                .args(["diff", "--binary", &state.base_commit, &candidate.branch])
+                .quiet(),
+        )
+        .ok()?;
         if !output.status.success() {
             return None;
         }

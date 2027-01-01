@@ -294,15 +294,26 @@ pub struct Env<'a> {
 pub async fn run_job(env: &Env<'_>, job: &mut Job, save: Save<'_>) -> Result<()> {
     let dir = job_dir(env.home, env.key);
     let wt = dir.join("wt");
-    let result = drive(env, &dir, &wt, job, save).await;
-    // A held job keeps its checkout: a resumed command (say `gh release
-    // create`) needs what an earlier one built (`target/release/...`), and a
-    // fresh checkout would skip the build and attach nothing. Only a finished
-    // release cleans up.
-    if job.finished {
-        remove_release_worktree(env.repo, &wt).await?;
-    }
-    result
+    // The first Git checkout already runs hooks. Its durable writer record
+    // belongs to the release job, so create that directory before checkout.
+    #[cfg(windows)]
+    std::fs::create_dir_all(&dir).context("create local release job directory")?;
+    let scope = crate::writer_intent::WriterScope {
+        run_dir: &dir,
+        worktree: &wt,
+    };
+    crate::proc::in_writer_scope(scope, async {
+        let result = drive(env, &dir, &wt, job, save).await;
+        // A held job keeps its checkout: a resumed command (say `gh release
+        // create`) needs what an earlier one built (`target/release/...`), and a
+        // fresh checkout would skip the build and attach nothing. Only a finished
+        // release cleans up.
+        if job.finished {
+            remove_release_worktree(env.repo, &wt).await?;
+        }
+        result
+    })
+    .await
 }
 
 /// Remove disposable release output, retaining registered trees if Git refuses.
@@ -577,7 +588,7 @@ async fn run_command(
         cmd.env(k, v);
     }
     cmd.quiet();
-    match tokio::time::timeout(timeout, cmd.output()).await {
+    match tokio::time::timeout(timeout, crate::proc::async_output(&mut cmd)).await {
         Err(_) => (None, "timed out".to_owned()),
         Ok(Err(e)) => (None, format!("could not run: {e}")),
         Ok(Ok(out)) => {

@@ -3282,13 +3282,14 @@ fn repository_git() -> std::process::Command {
 
 fn git_out(repo: &Path, args: &[&str]) -> Option<String> {
     use crate::proc::Quiet as _;
-    let out = repository_git()
-        .args(args)
-        .quiet()
-        .current_dir(repo)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()?;
+    let out = crate::proc::output(
+        repository_git()
+            .args(args)
+            .quiet()
+            .current_dir(repo)
+            .stdin(std::process::Stdio::null()),
+    )
+    .ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
@@ -3517,24 +3518,47 @@ fn declares_include(text: &str) -> bool {
 /// repository layer resolve against the same commit.
 fn extract_tree(repo: &Path, sha: &str, dest: &Path) -> Result<()> {
     use crate::proc::Quiet as _;
-    let mut archive = repository_git()
-        .args(["archive", "--format=tar", sha])
-        .quiet()
-        .current_dir(repo)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .context("running git archive")?;
-    let tar = std::process::Command::new("tar")
-        .arg("-x")
-        .arg("-C")
-        .arg(dest)
-        .quiet()
-        .stdin(archive.stdout.take().context("git archive has no stdout")?)
-        .output()
-        .context("running tar")?;
-    let status = archive.wait().context("waiting for git archive")?;
+    let mut archive = crate::proc::SyncHelper::spawn(
+        repository_git()
+            .args(["archive", "--format=tar", sha])
+            .quiet()
+            .current_dir(repo)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null()),
+    )
+    .context("running git archive")?;
+    let tar = crate::proc::SyncHelper::spawn_at(
+        std::process::Command::new("tar")
+            .arg("-x")
+            .arg("-C")
+            .arg(dest)
+            .quiet()
+            .stdin(
+                archive
+                    .child
+                    .stdout
+                    .take()
+                    .context("git archive has no stdout")?,
+            )
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped()),
+        Some(dest),
+    )
+    .context("running tar")?;
+    // Reap the producer independently of tar: a descendant can hold the
+    // archive pipe open beyond git's exit. tar errors still close its reader.
+    let (status, tar) = std::thread::scope(|s| -> Result<_> {
+        let reader = std::thread::Builder::new().spawn_scoped(s, move || tar.wait_with_output())?;
+        let status = archive.wait().context("waiting for git archive")?;
+        Ok((
+            status,
+            reader
+                .join()
+                .expect("tar reader panicked")
+                .context("waiting for tar")?,
+        ))
+    })?;
     if !status.success() || !tar.status.success() {
         bail!(
             "cannot unpack {sha} for the config's includes: {}",
@@ -3648,16 +3672,17 @@ fn read_commit_layers_batch(
     use crate::proc::Quiet as _;
     use std::io::Write as _;
 
-    let mut child = repository_git()
-        .args(["cat-file", "--batch"])
-        .quiet()
-        .current_dir(repo)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .context("running git cat-file --batch")?;
-    if let Some(mut stdin) = child.stdin.take() {
+    let mut child = crate::proc::SyncHelper::spawn(
+        repository_git()
+            .args(["cat-file", "--batch"])
+            .quiet()
+            .current_dir(repo)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped()),
+    )
+    .context("running git cat-file --batch")?;
+    if let Some(mut stdin) = child.child.stdin.take() {
         let mut query = format!("{sha}^{{commit}}\n");
         for rel in REPO_LAYER_RELS {
             query.push_str(&format!("{sha}:{rel}\n"));

@@ -484,7 +484,7 @@ async fn retry_recording(
         },
     );
     state.save()?;
-    let out = mutate(scratch, &["rebase", "--continue"], lease).await?;
+    let out = mutate(&state.dir(), scratch, &["rebase", "--continue"], lease).await?;
     let said = git::rebase_said(&format!("{}{}", out.stdout, out.stderr));
     anyhow::ensure!(
         out.ok()
@@ -708,6 +708,7 @@ async fn round_baseline(state: &mut RunState, scratch: &Path, paths: &[String]) 
 /// as a baseline. Only object data is written; the retained index, contents,
 /// branch and sequencer are untouched. Unsupported merge shapes fail closed.
 async fn legacy_baseline(
+    run_dir: &Path,
     scratch: &Path,
     paths: &[String],
     lease: Option<crate::repo_lock::SeatLease>,
@@ -716,6 +717,7 @@ async fn legacy_baseline(
     let pick = git::rev_parse(scratch, "REBASE_HEAD").await?;
     let parent = git::rev_parse(scratch, "REBASE_HEAD^").await?;
     let out = mutate(
+        run_dir,
         scratch,
         &[
             "merge-tree",
@@ -817,6 +819,7 @@ async fn stop_identity(scratch: &Path, original: &str, onto: &str) -> Result<()>
 // The command owns coordination until all hooks and descendants have stopped,
 // even if its caller is cancelled while waiting for Git.
 async fn mutate(
+    run_dir: &Path,
     scratch: &Path,
     args: &[&str],
     lease: Option<crate::repo_lock::SeatLease>,
@@ -843,7 +846,12 @@ async fn mutate(
     let outputs = crate::retention::OutputLease::borrow(scratch)?
         .into_iter()
         .collect();
-    let mut running = crate::seat_process::Running::spawn_operation(command, lease, outputs)?;
+    let scope = crate::writer_intent::WriterScope {
+        run_dir,
+        worktree: scratch,
+    };
+    let mut running =
+        crate::seat_process::Running::spawn_operation(command, lease, outputs, Some(scope))?;
     let mut stdout = running.child().stdout.take().context("Git stdout")?;
     let mut stderr = running.child().stderr.take().context("Git stderr")?;
     let mut out = Vec::new();
@@ -853,14 +861,23 @@ async fn mutate(
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     };
+    let process = async {
+        let status = running.child().wait().await?;
+        // A surviving hook can hold a pipe indefinitely. Close its Job while
+        // both readers are still draining, not after their EOFs.
+        #[cfg(windows)]
+        running.finish().await;
+        Ok::<_, std::io::Error>(status)
+    };
     let (status, _, _) = tokio::select! {
         result = async { tokio::try_join!(
-            running.child().wait(),
+            process,
             stdout.read_to_end(&mut out),
             stderr.read_to_end(&mut err)
         ) } => result?,
         () = cancelled => return Err(crate::repo_lock::ResourceBlocked("launcher Git operation cancelled".into()).into()),
     };
+    #[cfg(not(windows))]
     running.finish().await;
     Ok(git::GitOut {
         code: status.code(),
@@ -933,7 +950,7 @@ async fn launcher_stage(
     }
     let last = stop_records(state)[0].clone();
     let lease = if last.index_outside.is_none() {
-        let (baseline, head, pick) = legacy_baseline(scratch, &last.paths, lease)
+        let (baseline, head, pick) = legacy_baseline(&state.dir(), scratch, &last.paths, lease)
             .await
             .map_err(|e| infra_stop(state, format!("legacy baseline recovery: {e:#}")))?;
         // The mutation's cleanup owner held the previous lease. Reacquire
@@ -1073,7 +1090,7 @@ async fn launcher_stage(
         set(state, crate::run::LauncherStep::Staging)?;
         let mut args = vec!["--literal-pathspecs", "add", "-A", "--"];
         args.extend(to_stage);
-        match mutate(scratch, &args, lease).await {
+        match mutate(&state.dir(), scratch, &args, lease).await {
             Ok(o) if o.ok() => {}
             Ok(o) => {
                 let said = if o.stderr.is_empty() {
@@ -1102,7 +1119,7 @@ async fn launcher_stage(
     set(state, crate::run::LauncherStep::Staged)?;
     let before = rebase_head(scratch).await;
     set(state, crate::run::LauncherStep::Continuing)?;
-    let out = match mutate(scratch, &["rebase", "--continue"], lease).await {
+    let out = match mutate(&state.dir(), scratch, &["rebase", "--continue"], lease).await {
         Ok(o) => o,
         Err(e) => return Err(infra_stop(state, format!("{e:#}"))),
     };
@@ -1542,19 +1559,20 @@ async fn path_tree(repo: &Path, rev: &str, paths: &[String]) -> Result<String> {
     }
     #[cfg(test)]
     crate::web::request_cost::git();
-    let mut child = tokio::process::Command::new("git")
-        .args(["mktree"])
-        .current_dir(repo)
-        .quiet()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
-    let mut stdin = child.stdin.take().context("mktree stdin missing")?;
-    stdin.write_all(entries.as_bytes()).await?;
-    drop(stdin);
-    let out = child.wait_with_output().await?;
+    let mut child = crate::proc::AsyncHelper::spawn(
+        tokio::process::Command::new("git")
+            .args(["mktree"])
+            .current_dir(repo)
+            .quiet()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true),
+    )?;
+    let mut stdin = child.child().stdin.take().context("mktree stdin missing")?;
+    let (out, ()) = tokio::try_join!(child.wait_with_output(), async move {
+        stdin.write_all(entries.as_bytes()).await
+    })?;
     anyhow::ensure!(
         out.status.success(),
         "mktree failed: {}",
@@ -3038,8 +3056,11 @@ mod tests {
         let cancellation = crate::repo_lock::WaitPolicy::new(Duration::from_secs(5), move || {
             signal.load(std::sync::atomic::Ordering::SeqCst)
         });
-        let operation =
-            tokio::spawn(async move { cancellation.scope(mutate(&cwd, &["block"], lease)).await });
+        let operation = tokio::spawn(async move {
+            cancellation
+                .scope(mutate(&cwd, &cwd, &["block"], lease))
+                .await
+        });
         let pid_file = scratch.join("operation.pid");
         let pid: i32 = tokio::time::timeout(Duration::from_secs(5), async {
             loop {

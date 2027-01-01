@@ -1568,6 +1568,7 @@ pub(super) async fn restore_execution_seats(
             &state.repo,
             &path,
             crate::build_target::Coordination::Held(coordination),
+            Some(&home.join("runs").join(&state.id)),
         )
         .await
         {

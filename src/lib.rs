@@ -134,6 +134,8 @@ mod win_job;
 pub mod worker;
 mod worktree_clean;
 pub mod worktree_setup;
+mod writer_intent;
+mod writer_process;
 
 pub mod choice_effect;
 mod resume;

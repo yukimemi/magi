@@ -1306,6 +1306,7 @@ impl Runner {
                     repo,
                     &worktree,
                     crate::build_target::Coordination::Held(_coordination.as_ref()),
+                    Some(&state.dir()),
                 )
                 .await
             }
@@ -2627,6 +2628,7 @@ impl Runner {
                     repo,
                     wt,
                     crate::build_target::Coordination::Held(coordination),
+                    Some(&self.state.dir()),
                 )
                 .await
             }
@@ -2766,6 +2768,7 @@ impl Runner {
                 &repo,
                 &worktree,
                 crate::build_target::Coordination::Held(_coordination.as_ref()),
+                Some(&self.state.dir()),
             )
             .await
             {
@@ -7136,6 +7139,7 @@ impl Runner {
                     &repo_for_setup,
                     &fix_worktree,
                     crate::build_target::Coordination::Held(coordination.as_ref()),
+                    Some(&self.state.dir()),
                 )
                 .await
             }
@@ -13472,10 +13476,15 @@ async fn run_commands(
             });
             break;
         }
+        let run_dir = state.dir();
+        let scope = Some(crate::writer_intent::WriterScope {
+            run_dir: &run_dir,
+            worktree: cwd,
+        });
         let spawned = if isolated {
-            crate::seat_process::Running::spawn_build(cmd, None, outputs)
+            crate::seat_process::Running::spawn_build(cmd, None, outputs, scope)
         } else {
-            crate::seat_process::Running::spawn(cmd, None, outputs)
+            crate::seat_process::Running::spawn(cmd, None, outputs, scope)
         };
         let (code, out_text, err_text, body) = match spawned {
             Ok(mut running) => {
@@ -14667,16 +14676,17 @@ pub(crate) async fn gh_pr_create(
     title: &str,
     body: &str,
 ) -> Result<String> {
-    let out = tokio::process::Command::new("gh")
-        .args([
-            "pr", "create", "--base", base, "--head", head, "--title", title, "--body", body,
-        ])
-        .current_dir(cwd)
-        .quiet()
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await
-        .context("spawn gh")?;
+    let out = crate::proc::async_output(
+        tokio::process::Command::new("gh")
+            .args([
+                "pr", "create", "--base", base, "--head", head, "--title", title, "--body", body,
+            ])
+            .current_dir(cwd)
+            .quiet()
+            .stdin(std::process::Stdio::null()),
+    )
+    .await
+    .context("spawn gh")?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
     } else {
@@ -15821,15 +15831,18 @@ async fn fold_tracked_contents_match(repo: &Path, git_options: &[&str]) -> Resul
             .kill_on_drop(true);
         command
     };
-    let seed = git(&["read-tree", "HEAD"]).output().await?;
+    let seed = crate::proc::async_output(&mut git(&["read-tree", "HEAD"])).await?;
     anyhow::ensure!(
         seed.status.success(),
         "could not seed fold content check: {}",
         String::from_utf8_lossy(&seed.stderr).trim_end()
     );
-    let status = git(&["status", "--porcelain=v1", "--untracked-files=no"])
-        .output()
-        .await?;
+    let status = crate::proc::async_output(&mut git(&[
+        "status",
+        "--porcelain=v1",
+        "--untracked-files=no",
+    ]))
+    .await?;
     anyhow::ensure!(
         status.status.success(),
         "could not check tracked fold contents: {}",

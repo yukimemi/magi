@@ -178,9 +178,12 @@ async fn gh_with(program: &Path, cwd: &Path, args: Vec<String>) -> Result<crate:
         .env_remove("GH_REPO")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
-    let output = tokio::time::timeout(std::time::Duration::from_secs(60), command.output())
-        .await
-        .context("forge operation timed out; outcome may be unknown")??;
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        crate::proc::async_output(&mut command),
+    )
+    .await
+    .context("forge operation timed out; outcome may be unknown")??;
     Ok(crate::land::GhOutput::from_output(output))
 }
 impl Gh {

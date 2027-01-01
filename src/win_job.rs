@@ -79,6 +79,8 @@ unsafe extern "system" {
     fn ResumeThread(thread: Handle) -> u32;
     fn CloseHandle(handle: Handle) -> i32;
     fn GetCurrentProcess() -> Handle;
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
+    fn WaitForSingleObject(object: Handle, millis: u32) -> u32;
     fn IsProcessInJob(process: Handle, job: Handle, result: *mut i32) -> i32;
     fn QueryInformationJobObject(
         job: Handle,
@@ -142,31 +144,57 @@ pub(crate) fn detached_flags() -> std::io::Result<u32> {
 pub struct Containment(Handle);
 // Jobs have no thread affinity; the owned handle moves to the cleanup thread.
 unsafe impl Send for Containment {}
+#[cfg(test)]
+thread_local! {
+    static DENY_ASSIGNMENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn deny_next_assignment() {
+    DENY_ASSIGNMENT.set(true);
+}
+
+fn api_error(api: &str) -> std::io::Error {
+    let cause = std::io::Error::last_os_error();
+    std::io::Error::new(cause.kind(), format!("{api}: {cause}"))
+}
+
 impl Containment {
-    pub(crate) fn assign_handle(process: Handle) -> std::io::Result<Self> {
+    fn create() -> std::io::Result<Self> {
         unsafe {
             let handle = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
             if handle.is_null() {
-                return Err(std::io::Error::last_os_error());
+                return Err(api_error("CreateJobObjectW"));
             }
             let job = Self(handle);
             let mut limits = ExtendedLimits::default();
             limits.basic.flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            #[cfg(test)]
+            if DENY_ASSIGNMENT.replace(false) {
+                limits.basic.flags |= 8; // JOB_OBJECT_LIMIT_ACTIVE_PROCESS (limit zero)
+            }
             if SetInformationJobObject(
                 handle,
                 9,
                 std::ptr::from_ref(&limits).cast(),
                 std::mem::size_of::<ExtendedLimits>() as u32,
             ) == 0
-                || AssignProcessToJobObject(handle, process) == 0
             {
-                return Err(std::io::Error::last_os_error());
+                return Err(api_error("SetInformationJobObject"));
             }
             Ok(job)
         }
     }
 
-    pub(crate) fn resume_suspended(&self, pid: u32) -> std::io::Result<()> {
+    fn assign_and_resume(&self, handle: Handle, pid: u32) -> std::io::Result<()> {
+        if unsafe { AssignProcessToJobObject(self.0, handle) } == 0 {
+            return Err(api_error("AssignProcessToJobObject"));
+        }
+        self.resume_suspended(pid)
+            .map_err(|e| std::io::Error::new(e.kind(), format!("resume assigned process: {e}")))
+    }
+
+    fn resume_suspended(&self, pid: u32) -> std::io::Result<()> {
         use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
         // The suspended process cannot yet create additional threads.
         unsafe {
@@ -200,20 +228,116 @@ impl Containment {
         Err(std::io::Error::other("primary thread not found"))
     }
 
-    pub(crate) fn stop_and_wait(&self) {
+    fn active(&self) -> std::io::Result<u32> {
         let mut info = Accounting::default();
+        if unsafe {
+            QueryInformationJobObject(
+                self.0,
+                1,
+                std::ptr::from_mut(&mut info).cast(),
+                std::mem::size_of::<Accounting>() as u32,
+                std::ptr::null_mut(),
+            )
+        } == 0
+        {
+            Err(api_error("query Job accounting"))
+        } else {
+            Ok(info.active)
+        }
+    }
+
+    fn members(&self) -> std::io::Result<Vec<std::os::windows::io::OwnedHandle>> {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        // Prevent a live member creating another between the snapshot and
+        // termination. Preserve KILL_ON_JOB_CLOSE during this entire interval.
+        let mut limits = ExtendedLimits::default();
+        limits.basic.flags = 0x2000 | 8;
+        if unsafe {
+            SetInformationJobObject(
+                self.0,
+                9,
+                std::ptr::from_ref(&limits).cast(),
+                std::mem::size_of::<ExtendedLimits>() as u32,
+            )
+        } == 0
+        {
+            return Err(api_error("seal writer Job"));
+        }
+
+        // JOBOBJECT_BASIC_PROCESS_ID_LIST: two DWORDs followed by ULONG_PTRs.
+        let header = 8 / std::mem::size_of::<usize>();
+        let mut buf = vec![0usize; header + 16];
+        loop {
+            if unsafe {
+                QueryInformationJobObject(
+                    self.0,
+                    3,
+                    buf.as_mut_ptr().cast(),
+                    std::mem::size_of_val(buf.as_slice()) as u32,
+                    std::ptr::null_mut(),
+                )
+            } != 0
+            {
+                break;
+            }
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(234) {
+                return Err(error);
+            } // ERROR_MORE_DATA
+            buf.resize(buf.len() * 2, 0);
+        }
+        let count = unsafe { buf.as_ptr().cast::<u32>().add(1).read() } as usize;
+        let mut members = Vec::with_capacity(count);
+        for &pid in &buf[header..header + count] {
+            // Query membership after opening: a PID could already be reused.
+            let raw = unsafe { OpenProcess(0x0010_0400, 0, pid as u32) };
+            if raw.is_null() {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() == Some(87) {
+                    continue;
+                } // already gone
+                return Err(error);
+            }
+            let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+            let mut member = 0;
+            if unsafe { IsProcessInJob(raw, self.0, &mut member) } == 0 {
+                return Err(api_error("check writer Job membership"));
+            }
+            if member != 0 {
+                members.push(handle);
+            }
+        }
+        Ok(members)
+    }
+
+    fn stop_and_wait(&self) {
+        use std::os::windows::io::AsRawHandle;
+        if matches!(self.active(), Ok(0)) {
+            return;
+        }
+        // TerminateJobObject removes processes from active accounting before
+        // their handles necessarily signal. Keep the live members' handles so
+        // leases cannot pass to the next writer during kernel I/O rundown.
+        let members = loop {
+            match self.members() {
+                Ok(handles) => break handles,
+                Err(e) => {
+                    tracing::warn!("cannot snapshot writer Job; stopping and retrying: {e}");
+                    unsafe {
+                        TerminateJobObject(self.0, 1);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+        };
         loop {
             // Failure is unknown, so retain the output leases and retry.
             unsafe {
                 TerminateJobObject(self.0, 1);
-                if QueryInformationJobObject(
-                    self.0,
-                    1,
-                    std::ptr::from_mut(&mut info).cast(),
-                    std::mem::size_of::<Accounting>() as u32,
-                    std::ptr::null_mut(),
-                ) != 0
-                    && info.active == 0
+                if matches!(self.active(), Ok(0))
+                    && members
+                        .iter()
+                        .all(|h| WaitForSingleObject(h.as_raw_handle(), u32::MAX) == 0)
                 {
                     return;
                 }
@@ -222,6 +346,102 @@ impl Containment {
         }
     }
 }
+/// One invocation, never the scheduler or a group of sibling seats.
+pub(crate) struct WriterJob {
+    job: Containment,
+    intent: Option<crate::writer_intent::WriterIntent>,
+    drained: bool,
+}
+
+impl WriterJob {
+    fn compiler_environment(command: &mut std::process::Command) {
+        // A PDB server accepts work from unrelated linkers by default. Its
+        // endpoint must belong to the same Job as the files it writes.
+        let endpoint = crate::rng::SplitMix64::new(crate::rng::entropy()).uuid_v4();
+        command
+            .env(crate::updater::NO_AUTOUPDATE_ENV, "1")
+            .env("_MSPDBSRV_ENDPOINT_", endpoint)
+            .env("MSBUILDDISABLENODEREUSE", "1")
+            .env("DOTNET_CLI_USE_MSBUILD_SERVER", "0")
+            .env("UseSharedCompilation", "false")
+            .env("SCCACHE_CLIENT_SIDE", "1");
+    }
+
+    fn prepare(scope: Option<crate::writer_intent::WriterScope<'_>>) -> std::io::Result<Self> {
+        Ok(Self {
+            job: Containment::create()?,
+            drained: false,
+            intent: scope
+                .map(crate::writer_intent::WriterIntent::begin)
+                .transpose()?,
+        })
+    }
+
+    pub(crate) fn spawn_async(
+        command: &mut tokio::process::Command,
+        scope: Option<crate::writer_intent::WriterScope<'_>>,
+    ) -> std::io::Result<(tokio::process::Child, Self)> {
+        let owner = Self::prepare(scope)?;
+        Self::compiler_environment(command.as_std_mut());
+        let mut child = command.creation_flags(0x0800_0004).spawn()?;
+        let assigned = child
+            .raw_handle()
+            .zip(child.id())
+            .ok_or_else(|| std::io::Error::other("missing suspended writer process handle or PID"))
+            .and_then(|(handle, pid)| owner.job.assign_and_resume(handle, pid));
+        if let Err(error) = assigned {
+            // Assignment denial can itself terminate the process (for example
+            // the enclosing Job's active-process limit). Keep its cause.
+            let _ = child.start_kill();
+            if let Some(handle) = child.raw_handle() {
+                unsafe { WaitForSingleObject(handle, u32::MAX) };
+            }
+            return Err(error);
+        }
+        Ok((child, owner))
+    }
+
+    pub(crate) fn spawn_sync(
+        command: &mut std::process::Command,
+        scope: Option<crate::writer_intent::WriterScope<'_>>,
+    ) -> std::io::Result<(std::process::Child, Self)> {
+        use std::os::windows::{io::AsRawHandle, process::CommandExt};
+        let owner = Self::prepare(scope)?;
+        Self::compiler_environment(command);
+        let mut child = command.creation_flags(0x0800_0004).spawn()?;
+        if let Err(error) = owner
+            .job
+            .assign_and_resume(child.as_raw_handle(), child.id())
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+        Ok((child, owner))
+    }
+
+    pub(crate) fn finish(mut self) {
+        self.job.stop_and_wait();
+        self.drained = true;
+        if let Some(intent) = self.intent.take()
+            && let Err(error) = intent.complete()
+        {
+            tracing::error!("writer Job is empty but intent remains unfinished: {error}");
+        }
+    }
+}
+
+impl Drop for WriterJob {
+    fn drop(&mut self) {
+        // Error/unwind, including failure to launch a reader or cleanup
+        // thread: do not return to a caller holding leases with live writers.
+        // Leave the intent unfinished on this path.
+        if !self.drained {
+            self.job.stop_and_wait();
+        }
+    }
+}
+
 impl Drop for Containment {
     fn drop(&mut self) {
         unsafe {

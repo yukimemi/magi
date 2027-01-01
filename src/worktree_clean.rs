@@ -207,6 +207,7 @@ pub(crate) async fn reset(state: &mut RunState, wt: &Path, rev: Option<&str>) ->
             build
                 .as_ref()
                 .map(|build| (build.target.as_path(), state.config.disk.min_free_bytes)),
+            Some(&state.dir()),
         )
         .await
         .with_context(|| format!("{context}: git clean was not run"));

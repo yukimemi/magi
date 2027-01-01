@@ -974,6 +974,10 @@ fn refresh_stale_packages(
     if targets.is_empty() {
         return Ok(None);
     }
+    // The worktree owns the refresh even when Cargo is launched in a
+    // nested package and the cleaned artifacts live in a shared target.
+    let owner = crate::writer_intent::resolve(worktree)?;
+    let scope = owner.as_ref().map(|s| s.scope());
     let mut all = Vec::new();
     let mut failed = Vec::new();
     for target in &targets {
@@ -994,10 +998,7 @@ fn refresh_stale_packages(
         if let Some(m) = manifest_arg {
             cmd.arg("--manifest-path").arg(m);
         }
-        let meta = cmd
-            .current_dir(cwd)
-            .quiet()
-            .output()
+        let meta = crate::writer_process::output(cmd.current_dir(cwd).quiet(), scope)
             .context("run `cargo metadata`")?;
         if !meta.status.success() {
             bail!(
@@ -1020,10 +1021,7 @@ fn refresh_stale_packages(
                 crate::build_target::command::clear_std(&mut clean)?;
                 clean.arg("--target-dir").arg(cache_dir);
             }
-            let out = clean
-                .current_dir(cwd)
-                .quiet()
-                .output()
+            let out = crate::writer_process::output(clean.current_dir(cwd).quiet(), scope)
                 .with_context(|| format!("cargo clean -p {name}"))?;
             if !out.status.success() {
                 // A failure here — a Windows test executable still holding its

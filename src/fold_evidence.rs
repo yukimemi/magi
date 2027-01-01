@@ -277,32 +277,7 @@ async fn source_index(repo: &Path, from: &str, to: &str) -> Result<Vec<u8>> {
 }
 
 async fn capture(repo: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let mut child = tokio::process::Command::new("git")
-        .quiet()
-        .args(args)
-        .current_dir(repo)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()?;
-    let mut data = Vec::new();
-    child
-        .stdout
-        .take()
-        .context("git stdout")?
-        .take(MAX_BYTES + 1)
-        .read_to_end(&mut data)
-        .await?;
-    ensure!(
-        data.len() as u64 <= MAX_BYTES,
-        "fold evidence byte limit exceeded"
-    );
-    ensure!(
-        child.wait().await?.success(),
-        "git fold evidence capture failed: {args:?}"
-    );
-    Ok(data)
+    exchange(repo, args, None, "fold evidence byte limit exceeded").await
 }
 
 fn store(dir: &Path, name: &str, data: &[u8], bytes: &mut u64, files: &mut usize) -> Result<()> {
@@ -387,37 +362,63 @@ struct Snapshot {
 }
 
 async fn input(repo: &Path, args: &[&str], data: Vec<u8>) -> Result<Vec<u8>> {
+    exchange(repo, args, Some(&data), "snapshot byte limit exceeded").await
+}
+
+async fn exchange(
+    repo: &Path,
+    args: &[&str],
+    input: Option<&[u8]>,
+    limit_error: &str,
+) -> Result<Vec<u8>> {
     use tokio::io::AsyncWriteExt as _;
-    let mut child = tokio::process::Command::new("git")
-        .quiet()
-        .args(args)
-        .current_dir(repo)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()?;
-    let mut stdin = child.stdin.take().context("git stdin")?;
+    let mut child = crate::proc::AsyncHelper::spawn(
+        tokio::process::Command::new("git")
+            .quiet()
+            .args(args)
+            .current_dir(repo)
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true),
+    )?;
+    let stdin = child.child().stdin.take();
     let mut stdout = child
+        .child()
         .stdout
         .take()
         .context("git stdout")?
         .take(MAX_BYTES + 1);
-    let mut output = Vec::new();
-    let (write, read) = tokio::join!(
-        async move { stdin.write_all(&data).await },
-        stdout.read_to_end(&mut output)
-    );
-    write?;
-    read?;
-    ensure!(
-        output.len() as u64 <= MAX_BYTES,
-        "snapshot byte limit exceeded"
-    );
-    ensure!(
-        child.wait().await?.success(),
-        "snapshot git command failed: {args:?}"
-    );
+    let transfer = async {
+        let mut output = Vec::new();
+        let (write, read) = tokio::join!(
+            async move {
+                if let Some(data) = input {
+                    stdin.context("git stdin")?.write_all(data).await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            },
+            stdout.read_to_end(&mut output),
+        );
+        write?;
+        read?;
+        ensure!(output.len() as u64 <= MAX_BYTES, "{limit_error}");
+        Ok(output)
+    };
+    #[cfg(windows)]
+    let (output, status) = tokio::try_join!(transfer, async { Ok(child.wait().await?) })?;
+    #[cfg(not(windows))]
+    let (output, status) = (transfer.await?, child.wait().await?);
+    let operation = if input.is_some() {
+        "snapshot git command"
+    } else {
+        "git fold evidence capture"
+    };
+    ensure!(status.success(), "{operation} failed: {args:?}");
     Ok(output)
 }
 
