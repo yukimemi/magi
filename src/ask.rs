@@ -1632,8 +1632,29 @@ impl Questions {
         id: &str,
         ownership: &crate::task_chat::InquiryOwnership,
     ) -> Result<Question> {
+        self.get_effect_view(id, ownership, true)
+    }
+
+    /// Inspect an effective decision without migrating its saved choices or target.
+    pub(crate) fn observe_effect_in(
+        &self,
+        id: &str,
+        ownership: &crate::task_chat::InquiryOwnership,
+    ) -> Result<Question> {
+        self.get_effect_view(id, ownership, false)
+    }
+
+    fn get_effect_view(
+        &self,
+        id: &str,
+        ownership: &crate::task_chat::InquiryOwnership,
+        upgrade_choices: bool,
+    ) -> Result<Question> {
         let resolved = self.resolve_id(id)?;
-        let q = self.with_repair_choice_in(read_path(&self.path_of(&resolved))?, ownership);
+        let mut q = read_path(&self.path_of(&resolved))?;
+        if upgrade_choices {
+            q = self.with_repair_choice_in(q, ownership);
+        }
         let migrated = self
             .root
             .parent()

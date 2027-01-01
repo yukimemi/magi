@@ -295,7 +295,7 @@ impl Inventory {
         Self::load_for_tasks(queue, questions, std::slice::from_ref(task))
     }
 
-    /// Share id enumeration and dependency reads across one list page.
+    /// Share read-only dependency inspection across one list page.
     pub fn load_for_tasks(
         queue: &crate::queue::Queue,
         questions: &crate::ask::Questions,
@@ -348,7 +348,7 @@ impl Inventory {
                 inventory.tasks.insert(full.clone(), t);
             }
             if questions.path_of(&full).is_file()
-                && let Ok(q) = questions.get_for_effects_in(&full, &ownership)
+                && let Ok(q) = questions.observe_effect_in(&full, &ownership)
             {
                 inventory.questions.insert(full, DecisionRecord::from(&q));
             }

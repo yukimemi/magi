@@ -172,16 +172,14 @@ fn stuck(
     queue: &Queue,
     questions: &Questions,
     task: &Task,
-    retries: impl Fn(&Task) -> bool,
+    root_can_advance: impl Fn(&Task) -> bool,
 ) -> bool {
     let inventory = Inventory::load_for(queue, questions, task);
     let roots = inventory.stuck_roots(task);
     !roots.is_empty()
-        && !roots.iter().any(|id| {
-            inventory
-                .task(id)
-                .is_some_and(|root| root.status == TaskStatus::Held && retries(root))
-        })
+        && !roots
+            .iter()
+            .any(|id| inventory.task(id).is_some_and(&root_can_advance))
 }
 
 /// `None` while magi can still move the task on without anybody's help.
@@ -193,16 +191,19 @@ fn settled(
     now: Timestamp,
 ) -> Option<Outcome> {
     let recovery = OnceCell::new();
-    let retries = |task: &Task| {
-        crate::triage::magi_retries(queue, task, now, || {
-            recovery.get_or_init(|| RecoveryIndex::observe(questions))
-        })
+    let observe = || recovery.get_or_init(|| RecoveryIndex::observe(questions));
+    let retries = |task: &Task| crate::triage::magi_retries(queue, task, now, observe);
+    let root_can_advance = |root: &Task| {
+        (root.status == TaskStatus::Held && retries(root))
+            || observe().deps_answer_advances(queue, root)
     };
     match task.status {
         TaskStatus::Done => Some(Outcome::Done),
         TaskStatus::Held if !retries(task) => Some(Outcome::Held),
         _ if !decisions.is_empty() => Some(Outcome::Decision),
-        TaskStatus::Blocked if stuck(queue, questions, task, retries) => Some(Outcome::Blocked),
+        TaskStatus::Blocked if stuck(queue, questions, task, root_can_advance) => {
+            Some(Outcome::Blocked)
+        }
         // `Failed` and `Parked` are runnable: the loop tries them again.
         _ => None,
     }
@@ -351,6 +352,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn manual_hold_takes_precedence_over_saved_cache_timeout() {
+        let home = Home::new();
+        let repo = home.dir.path().join("repo");
+        let checkout = home.dir.path().join("checkout");
+        std::fs::create_dir(&repo).unwrap();
+        crate::git::git(&repo, &["init"]).await.unwrap();
+        crate::git::git(
+            &repo,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "initial",
+            ],
+        )
+        .await
+        .unwrap();
+        crate::git::worktree_add_detached(&repo, &checkout, "HEAD")
+            .await
+            .unwrap();
+        let target = crate::build_target::resolve(home.dir.path(), &checkout).unwrap();
+        let mut run = crate::run::RunState::new(
+            repo,
+            "main".into(),
+            "base".into(),
+            "work".into(),
+            crate::config::Config::default(),
+        );
+        run.resource_block = Some(crate::run::ResourceBlock {
+            node: "implement".into(),
+            kind: crate::build_target::KIND.into(),
+            cause: crate::run::ResourceBlockCause::IsolatedCacheTimeout {
+                target,
+                waited_secs: 1,
+                limit_secs: 1,
+            },
+            detail: "busy cache".into(),
+            at: Timestamp::now(),
+        });
+        run.save_under(home.dir.path()).unwrap();
+        let reason = format!("{}busy cache", crate::cache::RESOURCE_HOLD);
+        let mut task = home.task(|t| {
+            t.link_run(&run.id);
+            t.hold_machine(Some(reason.clone()));
+        });
+        assert_eq!(home.now(&task).await.status, Outcome::Timeout);
+
+        task.hold_manual(None);
+        home.queue.put(&mut task).unwrap();
+        let report = home.now(&task).await;
+        assert_eq!(report.status, Outcome::Held);
+        assert_eq!(report.reason.as_deref(), Some(reason.as_str()));
+    }
+
+    #[tokio::test]
     async fn only_a_current_open_owner_decision_ends_the_wait() {
         let home = Home::new();
         let task = home.task(|t| t.status = TaskStatus::Running);
@@ -399,7 +459,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_dependency_question_stops_waiting_on_a_retryable_hold() {
+    async fn a_dependency_question_stops_waiting_until_release_is_accepted() {
         let home = Home::new();
         let dependency = home.task(|t| {
             t.hold_machine(Some(format!(
@@ -412,8 +472,58 @@ mod tests {
 
         let questions = Questions::at(home.dir.path().join("questions"));
         let triage = crate::triage::run_once(&home.queue, &questions, None, Timestamp::now());
-        assert_eq!(triage.asked, [dependency.id]);
+        assert_eq!(triage.asked, [dependency.id.clone()]);
         assert_eq!(home.now(&task).await.status, Outcome::Blocked);
+
+        let question = questions.list().pop().unwrap();
+        questions
+            .update(&question.id, |q| {
+                q.answer(crate::ask::Answer::Choice(q.choices[0].clone()))
+            })
+            .unwrap();
+        assert_eq!(home.now(&task).await.status, Outcome::Timeout);
+        let triage = crate::triage::run_once(&home.queue, &questions, None, Timestamp::now());
+        assert_eq!(triage.answered, [dependency.id.clone()]);
+        assert_eq!(
+            home.queue.get(&dependency.id).unwrap().status,
+            TaskStatus::Queued
+        );
+    }
+
+    #[tokio::test]
+    async fn waiting_on_a_legacy_approval_does_not_rewrite_it() {
+        let home = Home::new();
+        let questions = Questions::at(home.dir.path().join("questions"));
+        let mut question = crate::ask::Question::new(
+            String::new(),
+            crate::bump::NOTICE_NODE.into(),
+            "release-watch".into(),
+            "Approve the release?".into(),
+            String::new(),
+            vec![crate::land::APPROVE.into()],
+        );
+        questions.put(&mut question).unwrap();
+        let watch = crate::release_watch::WatchState {
+            question: Some(question.id.clone()),
+            url: "https://github.com/example/repo/pull/1".into(),
+            asked_head: Some("recorded-head".into()),
+            ..Default::default()
+        };
+        let dir = home.dir.path().join("release-watch");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(
+            dir.join("release.json"),
+            serde_json::to_vec(&watch).unwrap(),
+        )
+        .unwrap();
+        let task = home.task(|t| t.block(vec![question.id.clone()], None));
+        let path = questions.path_of(&question.id);
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(home.now(&task).await.status, Outcome::Timeout);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        let upgraded = questions.get(&question.id).unwrap();
+        assert_eq!(upgraded.merge_target.unwrap().head, "recorded-head");
     }
 
     #[tokio::test]

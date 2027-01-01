@@ -676,6 +676,9 @@ pub(crate) fn magi_retries<'a>(
     now: Timestamp,
     recovery: impl FnOnce() -> &'a RecoveryIndex,
 ) -> bool {
+    if task.operator_held() {
+        return false;
+    }
     let short_of_limit =
         |stop: MachineStop| task.clone().note_machine_stop(stop.fingerprint, now) != AutoStep::Loop;
     if let Some(state) = crate::base_sync_recovery::held_run(queue, task)
@@ -851,6 +854,30 @@ impl RecoveryIndex {
 
     pub(crate) fn observe(questions: &Questions) -> Self {
         Self::load_with(questions, Questions::observe_effects_in)
+    }
+
+    /// An executable dependency answer can advance the dependants even when
+    /// the ordinary hold recovery must defer to that answer.
+    pub(crate) fn deps_answer_advances(&self, queue: &Queue, root: &Task) -> bool {
+        let Some(q) = self.latest(DEPS_NODE, &root.id) else {
+            return false;
+        };
+        if q.status != QuestionStatus::Answered
+            || consumed(root, &q)
+            || deps_answer_superseded(root, &q)
+        {
+            return false;
+        }
+        match interpret_deps_answer(&q) {
+            DepsAction::Release => {
+                root.status != TaskStatus::Running
+                    && crate::repair_budget::reconcile::blocker(queue, root).is_none()
+                    && !crate::base_sync_recovery::held_task(queue, root)
+                    && !crate::land_sync_recovery::held_task(queue, root)
+            }
+            DepsAction::Discard | DepsAction::Detach => true,
+            DepsAction::Nothing => false,
+        }
     }
 
     fn load_with(
@@ -1286,6 +1313,12 @@ fn detach_dependants(queue: &Queue, questions: &Questions, root: &str) {
     }
 }
 
+fn deps_answer_superseded(root: &Task, q: &Question) -> bool {
+    root.operator_decided_at.is_some_and(|at| at > q.asked_at)
+        || q.triage_generation
+            .is_some_and(|g| g != root.resumption.as_ref().map_or(0, |r| r.generation))
+}
+
 /// Apply an answered [`DEPS_NODE`] question. Every step is idempotent, so a
 /// pass that dies half way is finished by the next one. Returns whether the
 /// answer was consumed.
@@ -1312,10 +1345,7 @@ fn apply_deps_answer(
     if root.triage_applied(&q.id) {
         return false;
     }
-    if root.operator_decided_at.is_some_and(|at| at > q.asked_at)
-        || q.triage_generation
-            .is_some_and(|g| g != root.resumption.as_ref().map_or(0, |r| r.generation))
-    {
+    if deps_answer_superseded(&root, q) {
         root.mark_triage_applied(&q.id);
         return queue.put(&mut root).is_ok();
     }
