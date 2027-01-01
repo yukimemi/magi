@@ -33,7 +33,11 @@ fn socket_directory(
     let address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     let mut failure = anyhow::anyhow!("no temporary directory candidates");
     for base in bases {
-        let directory = base.join(format!("magi-control-{}", &secret()?[..24]));
+        let random = secret()?;
+        let mut directory = base.join(format!("magi-control-{}", &random[..24]));
+        if directory.join("channel").as_os_str().as_bytes().len() >= address.sun_path.len() {
+            directory = base.join(format!("m{}", &random[..12]));
+        }
         // 終端 NUL を含めて、ホストの sun_path に収まる必要がある。
         if directory.join("channel").as_os_str().as_bytes().len() >= address.sun_path.len() {
             failure = anyhow::anyhow!("chat control socket path exceeds sun_path capacity");
@@ -55,7 +59,10 @@ impl Socket {
         source: crate::chat_goal::SourceHandle,
     ) -> Result<Self> {
         let token = secret()?;
-        let directory = socket_directory([std::env::temp_dir(), "/tmp".into()])?;
+        let directory = match std::env::var_os(crate::test_root::ENV_ROOT) {
+            Some(root) => socket_directory([root.into()])?,
+            None => socket_directory([std::env::temp_dir(), "/tmp".into()])?,
+        };
         let listener = match (|| -> Result<_> {
             let listener = tokio::net::UnixListener::bind(directory.join("channel"))?;
             std::fs::set_permissions(
@@ -209,8 +216,8 @@ mod tests {
 
     #[test]
     fn socket_directory_prefers_temp_and_falls_back_for_length_or_creation_failure() {
-        let tmp = tempfile::tempdir_in("/tmp").unwrap();
-        let preferred = socket_directory([tmp.path().to_owned(), "/tmp".into()]).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let preferred = socket_directory([tmp.path().to_owned()]).unwrap();
         assert_eq!(preferred.parent(), Some(tmp.path()));
         assert_eq!(
             std::fs::metadata(&preferred).unwrap().permissions().mode() & 0o777,
