@@ -43,8 +43,10 @@ the held-task recovery procedure are in `docs/seat-write-scope.md`.
 
 ## Windows writer lifetime
 
-Each writer has its own kill-on-close Job. Do not add breakaway flags or put
-the scheduler and its independent workers in a writer Job. A command may have
+Each writer has its own kill-on-close Job. The suspended launch is temporarily
+owned by its creating thread as a kill-on-exit debuggee, until assignment to
+the Job succeeds. Do not add breakaway flags or put the scheduler and its
+independent workers in a writer Job. A command may have
 exited while its tool still owns stdout, a PDB, or a Cargo output. Drain its
 pipes concurrently, wait for the command, then stop the Job and confirm zero
 active processes before returning its leases. The run's `writer-intents/`
@@ -54,12 +56,13 @@ These records do not enable retention on Windows.
 
 Keep long-lived services outside the writer path. Use the scheduler to launch
 independent workers, and the installed CLI or the web upgrade path for updates.
-MSVC PDB servers use a private endpoint per operation. A shared compiler cache
-must be started by its own service owner and serve cache storage only; it must
-not compile or materialize worktree outputs after the client exits. For
-sccache, use a version and configuration supporting `SCCACHE_CLIENT_SIDE=1`,
-not server-side or distributed compilation. A Job covers descendants, not
-arbitrary work delegated over IPC to an external service.
+MSVC PDB servers use a private endpoint per operation. Windows writer Jobs
+disable Cargo compiler wrappers and prevent direct sccache clients from
+connecting to an existing daemon: a version or logging configuration can
+silently ignore client-side mode. Existing cache services remain available to
+builds outside managed Jobs. Do not override these settings or delegate output
+writes to another service from inside a managed command: a Job covers
+descendants, not work submitted over IPC.
 
 ## Agent CLIs are the only backend
 

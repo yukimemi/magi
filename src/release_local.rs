@@ -588,6 +588,12 @@ async fn run_command(
         cmd.env(k, v);
     }
     cmd.quiet();
+    // Cancellation drops the helper and drains its Job before this guard.
+    #[cfg(windows)]
+    let _outputs = match crate::retention::OutputLease::take(wt, false) {
+        Ok(lease) => lease,
+        Err(e) => return (None, format!("could not lease release outputs: {e:#}")),
+    };
     match tokio::time::timeout(timeout, crate::proc::async_output(&mut cmd)).await {
         Err(_) => (None, "timed out".to_owned()),
         Ok(Err(e)) => (None, format!("could not run: {e}")),
@@ -747,6 +753,29 @@ mod tests {
             release: rel,
         };
         run_job(&env, job, &mut |_: &Job| true).await
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn release_command_refuses_to_run_with_outputs_exclusively_leased() {
+        let f = fixture();
+        let wt = f.repo.with_file_name("release");
+        git::worktree_add_detached(&f.repo, &wt, "HEAD")
+            .await
+            .unwrap();
+        let shell = ["sh".to_owned(), "-c".to_owned()];
+        let job = Job::new("1.0.0", "u", &f.commit);
+        let timeout = Duration::from_secs(10);
+        let command = "echo done > release-completed";
+        let exclusive = crate::retention::OutputLease::take(&wt, true).unwrap();
+        let (code, output) = run_command(&wt, &shell, command, &job, timeout).await;
+        assert_eq!(code, None);
+        assert!(output.contains("outputs are in use"), "{output}");
+        assert!(!wt.join("release-completed").exists());
+        drop(exclusive);
+        let (code, output) = run_command(&wt, &shell, command, &job, timeout).await;
+        assert_eq!(code, Some(0), "{output}");
+        assert!(wt.join("release-completed").is_file());
     }
 
     #[tokio::test]

@@ -6,6 +6,9 @@
 use std::ffi::c_void;
 
 type Handle = *mut c_void;
+// The creating thread is the temporary debugger. Windows kills its debuggee
+// if it dies before detaching, including before we have the child's handle.
+const GUARDED_SPAWN: u32 = 0x0800_0000 | 4 | 2; // NO_WINDOW | SUSPENDED | DEBUG_ONLY_THIS_PROCESS
 #[repr(C)]
 #[derive(Default)]
 struct Overlapped {
@@ -71,6 +74,7 @@ unsafe extern "system" {
     fn CreateJobObjectW(attributes: Handle, name: *const u16) -> Handle;
     fn SetInformationJobObject(job: Handle, class: i32, info: *const c_void, size: u32) -> i32;
     fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+    fn DebugActiveProcessStop(pid: u32) -> i32;
     fn TerminateJobObject(job: Handle, code: u32) -> i32;
     fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> Handle;
     fn Thread32First(snapshot: Handle, entry: *mut ThreadEntry) -> i32;
@@ -174,14 +178,25 @@ impl Containment {
     }
 
     fn assign_and_resume(&self, handle: Handle, pid: u32) -> std::io::Result<()> {
+        #[cfg(test)]
+        BEFORE_ASSIGN.with(|hook| {
+            if let Some(hook) = hook.take() {
+                hook(pid);
+            }
+        });
         if unsafe { AssignProcessToJobObject(self.0, handle) } == 0 {
             return Err(api_error("AssignProcessToJobObject"));
         }
-        self.resume_suspended(pid)
+        // Transfer crash ownership to the Job before removing the debug
+        // guard. Detaching does not remove the explicit CREATE_SUSPENDED.
+        if unsafe { DebugActiveProcessStop(pid) } == 0 {
+            return Err(api_error("DebugActiveProcessStop"));
+        }
+        Self::resume_suspended(pid)
             .map_err(|e| std::io::Error::new(e.kind(), format!("resume assigned process: {e}")))
     }
 
-    fn resume_suspended(&self, pid: u32) -> std::io::Result<()> {
+    fn resume_suspended(pid: u32) -> std::io::Result<()> {
         use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
         // The suspended process cannot yet create additional threads.
         unsafe {
@@ -351,7 +366,14 @@ impl WriterJob {
             .env("MSBUILDDISABLENODEREUSE", "1")
             .env("DOTNET_CLI_USE_MSBUILD_SERVER", "0")
             .env("UseSharedCompilation", "false")
-            .env("SCCACHE_CLIENT_SIDE", "1");
+            // Empty overrides mask wrappers even in Cargo configuration files.
+            // Older sccache and some recent configurations ignore client-side
+            // mode and can otherwise send writes to a daemon outside the Job.
+            .env("RUSTC_WRAPPER", "")
+            .env("RUSTC_WORKSPACE_WRAPPER", "")
+            // Direct sccache clients cannot reach a daemon on port zero.
+            // Any server they start themselves is a descendant in this Job.
+            .env("SCCACHE_SERVER_PORT", "0");
     }
 
     fn prepare(scope: Option<crate::writer_intent::WriterScope<'_>>) -> std::io::Result<Self> {
@@ -378,18 +400,16 @@ impl WriterJob {
         command: &mut tokio::process::Command,
     ) -> std::io::Result<tokio::process::Child> {
         Self::compiler_environment(command.as_std_mut());
-        let mut child = command.creation_flags(0x0800_0004).spawn()?;
-        let assigned = child
+        let mut child = command.creation_flags(GUARDED_SPAWN).spawn()?;
+        let handle = child
             .raw_handle()
-            .zip(child.id())
-            .ok_or_else(|| std::io::Error::other("missing suspended writer process handle or PID"))
-            .and_then(|(handle, pid)| self.job.assign_and_resume(handle, pid));
-        if let Err(error) = assigned {
-            // Assignment denial can itself terminate the process (for example
-            // the enclosing Job's active-process limit). Keep its cause.
+            .expect("fresh child has a process handle");
+        let pid = child.id().expect("fresh child has a PID");
+        if let Err(error) = self.job.assign_and_resume(handle, pid) {
             let _ = child.start_kill();
-            if let Some(handle) = child.raw_handle() {
-                unsafe { WaitForSingleObject(handle, u32::MAX) };
+            unsafe {
+                DebugActiveProcessStop(pid);
+                WaitForSingleObject(handle, u32::MAX);
             }
             return Err(error);
         }
@@ -403,12 +423,13 @@ impl WriterJob {
         use std::os::windows::{io::AsRawHandle, process::CommandExt};
         let owner = Self::prepare(scope)?;
         Self::compiler_environment(command);
-        let mut child = command.creation_flags(0x0800_0004).spawn()?;
+        let mut child = command.creation_flags(GUARDED_SPAWN).spawn()?;
         if let Err(error) = owner
             .job
             .assign_and_resume(child.as_raw_handle(), child.id())
         {
             let _ = child.kill();
+            unsafe { DebugActiveProcessStop(child.id()) };
             let _ = child.wait();
             return Err(error);
         }
@@ -443,6 +464,13 @@ impl Drop for Containment {
             CloseHandle(self.0);
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BEFORE_ASSIGN: std::cell::Cell<Option<fn(u32)>> = const {
+        std::cell::Cell::new(None)
+    };
 }
 
 #[cfg(test)]

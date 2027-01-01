@@ -126,7 +126,13 @@ pub(crate) async fn prepare_with(
                         Some((build.target.as_path(), cfg.disk.min_free_bytes)),
                     )
                 } else {
-                    (None, Vec::new(), None)
+                    #[cfg(windows)]
+                    let outputs = crate::retention::OutputLease::borrow(wt)?
+                        .into_iter()
+                        .collect();
+                    #[cfg(not(windows))]
+                    let outputs = Vec::new();
+                    (None, outputs, None)
                 };
                 let result = run_command(
                     shell, command, wt, timeout, lease, outputs, false, target, run_dir,
@@ -556,6 +562,20 @@ mod tests {
         git::acquire_worktree_config(&repo).await.unwrap();
         (tmp, repo, wt)
     }
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn shared_setup_refuses_to_run_with_outputs_exclusively_leased() {
+        let (_tmp, repo, wt) = scratch().await;
+        let config = cfg(vec![run("touch setup-completed")]);
+        let exclusive = crate::retention::OutputLease::take(&wt, true).unwrap();
+        let error = prepare(&config, &repo, &wt).await.unwrap_err();
+        assert!(error.is::<crate::retention::OutputsInUse>(), "{error:#}");
+        assert!(!wt.join("setup-completed").exists());
+        drop(exclusive);
+        prepare(&config, &repo, &wt).await.unwrap();
+        assert!(wt.join("setup-completed").is_file());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn isolated_setup_runs_under_the_existing_repository_operation() {

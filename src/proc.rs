@@ -63,12 +63,60 @@ impl Quiet for tokio::process::Command {
     }
 }
 
+/// Exempt known built-ins that cannot write checkout outputs. Git status
+/// and diff can invoke configured helpers; unknown commands and flags
+/// before the subcommand also keep the conservative writer path.
+#[cfg(windows)]
+fn reads_only(command: &std::process::Command) -> bool {
+    let mut args = command.get_args();
+    let first = args.next().and_then(std::ffi::OsStr::to_str);
+    let second = args.next().and_then(std::ffi::OsStr::to_str);
+    match command.get_program().to_str() {
+        Some("git" | "git.exe") => match (first, second) {
+            (
+                Some(
+                    "rev-parse" | "merge-base" | "for-each-ref" | "show-ref" | "ls-tree"
+                    | "patch-id" | "rev-list",
+                ),
+                _,
+            )
+            | (Some("worktree"), Some("list"))
+            | (Some("remote"), Some("get-url")) => true,
+            (Some("config"), _) => command
+                .get_args()
+                .skip(1)
+                .take_while(|arg| arg.as_encoded_bytes().starts_with(b"-") && *arg != "--")
+                .any(|arg| {
+                    matches!(
+                        arg.to_str(),
+                        Some("--get" | "--get-all" | "--get-regexp" | "--list")
+                    )
+                }),
+            _ => false,
+        },
+        Some("gh" | "gh.exe") => matches!(
+            (first, second),
+            (
+                Some("pr"),
+                Some("view" | "list" | "checks" | "status" | "diff")
+            ) | (Some("repo"), Some("view" | "list"))
+                | (Some("run" | "release" | "issue"), Some("view" | "list"))
+        ),
+        _ => false,
+    }
+}
+
 /// Resolve a helper's owning checkout. A Git worktree operation can run in
 /// the primary repository while its checkout and hooks write the destination.
 fn command_scope(
-    cwd: Option<&std::path::Path>,
+    command: &std::process::Command,
     destination: Option<&std::path::Path>,
 ) -> std::io::Result<Option<crate::writer_intent::OwnedWriterScope>> {
+    #[cfg(windows)]
+    if destination.is_none() && reads_only(command) {
+        return Ok(None);
+    }
+    let cwd = command.get_current_dir();
     if let Some(path) = destination {
         let joined;
         let path = if path.is_relative()
@@ -128,25 +176,28 @@ pub(crate) async fn async_output_at(
 ) -> std::io::Result<std::process::Output> {
     #[cfg(windows)]
     if let Ok(paths) = OPERATION_SCOPE.try_with(std::sync::Arc::clone) {
+        if destination.is_none() && reads_only(command.as_std()) {
+            return crate::writer_process::async_output(command, None).await;
+        }
         let scope = crate::writer_intent::WriterScope {
             run_dir: &paths.0,
             worktree: &paths.1,
         };
         return crate::writer_process::async_output(command, Some(scope)).await;
     }
-    let scope = command_scope(command.as_std().get_current_dir(), destination)?;
+    let scope = command_scope(command.as_std(), destination)?;
     crate::writer_process::async_output(command, scope.as_ref().map(|s| s.scope())).await
 }
 
 pub(crate) fn output(command: &mut std::process::Command) -> std::io::Result<std::process::Output> {
-    let scope = command_scope(command.get_current_dir(), None)?;
+    let scope = command_scope(command, None)?;
     crate::writer_process::output(command, scope.as_ref().map(|s| s.scope()))
 }
 
 pub(crate) fn status(
     command: &mut std::process::Command,
 ) -> std::io::Result<std::process::ExitStatus> {
-    let scope = command_scope(command.get_current_dir(), None)?;
+    let scope = command_scope(command, None)?;
     crate::writer_process::status(command, scope.as_ref().map(|s| s.scope()))
 }
 
@@ -173,7 +224,7 @@ impl AsyncHelper {
     pub(crate) fn spawn(cmd: &mut tokio::process::Command) -> std::io::Result<Self> {
         #[cfg(windows)]
         {
-            let scope = command_scope(cmd.as_std().get_current_dir(), None)?;
+            let scope = command_scope(cmd.as_std(), None)?;
             let (child, job) =
                 crate::win_job::WriterJob::spawn_async(cmd, scope.as_ref().map(|s| s.scope()))?;
             Ok(Self::from_writer(child, job))
@@ -265,7 +316,7 @@ impl SyncHelper {
     ) -> std::io::Result<Self> {
         #[cfg(windows)]
         {
-            let scope = command_scope(cmd.get_current_dir(), destination)?;
+            let scope = command_scope(cmd, destination)?;
             let (child, job) =
                 crate::win_job::WriterJob::spawn_sync(cmd, scope.as_ref().map(|s| s.scope()))?;
             Ok(Self {
@@ -588,6 +639,44 @@ fn platform_process_started_at(pid: u32) -> std::io::Result<String> {
 
 fn platform_pid_alive(pid: u32) -> std::io::Result<bool> {
     query_process(pid).map(|found| found.is_some())
+}
+
+#[cfg(all(test, windows))]
+#[tokio::test]
+async fn git_probe_does_not_create_a_writer_record_inside_a_scoped_operation() {
+    use crate::git::git;
+    let dir = tempfile::tempdir().unwrap();
+    let wt = dir.path().join("wt");
+    std::fs::create_dir(&wt).unwrap();
+    git(&wt, &["init"]).await.unwrap();
+    let scope = crate::writer_intent::WriterScope {
+        run_dir: dir.path(),
+        worktree: &wt,
+    };
+    let records = dir.path().join("writer-intents");
+    in_writer_scope(scope, async {
+        assert_eq!(
+            git(&wt, &["rev-parse", "--is-inside-work-tree"])
+                .await
+                .unwrap(),
+            "true"
+        );
+        assert!(!records.exists());
+        git(&wt, &["config", "--local", "user.name", "scope fixture"])
+            .await
+            .unwrap();
+        let entries = std::fs::read_dir(records)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let [entry] = entries.as_slice() else {
+            panic!("expected exactly one writer record");
+        };
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(entry.path()).unwrap()).unwrap();
+        assert_eq!(record["state"], "complete");
+    })
+    .await;
 }
 
 #[cfg(test)]

@@ -107,6 +107,39 @@ fn writer_helper() {
             let _running = launch(&root, "orphan");
             std::thread::sleep(LIMIT * 3);
         }
+        role @ ("pre-assignment-async" | "pre-assignment-sync") => {
+            crate::win_job::BEFORE_ASSIGN.with(|hook| {
+                hook.set(Some(|pid| {
+                    let root = PathBuf::from(std::env::var_os(ROOT).unwrap());
+                    fs::write(root.join("pid.tmp"), pid.to_string()).unwrap();
+                    fs::rename(root.join("pid.tmp"), root.join("tool.pid")).unwrap();
+                    // The parent kills this owner while it is at the launch gate.
+                    std::thread::park_timeout(LIMIT * 3);
+                    panic!("owner was not stopped at the launch gate");
+                }));
+            });
+            if role == "pre-assignment-async" {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let _entered = runtime.enter();
+                let _running = launch(&root, "denied");
+            } else {
+                let worktree = root.join("worktree");
+                fs::create_dir(&worktree).unwrap();
+                let scope = WriterScope {
+                    run_dir: &root,
+                    worktree: &worktree,
+                };
+                let _running = crate::win_job::WriterJob::spawn_sync(
+                    &mut helper(&root, "denied"),
+                    Some(scope),
+                )
+                .unwrap();
+            }
+            panic!("launch gate was not exercised");
+        }
         "nested-owner" => {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -147,6 +180,17 @@ fn writer_helper() {
             fs::rename(root.join("pid.tmp"), root.join("tool.pid")).unwrap();
             std::thread::sleep(LIMIT * 3); // Bound stray processes even if containment regresses.
             fs::write(root.join("tool-exited-naturally"), b"missed cleanup").unwrap();
+        }
+        "cache-client" => {
+            // Model the daemon connection made by clients that ignore
+            // SCCACHE_CLIENT_SIDE. A configured local daemon must not receive it.
+            let port = std::env::var("SCCACHE_SERVER_PORT")
+                .unwrap()
+                .parse::<u16>()
+                .unwrap();
+            if std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).is_ok() {
+                fs::write(root.join("delegated"), b"outside the Job").unwrap();
+            }
         }
         "denied" => fs::write(root.join("ran"), b"unexpected execution").unwrap(),
         other => panic!("unknown helper role {other}"),
@@ -275,6 +319,40 @@ async fn direct_launchers_stop_inherited_pipe_writers_before_eof() {
         );
         assert!(!root.path().join("tool-exited-naturally").exists());
         assert_eq!(intent(root.path()).1, "complete");
+    }
+}
+
+#[test]
+fn managed_cache_client_cannot_contact_the_configured_external_daemon() {
+    let tmp = tempfile::tempdir().unwrap();
+    let daemon = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut command = helper(tmp.path(), "cache-client");
+    command
+        .env(
+            "SCCACHE_SERVER_PORT",
+            daemon.local_addr().unwrap().port().to_string(),
+        )
+        .env("SCCACHE_LOG", "debug");
+    let status = crate::writer_process::status(&mut command, None).unwrap();
+    assert!(status.success());
+    assert!(!tmp.path().join("delegated").exists());
+}
+
+#[test]
+fn owner_crash_before_assignment_kills_the_suspended_process() {
+    for role in ["pre-assignment-async", "pre-assignment-sync"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        // No operation Job owns this launcher or its still-unassigned child.
+        let mut owner = helper(root, role).spawn().unwrap();
+        let child = live_tool(root);
+        let (path, state) = intent(root);
+        assert_eq!(state, "pending");
+        owner.kill().unwrap();
+        owner.wait().unwrap();
+        assert_eq!(wait_status(&child, LIMIT.as_millis() as u32), 0, "{role}");
+        assert!(!root.join("ran").exists(), "{role}");
+        assert_eq!(intent(root), (path, "pending".into()), "{role}");
     }
 }
 
