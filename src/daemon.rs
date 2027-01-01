@@ -1201,6 +1201,25 @@ where
     }
 }
 
+/// Read-only admission for a saved task choice that can end a hold.
+pub(crate) fn task_choice_advances(home: &Path, task: &Task, q: &ask::Question) -> bool {
+    if !matches!(
+        q.chosen_action(),
+        Some(
+            ask::ChoiceAction::Resume { .. } | ask::ChoiceAction::Requeue | ask::ChoiceAction::Done
+        )
+    ) || q.resolution().as_deref() == Some(crate::merge_decision::DISMISS)
+    {
+        return false;
+    }
+    matches!(
+        decide_action(home, task, q, phrases("en"), |id| {
+            RunState::load_under(id, home)
+        }),
+        ActionDecision::Resume(_) | ActionDecision::Requeue | ActionDecision::Done
+    )
+}
+
 /// The fixed prose the daemon writes into [`Task::last_error`] and
 /// [`Task::hold_reason`], in the language of `[graph] language`. Same shape as
 /// `triage::Wording` and `land::Words`: only English and Japanese are

@@ -869,6 +869,7 @@ impl RecoveryIndex {
         Self::load_with(questions, Questions::list_for_effects_in)
     }
 
+    #[cfg(test)]
     pub(crate) fn observe(questions: &Questions) -> Self {
         Self::load_with(questions, Questions::observe_effects_in)
     }
@@ -915,7 +916,11 @@ impl RecoveryIndex {
         Self::from_scan(&queue, &tasks, read(questions, &ownership))
     }
 
-    fn from_scan(queue: &Queue, tasks: &[Task], all: Vec<Question>) -> Self {
+    pub(crate) fn from_scan(
+        queue: &Queue,
+        tasks: &[Task],
+        all: impl IntoIterator<Item = Question>,
+    ) -> Self {
         let ids = crate::queue::record_ids(queue.root(), "json").unwrap_or_default();
         let by_id: std::collections::HashMap<_, _> =
             tasks.iter().map(|task| (task.id.as_str(), task)).collect();

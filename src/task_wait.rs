@@ -18,13 +18,13 @@ use jiff::Timestamp;
 use serde::Serialize;
 use tokio::time::Instant;
 
-use crate::ask::Questions;
+use crate::ask::{Question, Questions};
 use crate::blockers::Inventory;
 use crate::queue::{CompletionAction, Queue, Task, TaskStatus};
 use crate::run::RunStatus;
 use crate::task_chat::InquiryOwnership;
 use crate::task_decision::Attention;
-use crate::task_inquiry::Outbox;
+use crate::task_inquiry::{Inquiry, Outbox};
 use crate::triage::RecoveryIndex;
 
 /// Tasks take minutes to hours; a faster poll only costs disk reads.
@@ -40,7 +40,7 @@ pub enum Outcome {
     Held,
     /// The owner has an open decision to make about the task.
     Decision,
-    /// The task waits on other tasks that nothing will run.
+    /// The task waits on dependencies that cannot move without help.
     Blocked,
     /// The task was deleted while it was being waited for.
     Removed,
@@ -151,10 +151,10 @@ impl Report {
 }
 
 fn pending_decisions(
-    outbox: &Outbox,
+    inquiries: &[Inquiry],
     questions: &Questions,
     task: &Task,
-) -> Result<Vec<PendingDecision>> {
+) -> Vec<PendingDecision> {
     let stale = |key: &str| {
         key.strip_prefix("question:")
             .and_then(|id| {
@@ -164,10 +164,8 @@ fn pending_decisions(
             })
             .is_some_and(|question| task.stale_question(&question))
     };
-    Ok(outbox
-        .list_readable()?
-        .0
-        .into_iter()
+    inquiries
+        .iter()
         .filter(|inquiry| {
             inquiry.task == task.id
                 && !inquiry.archived
@@ -177,23 +175,61 @@ fn pending_decisions(
         })
         .filter_map(|inquiry| {
             Some(PendingDecision {
-                id: inquiry.id,
-                reason: inquiry.decision?.reason,
-                chat: inquiry.delivered_to,
+                id: inquiry.id.clone(),
+                reason: inquiry.decision.as_ref()?.reason.clone(),
+                chat: inquiry.delivered_to.clone(),
             })
         })
-        .collect())
+        .collect()
 }
 
-/// Is every task this one is frozen behind really out of magi's reach?
+struct HoldRecovery {
+    triage: RecoveryIndex,
+    choices: Vec<(String, Question)>,
+}
+
+impl HoldRecovery {
+    fn observe(queue: &Queue, questions: &Questions) -> Self {
+        let tasks = queue.list();
+        let ownership = InquiryOwnership::from_tasks(&tasks);
+        let mut choices = Vec::new();
+        let all = questions
+            .observe_effects_in(&ownership)
+            .into_iter()
+            .filter_map(|q| {
+                if q.node == crate::triage::NODE || q.node == crate::triage::DEPS_NODE {
+                    return Some(q);
+                }
+                if q.chosen_action().is_some()
+                    && let Some(task) = crate::daemon::task_of_question(&tasks, &q)
+                    && task.status == TaskStatus::Held
+                    && !task.action_applied(&q.id)
+                {
+                    choices.push((task.id.clone(), q));
+                }
+                None
+            });
+        let triage = RecoveryIndex::from_scan(queue, &tasks, all);
+        Self { triage, choices }
+    }
+}
+
+/// Are all remaining dependencies out of magi's reach?
 fn stuck(
     queue: &Queue,
     questions: &Questions,
     task: &Task,
+    inquiries: &[Inquiry],
     root_can_advance: impl Fn(&Task) -> bool,
 ) -> bool {
     let inventory = Inventory::load_for(queue, questions, task);
-    let roots = inventory.stuck_roots(task);
+    let roots = inventory.stuck_roots_with(task, |id| {
+        inquiries
+            .iter()
+            .find(|inquiry| inquiry.id == id)
+            .and_then(|inquiry| inquiry.decision.as_ref())
+            .is_some_and(|decision| decision.fences_source())
+    });
     !roots.is_empty()
         && !roots
             .iter()
@@ -205,20 +241,27 @@ fn settled(
     queue: &Queue,
     questions: &Questions,
     task: &Task,
+    inquiries: &[Inquiry],
     decisions: &[PendingDecision],
     now: Timestamp,
 ) -> Option<Outcome> {
     let recovery = OnceCell::new();
-    let observe = || recovery.get_or_init(|| RecoveryIndex::observe(questions));
-    let retries = |task: &Task| crate::triage::magi_retries(queue, task, now, observe);
+    let observe = || recovery.get_or_init(|| HoldRecovery::observe(queue, questions));
     let root_can_advance = |root: &Task| {
-        (root.status == TaskStatus::Held && retries(root)) || observe().answer_advances(queue, root)
+        let triage = || &observe().triage;
+        (root.status == TaskStatus::Held && crate::triage::magi_retries(queue, root, now, triage))
+            || triage().answer_advances(queue, root)
+            || queue.root().parent().is_some_and(|home| {
+                observe().choices.iter().any(|(id, q)| {
+                    *id == root.id && crate::daemon::task_choice_advances(home, root, q)
+                })
+            })
     };
     match task.status {
         TaskStatus::Done => Some(Outcome::Done),
         TaskStatus::Held if !root_can_advance(task) => Some(Outcome::Held),
         _ if !decisions.is_empty() => Some(Outcome::Decision),
-        TaskStatus::Blocked if stuck(queue, questions, task, root_can_advance) => {
+        TaskStatus::Blocked if stuck(queue, questions, task, inquiries, root_can_advance) => {
             Some(Outcome::Blocked)
         }
         // `Failed` and `Parked` are runnable: the loop tries them again.
@@ -251,8 +294,16 @@ pub async fn wait(queue: &Queue, selector: &str, timeout: Option<Duration>) -> R
             }
             Err(error) => return Err(error),
         };
-        let decisions = pending_decisions(&outbox, &questions, &task)?;
-        if let Some(outcome) = settled(queue, &questions, &task, &decisions, Timestamp::now()) {
+        let (inquiries, _) = outbox.list_readable()?;
+        let decisions = pending_decisions(&inquiries, &questions, &task);
+        if let Some(outcome) = settled(
+            queue,
+            &questions,
+            &task,
+            &inquiries,
+            &decisions,
+            Timestamp::now(),
+        ) {
             return Ok(Report::new(home, &task, outcome, decisions));
         }
         let now = Instant::now();
@@ -267,9 +318,9 @@ pub async fn wait(queue: &Queue, selector: &str, timeout: Option<Duration>) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ask::{Answer, ChoiceAction};
     use crate::queue::{CompletionActor, CompletionContext, LOOP_LIMIT, Source};
     use crate::task_decision::Decision;
-    use crate::task_inquiry::Inquiry;
 
     struct Home {
         dir: tempfile::TempDir,
@@ -538,6 +589,131 @@ mod tests {
             assert_eq!(home.queue.get(&task.id).unwrap().status, status);
             assert_eq!(home.now(&task).await.status, outcome);
         }
+    }
+
+    #[tokio::test]
+    async fn a_saved_resume_keeps_the_held_task_and_its_dependent_waiting() {
+        let home = Home::new();
+        let questions = Questions::at(home.dir.path().join("questions"));
+        let mut run = crate::run::RunState::new(
+            home.dir.path().join("repo"),
+            "main".into(),
+            "base".into(),
+            "work".into(),
+            crate::config::Config::default(),
+        );
+        run.status = RunStatus::Blocked;
+        run.driver_exited = true;
+        run.config.graph.review_rounds = 0;
+        run.save_under(home.dir.path()).unwrap();
+
+        let held = home.task(|t| {
+            t.link_run(&run.id);
+            t.hold_manual(Some("later".into()));
+        });
+        let waiting = home.task(|t| t.block(vec![held.id.clone()], None));
+        let mut question = Question::new(
+            run.id.clone(),
+            "review".into(),
+            "review-1".into(),
+            "Continue?".into(),
+            String::new(),
+            vec!["resume".into()],
+        );
+        question.actions.insert(
+            "resume".into(),
+            ChoiceAction::Resume {
+                run: run.id.clone(),
+            },
+        );
+        questions.put(&mut question).unwrap();
+        assert_eq!(home.now(&held).await.status, Outcome::Held);
+        assert_eq!(home.now(&waiting).await.status, Outcome::Blocked);
+
+        questions
+            .update(&question.id, |q| q.answer(Answer::Choice("resume".into())))
+            .unwrap();
+        assert_eq!(home.now(&held).await.status, Outcome::Timeout);
+        assert_eq!(home.now(&waiting).await.status, Outcome::Timeout);
+        assert_eq!(home.queue.get(&held.id).unwrap().status, TaskStatus::Held);
+
+        crate::daemon::apply_task_choice_actions(&home.queue, &questions, home.dir.path());
+        let mut held = home.queue.get(&held.id).unwrap();
+        assert_eq!(held.status, TaskStatus::Queued);
+        assert_eq!(
+            held.resume_override.as_ref().unwrap().pinned_run.as_deref(),
+            Some(run.id.as_str())
+        );
+
+        held.hold_manual(None);
+        home.queue.put(&mut held).unwrap();
+        assert_eq!(home.now(&held).await.status, Outcome::Held);
+        assert_eq!(home.now(&waiting).await.status, Outcome::Blocked);
+    }
+
+    #[tokio::test]
+    async fn a_question_settled_without_effect_leaves_its_dependency_stuck() {
+        let home = Home::new();
+        let questions = Questions::at(home.dir.path().join("questions"));
+        let outbox = Outbox::at(home.dir.path());
+        let talks = crate::talk::Talks::at(home.dir.path().join("talks"));
+        let cfg =
+            toml::from_str("[[agents]]\nid = 'test'\nkind = 'command'\ncommand = ['git']").unwrap();
+        let chat =
+            crate::talk::begin(&talks, &cfg, home.dir.path().join("repo"), Some("test")).unwrap();
+        let mut blocked = home.task(|t| t.chat = Some(chat.id.clone()));
+        let waiting = home.task(|t| t.block(vec![blocked.id.clone()], None));
+        let mut question = Question::new(
+            blocked.id.clone(),
+            crate::conduct::NODE.into(),
+            "conductor".into(),
+            "Continue?".into(),
+            String::new(),
+            vec!["requeue".into()],
+        );
+        question
+            .actions
+            .insert("requeue".into(), ChoiceAction::Requeue);
+        questions.put(&mut question).unwrap();
+        blocked.block(vec![question.short().into()], None);
+        home.queue.put(&mut blocked).unwrap();
+        outbox
+            .enqueue(crate::task_chat::live_record(
+                home.dir.path(),
+                &blocked,
+                &question,
+            ))
+            .unwrap();
+        outbox.deliver(&home.queue, &talks, &question.id).unwrap();
+        assert_eq!(home.now(&blocked).await.status, Outcome::Decision);
+
+        crate::chat_control::decide(&talks, home.dir.path(), &chat.id, &question.id, "requeue")
+            .unwrap();
+        assert_eq!(home.now(&blocked).await.status, Outcome::Timeout);
+        assert_eq!(home.now(&waiting).await.status, Outcome::Timeout);
+
+        crate::chat_control::dispatch(
+            &home.queue,
+            home.dir.path(),
+            &talks,
+            &chat.id,
+            crate::chat_control::Operation::SettleDecision {
+                inquiry: question.id.clone(),
+                reason: "Do not requeue yet".into(),
+                replacement: None,
+            },
+        )
+        .await
+        .unwrap();
+        crate::daemon::apply_task_choice_actions(&home.queue, &questions, home.dir.path());
+        assert_eq!(
+            home.queue.get(&blocked.id).unwrap().blocked_by,
+            blocked.blocked_by
+        );
+        let report = home.now(&blocked).await;
+        assert_eq!(report.status, Outcome::Blocked);
+        assert!(report.decisions.is_empty());
+        assert_eq!(home.now(&waiting).await.status, Outcome::Blocked);
     }
 
     #[tokio::test]

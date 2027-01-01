@@ -64,7 +64,7 @@ impl From<&Question> for DecisionRecord {
 
 enum Dep<'a> {
     Task(&'a Task),
-    Question(QuestionStatus),
+    Question(&'a DecisionRecord),
     Missing,
     Unknown,
 }
@@ -363,7 +363,7 @@ impl Inventory {
             return Dep::Task(t);
         }
         if let Some(s) = self.questions.get(id) {
-            return Dep::Question(s.status);
+            return Dep::Question(s);
         }
         if !self.complete {
             return Dep::Unknown;
@@ -373,7 +373,7 @@ impl Inventory {
                 if let Some(t) = self.tasks.get(&full) {
                     Dep::Task(t)
                 } else if let Some(s) = self.questions.get(&full) {
-                    Dep::Question(s.status)
+                    Dep::Question(s)
                 } else {
                     Dep::Unknown
                 }
@@ -387,7 +387,7 @@ impl Inventory {
     fn resolved(&self, id: &str) -> bool {
         match self.dep(id) {
             Dep::Task(t) => t.status == TaskStatus::Done,
-            Dep::Question(s) => s == QuestionStatus::Answered,
+            Dep::Question(q) => q.status == QuestionStatus::Answered,
             Dep::Missing | Dep::Unknown => false,
         }
     }
@@ -397,6 +397,7 @@ impl Inventory {
         id: &str,
         path: &mut Vec<String>,
         memo: &mut BTreeMap<String, Roots>,
+        question_stuck: &impl Fn(&str) -> bool,
     ) -> (Roots, bool) {
         if let Some(v) = memo.get(id) {
             return (v.clone(), false);
@@ -424,7 +425,7 @@ impl Inventory {
                             }
                             cyclic = true;
                         } else {
-                            let (sub, c) = self.walk(&t.id, path, memo);
+                            let (sub, c) = self.walk(&t.id, path, memo, question_stuck);
                             cyclic |= c;
                             match sub {
                                 Some(r) => roots.extend(r),
@@ -439,7 +440,10 @@ impl Inventory {
                         moving = true;
                     }
                 },
-                Dep::Question(QuestionStatus::Answered) => {}
+                Dep::Question(q) if question_stuck(&q.id) => {
+                    roots.insert(q.id.clone());
+                }
+                Dep::Question(q) if q.status == QuestionStatus::Answered => {}
                 Dep::Question(_) | Dep::Missing | Dep::Unknown => moving = true,
             }
         }
@@ -459,7 +463,7 @@ impl Inventory {
             if t.status != TaskStatus::Blocked {
                 continue;
             }
-            let (verdict, _) = self.walk(id, &mut Vec::new(), &mut memo);
+            let (verdict, _) = self.walk(id, &mut Vec::new(), &mut memo, &|_| false);
             if let Some(roots) = verdict {
                 out.insert(id.clone(), roots);
             }
@@ -469,12 +473,26 @@ impl Inventory {
 
     /// The roots `task` is frozen behind; empty when it is not stuck.
     pub fn stuck_roots(&self, task: &Task) -> BTreeSet<String> {
+        self.stuck_roots_with(task, |_| false)
+    }
+
+    /// Also recognize questions whose consumer has been permanently fenced.
+    pub(crate) fn stuck_roots_with(
+        &self,
+        task: &Task,
+        question_stuck: impl Fn(&str) -> bool,
+    ) -> BTreeSet<String> {
         if task.status != TaskStatus::Blocked {
             return BTreeSet::new();
         }
-        self.walk(&task.id, &mut Vec::new(), &mut BTreeMap::new())
-            .0
-            .unwrap_or_default()
+        self.walk(
+            &task.id,
+            &mut Vec::new(),
+            &mut BTreeMap::new(),
+            &question_stuck,
+        )
+        .0
+        .unwrap_or_default()
     }
 
     /// Each dependency of `task` with its state, e.g. `9db7 (held)` or
@@ -496,7 +514,7 @@ impl Inventory {
         match self.dep(id) {
             Dep::Missing => "missing".to_owned(),
             Dep::Unknown => "unavailable or ambiguous".to_owned(),
-            Dep::Question(s) => format!("question {}", s.as_str()),
+            Dep::Question(q) => format!("question {}", q.status.as_str()),
             Dep::Task(t) => {
                 let mut out = t.status.as_str().to_owned();
                 if t.status != TaskStatus::Blocked {

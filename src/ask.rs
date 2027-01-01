@@ -1679,12 +1679,7 @@ impl Questions {
                     && crate::task_chat::source_reply_needs_confirmation(home, &q))
                     || crate::task_inquiry::Outbox::at(home)
                         .get(id)
-                        .is_ok_and(|record| {
-                            record.decision.is_some_and(|d| {
-                                (d.legacy_settled || d.source_retired)
-                                    && d.status == crate::task_decision::Status::Resolved
-                            })
-                        })
+                        .is_ok_and(|record| record.decision.is_some_and(|d| d.fences_source()))
             })
         })
     }
@@ -1701,12 +1696,7 @@ impl Questions {
         if self.root.parent().is_some_and(|home| {
             crate::task_inquiry::Outbox::at(home)
                 .get(&q.id)
-                .is_ok_and(|record| {
-                    record.decision.is_some_and(|d| {
-                        (d.legacy_settled || d.source_retired)
-                            && d.status == crate::task_decision::Status::Resolved
-                    })
-                })
+                .is_ok_and(|record| record.decision.is_some_and(|d| d.fences_source()))
         }) {
             // Settlement executes nothing, including a consumer's default
             // branch for abandoned questions. The native decision is resolved;

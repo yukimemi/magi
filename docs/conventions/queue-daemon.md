@@ -183,8 +183,11 @@ help. A held task ends the wait only when `triage::magi_retries` is false; that
 function restates `run_once_inner`'s handling of a held task without acting, so
 a new automatic retry added to one must be added to the other. A held
 prerequisite that triage cannot retry until the owner acts counts as stuck.
-A hold with a saved answer the next pass will act on is not final
-(`RecoveryIndex::answer_advances`), for the task itself or a prerequisite.
+A hold with a saved answer the next pass can use to move it on is not final,
+for the task itself or a prerequisite. This includes triage answers and
+daemon task choices. A question explicitly settled without applying its
+answer still blocks a task that depends on it; wait does not clear that
+dependency or run the answer.
 Decisions reported for the watched task come from the inquiry outbox
 (`Inquiry::attention`, minus `Inquiry::superseded_for`): a question reaches
 it on the next scheduler pass.
