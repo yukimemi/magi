@@ -595,62 +595,68 @@ mod tests {
 
     #[tokio::test]
     async fn a_saved_resume_keeps_the_held_task_and_its_dependent_waiting() {
-        let home = Home::new();
-        let questions = Questions::at(home.dir.path().join("questions"));
-        let mut run = crate::run::RunState::new(
-            home.dir.path().join("repo"),
-            "main".into(),
-            "base".into(),
-            "work".into(),
-            crate::config::Config::default(),
-        );
-        run.status = RunStatus::Blocked;
-        run.driver_exited = true;
-        run.config.graph.review_rounds = 0;
-        run.save_under(home.dir.path()).unwrap();
+        // Asked about the run itself, or a maintenance choice of another task.
+        for maintenance in [false, true] {
+            let home = Home::new();
+            let origin = home.task(|_| {});
+            let questions = Questions::at(home.dir.path().join("questions"));
+            let mut run = crate::run::RunState::new(
+                home.dir.path().join("repo"),
+                "main".into(),
+                "base".into(),
+                "work".into(),
+                crate::config::Config::default(),
+            );
+            run.status = RunStatus::Blocked;
+            run.driver_exited = true;
+            run.config.graph.review_rounds = 0;
+            run.save_under(home.dir.path()).unwrap();
 
-        let held = home.task(|t| {
-            t.link_run(&run.id);
-            t.hold_manual(Some("later".into()));
-        });
-        let waiting = home.task(|t| t.block(vec![held.id.clone()], None));
-        let mut question = Question::new(
-            run.id.clone(),
-            "review".into(),
-            "review-1".into(),
-            "Continue?".into(),
-            String::new(),
-            vec!["resume".into()],
-        );
-        question.actions.insert(
-            "resume".into(),
-            ChoiceAction::Resume {
-                run: run.id.clone(),
-            },
-        );
-        questions.put(&mut question).unwrap();
-        assert_eq!(home.now(&held).await.status, Outcome::Held);
-        assert_eq!(home.now(&waiting).await.status, Outcome::Blocked);
+            let held = home.task(|t| {
+                t.link_run(&run.id);
+                t.hold_manual(Some("later".into()));
+            });
+            let waiting = home.task(|t| t.block(vec![held.id.clone()], None));
+            let resumed = run.id.clone();
+            let (asker, action) = if maintenance {
+                (origin.id, ChoiceAction::ResumeRun { run: resumed })
+            } else {
+                (run.id.clone(), ChoiceAction::Resume { run: resumed })
+            };
+            let mut question = Question::new(
+                asker,
+                "review".into(),
+                "review-1".into(),
+                "Continue?".into(),
+                String::new(),
+                vec!["resume".into()],
+            );
+            question.actions.insert("resume".into(), action);
+            questions.put(&mut question).unwrap();
+            assert_eq!(home.now(&held).await.status, Outcome::Held);
+            assert_eq!(home.now(&waiting).await.status, Outcome::Blocked);
 
-        questions
-            .update(&question.id, |q| q.answer(Answer::Choice("resume".into())))
-            .unwrap();
-        assert_eq!(home.now(&held).await.status, Outcome::Timeout);
-        assert_eq!(home.now(&waiting).await.status, Outcome::Timeout);
-        assert_eq!(home.queue.get(&held.id).unwrap().status, TaskStatus::Held);
+            questions
+                .update(&question.id, |q| q.answer(Answer::Choice("resume".into())))
+                .unwrap();
+            assert_eq!(home.now(&held).await.status, Outcome::Timeout);
+            assert_eq!(home.now(&waiting).await.status, Outcome::Timeout);
+            assert_eq!(home.queue.get(&held.id).unwrap().status, TaskStatus::Held);
+            assert!(!home.dir.path().join("choice-actions").exists());
 
-        crate::daemon::apply_task_choice_actions(&home.queue, &questions, home.dir.path());
-        let mut held = home.queue.get(&held.id).unwrap();
-        assert_eq!(held.status, TaskStatus::Queued);
-        assert_eq!(
-            held.resume_override.as_ref().unwrap().pinned_run.as_deref(),
-            Some(run.id.as_str())
-        );
+            crate::daemon::apply_choice_actions(&home.queue, &questions, home.dir.path()).await;
+            let mut held = home.queue.get(&held.id).unwrap();
+            assert_eq!(held.status, TaskStatus::Queued);
+            assert_eq!(
+                held.resume_override.as_ref().unwrap().pinned_run.as_deref(),
+                Some(run.id.as_str())
+            );
 
-        held.hold_manual(None);
-        home.queue.put(&mut held).unwrap();
-        assert_eq!(home.now(&held).await.status, Outcome::Held);
-        assert_eq!(home.now(&waiting).await.status, Outcome::Blocked);
+            held.hold_manual(None);
+            home.queue.put(&mut held).unwrap();
+            assert_eq!(home.now(&held).await.status, Outcome::Held);
+            assert_eq!(home.now(&waiting).await.status, Outcome::Blocked);
+        }
     }
 
     #[tokio::test]

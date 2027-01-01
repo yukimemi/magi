@@ -1220,6 +1220,12 @@ pub(crate) fn advancing_choice_target<'a>(
             }
             tasks.iter().find(|target| target.id == *task)
         }
+        Some(ask::ChoiceAction::ResumeRun { run }) => {
+            if maintenance_choice_stale(tasks, q) {
+                return None;
+            }
+            tasks.iter().find(|target| target.runs.last() == Some(run))
+        }
         Some(
             ask::ChoiceAction::Resume { .. } | ask::ChoiceAction::Requeue | ask::ChoiceAction::Done,
         ) => task_of_question(tasks, q),
@@ -1235,15 +1241,18 @@ pub(crate) fn task_choice_advances(
     task: &Task,
     q: &ask::Question,
 ) -> bool {
-    if let Some(ask::ChoiceAction::ReleaseTask {
-        task: target,
-        held_at,
-        reason,
-    }) = q.chosen_action()
-    {
-        return target == &task.id
+    if let Some(action) = q.chosen_action().filter(|action| action.maintenance()) {
+        let admitted = match action {
+            ask::ChoiceAction::ReleaseTask {
+                task: target,
+                held_at,
+                reason,
+            } => target == &task.id && release_choice_matches(task, q, *held_at, reason.as_deref()),
+            ask::ChoiceAction::ResumeRun { run } => resume_choice_matches(home, task, q, run),
+            _ => false,
+        };
+        return admitted
             && !task.action_applied(&q.id)
-            && release_choice_matches(task, q, *held_at, reason.as_deref())
             && ask::valid_asset_name(&q.id)
             && !maintenance_receipt(home, &q.id).exists();
     }
@@ -1490,6 +1499,20 @@ fn release_choice_matches(
         && task
             .operator_decided_at
             .is_none_or(|at| at <= q.answered_at.unwrap_or(q.asked_at))
+}
+
+/// What [`crate::resume::validate`] and [`crate::resume::pin_queued`] require
+/// of a resume, short of the locks they take.
+fn resume_choice_matches(home: &Path, task: &Task, q: &ask::Question, run: &str) -> bool {
+    task.execution_runs().last().map(String::as_str) == Some(run)
+        && task.sync_only.is_none()
+        && task
+            .operator_decided_at
+            .is_none_or(|at| at <= q.answered_at.unwrap_or(q.asked_at))
+        && RunState::load_under(run, home).is_ok_and(|state| {
+            task.assignment_accepts(&state)
+                && crate::handover::resume_refusal_under(&state, Some(home)).is_none()
+        })
 }
 
 /// Apply bounded maintenance effects independently of question ownership: a

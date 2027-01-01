@@ -171,8 +171,10 @@ pub(super) fn decision_matches(home: &Path, task: &Task, grant: &super::Receipt)
     }
     for receipt in &task.repair_reconciliations {
         if &receipt.grant == grant && task.operator_decided_at == Some(receipt.decision) {
-            let q =
-                Questions::at(home.join("questions")).get_for_effects(&receipt.request.question)?;
+            let q = Questions::at(home.join("questions")).observe_effect_in(
+                &receipt.request.question,
+                &crate::task_chat::InquiryOwnership::default(),
+            )?;
             return Ok(
                 source(&q)? == receipt.source && prove(task, grant, &q)? == receipt.application
             );
@@ -346,7 +348,7 @@ pub(crate) fn blocker(queue: &Queue, task: &Task) -> Option<String> {
         .and_then(|r| r.question_id.as_ref())
         .and_then(|id| {
             Questions::at(home.join("questions"))
-                .get_for_effects(id)
+                .observe_effect_in(id, &crate::task_chat::InquiryOwnership::default())
                 .ok()
         });
     let Some(q) = original.filter(|q| q.answered_at.is_some()) else {
