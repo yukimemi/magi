@@ -661,7 +661,7 @@ pub(crate) fn has_resume_checkpoint(state: &RunState, home: &Path) -> bool {
     state.status.resumable()
         && (resume_checkpoint(state)
             || crate::ask::Questions::at(home.join("questions"))
-                .list_for_effects()
+                .observe_effects_in(&crate::task_chat::InquiryOwnership::default())
                 .iter()
                 .any(|q| q.run == state.id && q.status.open()))
 }

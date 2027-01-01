@@ -64,7 +64,7 @@ impl From<&Question> for DecisionRecord {
 
 enum Dep<'a> {
     Task(&'a Task),
-    Question(QuestionStatus),
+    Question(&'a DecisionRecord),
     Missing,
     Unknown,
 }
@@ -295,7 +295,7 @@ impl Inventory {
         Self::load_for_tasks(queue, questions, std::slice::from_ref(task))
     }
 
-    /// Share id enumeration and dependency reads across one list page.
+    /// Share read-only dependency inspection across one list page.
     pub fn load_for_tasks(
         queue: &crate::queue::Queue,
         questions: &crate::ask::Questions,
@@ -348,7 +348,7 @@ impl Inventory {
                 inventory.tasks.insert(full.clone(), t);
             }
             if questions.path_of(&full).is_file()
-                && let Ok(q) = questions.get_for_effects_in(&full, &ownership)
+                && let Ok(q) = questions.observe_effect_in(&full, &ownership)
             {
                 inventory.questions.insert(full, DecisionRecord::from(&q));
             }
@@ -363,7 +363,7 @@ impl Inventory {
             return Dep::Task(t);
         }
         if let Some(s) = self.questions.get(id) {
-            return Dep::Question(s.status);
+            return Dep::Question(s);
         }
         if !self.complete {
             return Dep::Unknown;
@@ -373,7 +373,7 @@ impl Inventory {
                 if let Some(t) = self.tasks.get(&full) {
                     Dep::Task(t)
                 } else if let Some(s) = self.questions.get(&full) {
-                    Dep::Question(s.status)
+                    Dep::Question(s)
                 } else {
                     Dep::Unknown
                 }
@@ -387,7 +387,7 @@ impl Inventory {
     fn resolved(&self, id: &str) -> bool {
         match self.dep(id) {
             Dep::Task(t) => t.status == TaskStatus::Done,
-            Dep::Question(s) => s == QuestionStatus::Answered,
+            Dep::Question(q) => q.status == QuestionStatus::Answered,
             Dep::Missing | Dep::Unknown => false,
         }
     }
@@ -397,6 +397,8 @@ impl Inventory {
         id: &str,
         path: &mut Vec<String>,
         memo: &mut BTreeMap<String, Roots>,
+        question_stuck: &impl Fn(&str) -> bool,
+        task_advances: &impl Fn(&Task) -> bool,
     ) -> (Roots, bool) {
         if let Some(v) = memo.get(id) {
             return (v.clone(), false);
@@ -404,6 +406,10 @@ impl Inventory {
         let Some(task) = self.tasks.get(id) else {
             return (None, false);
         };
+        if task_advances(task) {
+            memo.insert(id.to_owned(), None);
+            return (None, false);
+        }
         path.push(id.to_owned());
         let mut roots = BTreeSet::new();
         let mut moving = false;
@@ -424,7 +430,8 @@ impl Inventory {
                             }
                             cyclic = true;
                         } else {
-                            let (sub, c) = self.walk(&t.id, path, memo);
+                            let (sub, c) =
+                                self.walk(&t.id, path, memo, question_stuck, task_advances);
                             cyclic |= c;
                             match sub {
                                 Some(r) => roots.extend(r),
@@ -439,7 +446,10 @@ impl Inventory {
                         moving = true;
                     }
                 },
-                Dep::Question(QuestionStatus::Answered) => {}
+                Dep::Question(q) if question_stuck(&q.id) => {
+                    roots.insert(q.id.clone());
+                }
+                Dep::Question(q) if q.status == QuestionStatus::Answered => {}
                 Dep::Question(_) | Dep::Missing | Dep::Unknown => moving = true,
             }
         }
@@ -459,7 +469,7 @@ impl Inventory {
             if t.status != TaskStatus::Blocked {
                 continue;
             }
-            let (verdict, _) = self.walk(id, &mut Vec::new(), &mut memo);
+            let (verdict, _) = self.walk(id, &mut Vec::new(), &mut memo, &|_| false, &|_| false);
             if let Some(roots) = verdict {
                 out.insert(id.clone(), roots);
             }
@@ -469,12 +479,28 @@ impl Inventory {
 
     /// The roots `task` is frozen behind; empty when it is not stuck.
     pub fn stuck_roots(&self, task: &Task) -> BTreeSet<String> {
+        self.stuck_roots_with(task, |_| false, |_| false)
+    }
+
+    /// Also recognize fenced questions and tasks with automatic recovery pending.
+    pub(crate) fn stuck_roots_with(
+        &self,
+        task: &Task,
+        question_stuck: impl Fn(&str) -> bool,
+        task_advances: impl Fn(&Task) -> bool,
+    ) -> BTreeSet<String> {
         if task.status != TaskStatus::Blocked {
             return BTreeSet::new();
         }
-        self.walk(&task.id, &mut Vec::new(), &mut BTreeMap::new())
-            .0
-            .unwrap_or_default()
+        self.walk(
+            &task.id,
+            &mut Vec::new(),
+            &mut BTreeMap::new(),
+            &question_stuck,
+            &task_advances,
+        )
+        .0
+        .unwrap_or_default()
     }
 
     /// Each dependency of `task` with its state, e.g. `9db7 (held)` or
@@ -496,7 +522,7 @@ impl Inventory {
         match self.dep(id) {
             Dep::Missing => "missing".to_owned(),
             Dep::Unknown => "unavailable or ambiguous".to_owned(),
-            Dep::Question(s) => format!("question {}", s.as_str()),
+            Dep::Question(q) => format!("question {}", q.status.as_str()),
             Dep::Task(t) => {
                 let mut out = t.status.as_str().to_owned();
                 if t.status != TaskStatus::Blocked {

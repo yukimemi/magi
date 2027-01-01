@@ -337,6 +337,11 @@ impl Decision {
         Ok(self.event(Status::Resolved, reason))
     }
 
+    /// The legacy consumer must run neither the answer nor an abandonment fallback.
+    pub(crate) fn fences_source(&self) -> bool {
+        self.status == Status::Resolved && (self.legacy_settled || self.source_retired)
+    }
+
     /// Owner settlement is distinct from an application receipt. Legacy
     /// consumers cannot always prove their external outcome; the owner may
     /// explicitly confirm that no effect remains after inspecting it.

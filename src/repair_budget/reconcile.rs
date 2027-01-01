@@ -171,8 +171,10 @@ pub(super) fn decision_matches(home: &Path, task: &Task, grant: &super::Receipt)
     }
     for receipt in &task.repair_reconciliations {
         if &receipt.grant == grant && task.operator_decided_at == Some(receipt.decision) {
-            let q =
-                Questions::at(home.join("questions")).get_for_effects(&receipt.request.question)?;
+            let q = Questions::at(home.join("questions")).observe_effect_in(
+                &receipt.request.question,
+                &crate::task_chat::InquiryOwnership::default(),
+            )?;
             return Ok(
                 source(&q)? == receipt.source && prove(task, grant, &q)? == receipt.application
             );
@@ -346,7 +348,7 @@ pub(crate) fn blocker(queue: &Queue, task: &Task) -> Option<String> {
         .and_then(|r| r.question_id.as_ref())
         .and_then(|id| {
             Questions::at(home.join("questions"))
-                .get_for_effects(id)
+                .observe_effect_in(id, &crate::task_chat::InquiryOwnership::default())
                 .ok()
         });
     let Some(q) = original.filter(|q| q.answered_at.is_some()) else {
@@ -427,6 +429,37 @@ mod tests {
         task.release_operator("triage-dependencies", Some(&q.id));
         task.mark_triage_applied(&q.id);
         (task, grant, q)
+    }
+
+    #[test]
+    fn a_receipt_needing_reconciliation_is_not_an_automatic_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let queue = Queue::at(tmp.path().join("queue"));
+        let (mut task, mut grant, _) = legacy_application();
+        let mut run = RunState::new(
+            tmp.path().into(),
+            "main".into(),
+            "a".repeat(40),
+            task.instruction.clone(),
+            crate::config::Config::default(),
+        );
+        run.save_under(tmp.path()).unwrap();
+        task.link_run(&run.id);
+        task.hold_machine(Some(format!(
+            "{}Startup failed: no such file",
+            crate::daemon::STARTUP_RETRY
+        )));
+        let recovery =
+            crate::triage::RecoveryIndex::observe(&Questions::at(tmp.path().join("questions")));
+        let retries = |task: &Task| {
+            crate::triage::magi_retries(&queue, task, jiff::Timestamp::now(), || &recovery)
+        };
+        assert!(retries(&task));
+
+        grant.request.run = run.id.clone();
+        task.repair_grants.push(grant);
+        assert!(blocker(&queue, &task).is_some());
+        assert!(!retries(&task));
     }
 
     #[test]

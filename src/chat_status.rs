@@ -286,22 +286,13 @@ impl Inventory {
                         continue;
                     }
                     let task = by_id.get(inquiry.task.as_str()).copied();
-                    // A decision filed under an earlier repository assignment
-                    // belongs to history, not to the task's current work.
                     if task.is_some_and(|t| {
-                        t.repo != inquiry.repo
+                        inquiry.superseded_for(t)
                             || inquiry
                                 .key
                                 .strip_prefix("question:")
                                 .and_then(|id| by_question.get(id))
                                 .is_some_and(|q| t.stale_question(q))
-                            || t.reassignments
-                                .last()
-                                .is_some_and(|r| inquiry.created_at <= r.at)
-                            || inquiry
-                                .run
-                                .as_ref()
-                                .is_some_and(|run| !t.execution_run(run))
                     }) {
                         continue;
                     }

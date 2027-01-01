@@ -4626,10 +4626,23 @@ impl Queue {
             .with_context(|| format!("write {}", path.display()))
     }
 
+    /// Is `id`'s record from a newer magi than this one? Reads the schema
+    /// alone: the rest may hold values this build cannot parse.
+    pub(crate) fn written_by_newer(&self, id: &str) -> bool {
+        #[derive(Deserialize)]
+        struct Version {
+            schema: u32,
+        }
+        std::fs::read(self.path_of(id))
+            .ok()
+            .and_then(|body| serde_json::from_slice::<Version>(&body).ok())
+            .is_some_and(|version| version.schema > SCHEMA)
+    }
+
     /// Was `id` deleted through [`Queue::remove`] (and is its record gone)?
     /// A live record always wins: a tombstone never makes an existing task
     /// look deleted.
-    fn was_deleted(&self, id: &str) -> bool {
+    pub(crate) fn was_deleted(&self, id: &str) -> bool {
         self.tombstone_path(id).is_file() && !self.path_of(id).exists()
     }
 

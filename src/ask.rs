@@ -1632,8 +1632,29 @@ impl Questions {
         id: &str,
         ownership: &crate::task_chat::InquiryOwnership,
     ) -> Result<Question> {
+        self.get_effect_view(id, ownership, true)
+    }
+
+    /// Inspect an effective decision without migrating its saved choices or target.
+    pub(crate) fn observe_effect_in(
+        &self,
+        id: &str,
+        ownership: &crate::task_chat::InquiryOwnership,
+    ) -> Result<Question> {
+        self.get_effect_view(id, ownership, false)
+    }
+
+    fn get_effect_view(
+        &self,
+        id: &str,
+        ownership: &crate::task_chat::InquiryOwnership,
+        upgrade_choices: bool,
+    ) -> Result<Question> {
         let resolved = self.resolve_id(id)?;
-        let q = self.with_repair_choice_in(read_path(&self.path_of(&resolved))?, ownership);
+        let mut q = read_path(&self.path_of(&resolved))?;
+        if upgrade_choices {
+            q = self.with_repair_choice_in(q, ownership);
+        }
         let migrated = self
             .root
             .parent()
@@ -1658,12 +1679,7 @@ impl Questions {
                     && crate::task_chat::source_reply_needs_confirmation(home, &q))
                     || crate::task_inquiry::Outbox::at(home)
                         .get(id)
-                        .is_ok_and(|record| {
-                            record.decision.is_some_and(|d| {
-                                (d.legacy_settled || d.source_retired)
-                                    && d.status == crate::task_decision::Status::Resolved
-                            })
-                        })
+                        .is_ok_and(|record| record.decision.is_some_and(|d| d.fences_source()))
             })
         })
     }
@@ -1680,12 +1696,7 @@ impl Questions {
         if self.root.parent().is_some_and(|home| {
             crate::task_inquiry::Outbox::at(home)
                 .get(&q.id)
-                .is_ok_and(|record| {
-                    record.decision.is_some_and(|d| {
-                        (d.legacy_settled || d.source_retired)
-                            && d.status == crate::task_decision::Status::Resolved
-                    })
-                })
+                .is_ok_and(|record| record.decision.is_some_and(|d| d.fences_source()))
         }) {
             // Settlement executes nothing, including a consumer's default
             // branch for abandoned questions. The native decision is resolved;
@@ -1776,19 +1787,32 @@ impl Questions {
     }
 
     fn list_view(&self, effects: bool) -> Vec<Question> {
-        self.list_view_in(effects, &crate::task_chat::InquiryOwnership::default())
+        self.list_view_in(
+            effects,
+            true,
+            &crate::task_chat::InquiryOwnership::default(),
+        )
     }
 
     pub(crate) fn list_for_effects_in(
         &self,
         ownership: &crate::task_chat::InquiryOwnership,
     ) -> Vec<Question> {
-        self.list_view_in(true, ownership)
+        self.list_view_in(true, true, ownership)
+    }
+
+    /// Observe the same answer fences as the scheduler without upgrading choices.
+    pub(crate) fn observe_effects_in(
+        &self,
+        ownership: &crate::task_chat::InquiryOwnership,
+    ) -> Vec<Question> {
+        self.list_view_in(true, false, ownership)
     }
 
     fn list_view_in(
         &self,
         effects: bool,
+        upgrade_choices: bool,
         ownership: &crate::task_chat::InquiryOwnership,
     ) -> Vec<Question> {
         #[cfg(test)]
@@ -1808,7 +1832,11 @@ impl Questions {
                     Some(_) => true,
                     None => false,
                 };
-                let q = self.with_repair_choice_in(q, ownership);
+                let q = if upgrade_choices {
+                    self.with_repair_choice_in(q, ownership)
+                } else {
+                    q
+                };
                 if effects {
                     self.consumption_view_in(q, migrated, ownership)
                 } else {

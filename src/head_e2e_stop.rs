@@ -1019,6 +1019,12 @@ mod tests {
             dispatch_hold(&queue, &task).expect("historical replacement is not new evidence");
         hold.apply(&mut task);
         assert_eq!(triage_status(&queue, &task), TriageStatus::HoldStillActive);
+        assert!(!crate::triage::magi_retries(
+            &queue,
+            &task,
+            Timestamp::now(),
+            || unreachable!()
+        ));
         task.resume_head_e2e_wait();
         task.sync_only = Some(crate::base_sync_only::Request {
             run: state.id.clone(),
@@ -1034,6 +1040,12 @@ mod tests {
         assert_eq!(triage_status(&queue, &task), TriageStatus::NotHeadE2e);
         build_hold(&task, &state, stop, None).apply(&mut task);
         assert_eq!(triage_status(&queue, &task), TriageStatus::ResolvedChanged);
+        assert!(crate::triage::magi_retries(
+            &queue,
+            &task,
+            Timestamp::now(),
+            || unreachable!()
+        ));
     }
 
     #[test]

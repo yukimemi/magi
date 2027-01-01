@@ -66,6 +66,20 @@ impl Inquiry {
             .map(|d| d.attention(self.is_release_watch()))
     }
 
+    /// A decision filed under an earlier repository assignment belongs to
+    /// history, not to the task's current work.
+    pub(crate) fn superseded_for(&self, task: &crate::queue::Task) -> bool {
+        task.repo != self.repo
+            || task
+                .reassignments
+                .last()
+                .is_some_and(|r| self.created_at <= r.at)
+            || self
+                .run
+                .as_ref()
+                .is_some_and(|run| !task.execution_run(run))
+    }
+
     fn is_release_watch(&self) -> bool {
         self.source.split_once(':').is_some_and(|(node, rest)| {
             node == crate::bump::NOTICE_NODE && rest.starts_with("release-watch:")
