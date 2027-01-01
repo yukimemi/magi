@@ -449,6 +449,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn abandoning_the_retained_run_ends_a_disk_wait() {
+        let home = Home::new();
+        let mut run = crate::run::RunState::new(
+            home.dir.path().join("repo"),
+            "main".into(),
+            "base".into(),
+            "work".into(),
+            crate::config::Config::default(),
+        );
+        run.status = RunStatus::Blocked;
+        run.driver_exited = true;
+        let mut task = home.task(|t| {
+            t.link_run(&run.id);
+            t.hold_machine(Some("not enough disk space".into()));
+            t.mark_disk_capacity();
+        });
+        assert_eq!(
+            home.now(&task).await.status,
+            Outcome::Timeout,
+            "missing run"
+        );
+        run.save_under(home.dir.path()).unwrap();
+        assert_eq!(home.now(&task).await.status, Outcome::Timeout);
+
+        crate::chat_control::abandon(&home.queue, home.dir.path(), &run.id).unwrap();
+        let report = home.now(&task).await;
+        assert_eq!(report.status, Outcome::Held);
+        assert_eq!(report.run.as_deref(), Some(run.id.as_str()));
+
+        task.mark_startup_disk_capacity();
+        home.queue.put(&mut task).unwrap();
+        assert_eq!(home.now(&task).await.status, Outcome::Timeout);
+    }
+
+    #[tokio::test]
     async fn a_disk_hold_with_a_settled_unrelated_approval_needs_the_owner() {
         let home = Home::new();
         let questions = Questions::at(home.dir.path().join("questions"));

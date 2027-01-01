@@ -716,6 +716,14 @@ pub(crate) fn magi_retries<'a>(
     }
     let home = queue.root().parent().unwrap_or(Path::new(""));
     if disk_wait_known(task, home) {
+        // Missing evidence stays monitored, but more space cannot make a
+        // known terminal execution resumable.
+        if task.disk_wait_run().is_some_and(|id| {
+            crate::run::RunState::load_under(id, home)
+                .is_ok_and(|state| state.id == *id && !state.status.resumable())
+        }) {
+            return false;
+        }
         return check_disk_decisions(queue, task, home).is_ok();
     }
     if known_isolated_cache_wait(task, home)
