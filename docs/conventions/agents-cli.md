@@ -57,12 +57,16 @@ These records do not enable retention on Windows.
 Keep long-lived services outside the writer path. Use the scheduler to launch
 independent workers, and the installed CLI or the web upgrade path for updates.
 MSVC PDB servers use a private endpoint per operation. Windows writer Jobs
-disable Cargo compiler wrappers and prevent direct sccache clients from
-connecting to an existing daemon: a version or logging configuration can
-silently ignore client-side mode. Existing cache services remain available to
-builds outside managed Jobs. Do not override these settings or delegate output
-writes to another service from inside a managed command: a Job covers
-descendants, not work submitted over IPC.
+preserve Cargo's configured compiler wrappers. To use a shared sccache, start
+the daemon independently with storage outside managed checkouts, then set
+`SCCACHE_CLIENT_SIDE=1` and point `SCCACHE_SERVER_PORT` at that daemon (default
+4226). Each Job connects through a private loopback listener that forwards
+only sccache storage and statistics reads/updates, not compile or shutdown
+requests. Older clients and configurations that fall back to daemon-side
+compilation fail rather than sending a compile to the shared service. Without
+client-side opt-in there is no route to the shared daemon. Do not override the
+managed port inside commands or delegate checkout output writes to another
+service: Jobs cover descendants, not arbitrary work submitted over IPC.
 
 ## Agent CLIs are the only backend
 

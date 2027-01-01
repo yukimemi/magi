@@ -5,6 +5,8 @@
 
 use std::ffi::c_void;
 
+mod sccache;
+
 type Handle = *mut c_void;
 // The creating thread is the temporary debugger. Windows kills its debuggee
 // if it dies before detaching, including before we have the child's handle.
@@ -353,6 +355,7 @@ pub(crate) struct WriterJob {
     job: Containment,
     intent: Option<crate::writer_intent::WriterIntent>,
     drained: bool,
+    cache: Option<sccache::StorageGateway>,
 }
 
 impl WriterJob {
@@ -365,21 +368,14 @@ impl WriterJob {
             .env("_MSPDBSRV_ENDPOINT_", endpoint)
             .env("MSBUILDDISABLENODEREUSE", "1")
             .env("DOTNET_CLI_USE_MSBUILD_SERVER", "0")
-            .env("UseSharedCompilation", "false")
-            // Empty overrides mask wrappers even in Cargo configuration files.
-            // Older sccache and some recent configurations ignore client-side
-            // mode and can otherwise send writes to a daemon outside the Job.
-            .env("RUSTC_WRAPPER", "")
-            .env("RUSTC_WORKSPACE_WRAPPER", "")
-            // Direct sccache clients cannot reach a daemon on port zero.
-            // Any server they start themselves is a descendant in this Job.
-            .env("SCCACHE_SERVER_PORT", "0");
+            .env("UseSharedCompilation", "false");
     }
 
     fn prepare(scope: Option<crate::writer_intent::WriterScope<'_>>) -> std::io::Result<Self> {
         Ok(Self {
             job: Containment::create()?,
             drained: false,
+            cache: None,
             intent: scope
                 .map(crate::writer_intent::WriterIntent::begin)
                 .transpose()?,
@@ -390,7 +386,9 @@ impl WriterJob {
         command: &mut tokio::process::Command,
         scope: Option<crate::writer_intent::WriterScope<'_>>,
     ) -> std::io::Result<(tokio::process::Child, Self)> {
-        let owner = Self::prepare(scope)?;
+        let mut owner = Self::prepare(scope)?;
+        owner.cache = sccache::StorageGateway::configure(command.as_std_mut())?;
+        Self::compiler_environment(command.as_std_mut());
         let child = owner.start_async(command)?;
         Ok((child, owner))
     }
@@ -399,7 +397,6 @@ impl WriterJob {
         &self,
         command: &mut tokio::process::Command,
     ) -> std::io::Result<tokio::process::Child> {
-        Self::compiler_environment(command.as_std_mut());
         let mut child = command.creation_flags(GUARDED_SPAWN).spawn()?;
         let handle = child
             .raw_handle()
@@ -421,7 +418,8 @@ impl WriterJob {
         scope: Option<crate::writer_intent::WriterScope<'_>>,
     ) -> std::io::Result<(std::process::Child, Self)> {
         use std::os::windows::{io::AsRawHandle, process::CommandExt};
-        let owner = Self::prepare(scope)?;
+        let mut owner = Self::prepare(scope)?;
+        owner.cache = sccache::StorageGateway::configure(command)?;
         Self::compiler_environment(command);
         let mut child = command.creation_flags(GUARDED_SPAWN).spawn()?;
         if let Err(error) = owner

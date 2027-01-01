@@ -1872,19 +1872,25 @@ pub(crate) async fn rebase_execute(
     onto: &str,
     exec: &str,
 ) -> Result<RebaseStart> {
-    std::fs::File::create_new(rebase_file(scratch, REBASE_PICKS_PENDING).await?)?.sync_all()?;
-    let out = git_raw(
-        scratch,
-        &[
-            "rebase",
-            "--empty=drop",
-            "--reschedule-failed-exec",
-            "--exec",
-            exec,
-            onto,
-        ],
-    )
-    .await?;
+    let out = {
+        // Hooks and --exec can build in this checkout. The helper drains
+        // its Job before returning, including when this future is cancelled.
+        #[cfg(windows)]
+        let _outputs = crate::retention::OutputLease::take(scratch, false)?;
+        std::fs::File::create_new(rebase_file(scratch, REBASE_PICKS_PENDING).await?)?.sync_all()?;
+        git_raw(
+            scratch,
+            &[
+                "rebase",
+                "--empty=drop",
+                "--reschedule-failed-exec",
+                "--exec",
+                exec,
+                onto,
+            ],
+        )
+        .await?
+    };
     if out.ok() {
         worktree_remove(repo, scratch).await.ok();
         return Ok(RebaseStart::Applied);
@@ -2305,6 +2311,47 @@ mod tests {
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn initial_rebase_holds_scratch_output_lease_until_its_exec_stops() {
+        use crate::retention::{OutputLease, OutputsInUse};
+        use std::time::Duration;
+
+        let (tmp, repo) = scratch().await;
+        sh(&repo, &["checkout", "-qb", "topic"]);
+        track(&repo, "topic", "topic").await;
+        sh(&repo, &["checkout", "-q", "main"]);
+        track(&repo, "upstream", "upstream").await;
+        let wt = tmp.path().join("rebase");
+        rebase_prepare(&repo, &wt, "topic").await.unwrap();
+        let ready = wt.join("rebase-exec-ready");
+        let exec =
+            "touch rebase-exec-ready; while test ! -f rebase-exec-resume; do sleep 0.05; done";
+        let exclusive = OutputLease::take(&wt, true).unwrap();
+        let error = rebase_execute(&repo, &wt, "main", exec).await.unwrap_err();
+        assert!(error.is::<OutputsInUse>(), "{error:#}");
+        assert!(!ready.exists());
+        drop(exclusive);
+
+        {
+            let operation = rebase_execute(&repo, &wt, "main", exec);
+            tokio::pin!(operation);
+            tokio::select! {
+                result = &mut operation => panic!("initial rebase returned before cancellation: {result:?}"),
+                result = tokio::time::timeout(Duration::from_secs(10), async {
+                    while !ready.exists() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }) => result.expect("initial rebase did not start --exec"),
+            }
+            assert!(matches!(
+                OutputLease::take(&wt, true),
+                Err(e) if e.is::<OutputsInUse>()
+            ));
+        }
+        let _exclusive = OutputLease::take(&wt, true).unwrap();
     }
 
     #[tokio::test]

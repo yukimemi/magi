@@ -192,6 +192,47 @@ fn writer_helper() {
                 fs::write(root.join("delegated"), b"outside the Job").unwrap();
             }
         }
+        "storage-client" => {
+            use std::io::{Read as _, Write as _};
+            let port = std::env::var("SCCACHE_SERVER_PORT")
+                .unwrap()
+                .parse::<u16>()
+                .unwrap();
+            let mut client =
+                std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).unwrap();
+            client.set_read_timeout(Some(LIMIT)).unwrap();
+            // StorageGetRaw, followed by a forbidden daemon-side Compile on
+            // the same connection. The body stands in for the opaque key.
+            client
+                .write_all(&[0, 0, 0, 7, 7, 0, 0, 0, 1, 2, 3])
+                .unwrap();
+            let mut reply = [0; 11];
+            client.read_exact(&mut reply).unwrap();
+            assert_eq!(reply, [0, 0, 0, 7, 8, 0, 0, 0, 3, 2, 1]);
+            client.write_all(&[0, 0, 0, 4, 4, 0, 0, 0]).unwrap();
+            assert_eq!(
+                client.read(&mut reply).unwrap_or_else(|error| {
+                    assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+                    0
+                }),
+                0
+            );
+        }
+        "compiler-wrappers" => {
+            for (name, marker) in [
+                ("RUSTC_WRAPPER", "compiler-wrapped"),
+                ("RUSTC_WORKSPACE_WRAPPER", "workspace-wrapped"),
+            ] {
+                let executable = std::env::var_os(name).unwrap();
+                assert!(
+                    Command::new(executable)
+                        .arg(root.join(marker))
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
+        }
         "denied" => fs::write(root.join("ran"), b"unexpected execution").unwrap(),
         other => panic!("unknown helper role {other}"),
     }
@@ -328,6 +369,7 @@ fn managed_cache_client_cannot_contact_the_configured_external_daemon() {
     let daemon = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
     let mut command = helper(tmp.path(), "cache-client");
     command
+        .env_remove("SCCACHE_CLIENT_SIDE")
         .env(
             "SCCACHE_SERVER_PORT",
             daemon.local_addr().unwrap().port().to_string(),
@@ -336,6 +378,71 @@ fn managed_cache_client_cannot_contact_the_configured_external_daemon() {
     let status = crate::writer_process::status(&mut command, None).unwrap();
     assert!(status.success());
     assert!(!tmp.path().join("delegated").exists());
+}
+
+#[tokio::test]
+async fn managed_cache_preserves_storage_but_refuses_server_side_compiles() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let tmp = tempfile::tempdir().unwrap();
+    let backend = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let mut command: tokio::process::Command = helper(tmp.path(), "storage-client").into();
+    command
+        .env("SCCACHE_CLIENT_SIDE", "1")
+        .env("SCCACHE_LOG", "debug")
+        .env(
+            "SCCACHE_SERVER_PORT",
+            backend.local_addr().unwrap().port().to_string(),
+        );
+    let serve = async {
+        let (mut socket, _) = backend.accept().await.unwrap();
+        let mut frame = [0; 11];
+        socket.read_exact(&mut frame).await.unwrap();
+        assert_eq!(frame, [0, 0, 0, 7, 7, 0, 0, 0, 1, 2, 3]);
+        socket
+            .write_all(&[0, 0, 0, 7, 8, 0, 0, 0, 3, 2, 1])
+            .await
+            .unwrap();
+        assert_eq!(
+            socket.read(&mut frame).await.unwrap(),
+            0,
+            "compile frame was forwarded"
+        );
+    };
+    let (result, ()) = tokio::time::timeout(LIMIT, async {
+        tokio::join!(
+            crate::writer_process::async_output(&mut command, None),
+            serve
+        )
+    })
+    .await
+    .expect("cache protocol did not finish");
+    let output = result.unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn managed_compiler_wrappers_are_executed_as_configured() {
+    let tmp = tempfile::tempdir().unwrap();
+    let wrapper = tmp.path().join("wrapper.cmd");
+    fs::write(&wrapper, "@echo wrapped>\"%~1\"\r\n").unwrap();
+    let mut command = helper(tmp.path(), "compiler-wrappers");
+    command
+        .env("RUSTC_WRAPPER", &wrapper)
+        .env("RUSTC_WORKSPACE_WRAPPER", &wrapper);
+    let output = crate::writer_process::output(&mut command, None).unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(tmp.path().join("compiler-wrapped").is_file());
+    assert!(tmp.path().join("workspace-wrapped").is_file());
 }
 
 #[test]
