@@ -5329,6 +5329,47 @@ pub fn read_artifact(run: &RunState, name: &str) -> Option<String> {
     std::fs::read_to_string(artifact_path(run, name)).ok()
 }
 
+impl RunState {
+    /// A seed for a seat that changes agent, distinct on every call.
+    pub fn next_seat_seed(&mut self) -> u64 {
+        self.seat_epoch += 1;
+        self.seed ^ self.seat_epoch.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    }
+}
+
+/// What kind of failure ended an agent's turn on a seat, for deciding whether
+/// the seat is worth handing to the next roster agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FailClass {
+    /// A CLI rate limit.
+    Quota,
+    /// The turn outlived its budget.
+    Timeout,
+    /// Any other failure, with the message's shape (`failure_signature`,
+    /// capped at 120 characters).
+    Other(String),
+}
+
+/// One reviewer seat's record across review rounds, so a round does not ask
+/// an agent that already failed the seat while another one is answering.
+///
+/// `failed` is a *priority* set, not a bound: the per-round `tried` set in
+/// `ask_json_wave` starts empty every round, so an agent that answered is
+/// never locked out. A failed id is only asked again once nothing else on the
+/// roster is left (once per round, and the rounds are `review_rounds`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeatHistory {
+    /// Roster ids that failed this seat and have not answered it since.
+    #[serde(default)]
+    pub failed: BTreeSet<String>,
+    /// The agent that last answered this seat.
+    #[serde(default)]
+    pub last_ok: Option<String>,
+    /// The class of the seat's most recent failure; cleared by an answer.
+    #[serde(default)]
+    pub last_fail: Option<FailClass>,
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -7286,45 +7327,4 @@ mod tests {
         s.candidates[0].folded = true;
         assert!(s.ensure_can_delete(false).is_ok());
     }
-}
-
-impl RunState {
-    /// A seed for a seat that changes agent, distinct on every call.
-    pub fn next_seat_seed(&mut self) -> u64 {
-        self.seat_epoch += 1;
-        self.seed ^ self.seat_epoch.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-    }
-}
-
-/// What kind of failure ended an agent's turn on a seat, for deciding whether
-/// the seat is worth handing to the next roster agent.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum FailClass {
-    /// A CLI rate limit.
-    Quota,
-    /// The turn outlived its budget.
-    Timeout,
-    /// Any other failure, with the message's shape (`failure_signature`,
-    /// capped at 120 characters).
-    Other(String),
-}
-
-/// One reviewer seat's record across review rounds, so a round does not ask
-/// an agent that already failed the seat while another one is answering.
-///
-/// `failed` is a *priority* set, not a bound: the per-round `tried` set in
-/// `ask_json_wave` starts empty every round, so an agent that answered is
-/// never locked out. A failed id is only asked again once nothing else on the
-/// roster is left (once per round, and the rounds are `review_rounds`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SeatHistory {
-    /// Roster ids that failed this seat and have not answered it since.
-    #[serde(default)]
-    pub failed: BTreeSet<String>,
-    /// The agent that last answered this seat.
-    #[serde(default)]
-    pub last_ok: Option<String>,
-    /// The class of the seat's most recent failure; cleared by an answer.
-    #[serde(default)]
-    pub last_fail: Option<FailClass>,
 }
