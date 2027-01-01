@@ -1212,6 +1212,7 @@ struct CargoResidue {
 fn residue_files(
     target: &Path,
     outputs: &[PathBuf],
+    metadata_only: bool,
     mut read: impl FnMut(&Path) -> Result<Vec<u8>>,
 ) -> Result<std::collections::BTreeMap<PathBuf, Vec<u8>>> {
     let mut files = std::collections::BTreeMap::new();
@@ -1219,13 +1220,18 @@ fn residue_files(
     let mut bytes = 0usize;
     let mut entries = 0usize;
     while let Some(dir) = dirs.pop() {
-        for entry in std::fs::read_dir(dir)? {
+        for entry in std::fs::read_dir(&dir)? {
             let path = entry?.path();
             entries += 1;
             ensure!(entries <= 4096, "residue inventory too large");
             let metadata = std::fs::symlink_metadata(&path)?;
             ensure!(!redirected(&metadata), "symlink in Cargo residue");
             if metadata.is_dir() {
+                ensure!(
+                    !metadata_only || dir == target,
+                    "unproven subdirectory without a Cargo residue receipt: {}",
+                    path.display()
+                );
                 dirs.push(path);
             } else {
                 ensure!(metadata.is_file(), "non-file in Cargo residue");
@@ -1270,7 +1276,7 @@ fn residue_root(target: &Path) -> Result<()> {
 fn record_residue(home: &Path, id: &str, target: &Path, outputs: &[PathBuf]) -> Result<()> {
     cache_tag(target, false)?;
     residue_root(target)?;
-    let files = residue_files(target, outputs, |path| Ok(std::fs::read(path)?))?;
+    let files = residue_files(target, outputs, false, |path| Ok(std::fs::read(path)?))?;
     for (relative, body) in &files {
         let path = target.join(relative);
         let identity = matches!(relative.to_str(), Some("CACHEDIR.TAG" | ".rustc_info.json"));
@@ -1307,36 +1313,115 @@ fn record_residue(home: &Path, id: &str, target: &Path, outputs: &[PathBuf]) -> 
 }
 
 pub(crate) async fn verify_residue(home: &Path, id: &str, worktree: &Path) -> Result<Vec<File>> {
+    verify_residue_at(
+        &residue_proof(home, id, worktree)?,
+        worktree,
+        #[cfg(windows)]
+        None,
+    )
+    .await
+}
+
+#[cfg(windows)]
+pub(crate) async fn verify_windows_fold_residue(
+    receipt: &Path,
+    original: &Path,
+    worktree: &Path,
+) -> Result<Vec<File>> {
+    verify_residue_at(receipt, worktree, Some(original)).await
+}
+
+async fn verify_residue_at(
+    receipt: &Path,
+    worktree: &Path,
+    #[cfg(windows)] original: Option<&Path>,
+) -> Result<Vec<File>> {
     let target = cargo_target(worktree).await?;
     residue_root(&target)?;
     #[cfg(not(windows))]
     let locks = cargo_locks(&target)?;
     #[cfg(windows)]
     let mut locks = lock_cargo_files(&target, |path, file| (path, file))?;
-    let proof: CargoResidue =
-        serde_json::from_slice(&std::fs::read(residue_proof(home, id, worktree)?)?)?;
-    ensure!(
-        git::same_path_spelling(&proof.target, &target)
-            && proof.files
-                == residue_files(&target, &[], |path| {
-                    #[cfg(windows)]
-                    if let Some((_, file)) = locks.iter_mut().find(|(locked, _)| locked == path) {
-                        // Windows byte-range locks forbid reading through a second handle.
-                        // Check the name still points to the locked file, then read via its handle.
-                        use std::io::Read as _;
-                        ensure!(
-                            windows_file_id(file)? == windows_file_id(&File::open(path)?)?,
-                            "Cargo lock replaced during residue verification"
-                        );
-                        let mut bytes = Vec::new();
-                        file.take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
-                        ensure!(bytes.len() <= 1024 * 1024, "residue file too large");
-                        return Ok(bytes);
-                    }
-                    Ok(std::fs::read(path)?)
-                })?,
-        "Cargo residue changed or contains unproven files"
-    );
+    let proof: Option<CargoResidue> = match std::fs::read(receipt) {
+        Ok(bytes) => Some(serde_json::from_slice(&bytes)?),
+        #[cfg(windows)]
+        Err(error)
+            if original.is_some()
+                && error.kind() == std::io::ErrorKind::NotFound
+                && matches!(std::fs::symlink_metadata(receipt), Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            None
+        }
+        #[cfg(windows)]
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("read Cargo residue receipt {}", receipt.display()));
+        }
+        #[cfg(not(windows))]
+        Err(error) => return Err(error.into()),
+    };
+    #[cfg(windows)]
+    let expected = original.map(|path| path.join("target"));
+    #[cfg(windows)]
+    let expected = expected.as_ref().unwrap_or(&target);
+    #[cfg(not(windows))]
+    let expected = &target;
+    if let Some(proof) = &proof {
+        ensure!(
+            git::same_path_spelling(&proof.target, expected),
+            "Cargo residue changed or contains unproven files"
+        );
+    }
+    let files = residue_files(&target, &[], proof.is_none(), |path| {
+        #[cfg(windows)]
+        if let Some((_, file)) = locks.iter_mut().find(|(locked, _)| locked == path) {
+            // Windows byte-range locks forbid reading through a second handle.
+            // Check the name still points to the locked file, then read via its handle.
+            use std::io::Read as _;
+            ensure!(
+                windows_file_id(file)? == windows_file_id(&File::open(path)?)?,
+                "Cargo lock replaced during residue verification"
+            );
+            let mut bytes = Vec::new();
+            file.take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
+            ensure!(bytes.len() <= 1024 * 1024, "residue file too large");
+            return Ok(bytes);
+        }
+        Ok(std::fs::read(path)?)
+    });
+    if let Some(proof) = proof {
+        ensure!(
+            proof.files == files?,
+            "Cargo residue changed or contains unproven files"
+        );
+    } else {
+        let files = files.context(
+            "no Cargo residue receipt; review and move unproven target contents before folding",
+        )?;
+        for (path, bytes) in files {
+            let identity =
+                path == Path::new("CACHEDIR.TAG") || path == Path::new(".rustc_info.json");
+            let empty_lock = bytes.is_empty()
+                && ["debug", "release"].iter().any(|profile| {
+                    path.parent() == Some(Path::new(profile))
+                        && path
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|name| {
+                                matches!(
+                                    name,
+                                    ".cargo-lock" | ".cargo-artifact-lock" | ".cargo-build-lock"
+                                )
+                            })
+                });
+            ensure!(
+                identity || empty_lock,
+                "no Cargo residue receipt; review and move unproven target contents before folding: {}",
+                target.join(path).display()
+            );
+        }
+    }
     #[cfg(windows)]
     let locks = locks.into_iter().map(|(_, file)| file).collect();
     Ok(locks)
