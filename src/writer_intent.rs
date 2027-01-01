@@ -436,11 +436,9 @@ fn replace(tmp: tempfile::NamedTempFile, dst: &Path, overwrite: bool) -> io::Res
     Ok(())
 }
 
-/// Fold every complete record into the summary, then delete exactly those.
-/// A crash between the two leaves records the next fold absorbs again with
-/// the same result; a failed summary write deletes nothing.
+/// Exclusive for the store's completing writes and its compaction.
 #[cfg(windows)]
-fn compact(dir: &Path) -> io::Result<()> {
+fn lock_store(dir: &Path) -> io::Result<std::fs::File> {
     use std::os::windows::io::AsRawHandle as _;
     let lock = std::fs::OpenOptions::new()
         .create(true)
@@ -449,6 +447,16 @@ fn compact(dir: &Path) -> io::Result<()> {
         .write(true)
         .open(dir.join(SUMMARY_LOCK))?;
     crate::win_job::lock_file_mode(lock.as_raw_handle(), false, true)?;
+    Ok(lock)
+}
+
+/// Fold every complete record into the summary, then delete exactly those.
+/// A crash between the two leaves records the next fold absorbs again with
+/// the same result; a failed summary write deletes nothing. The caller holds
+/// [`lock_store`]: this opens every record, and replacing a file another
+/// handle has open fails on Windows.
+#[cfg(windows)]
+fn compact(dir: &Path) -> io::Result<()> {
     let path = dir.join(SUMMARY);
     let mut summary: Summary = match std::fs::read(&path) {
         Ok(bytes) => serde_json::from_slice(&bytes)?,
@@ -557,9 +565,13 @@ impl WriterIntent {
 
     // Deliberately no Drop implementation: loss of the owner is not proof.
     pub(crate) fn complete(self) -> io::Result<()> {
+        let dir = self.path.parent().unwrap();
+        // Serialize the replacing write with other operations' compaction,
+        // which opens this record while folding.
+        let _lock = lock_store(dir)?;
         self.publish(true)?;
         // The complete record is already durable; compaction only bounds it.
-        if let Err(error) = compact(self.path.parent().unwrap()) {
+        if let Err(error) = compact(dir) {
             tracing::warn!("writer intents left uncompacted: {error}");
         }
         Ok(())

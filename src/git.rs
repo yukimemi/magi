@@ -83,8 +83,7 @@ async fn worktree_add_raw(cwd: &Path, args: &[&str], kill_on_drop: bool) -> Resu
             // running hooks. Once that monotonic extension is visible,
             // subsequent adds won't write shared config. Let Git perform
             // its own migration (including repository-format validation).
-            let add = git_raw_unlocked(cwd, args, kill_on_drop);
-            tokio::pin!(add);
+            let mut add = Box::pin(add_leased(cwd, args, kill_on_drop));
             loop {
                 tokio::select! {
                     result = &mut add => return result,
@@ -102,6 +101,73 @@ async fn worktree_add_raw(cwd: &Path, args: &[&str], kill_on_drop: bool) -> Resu
         }
     }
     drop(lock);
+    add_leased(cwd, args, kill_on_drop).await
+}
+
+/// `git worktree add` checks out and runs post-checkout in a checkout whose
+/// output lease cannot exist before Git creates its admin directory. On
+/// Windows, add it without a checkout, take the lease, then perform Git's own
+/// remaining steps: `reset --hard --no-recurse-submodules`, the junk removal
+/// Git does when that fails, and post-checkout with a null old HEAD.
+async fn add_leased(cwd: &Path, args: &[&str], kill_on_drop: bool) -> Result<GitOut> {
+    #[cfg(windows)]
+    if !args
+        .iter()
+        .any(|a| matches!(*a, "--no-checkout" | "--orphan" | "-h" | "--help"))
+        && let Some(dest) = worktree_destination(args)
+    {
+        let dest = cwd.join(dest);
+        let mut staged = vec!["worktree", "add", "--no-checkout"];
+        staged.extend(args[2..].iter().copied().filter(|a| *a != "--checkout"));
+        let added = git_raw_unlocked(cwd, &staged, kill_on_drop).await?;
+        if !added.ok() {
+            return Ok(added);
+        }
+        let outputs = crate::retention::OutputLease::take(&dest, false)?;
+        let mut reset = vec!["reset", "--hard", "--no-recurse-submodules"];
+        if args.iter().any(|a| matches!(*a, "-q" | "--quiet")) {
+            reset.push("--quiet");
+        }
+        let mut out = git_raw_unlocked(&dest, &reset, kill_on_drop).await?;
+        if !out.ok() {
+            // The open lease file lives in the admin directory being removed.
+            drop(outputs);
+            let dest = path_arg(&dest);
+            git_raw_unlocked(cwd, &["worktree", "remove", "--force", &dest], false)
+                .await
+                .ok();
+        } else {
+            let head = git_raw_unlocked(&dest, &["rev-parse", "HEAD"], false).await?;
+            ensure!(head.ok(), "resolve new worktree HEAD: {}", head.stderr);
+            let head = head.stdout;
+            let null = "0".repeat(head.len());
+            let hook = [
+                "hook",
+                "run",
+                "--ignore-missing",
+                "post-checkout",
+                "--",
+                &null,
+                &head,
+                "1",
+            ];
+            let hooked = git_raw_unlocked(&dest, &hook, kill_on_drop).await?;
+            out = GitOut {
+                code: hooked.code,
+                stdout: [added.stdout, out.stdout, hooked.stdout]
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                stderr: [added.stderr, out.stderr, hooked.stderr]
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            };
+        }
+        return Ok(out);
+    }
     git_raw_unlocked(cwd, args, kill_on_drop).await
 }
 
@@ -2361,6 +2427,46 @@ mod tests {
         assert!(!wt.join("hook-ran").exists(), "clean -fdx keeps nothing");
         sync_to_head(&wt).await.unwrap();
         restore_to(&wt, &head).await.unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn worktree_add_holds_the_output_lease_through_post_checkout() {
+        use crate::retention::{OutputLease, OutputsInUse};
+        use std::time::Duration;
+        let (tmp, repo) = scratch().await;
+        let head = rev_parse(&repo, "HEAD").await.unwrap();
+        let hooks = tmp.path().join("hooks");
+        std::fs::create_dir(&hooks).unwrap();
+        std::fs::write(
+            hooks.join("post-checkout"),
+            "#!/bin/sh\necho \"$1 $2 $3\" > hook-args\ntest -f a.txt && touch hook-ready\n\
+             while test ! -f ../resume; do sleep 0.05; done\n",
+        )
+        .unwrap();
+        git(&repo, &["config", "core.hooksPath", &path_arg(&hooks)])
+            .await
+            .unwrap();
+        let wt = tmp.path().join("review");
+        let add = worktree_add_detached(&repo, &wt, "HEAD");
+        tokio::pin!(add);
+        tokio::select! {
+            result = &mut add => panic!("worktree add returned before its hook: {result:?}"),
+            ready = tokio::time::timeout(Duration::from_secs(20), async {
+                while !wt.join("hook-ready").exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }) => ready.expect("post-checkout did not run after the checkout"),
+        }
+        assert!(matches!(
+            OutputLease::take(&wt, true),
+            Err(e) if e.is::<OutputsInUse>()
+        ));
+        std::fs::write(tmp.path().join("resume"), "").unwrap();
+        add.await.unwrap();
+        let args = std::fs::read_to_string(wt.join("hook-args")).unwrap();
+        assert_eq!(args.trim(), format!("{} {head} 1", "0".repeat(head.len())));
+        let _exclusive = OutputLease::take(&wt, true).unwrap();
     }
 
     #[cfg(windows)]

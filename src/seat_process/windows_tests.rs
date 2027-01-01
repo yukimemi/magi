@@ -438,6 +438,28 @@ fn cargo_configuration_wrapper_marks_containment_not_proven() {
     );
 }
 
+#[tokio::test]
+async fn failed_launch_completes_its_intent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let worktree = root.join("worktree");
+    fs::create_dir(&worktree).unwrap();
+    let scope = WriterScope {
+        run_dir: root,
+        worktree: &worktree,
+    };
+    let missing = root.join("no-such-program.exe");
+    assert!(crate::writer_process::status(&mut Command::new(&missing), Some(scope)).is_err());
+    assert_eq!(intent(root), (None, "complete".into()));
+    let mut command = tokio::process::Command::new(&missing);
+    assert!(
+        crate::writer_process::async_output(&mut command, Some(scope))
+            .await
+            .is_err()
+    );
+    assert_eq!(intent(root), (None, "complete".into()));
+}
+
 #[test]
 fn compaction_keeps_unfinished_and_unknown_records() {
     let tmp = tempfile::tempdir().unwrap();

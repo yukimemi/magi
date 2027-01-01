@@ -389,8 +389,15 @@ impl WriterJob {
     ) -> std::io::Result<(tokio::process::Child, Self)> {
         Self::compiler_environment(command.as_std_mut());
         let owner = Self::prepare(scope, command.as_std())?;
-        let child = owner.start_async(command)?;
-        Ok((child, owner))
+        match owner.start_async(command) {
+            Ok(child) => Ok((child, owner)),
+            Err(error) => {
+                // Nothing ran: no process was created, or the suspended one
+                // was killed and waited for. The intent can complete.
+                owner.finish();
+                Err(error)
+            }
+        }
     }
 
     fn start_async(
@@ -420,7 +427,13 @@ impl WriterJob {
         use std::os::windows::{io::AsRawHandle, process::CommandExt};
         Self::compiler_environment(command);
         let owner = Self::prepare(scope, command)?;
-        let mut child = command.creation_flags(GUARDED_SPAWN).spawn()?;
+        let mut child = match command.creation_flags(GUARDED_SPAWN).spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                owner.finish();
+                return Err(error);
+            }
+        };
         if let Err(error) = owner
             .job
             .assign_and_resume(child.as_raw_handle(), child.id())
@@ -428,6 +441,7 @@ impl WriterJob {
             let _ = child.kill();
             unsafe { DebugActiveProcessStop(child.id()) };
             let _ = child.wait();
+            owner.finish();
             return Err(error);
         }
         Ok((child, owner))

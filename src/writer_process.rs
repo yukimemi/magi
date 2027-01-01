@@ -72,7 +72,10 @@ pub(crate) async fn async_output(
     #[cfg(windows)]
     {
         use std::process::Stdio;
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        // As Command::output: a captured command never reads our stdin.
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         let (child, job) = crate::win_job::WriterJob::spawn_async(cmd, scope)?;
         // Every launcher Git call awaits this. Keep the concurrent drain off
         // the caller's future so deep graph futures do not grow per call site.
