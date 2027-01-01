@@ -175,14 +175,12 @@ housekeeping is not (never beside a housekeeping worker).
   recovery checkpoints, stored submodule repositories, or grafted history
   are retained, as are non-ignored untracked files and tracked edits.
   Inspection does not use fsmonitor or run nested content filters. Cargo's
-  `target/` still requires its own proof. Windows does not run the sweep that
-  writes residue receipts. A confirmed Windows merge moves the validated Cargo
-  target as a whole to `fold-targets-<run-id>/<seat>` beside the run's worktree
-  bay, on the same volume. These outputs are retained, not automatically
-  reclaimed; inspect them before removing the retained directory. The next
-  fold can resume after the move because the checkout and its registration
-  stay in place until source removal. After retaining a target, fold never
-  sends its old name to a recursive remover: if it reappears it stays untouched.
+  `target/` still requires a residue proof on Unix. Windows does not run the
+  sweep that writes those receipts. For a confirmed merge on Windows, fold
+  checks that `target/` is plain, canonical, ignored and not tracked, checks
+  any existing receipt, and refuses if Cargo holds a lock or an open target
+  file denies delete sharing. It then releases its Cargo locks and lets Git
+  remove the checkout and outputs together.
   Before removal Magi rechecks the worktree against the captured recovery
   evidence and removes candidate refs only at the proven tip. External
   writers are not excluded.

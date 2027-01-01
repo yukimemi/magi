@@ -730,7 +730,7 @@ async fn cargo_target(worktree: &Path) -> Result<PathBuf> {
     validate_cargo_target(worktree, false).await
 }
 
-async fn validate_cargo_target(worktree: &Path, allow_missing_tag: bool) -> Result<PathBuf> {
+async fn validate_ignored_target(worktree: &Path) -> Result<PathBuf> {
     let target = worktree.join("target");
     ensure!(plain_dir(&target), "target absent or not a plain directory");
     ensure!(git::is_canonical_path(&target)?, "target path changed");
@@ -746,6 +746,11 @@ async fn validate_cargo_target(worktree: &Path, allow_missing_tag: bool) -> Resu
             .ok(),
         "target is not ignored"
     );
+    Ok(target)
+}
+
+async fn validate_cargo_target(worktree: &Path, allow_missing_tag: bool) -> Result<PathBuf> {
+    let target = validate_ignored_target(worktree).await?;
     cache_tag(&target, allow_missing_tag)?;
     let path = target.join(".rustc_info.json");
     plain_file(&path, "rustc identity")?;
@@ -1308,31 +1313,75 @@ fn record_residue(home: &Path, id: &str, target: &Path, outputs: &[PathBuf]) -> 
 
 #[cfg(windows)]
 pub(crate) async fn lock_fold_target(home: &Path, id: &str, worktree: &Path) -> Result<Vec<File>> {
-    // The sweep does not write receipts on Windows. A valid Cargo directory
-    // can be relocated without one, but not recursively discarded.
-    match std::fs::symlink_metadata(residue_proof(home, id, worktree)?) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            cargo_locks(&cargo_target(worktree).await?)
-        }
+    // The Windows sweep never writes residues. A confirmed merge can discard
+    // its ignored target once its location and Cargo locks are checked.
+    let target = validate_ignored_target(worktree).await?;
+    let receipt = residue_proof(home, id, worktree)?;
+    let locks = match std::fs::symlink_metadata(&receipt) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => cargo_locks(&target),
         Err(error) => Err(error.into()),
-        Ok(_) => verify_residue(home, id, worktree).await,
+        Ok(_) => verify_target_residue(&receipt, &target),
+    }?;
+    check_target_delete_access(&target)?;
+    Ok(locks)
+}
+
+#[cfg(windows)]
+fn check_target_delete_access(target: &Path) -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    // Git can unregister the checkout even if a sharing violation leaves
+    // files behind. Catch existing blockers before it starts removing files.
+    let mut options = OpenOptions::new();
+    options
+        .access_mode(0x0001_0080) // DELETE | FILE_READ_ATTRIBUTES, no deletion requested
+        .custom_flags(0x0220_0000); // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+    let probe = |path: &Path| {
+        options.open(path).map_err(|error| {
+            let error = if error.raw_os_error() == Some(32) {
+                // ERROR_SHARING_VIOLATION
+                std::io::Error::new(std::io::ErrorKind::WouldBlock, error)
+            } else {
+                error
+            };
+            anyhow::Error::new(error).context(format!(
+                "Windows refused delete access to {}",
+                path.display()
+            ))
+        })
+    };
+    probe(target)?;
+    let mut directories = vec![target.to_owned()];
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory)? {
+            let entry = entry?;
+            let path = entry.path();
+            let file = probe(&path)?;
+            if entry.file_type()?.is_dir() && !redirected(&file.metadata()?) {
+                directories.push(path);
+            }
+        }
     }
+    Ok(())
 }
 
 pub(crate) async fn verify_residue(home: &Path, id: &str, worktree: &Path) -> Result<Vec<File>> {
     let target = cargo_target(worktree).await?;
-    residue_root(&target)?;
+    verify_target_residue(&residue_proof(home, id, worktree)?, &target)
+}
+
+fn verify_target_residue(receipt: &Path, target: &Path) -> Result<Vec<File>> {
+    residue_root(target)?;
     #[cfg(not(windows))]
-    let locks = cargo_locks(&target)?;
+    let locks = cargo_locks(target)?;
     #[cfg(windows)]
-    let mut locks = lock_cargo_files(&target, |path, file| (path, file))?;
-    let receipt = residue_proof(home, id, worktree)?;
-    let proof: CargoResidue = serde_json::from_slice(&std::fs::read(&receipt)?)?;
+    let mut locks = lock_cargo_files(target, |path, file| (path, file))?;
+    let proof: CargoResidue = serde_json::from_slice(&std::fs::read(receipt)?)?;
     ensure!(
-        git::same_path_spelling(&proof.target, &target),
+        git::same_path_spelling(&proof.target, target),
         "Cargo residue changed or contains unproven files"
     );
-    let files = residue_files(&target, &[], |path| {
+    let files = residue_files(target, &[], |path| {
         #[cfg(windows)]
         if let Some((_, file)) = locks.iter_mut().find(|(locked, _)| locked == path) {
             // Windows byte-range locks forbid reading through a second handle.
@@ -1361,7 +1410,7 @@ pub(crate) async fn verify_residue(home: &Path, id: &str, worktree: &Path) -> Re
 #[cfg(windows)]
 #[derive(PartialEq, Eq)]
 #[repr(C)]
-pub(crate) struct WindowsFileId {
+struct WindowsFileId {
     volume: u64,
     file_id: [u8; 16],
 }
@@ -1394,98 +1443,6 @@ fn windows_file_id(file: &File) -> Result<WindowsFileId> {
         }
         Ok(id.assume_init())
     }
-}
-
-/// An in-memory witness for the directory validated by a confirmed-merge fold.
-#[cfg(windows)]
-pub(crate) fn cargo_target_id(worktree: &Path) -> Result<Option<WindowsFileId>> {
-    open_cargo_target(worktree, false)?
-        .map(|file| windows_file_id(&file))
-        .transpose()
-}
-
-#[cfg(windows)]
-fn open_cargo_target(worktree: &Path, for_move: bool) -> Result<Option<File>> {
-    use std::os::windows::fs::OpenOptionsExt as _;
-
-    let target = worktree.join("target");
-    let mut options = OpenOptions::new();
-    options
-        .access_mode(0x80 | if for_move { 0x0001_0000 } else { 0 }) // READ_ATTRIBUTES | DELETE
-        .custom_flags(0x0220_0000); // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
-    if for_move {
-        options.share_mode(3); // READ | WRITE, not DELETE
-    }
-    let file = match options.open(&target) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).context("open Cargo target directory"),
-    };
-    let metadata = file.metadata()?;
-    ensure!(
-        metadata.is_dir() && !redirected(&metadata),
-        "target absent or not a plain directory"
-    );
-    ensure!(git::is_canonical_path(&target)?, "target path changed");
-    Ok(Some(file))
-}
-
-#[cfg(windows)]
-pub(crate) fn retain_fold_target(
-    worktree: &Path,
-    expected: &WindowsFileId,
-    locks: Vec<File>,
-    destination: &Path,
-) -> Result<bool> {
-    use std::os::windows::{ffi::OsStrExt as _, io::AsRawHandle as _};
-
-    #[repr(C)]
-    struct RenameInfo {
-        flags: u32,
-        root: *mut std::ffi::c_void,
-        name_bytes: u32,
-        name: [u16; 1],
-    }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn SetFileInformationByHandle(
-            file: *mut std::ffi::c_void,
-            class: i32,
-            input: *const std::ffi::c_void,
-            size: u32,
-        ) -> i32;
-    }
-
-    let Some(file) = open_cargo_target(worktree, true)? else {
-        return Ok(false);
-    };
-    if &windows_file_id(&file)? != expected {
-        return Ok(false);
-    }
-    // Files inside the directory can block its rename. The directory itself
-    // stays pinned without delete sharing across the handle-based move.
-    drop(locks);
-    let name: Vec<_> = destination.as_os_str().encode_wide().collect();
-    let name_bytes = std::mem::size_of_val(name.as_slice());
-    let size = std::mem::offset_of!(RenameInfo, name) + name_bytes;
-    let mut buffer = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
-    let info = buffer.as_mut_ptr().cast::<RenameInfo>();
-    // The buffer is aligned, zeroed (no replacement, no relative root), and
-    // has space for the complete counted UTF-16 name.
-    let renamed = unsafe {
-        std::ptr::addr_of_mut!((*info).name_bytes).write(name_bytes.try_into()?);
-        std::ptr::copy_nonoverlapping(
-            name.as_ptr(),
-            std::ptr::addr_of_mut!((*info).name).cast(),
-            name.len(),
-        );
-        SetFileInformationByHandle(file.as_raw_handle(), 3, info.cast(), size.try_into()?)
-    };
-    if renamed == 0 {
-        return Err(std::io::Error::last_os_error())
-            .context("retain Cargo target outside the checkout");
-    }
-    Ok(true)
 }
 
 /// Supplemental exclusion for Cargo builds launched outside the managed seats.

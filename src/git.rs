@@ -642,8 +642,12 @@ pub(crate) async fn worktree_remove_raw(repo: &Path, path: &Path) -> Result<GitO
 /// made after the caller last looked is refused rather than thrown away.
 /// Ignored files (`target/`) do not count as changes and go with it.
 pub async fn worktree_remove_clean(repo: &Path, path: &Path) -> Result<bool> {
+    Ok(worktree_remove_clean_raw(repo, path).await?.ok())
+}
+
+pub(crate) async fn worktree_remove_clean_raw(repo: &Path, path: &Path) -> Result<GitOut> {
     let path_s = path_arg(path);
-    Ok(git_raw(repo, &["worktree", "remove", &path_s]).await?.ok())
+    git_raw(repo, &["worktree", "remove", &path_s]).await
 }
 
 /// Unregister a linked worktree whose directory is about to be deleted by
@@ -1565,7 +1569,7 @@ pub(crate) async fn claim_recording_retry(
     owner_retry: Option<u64>,
     exec: &str,
 ) -> Result<()> {
-    let admin = linked_worktree_admin(repo, scratch).await?;
+    let admin = rebase_scratch_admin(repo, scratch).await?;
     let seq = admin.join("rebase-merge");
     let read = |path: PathBuf| -> Result<String> {
         ensure!(
@@ -1683,18 +1687,18 @@ pub(crate) async fn claim_recording_retry(
     Ok(())
 }
 
-/// Resolve the linked worktree Git directory and verify its backlink.
-pub(crate) async fn linked_worktree_admin(repo: &Path, worktree: &Path) -> Result<PathBuf> {
+/// Resolve the linked scratch Git directory and verify its backlink.
+pub(crate) async fn rebase_scratch_admin(repo: &Path, scratch: &Path) -> Result<PathBuf> {
     let common = crate::repo_lock::common_dir(repo)
         .await?
         .context("not a repository")?;
-    let admin = std::fs::canonicalize(git(worktree, &["rev-parse", "--absolute-git-dir"]).await?)?;
+    let admin = std::fs::canonicalize(git(scratch, &["rev-parse", "--absolute-git-dir"]).await?)?;
     let backlink = std::fs::read_to_string(admin.join("gitdir"))?;
     ensure!(
         admin.parent() == Some(common.join("worktrees").as_path())
             && admin.join(backlink.trim_end()).canonicalize()?
-                == worktree.join(".git").canonicalize()?,
-        "not a linked worktree of the reserved repository"
+                == scratch.join(".git").canonicalize()?,
+        "not a scratch worktree of the reserved repository"
     );
     Ok(admin)
 }
