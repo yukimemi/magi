@@ -1142,6 +1142,24 @@ enum TaskCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Wait until a task is over or needs somebody, then report it. Read-only.
+    ///
+    /// Ends when the task is `done`, `held` (and magi will not resume it by
+    /// itself), `blocked` behind tasks nothing will run, `removed`, or when the
+    /// owner has an open `decision` to make about it. Retries magi makes by
+    /// itself do not end the wait. Every reported status, `timeout` included,
+    /// exits 0: read `status`, not the exit code.
+    Wait {
+        /// Task id or unambiguous prefix/suffix.
+        id: String,
+        /// Give up after this many seconds and report `timeout`; zero reports
+        /// the current state at once. Without it the wait has no limit.
+        #[arg(long, value_name = "SECS")]
+        timeout: Option<u64>,
+        /// Print machine-readable JSON on one line.
+        #[arg(long)]
+        json: bool,
+    },
     /// Take a task out of the loop's reach, keeping it on disk.
     Hold {
         /// Task id or unambiguous prefix/suffix.
@@ -1589,7 +1607,7 @@ fn external_chat_read_only(command: &Command) -> bool {
                 ..
             }
             | Command::Task {
-                command: TaskCmd::List { .. } | TaskCmd::Show { .. },
+                command: TaskCmd::List { .. } | TaskCmd::Show { .. } | TaskCmd::Wait { .. },
             }
             | Command::Talk {
                 command: TalkCmd::List { .. } | TalkCmd::History { .. } | TalkCmd::Reply { .. },
@@ -3860,6 +3878,39 @@ async fn refuse_duplicates(
     Ok(())
 }
 
+fn print_task_wait(report: &magi::task_wait::Report) {
+    use magi::task_wait::Outcome;
+    let status = match report.status {
+        Outcome::Done => "done",
+        Outcome::Held => "held",
+        Outcome::Decision => "decision needed",
+        Outcome::Blocked => "blocked",
+        Outcome::Removed => "removed",
+        Outcome::Timeout => "timeout",
+    };
+    println!("{status}  {}", report.task);
+    let pr = report.pr.as_ref().map(|url| match &report.pr_state {
+        Some(state) => format!("{url} ({state})"),
+        None => url.clone(),
+    });
+    for (label, value) in [
+        ("title", report.title.as_deref()),
+        ("state", report.state),
+        ("reason", report.reason.as_deref()),
+        ("run", report.run.as_deref()),
+        ("pr", pr.as_deref()),
+        ("summary", report.summary.as_deref()),
+        ("result", report.result.as_deref()),
+    ] {
+        if let Some(value) = value {
+            println!("{label:<9} {value}");
+        }
+    }
+    for decision in &report.decisions {
+        println!("decision  {} - {}", decision.id, decision.reason);
+    }
+}
+
 async fn task_cmd(command: TaskCmd) -> Result<()> {
     task_cmd_on(command, Queue::open()).await
 }
@@ -4495,6 +4546,28 @@ async fn task_cmd_inner(command: TaskCmd, q: Queue) -> Result<()> {
                 println!("\ndiagnostic\n{d}");
             }
             println!("\n{}", t.instruction.trim_end());
+            Ok(())
+        }
+
+        TaskCmd::Wait { id, timeout, json } => {
+            // A seat holds the very slot the task it waits for may need.
+            if let Ok(node) = std::env::var("MAGI_NODE")
+                && !matches!(node.as_str(), queue::CHAT_NODE | "external-chat")
+            {
+                bail!("`magi task wait` is unavailable inside a magi run (seat node `{node}`)");
+            }
+            let scheduler = magi::daemon::read_status(&magi::run::home())
+                .is_some_and(|reading| reading.running(jiff::Timestamp::now()));
+            if !scheduler {
+                eprintln!("note: no `magi serve` is running; queued work will not progress");
+            }
+            let timeout = timeout.map(std::time::Duration::from_secs);
+            let report = Box::pin(magi::task_wait::wait(&q, &id, timeout)).await?;
+            if json {
+                println!("{}", serde_json::to_string(&report)?);
+            } else {
+                print_task_wait(&report);
+            }
             Ok(())
         }
 
@@ -6459,6 +6532,7 @@ mod tests {
         for args in [
             vec!["task", "list", "--json"],
             vec!["task", "show", "task"],
+            vec!["task", "wait", "task", "--timeout", "0", "--json"],
             vec!["talk", "list", "--json"],
             vec!["talk", "history", "chat"],
             vec!["talk", "reply", "chat", "--request", "req"],

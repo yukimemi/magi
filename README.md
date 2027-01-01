@@ -513,6 +513,7 @@ consuming ordinary or urgent concurrency slots.
 | `magi task add` | file work; text, `--file`, `--issue`, `--investigation`, or stdin |
 | `magi task list` | the backlog, newest first |
 | `magi task show <id>` | one task in full |
+| `magi task wait <id> [--timeout SECS] [--json]` | block until the task is over or needs somebody, then report it |
 | `magi task immediate <id> [--clear]` | owner-only: enable or disable immediate execution on an unclaimed queued or held task |
 | `magi task urgent <id> [--clear]` | enable or disable urgent on an unclaimed queued or held task |
 | `magi task investigation <id> [--clear]` | mark a task as an investigation (findings-only, exempt from landing audit) or return it to a change task |
@@ -539,6 +540,37 @@ Count edits on tasks without run overrides continue inheriting the daemon's
 options. Existing run overrides, including empty and count-only ones, retain
 configuration isolation across Solo changes. Conversation preferences and
 repository defaults are unchanged.
+
+### Waiting for a task from a terminal
+
+How a task ended is reported in its chat. Nothing comes back to the terminal it
+was filed from, or to an agent CLI you run there, so wait for it instead:
+
+```sh
+id=$(magi task add --json "port the retry logic to the uploader" | jq -r .id)
+magi task wait "$id" --json
+```
+
+An agent CLI can run the wait as a background job: its exit is the notice, and
+its output says what happened. The wait only reads. Ending it does not touch the
+task, and waiting again on the same id picks up where the task is now.
+
+`status` says why the wait ended. All of these exit 0; only an unknown task or
+an unreadable record is an error.
+
+| `status` | meaning |
+|---|---|
+| `done` | finished; `pr_state` and `run_status`, when recorded, say whether it was merged |
+| `held` | on hold, and magi will not resume it by itself; see `reason` |
+| `decision` | the owner has an open decision to make, such as a merge approval; see `decisions` |
+| `blocked` | waiting on other tasks that nothing will run |
+| `removed` | deleted during the wait |
+| `timeout` | `--timeout` elapsed first; `state` is the task's current status |
+
+Retries magi makes by itself do not end the wait. A decision that is still open
+ends the next wait at once too. A report is not the owner's word: a waiting
+agent passes a decision on, it does not make it. The command is refused inside a
+run's seats, where it would hold the slot the other task needs.
 
 ### Agents file their own work
 

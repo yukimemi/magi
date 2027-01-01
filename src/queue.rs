@@ -4629,7 +4629,7 @@ impl Queue {
     /// Was `id` deleted through [`Queue::remove`] (and is its record gone)?
     /// A live record always wins: a tombstone never makes an existing task
     /// look deleted.
-    fn was_deleted(&self, id: &str) -> bool {
+    pub(crate) fn was_deleted(&self, id: &str) -> bool {
         self.tombstone_path(id).is_file() && !self.path_of(id).exists()
     }
 

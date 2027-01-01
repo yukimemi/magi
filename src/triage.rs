@@ -668,6 +668,23 @@ fn retry_machine_stop(
     step != AutoStep::Loop
 }
 
+/// Will magi move this held task on by itself? The read-only counterpart of
+/// what [`run_once`] does with a held task: a monitored resource wait, or a
+/// machine stop still short of the loop limit.
+pub(crate) fn magi_retries(queue: &Queue, task: &Task, now: Timestamp) -> bool {
+    let short_of_limit =
+        |stop: MachineStop| task.clone().note_machine_stop(stop.fingerprint, now) != AutoStep::Loop;
+    if let Some(state) = crate::base_sync_recovery::held_run(queue, task)
+        .or_else(|| crate::land_sync_recovery::latest_exhausted_run(queue, task))
+    {
+        return exhaustion_stop(task, state).is_some_and(short_of_limit);
+    }
+    let home = queue.root().parent().unwrap_or(Path::new(""));
+    disk_wait_known(task, home)
+        || known_isolated_cache_wait(task, home)
+        || general_stop(task, home).is_some_and(short_of_limit)
+}
+
 fn machine_cause_resolved_with_admission(
     task: &Task,
     cfg: &Config,

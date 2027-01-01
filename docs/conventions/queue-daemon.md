@@ -176,6 +176,15 @@ keep their own policy.
   grants one new interval and starts the streak over. Completion, an owner
   hold and an owner release clear the record.
 
+## `magi task wait` mirrors what triage would do
+
+`src/task_wait.rs` is read-only and decides when a task stops moving without
+help. A held task ends the wait only when `triage::magi_retries` is false; that
+function restates `run_once_inner`'s handling of a held task without acting, so
+a new automatic retry added to one must be added to the other. Owner decisions
+come from the inquiry outbox alone (`Inquiry::attention`, minus
+`Inquiry::superseded_for`): a question reaches it on the next scheduler pass.
+
 ## Duplicate-work claims are gathered from several places
 
 `src/dupes.rs` refuses (`--force` overrides) a `magi task add`, `magi run` or

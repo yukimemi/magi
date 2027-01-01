@@ -66,6 +66,20 @@ impl Inquiry {
             .map(|d| d.attention(self.is_release_watch()))
     }
 
+    /// A decision filed under an earlier repository assignment belongs to
+    /// history, not to the task's current work.
+    pub(crate) fn superseded_for(&self, task: &crate::queue::Task) -> bool {
+        task.repo != self.repo
+            || task
+                .reassignments
+                .last()
+                .is_some_and(|r| self.created_at <= r.at)
+            || self
+                .run
+                .as_ref()
+                .is_some_and(|run| !task.execution_run(run))
+    }
+
     fn is_release_watch(&self) -> bool {
         self.source.split_once(':').is_some_and(|(node, rest)| {
             node == crate::bump::NOTICE_NODE && rest.starts_with("release-watch:")
@@ -553,6 +567,21 @@ impl Outbox {
                 self.get(id).with_context(|| format!("read inquiry {id}"))
             })
             .collect())
+    }
+
+    /// Newest record write, for change detection without reading the records.
+    /// `None` while there are none.
+    pub(crate) fn revision(&self) -> Result<Option<std::time::SystemTime>> {
+        let entries = match std::fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).context("list task inquiries"),
+        };
+        Ok(entries
+            .flatten()
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+            .filter_map(|entry| entry.metadata().ok()?.modified().ok())
+            .max())
     }
 
     /// Read all durable inquiries, including completed decision history.
