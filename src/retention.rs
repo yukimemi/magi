@@ -1212,7 +1212,6 @@ struct CargoResidue {
 fn residue_files(
     target: &Path,
     outputs: &[PathBuf],
-    metadata_only: bool,
     mut read: impl FnMut(&Path) -> Result<Vec<u8>>,
 ) -> Result<std::collections::BTreeMap<PathBuf, Vec<u8>>> {
     let mut files = std::collections::BTreeMap::new();
@@ -1220,18 +1219,13 @@ fn residue_files(
     let mut bytes = 0usize;
     let mut entries = 0usize;
     while let Some(dir) = dirs.pop() {
-        for entry in std::fs::read_dir(&dir)? {
+        for entry in std::fs::read_dir(dir)? {
             let path = entry?.path();
             entries += 1;
             ensure!(entries <= 4096, "residue inventory too large");
             let metadata = std::fs::symlink_metadata(&path)?;
             ensure!(!redirected(&metadata), "symlink in Cargo residue");
             if metadata.is_dir() {
-                ensure!(
-                    !metadata_only || dir == target,
-                    "unproven subdirectory without a Cargo residue receipt: {}",
-                    path.display()
-                );
                 dirs.push(path);
             } else {
                 ensure!(metadata.is_file(), "non-file in Cargo residue");
@@ -1276,7 +1270,7 @@ fn residue_root(target: &Path) -> Result<()> {
 fn record_residue(home: &Path, id: &str, target: &Path, outputs: &[PathBuf]) -> Result<()> {
     cache_tag(target, false)?;
     residue_root(target)?;
-    let files = residue_files(target, outputs, false, |path| Ok(std::fs::read(path)?))?;
+    let files = residue_files(target, outputs, |path| Ok(std::fs::read(path)?))?;
     for (relative, body) in &files {
         let path = target.join(relative);
         let identity = matches!(relative.to_str(), Some("CACHEDIR.TAG" | ".rustc_info.json"));
@@ -1312,68 +1306,33 @@ fn record_residue(home: &Path, id: &str, target: &Path, outputs: &[PathBuf]) -> 
     Ok(())
 }
 
-pub(crate) async fn verify_residue(home: &Path, id: &str, worktree: &Path) -> Result<Vec<File>> {
-    verify_residue_at(
-        &residue_proof(home, id, worktree)?,
-        worktree,
-        #[cfg(windows)]
-        None,
-    )
-    .await
-}
-
 #[cfg(windows)]
-pub(crate) async fn verify_windows_fold_residue(
-    receipt: &Path,
-    original: &Path,
-    worktree: &Path,
-) -> Result<Vec<File>> {
-    verify_residue_at(receipt, worktree, Some(original)).await
+pub(crate) async fn lock_fold_target(home: &Path, id: &str, worktree: &Path) -> Result<Vec<File>> {
+    // The sweep does not write receipts on Windows. A valid Cargo directory
+    // can be relocated without one, but not recursively discarded.
+    match std::fs::symlink_metadata(residue_proof(home, id, worktree)?) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            cargo_locks(&cargo_target(worktree).await?)
+        }
+        Err(error) => Err(error.into()),
+        Ok(_) => verify_residue(home, id, worktree).await,
+    }
 }
 
-async fn verify_residue_at(
-    receipt: &Path,
-    worktree: &Path,
-    #[cfg(windows)] original: Option<&Path>,
-) -> Result<Vec<File>> {
+pub(crate) async fn verify_residue(home: &Path, id: &str, worktree: &Path) -> Result<Vec<File>> {
     let target = cargo_target(worktree).await?;
     residue_root(&target)?;
     #[cfg(not(windows))]
     let locks = cargo_locks(&target)?;
     #[cfg(windows)]
     let mut locks = lock_cargo_files(&target, |path, file| (path, file))?;
-    let proof: Option<CargoResidue> = match std::fs::read(receipt) {
-        Ok(bytes) => Some(serde_json::from_slice(&bytes)?),
-        #[cfg(windows)]
-        Err(error)
-            if original.is_some()
-                && error.kind() == std::io::ErrorKind::NotFound
-                && matches!(std::fs::symlink_metadata(receipt), Err(e)
-                    if e.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            None
-        }
-        #[cfg(windows)]
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("read Cargo residue receipt {}", receipt.display()));
-        }
-        #[cfg(not(windows))]
-        Err(error) => return Err(error.into()),
-    };
-    #[cfg(windows)]
-    let expected = original.map(|path| path.join("target"));
-    #[cfg(windows)]
-    let expected = expected.as_ref().unwrap_or(&target);
-    #[cfg(not(windows))]
-    let expected = &target;
-    if let Some(proof) = &proof {
-        ensure!(
-            git::same_path_spelling(&proof.target, expected),
-            "Cargo residue changed or contains unproven files"
-        );
-    }
-    let files = residue_files(&target, &[], proof.is_none(), |path| {
+    let receipt = residue_proof(home, id, worktree)?;
+    let proof: CargoResidue = serde_json::from_slice(&std::fs::read(&receipt)?)?;
+    ensure!(
+        git::same_path_spelling(&proof.target, &target),
+        "Cargo residue changed or contains unproven files"
+    );
+    let files = residue_files(&target, &[], |path| {
         #[cfg(windows)]
         if let Some((_, file)) = locks.iter_mut().find(|(locked, _)| locked == path) {
             // Windows byte-range locks forbid reading through a second handle.
@@ -1390,38 +1349,10 @@ async fn verify_residue_at(
         }
         Ok(std::fs::read(path)?)
     });
-    if let Some(proof) = proof {
-        ensure!(
-            proof.files == files?,
-            "Cargo residue changed or contains unproven files"
-        );
-    } else {
-        let files = files.context(
-            "no Cargo residue receipt; review and move unproven target contents before folding",
-        )?;
-        for (path, bytes) in files {
-            let identity =
-                path == Path::new("CACHEDIR.TAG") || path == Path::new(".rustc_info.json");
-            let empty_lock = bytes.is_empty()
-                && ["debug", "release"].iter().any(|profile| {
-                    path.parent() == Some(Path::new(profile))
-                        && path
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .is_some_and(|name| {
-                                matches!(
-                                    name,
-                                    ".cargo-lock" | ".cargo-artifact-lock" | ".cargo-build-lock"
-                                )
-                            })
-                });
-            ensure!(
-                identity || empty_lock,
-                "no Cargo residue receipt; review and move unproven target contents before folding: {}",
-                target.join(path).display()
-            );
-        }
-    }
+    ensure!(
+        proof.files == files?,
+        "Cargo residue changed or contains unproven files"
+    );
     #[cfg(windows)]
     let locks = locks.into_iter().map(|(_, file)| file).collect();
     Ok(locks)
@@ -1468,14 +1399,24 @@ fn windows_file_id(file: &File) -> Result<WindowsFileId> {
 /// An in-memory witness for the directory validated by a confirmed-merge fold.
 #[cfg(windows)]
 pub(crate) fn cargo_target_id(worktree: &Path) -> Result<Option<WindowsFileId>> {
+    open_cargo_target(worktree, false)?
+        .map(|file| windows_file_id(&file))
+        .transpose()
+}
+
+#[cfg(windows)]
+fn open_cargo_target(worktree: &Path, for_move: bool) -> Result<Option<File>> {
     use std::os::windows::fs::OpenOptionsExt as _;
 
     let target = worktree.join("target");
-    let file = match OpenOptions::new()
-        .access_mode(0x80) // FILE_READ_ATTRIBUTES
-        .custom_flags(0x0220_0000) // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
-        .open(&target)
-    {
+    let mut options = OpenOptions::new();
+    options
+        .access_mode(0x80 | if for_move { 0x0001_0000 } else { 0 }) // READ_ATTRIBUTES | DELETE
+        .custom_flags(0x0220_0000); // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+    if for_move {
+        options.share_mode(3); // READ | WRITE, not DELETE
+    }
+    let file = match options.open(&target) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).context("open Cargo target directory"),
@@ -1486,9 +1427,65 @@ pub(crate) fn cargo_target_id(worktree: &Path) -> Result<Option<WindowsFileId>> 
         "target absent or not a plain directory"
     );
     ensure!(git::is_canonical_path(&target)?, "target path changed");
-    windows_file_id(&file)
-        .map(Some)
-        .context("identify Cargo target directory")
+    Ok(Some(file))
+}
+
+#[cfg(windows)]
+pub(crate) fn retain_fold_target(
+    worktree: &Path,
+    expected: &WindowsFileId,
+    locks: Vec<File>,
+    destination: &Path,
+) -> Result<bool> {
+    use std::os::windows::{ffi::OsStrExt as _, io::AsRawHandle as _};
+
+    #[repr(C)]
+    struct RenameInfo {
+        flags: u32,
+        root: *mut std::ffi::c_void,
+        name_bytes: u32,
+        name: [u16; 1],
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetFileInformationByHandle(
+            file: *mut std::ffi::c_void,
+            class: i32,
+            input: *const std::ffi::c_void,
+            size: u32,
+        ) -> i32;
+    }
+
+    let Some(file) = open_cargo_target(worktree, true)? else {
+        return Ok(false);
+    };
+    if &windows_file_id(&file)? != expected {
+        return Ok(false);
+    }
+    // Files inside the directory can block its rename. The directory itself
+    // stays pinned without delete sharing across the handle-based move.
+    drop(locks);
+    let name: Vec<_> = destination.as_os_str().encode_wide().collect();
+    let name_bytes = std::mem::size_of_val(name.as_slice());
+    let size = std::mem::offset_of!(RenameInfo, name) + name_bytes;
+    let mut buffer = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
+    let info = buffer.as_mut_ptr().cast::<RenameInfo>();
+    // The buffer is aligned, zeroed (no replacement, no relative root), and
+    // has space for the complete counted UTF-16 name.
+    let renamed = unsafe {
+        std::ptr::addr_of_mut!((*info).name_bytes).write(name_bytes.try_into()?);
+        std::ptr::copy_nonoverlapping(
+            name.as_ptr(),
+            std::ptr::addr_of_mut!((*info).name).cast(),
+            name.len(),
+        );
+        SetFileInformationByHandle(file.as_raw_handle(), 3, info.cast(), size.try_into()?)
+    };
+    if renamed == 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("retain Cargo target outside the checkout");
+    }
+    Ok(true)
 }
 
 /// Supplemental exclusion for Cargo builds launched outside the managed seats.

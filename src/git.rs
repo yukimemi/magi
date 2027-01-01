@@ -1565,7 +1565,7 @@ pub(crate) async fn claim_recording_retry(
     owner_retry: Option<u64>,
     exec: &str,
 ) -> Result<()> {
-    let admin = rebase_scratch_admin(repo, scratch).await?;
+    let admin = linked_worktree_admin(repo, scratch).await?;
     let seq = admin.join("rebase-merge");
     let read = |path: PathBuf| -> Result<String> {
         ensure!(
@@ -1683,18 +1683,18 @@ pub(crate) async fn claim_recording_retry(
     Ok(())
 }
 
-/// Resolve the linked scratch Git directory and verify its backlink.
-pub(crate) async fn rebase_scratch_admin(repo: &Path, scratch: &Path) -> Result<PathBuf> {
+/// Resolve the linked worktree Git directory and verify its backlink.
+pub(crate) async fn linked_worktree_admin(repo: &Path, worktree: &Path) -> Result<PathBuf> {
     let common = crate::repo_lock::common_dir(repo)
         .await?
         .context("not a repository")?;
-    let admin = std::fs::canonicalize(git(scratch, &["rev-parse", "--absolute-git-dir"]).await?)?;
+    let admin = std::fs::canonicalize(git(worktree, &["rev-parse", "--absolute-git-dir"]).await?)?;
     let backlink = std::fs::read_to_string(admin.join("gitdir"))?;
     ensure!(
         admin.parent() == Some(common.join("worktrees").as_path())
             && admin.join(backlink.trim_end()).canonicalize()?
-                == scratch.join(".git").canonicalize()?,
-        "not a scratch worktree of the reserved repository"
+                == worktree.join(".git").canonicalize()?,
+        "not a linked worktree of the reserved repository"
     );
     Ok(admin)
 }

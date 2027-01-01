@@ -175,17 +175,17 @@ housekeeping is not (never beside a housekeeping worker).
   recovery checkpoints, stored submodule repositories, or grafted history
   are retained, as are non-ignored untracked files and tracked edits.
   Inspection does not use fsmonitor or run nested content filters. Cargo's
-  `target/` still requires its own residue proof. Windows does not run the
-  sweep that writes residue receipts; a confirmed merge without a receipt can
-  fold only a target containing Cargo identity files and optional empty
-  profile lock files in the known layout. Review and move unproven contents
-  before retrying a refused fold. Before removal Magi rechecks the worktree
-  against the captured recovery evidence and removes candidate refs only at
-  the proven tip. On Windows a worktree with a proved target is moved to a
-  staging directory in the run bay and rechecked there before Git can
-  recursively remove it. A refusal restores the checkout when possible; if
-  interrupted or restoration fails, inspect the staged checkout before
-  retrying. External writers are not excluded.
+  `target/` still requires its own proof. Windows does not run the sweep that
+  writes residue receipts. A confirmed Windows merge moves the validated Cargo
+  target as a whole to `fold-targets-<run-id>/<seat>` beside the run's worktree
+  bay, on the same volume. These outputs are retained, not automatically
+  reclaimed; inspect them before removing the retained directory. The next
+  fold can resume after the move because the checkout and its registration
+  stay in place until source removal. After retaining a target, fold never
+  sends its old name to a recursive remover: if it reappears it stays untouched.
+  Before removal Magi rechecks the worktree against the captured recovery
+  evidence and removes candidate refs only at the proven tip. External
+  writers are not excluded.
 - **A cycle covers a fixed range.** A pass works through `(cursor, high_water]` of
   `<home>/fold-turn-cursor` (JSON `{cursor, high_water}`; `high_water` is the last
   run id when the cycle began, absent file = no cycle) and the pass that finds the
