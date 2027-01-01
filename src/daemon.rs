@@ -1201,20 +1201,79 @@ where
     }
 }
 
-/// Read-only admission for a saved task choice that can end a hold.
-pub(crate) fn task_choice_advances(home: &Path, task: &Task, q: &ask::Question) -> bool {
-    if !matches!(
-        q.chosen_action(),
+fn legacy_repair_answer(q: &ask::Question) -> bool {
+    q.node == land::APPROVAL_NODE
+        && q.status == ask::QuestionStatus::Answered
+        && matches!(&q.answer, Some(ask::Answer::Choice(choice)) if choice == land::REPAIR)
+        && q.chosen_action().is_none()
+}
+
+/// The potential beneficiary of an answered choice, which need not own the question.
+pub(crate) fn advancing_choice_target<'a>(
+    tasks: &'a [Task],
+    q: &ask::Question,
+) -> Option<&'a Task> {
+    match q.chosen_action() {
+        Some(ask::ChoiceAction::ReleaseTask { task, .. }) => {
+            if maintenance_choice_stale(tasks, q) {
+                return None;
+            }
+            tasks.iter().find(|target| target.id == *task)
+        }
         Some(
-            ask::ChoiceAction::Resume { .. } | ask::ChoiceAction::Requeue | ask::ChoiceAction::Done
-        )
-    ) || q.resolution().as_deref() == Some(crate::merge_decision::DISMISS)
+            ask::ChoiceAction::Resume { .. } | ask::ChoiceAction::Requeue | ask::ChoiceAction::Done,
+        ) => task_of_question(tasks, q),
+        None if legacy_repair_answer(q) => task_of_question(tasks, q),
+        _ => None,
+    }
+}
+
+/// Read-only admission for a saved task choice that can end a hold.
+pub(crate) fn task_choice_advances(
+    home: &Path,
+    questions: &Questions,
+    task: &Task,
+    q: &ask::Question,
+) -> bool {
+    if let Some(ask::ChoiceAction::ReleaseTask {
+        task: target,
+        held_at,
+        reason,
+    }) = q.chosen_action()
+    {
+        return target == &task.id
+            && !task.action_applied(&q.id)
+            && release_choice_matches(task, q, *held_at, reason.as_deref())
+            && ask::valid_asset_name(&q.id)
+            && !maintenance_receipt(home, &q.id).exists();
+    }
+
+    if matches!(&q.answer, Some(ask::Answer::Choice(choice)) if choice == crate::merge_decision::DISMISS)
     {
         return false;
     }
+    let mut projected;
+    let mut saved_run = None;
+    let q = if legacy_repair_answer(q) {
+        if task.execution_runs().last() != Some(&q.run) || questions.held_reply(&q.id) {
+            return false;
+        }
+        let Ok(run) = RunState::load_under(&q.run, home) else {
+            return false;
+        };
+        // Use the daemon's legacy upgrade in memory; wait must not save it.
+        projected = q.clone();
+        if !land::upgrade_repair_choice(&mut projected, &run) {
+            return false;
+        }
+        saved_run = Some(run);
+        &projected
+    } else {
+        q
+    };
     matches!(
         decide_action(home, task, q, phrases("en"), |id| {
-            RunState::load_under(id, home)
+            saved_run.map_or_else(|| RunState::load_under(id, home), Ok)
         }),
         ActionDecision::Resume(_) | ActionDecision::Requeue | ActionDecision::Done
     )
@@ -1406,6 +1465,33 @@ pub async fn apply_choice_actions(queue: &Queue, questions: &Questions, home: &P
     apply_task_choice_actions(queue, questions, home);
 }
 
+fn maintenance_choice_stale(tasks: &[Task], q: &ask::Question) -> bool {
+    tasks.iter().any(|task| {
+        (task.id == q.run
+            || task.runs.contains(&q.run)
+            || q.routed_task.as_deref() == Some(&task.id))
+            && task.stale_question(q)
+    })
+}
+
+fn maintenance_receipt(home: &Path, question: &str) -> PathBuf {
+    home.join("choice-actions").join(format!("{question}.json"))
+}
+
+fn release_choice_matches(
+    task: &Task,
+    q: &ask::Question,
+    held_at: Timestamp,
+    reason: Option<&str>,
+) -> bool {
+    task.status == TaskStatus::Held
+        && task.held_at == Some(held_at)
+        && task.hold_reason.as_deref() == reason
+        && task
+            .operator_decided_at
+            .is_none_or(|at| at <= q.answered_at.unwrap_or(q.asked_at))
+}
+
 /// Apply bounded maintenance effects independently of question ownership: a
 /// release watcher need not have a queue task, and a predecessor is another run.
 async fn apply_maintenance_choices(queue: &Queue, questions: &Questions, home: &Path) {
@@ -1426,12 +1512,7 @@ async fn apply_maintenance_choices(queue: &Queue, questions: &Questions, home: &
         if asker_may_still_read(questions, &q, home) || !ask::valid_asset_name(&q.id) {
             continue;
         }
-        if queue.list().iter().any(|task| {
-            (task.id == q.run
-                || task.runs.contains(&q.run)
-                || q.routed_task.as_deref() == Some(&task.id))
-                && task.stale_question(&q)
-        }) {
+        if maintenance_choice_stale(&queue.list(), &q) {
             continue;
         }
         let dir = home.join("choice-actions");
@@ -1449,12 +1530,9 @@ async fn apply_maintenance_choices(queue: &Queue, questions: &Questions, home: &
         if crate::pr_head::try_lock_file(&lock).is_err() {
             continue;
         }
-        let fresh = !home
-            .join("choice-actions")
-            .join(format!("{}.json", q.id))
-            .exists();
+        let receipt = maintenance_receipt(home, &q.id);
+        let fresh = !receipt.exists();
         let result = async {
-            let receipt = dir.join(format!("{}.json", q.id));
             if receipt.exists() {
                 let prior: serde_json::Value = serde_json::from_slice(&std::fs::read(&receipt)?)?;
                 anyhow::ensure!(
@@ -1514,12 +1592,7 @@ async fn apply_maintenance_choices(queue: &Queue, questions: &Questions, home: &
                             task.unblock(&q.id);
                         }
                         anyhow::ensure!(
-                            task.status == TaskStatus::Held
-                                && task.held_at == Some(*held_at)
-                                && task.hold_reason.as_deref() == reason.as_deref()
-                                && task
-                                    .operator_decided_at
-                                    .is_none_or(|at| at <= q.answered_at.unwrap_or(q.asked_at)),
+                            release_choice_matches(&task, &q, *held_at, reason.as_deref()),
                             "task no longer has the hold this question names"
                         );
                         task.release_operator("choice", Some(&q.id));
@@ -1557,10 +1630,7 @@ async fn apply_maintenance_choices(queue: &Queue, questions: &Questions, home: &
         // A foreign resume leaves its issuer held instead of competing beside
         // the execution just started. Other successful maintenance lets the
         // original task retry its normal, guarded path.
-        if home
-            .join("choice-actions")
-            .join(format!("{}.json", q.id))
-            .exists()
+        if receipt.exists()
             && let Some(listed) = task_of_question(&queue.list(), &q)
             && !listed.action_applied(&q.id)
             && let Ok(_claim) = queue.claim(&listed.id)

@@ -197,17 +197,19 @@ impl HoldRecovery {
             .observe_effects_in(&ownership)
             .into_iter()
             .filter_map(|q| {
-                if q.node == crate::triage::NODE || q.node == crate::triage::DEPS_NODE {
-                    return Some(q);
-                }
-                if q.chosen_action().is_some()
-                    && let Some(task) = crate::daemon::task_of_question(&tasks, &q)
+                let triage = q.node == crate::triage::NODE || q.node == crate::triage::DEPS_NODE;
+                if let Some(task) = crate::daemon::advancing_choice_target(&tasks, &q)
                     && task.status == TaskStatus::Held
                     && !task.action_applied(&q.id)
                 {
-                    choices.push((task.id.clone(), q));
+                    if triage {
+                        choices.push((task.id.clone(), q.clone()));
+                    } else {
+                        choices.push((task.id.clone(), q));
+                        return None;
+                    }
                 }
-                None
+                triage.then_some(q)
             });
         let triage = RecoveryIndex::from_scan(queue, &tasks, all);
         Self { triage, choices }
@@ -253,7 +255,7 @@ fn settled(
             || triage().answer_advances(queue, root)
             || queue.root().parent().is_some_and(|home| {
                 observe().choices.iter().any(|(id, q)| {
-                    *id == root.id && crate::daemon::task_choice_advances(home, root, q)
+                    *id == root.id && crate::daemon::task_choice_advances(home, questions, root, q)
                 })
             })
     };
@@ -649,6 +651,105 @@ mod tests {
         home.queue.put(&mut held).unwrap();
         assert_eq!(home.now(&held).await.status, Outcome::Held);
         assert_eq!(home.now(&waiting).await.status, Outcome::Blocked);
+    }
+
+    #[tokio::test]
+    async fn a_maintenance_release_on_another_tasks_question_keeps_the_target_waiting() {
+        for superseded in [false, true] {
+            let home = Home::new();
+            let questions = Questions::at(home.dir.path().join("questions"));
+            let origin = home.task(|_| {});
+            let mut held = home.task(|t| t.hold_manual(Some("later".into())));
+            let waiting = home.task(|t| t.block(vec![held.id.clone()], None));
+            let mut question = Question::new(
+                origin.id.clone(),
+                crate::conduct::NODE.into(),
+                "conductor".into(),
+                "Release the other task?".into(),
+                String::new(),
+                vec!["release".into()],
+            );
+            question.actions.insert(
+                "release".into(),
+                ChoiceAction::ReleaseTask {
+                    task: held.id.clone(),
+                    held_at: held.held_at.unwrap(),
+                    reason: held.hold_reason.clone(),
+                },
+            );
+            questions.put_executable(&mut question).unwrap();
+            assert_eq!(home.now(&held).await.status, Outcome::Held);
+            questions
+                .update(&question.id, |q| q.answer(Answer::Choice("release".into())))
+                .unwrap();
+
+            if superseded {
+                held.hold_manual(Some("changed my mind".into()));
+                home.queue.put(&mut held).unwrap();
+            }
+            let (target, dependent, settled) = if superseded {
+                (Outcome::Held, Outcome::Blocked, TaskStatus::Held)
+            } else {
+                (Outcome::Timeout, Outcome::Timeout, TaskStatus::Queued)
+            };
+            assert_eq!(home.now(&held).await.status, target);
+            assert_eq!(home.now(&waiting).await.status, dependent);
+            assert!(!home.dir.path().join("choice-actions").exists());
+            crate::daemon::apply_choice_actions(&home.queue, &questions, home.dir.path()).await;
+            assert_eq!(home.queue.get(&held.id).unwrap().status, settled);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_legacy_repair_answer_keeps_waiting_without_upgrading_the_record() {
+        let home = Home::new();
+        let questions = Questions::at(home.dir.path().join("questions"));
+        let mut run = crate::land::tests::repair_state(true, false);
+        run.status = RunStatus::Landing;
+        run.driver_exited = true;
+        let held = home.task(|t| {
+            t.link_run(&run.id);
+            t.hold_manual(Some("awaiting repair".into()));
+        });
+        let mut question = Question::new(
+            run.id.clone(),
+            crate::land::APPROVAL_NODE.into(),
+            "land".into(),
+            "Repair the findings?".into(),
+            String::new(),
+            vec![crate::land::REPAIR.into()],
+        );
+        questions.put(&mut question).unwrap();
+        questions
+            .update(&question.id, |q| {
+                q.answer(Answer::Choice(crate::land::REPAIR.into()))
+            })
+            .unwrap();
+        let path = questions.path_of(&question.id);
+        let before = std::fs::read(&path).unwrap();
+        assert!(
+            questions
+                .read_history(&question.id)
+                .unwrap()
+                .actions
+                .is_empty()
+        );
+
+        // The answer cannot resume a run whose approval no longer names it.
+        run.save_under(home.dir.path()).unwrap();
+        assert_eq!(home.now(&held).await.status, Outcome::Held);
+        run.land_approval = Some(crate::run::LandApproval {
+            question: question.id.clone(),
+            head: "current-head".into(),
+        });
+        run.save_under(home.dir.path()).unwrap();
+        assert_eq!(home.now(&held).await.status, Outcome::Timeout);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        crate::daemon::apply_task_choice_actions(&home.queue, &questions, home.dir.path());
+        let queued = home.queue.get(&held.id).unwrap();
+        assert_eq!(queued.status, TaskStatus::Queued);
+        assert_eq!(queued.resume_override.unwrap().pinned_run, Some(run.id));
     }
 
     #[tokio::test]
