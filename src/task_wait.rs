@@ -199,8 +199,13 @@ impl HoldRecovery {
             .filter_map(|q| {
                 let triage = q.node == crate::triage::NODE || q.node == crate::triage::DEPS_NODE;
                 if let Some(task) = crate::daemon::advancing_choice_target(&tasks, &q)
-                    && task.status == TaskStatus::Held
                     && !task.action_applied(&q.id)
+                    && (task.status == TaskStatus::Held
+                        || (task.status == TaskStatus::Blocked
+                            && matches!(
+                                q.chosen_action(),
+                                Some(crate::ask::ChoiceAction::ResumeRun { .. })
+                            )))
                 {
                     if triage {
                         choices.push((task.id.clone(), q.clone()));
@@ -222,16 +227,21 @@ fn stuck(
     questions: &Questions,
     task: &Task,
     inquiries: &[Inquiry],
+    blocked_can_advance: impl Fn(&Task) -> bool,
     root_can_advance: impl Fn(&Task) -> bool,
 ) -> bool {
     let inventory = Inventory::load_for(queue, questions, task);
-    let roots = inventory.stuck_roots_with(task, |id| {
-        inquiries
-            .iter()
-            .find(|inquiry| inquiry.id == id)
-            .and_then(|inquiry| inquiry.decision.as_ref())
-            .is_some_and(|decision| decision.fences_source())
-    });
+    let roots = inventory.stuck_roots_with(
+        task,
+        |id| {
+            inquiries
+                .iter()
+                .find(|inquiry| inquiry.id == id)
+                .and_then(|inquiry| inquiry.decision.as_ref())
+                .is_some_and(|decision| decision.fences_source())
+        },
+        blocked_can_advance,
+    );
     !roots.is_empty()
         && !roots
             .iter()
@@ -249,21 +259,33 @@ fn settled(
 ) -> Option<Outcome> {
     let recovery = OnceCell::new();
     let observe = || recovery.get_or_init(|| HoldRecovery::observe(queue, questions));
+    let choice_advances = |target: &Task| {
+        queue.root().parent().is_some_and(|home| {
+            observe().choices.iter().any(|(id, q)| {
+                *id == target.id && crate::daemon::task_choice_advances(home, questions, target, q)
+            })
+        })
+    };
     let root_can_advance = |root: &Task| {
         let triage = || &observe().triage;
         (root.status == TaskStatus::Held && crate::triage::magi_retries(queue, root, now, triage))
             || triage().answer_advances(queue, root)
-            || queue.root().parent().is_some_and(|home| {
-                observe().choices.iter().any(|(id, q)| {
-                    *id == root.id && crate::daemon::task_choice_advances(home, questions, root, q)
-                })
-            })
+            || choice_advances(root)
     };
     match task.status {
         TaskStatus::Done => Some(Outcome::Done),
         TaskStatus::Held if !root_can_advance(task) => Some(Outcome::Held),
         _ if !decisions.is_empty() => Some(Outcome::Decision),
-        TaskStatus::Blocked if stuck(queue, questions, task, inquiries, root_can_advance) => {
+        TaskStatus::Blocked
+            if stuck(
+                queue,
+                questions,
+                task,
+                inquiries,
+                choice_advances,
+                root_can_advance,
+            ) =>
+        {
             Some(Outcome::Blocked)
         }
         // `Failed` and `Parked` are runnable: the loop tries them again.
@@ -424,6 +446,58 @@ mod tests {
         task.auto_recovery.as_mut().expect("noted").streak = LOOP_LIMIT;
         home.queue.put(&mut task).unwrap();
         assert_eq!(home.now(&task).await.status, Outcome::Held);
+    }
+
+    #[tokio::test]
+    async fn a_disk_hold_with_a_settled_unrelated_approval_needs_the_owner() {
+        let home = Home::new();
+        let questions = Questions::at(home.dir.path().join("questions"));
+        let mut run = crate::run::RunState::new(
+            home.dir.path().join("repo"),
+            "main".into(),
+            "base".into(),
+            "work".into(),
+            crate::config::Config::default(),
+        );
+        run.status = RunStatus::Blocked;
+        run.driver_exited = true;
+        run.save_under(home.dir.path()).unwrap();
+        let task = home.task(|t| {
+            t.link_run(&run.id);
+            t.hold_machine(Some("not enough disk space".into()));
+            t.mark_disk_capacity();
+        });
+        assert_eq!(home.now(&task).await.status, Outcome::Timeout);
+
+        let mut question = Question::new(
+            run.id,
+            "review".into(),
+            "review-1".into(),
+            "Accept the result?".into(),
+            String::new(),
+            vec!["accept".into()],
+        );
+        questions.put(&mut question).unwrap();
+        questions
+            .update(&question.id, |q| q.answer(Answer::Choice("accept".into())))
+            .unwrap();
+        Outbox::at(home.dir.path())
+            .update_decision(&question.id, |d| d.settle_legacy("No effect applied"))
+            .unwrap();
+
+        let path = questions.path_of(&question.id);
+        let before = std::fs::read(&path).unwrap();
+        assert!(
+            questions
+                .get_for_effects(&question.id)
+                .unwrap()
+                .status
+                .open()
+        );
+        let report = home.now(&task).await;
+        assert_eq!(report.status, Outcome::Held);
+        assert!(report.decisions.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
     #[tokio::test]
@@ -657,6 +731,64 @@ mod tests {
             assert_eq!(home.now(&held).await.status, Outcome::Held);
             assert_eq!(home.now(&waiting).await.status, Outcome::Blocked);
         }
+    }
+
+    #[tokio::test]
+    async fn a_saved_maintenance_resume_keeps_a_blocked_task_and_its_dependent_waiting() {
+        let home = Home::new();
+        let questions = Questions::at(home.dir.path().join("questions"));
+        let origin = home.task(|_| {});
+        let dependency = home.task(|t| t.hold_manual(Some("later".into())));
+        let mut run = crate::run::RunState::new(
+            home.dir.path().join("repo"),
+            "main".into(),
+            "base".into(),
+            "work".into(),
+            crate::config::Config::default(),
+        );
+        run.status = RunStatus::Blocked;
+        run.driver_exited = true;
+        run.config.graph.review_rounds = 0;
+        run.save_under(home.dir.path()).unwrap();
+        let blocked = home.task(|t| {
+            t.link_run(&run.id);
+            t.block(vec![dependency.id.clone()], None);
+        });
+        let waiting = home.task(|t| t.block(vec![blocked.id.clone()], None));
+        let mut question = Question::new(
+            origin.id,
+            "review".into(),
+            "review-1".into(),
+            "Continue?".into(),
+            String::new(),
+            vec!["resume".into()],
+        );
+        question.actions.insert(
+            "resume".into(),
+            ChoiceAction::ResumeRun {
+                run: run.id.clone(),
+            },
+        );
+        questions.put(&mut question).unwrap();
+        assert_eq!(home.now(&blocked).await.status, Outcome::Blocked);
+        assert_eq!(home.now(&waiting).await.status, Outcome::Blocked);
+
+        questions
+            .update(&question.id, |q| q.answer(Answer::Choice("resume".into())))
+            .unwrap();
+        assert_eq!(home.now(&blocked).await.status, Outcome::Timeout);
+        assert_eq!(home.now(&waiting).await.status, Outcome::Timeout);
+        assert_eq!(
+            home.queue.get(&blocked.id).unwrap().blocked_by,
+            [dependency.id]
+        );
+        assert!(!home.dir.path().join("choice-actions").exists());
+
+        crate::daemon::apply_choice_actions(&home.queue, &questions, home.dir.path()).await;
+        let queued = home.queue.get(&blocked.id).unwrap();
+        assert_eq!(queued.status, TaskStatus::Queued);
+        assert!(queued.blocked_by.is_empty());
+        assert_eq!(queued.resume_override.unwrap().pinned_run, Some(run.id));
     }
 
     #[tokio::test]

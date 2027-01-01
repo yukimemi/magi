@@ -398,6 +398,7 @@ impl Inventory {
         path: &mut Vec<String>,
         memo: &mut BTreeMap<String, Roots>,
         question_stuck: &impl Fn(&str) -> bool,
+        task_advances: &impl Fn(&Task) -> bool,
     ) -> (Roots, bool) {
         if let Some(v) = memo.get(id) {
             return (v.clone(), false);
@@ -405,6 +406,10 @@ impl Inventory {
         let Some(task) = self.tasks.get(id) else {
             return (None, false);
         };
+        if task_advances(task) {
+            memo.insert(id.to_owned(), None);
+            return (None, false);
+        }
         path.push(id.to_owned());
         let mut roots = BTreeSet::new();
         let mut moving = false;
@@ -425,7 +430,8 @@ impl Inventory {
                             }
                             cyclic = true;
                         } else {
-                            let (sub, c) = self.walk(&t.id, path, memo, question_stuck);
+                            let (sub, c) =
+                                self.walk(&t.id, path, memo, question_stuck, task_advances);
                             cyclic |= c;
                             match sub {
                                 Some(r) => roots.extend(r),
@@ -463,7 +469,7 @@ impl Inventory {
             if t.status != TaskStatus::Blocked {
                 continue;
             }
-            let (verdict, _) = self.walk(id, &mut Vec::new(), &mut memo, &|_| false);
+            let (verdict, _) = self.walk(id, &mut Vec::new(), &mut memo, &|_| false, &|_| false);
             if let Some(roots) = verdict {
                 out.insert(id.clone(), roots);
             }
@@ -473,14 +479,15 @@ impl Inventory {
 
     /// The roots `task` is frozen behind; empty when it is not stuck.
     pub fn stuck_roots(&self, task: &Task) -> BTreeSet<String> {
-        self.stuck_roots_with(task, |_| false)
+        self.stuck_roots_with(task, |_| false, |_| false)
     }
 
-    /// Also recognize questions whose consumer has been permanently fenced.
+    /// Also recognize fenced questions and tasks with automatic recovery pending.
     pub(crate) fn stuck_roots_with(
         &self,
         task: &Task,
         question_stuck: impl Fn(&str) -> bool,
+        task_advances: impl Fn(&Task) -> bool,
     ) -> BTreeSet<String> {
         if task.status != TaskStatus::Blocked {
             return BTreeSet::new();
@@ -490,6 +497,7 @@ impl Inventory {
             &mut Vec::new(),
             &mut BTreeMap::new(),
             &question_stuck,
+            &task_advances,
         )
         .0
         .unwrap_or_default()

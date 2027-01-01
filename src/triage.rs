@@ -716,7 +716,7 @@ pub(crate) fn magi_retries<'a>(
     }
     let home = queue.root().parent().unwrap_or(Path::new(""));
     if disk_wait_known(task, home) {
-        return true;
+        return check_disk_decisions(queue, task, home).is_ok();
     }
     if known_isolated_cache_wait(task, home)
         || shared_cache_wait(task, home)
@@ -1770,6 +1770,117 @@ fn refresh_disk_notices(home: &Path, task: &Task) {
     }
 }
 
+fn disk_resume_candidate<'a>(
+    task: &Task,
+    all: &'a [Question],
+    outbox: &crate::task_inquiry::Outbox,
+) -> anyhow::Result<Option<&'a Question>> {
+    let mut pending = all.iter().filter(|q| {
+        // Legacy task/run aliases are blockers, never supersession proof.
+        (!q.run.is_empty()
+            && std::iter::once(task.id.as_str())
+                .chain(task.execution_runs().iter().map(String::as_str))
+                .any(|id| id == q.run || id.starts_with(&q.run) || id.ends_with(&q.run)))
+            && (q.status.open()
+                || ((q.node == NODE || q.node == DEPS_NODE)
+                    && (awaiting_task_chat(q, task)
+                        || (q.status == QuestionStatus::Answered && !already_applied(task, q)))))
+    });
+    let candidate = pending.next();
+    anyhow::ensure!(pending.next().is_none(), "multiple decisions remain");
+    if let Some(q) = candidate {
+        anyhow::ensure!(untouched_disk_question(q, task), "owner decision remains");
+    }
+    for inquiry in outbox.pending()? {
+        if inquiry.task == task.id && inquiry.decision.is_some() {
+            anyhow::ensure!(
+                candidate.is_some_and(|q| q.id == inquiry.id),
+                "unrelated decision remains"
+            );
+        }
+    }
+    Ok(candidate)
+}
+
+fn disk_source_inquiry(
+    outbox: &crate::task_inquiry::Outbox,
+    q: &Question,
+) -> anyhow::Result<Option<crate::task_inquiry::Inquiry>> {
+    match outbox.get(&q.id) {
+        Ok(inquiry) => Ok(Some(inquiry)),
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            anyhow::ensure!(
+                q.routed_chat.is_none(),
+                "delivered inquiry is missing; owner reconciliation required"
+            );
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn check_disk_inquiry_binding(
+    inquiry: &crate::task_inquiry::Inquiry,
+    q: &Question,
+    task: &Task,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        inquiry.task == task.id
+            && inquiry.repo == task.repo
+            && inquiry.source == format!("{}:{}:{}", NODE, SEAT, task.id)
+            && q.routed_chat
+                .as_ref()
+                .is_none_or(|chat| inquiry.delivered_to.as_ref() == Some(chat)),
+        "inquiry binding changed"
+    );
+    Ok(())
+}
+
+/// Whether the monitor can supersede this decision. An earlier monitor pass
+/// may have recorded supersession but not yet abandoned the source.
+fn disk_decision_needs_settlement(d: &crate::task_decision::Decision) -> anyhow::Result<bool> {
+    use crate::task_decision::Status;
+    if d.status == Status::Resolved {
+        anyhow::ensure!(
+            d.request.is_none()
+                && d.history
+                    .last()
+                    .is_some_and(|e| e.evidence == DISK_SUPERSEDED),
+            "decision already settled by owner"
+        );
+        return Ok(false);
+    }
+    anyhow::ensure!(
+        d.status == Status::AwaitingOwner && d.request.is_none() && d.source_answer_at.is_none(),
+        "owner request remains"
+    );
+    Ok(true)
+}
+
+fn check_disk_decisions(queue: &Queue, task: &Task, home: &Path) -> anyhow::Result<()> {
+    let questions = Questions::at(home.join("questions"));
+    let ownership = crate::task_chat::InquiryOwnership::from_tasks(&queue.list());
+    let all = questions.observe_effects_in(&ownership);
+    let outbox = crate::task_inquiry::Outbox::at(home);
+    if let Some(q) = disk_resume_candidate(task, &all, &outbox)? {
+        let source = questions.read_history(&q.id)?;
+        anyhow::ensure!(untouched_disk_question(&source, task), "question changed");
+        if let Some(inquiry) = disk_source_inquiry(&outbox, &source)? {
+            check_disk_inquiry_binding(&inquiry, &source, task)?;
+            let decision = inquiry
+                .decision
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("missing disk decision"))?;
+            disk_decision_needs_settlement(decision)?;
+        }
+    }
+    Ok(())
+}
+
 /// All source changes use the question lock; native decisions additionally use
 /// their execution claim. Abandonment precedes requeue, so interrupted writes
 /// leave a held task that the next pass can safely finish, never fake consent.
@@ -1810,84 +1921,24 @@ fn resume_disk_task(
     };
     let outbox = crate::task_inquiry::Outbox::at(home);
     let all = questions.list_for_effects_in(ownership);
-    let pending: Vec<_> = all
-        .iter()
-        .filter(|q| {
-            // Legacy task/run aliases are blockers, never supersession proof.
-            (!q.run.is_empty()
-                && std::iter::once(task.id.as_str())
-                    .chain(task.execution_runs().iter().map(String::as_str))
-                    .any(|id| id == q.run || id.starts_with(&q.run) || id.ends_with(&q.run)))
-                && (q.status.open()
-                    || ((q.node == NODE || q.node == DEPS_NODE)
-                        && (awaiting_task_chat(q, task)
-                            || (q.status == QuestionStatus::Answered
-                                && !already_applied(task, q)))))
-        })
-        .collect();
-    // Multiple questions or any different approval requires owner resolution.
-    anyhow::ensure!(pending.len() <= 1, "multiple decisions remain");
-    let candidate = pending.first().copied();
-    if let Some(q) = candidate {
-        anyhow::ensure!(untouched_disk_question(q, task), "owner decision remains");
-    }
-    for inquiry in outbox.pending()? {
-        if inquiry.task == task.id && inquiry.decision.is_some() {
-            anyhow::ensure!(
-                candidate.is_some_and(|q| q.id == inquiry.id),
-                "unrelated decision remains"
-            );
-        }
-    }
+    let candidate = disk_resume_candidate(task, &all, &outbox)?;
     if let Some(q) = candidate {
         let _execution = outbox.execution_claim(&q.id)?;
         questions.update_in(&q.id, ownership, |current| {
             anyhow::ensure!(untouched_disk_question(current, task), "question changed");
-            let inquiry = match outbox.get(&q.id) {
-                Ok(inquiry) => inquiry,
-                Err(error)
-                    if error
-                        .downcast_ref::<std::io::Error>()
-                        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
-                {
-                    anyhow::ensure!(
-                        current.routed_chat.is_none(),
-                        "delivered inquiry is missing; owner reconciliation required"
-                    );
-                    // Persist a no-effect native receipt even if delivery has
-                    // not run yet. A concurrent producer replay preserves it.
-                    outbox.enqueue(crate::task_chat::live_record(home, task, current))?
-                }
-                Err(error) => return Err(error),
+            let inquiry = match disk_source_inquiry(&outbox, current)? {
+                Some(inquiry) => inquiry,
+                // Persist a no-effect native receipt even if delivery has
+                // not run yet. A concurrent producer replay preserves it.
+                None => outbox.enqueue(crate::task_chat::live_record(home, task, current))?,
             };
-            anyhow::ensure!(
-                inquiry.task == task.id
-                    && inquiry.repo == task.repo
-                    && inquiry.source == format!("{}:{}:{}", NODE, SEAT, task.id)
-                    && current
-                        .routed_chat
-                        .as_ref()
-                        .is_none_or(|chat| inquiry.delivered_to.as_ref() == Some(chat)),
-                "inquiry binding changed"
-            );
+            check_disk_inquiry_binding(&inquiry, current, task)?;
             outbox.update_decision(&q.id, |d| {
-                if d.status == crate::task_decision::Status::Resolved {
-                    anyhow::ensure!(
-                        d.request.is_none()
-                            && d.history
-                                .last()
-                                .is_some_and(|e| e.evidence == DISK_SUPERSEDED),
-                        "decision already settled by owner"
-                    );
-                    return Ok(false);
+                if disk_decision_needs_settlement(d)? {
+                    d.settle(DISK_SUPERSEDED)
+                } else {
+                    Ok(false)
                 }
-                anyhow::ensure!(
-                    d.status == crate::task_decision::Status::AwaitingOwner
-                        && d.request.is_none()
-                        && d.source_answer_at.is_none(),
-                    "owner request remains"
-                );
-                d.settle(DISK_SUPERSEDED)
             })?;
             current.abandon(DISK_SUPERSEDED);
             Ok(())
@@ -2434,6 +2485,7 @@ mod tests {
                 );
             }
             let start = Timestamp::now();
+            assert!(magi_retries(&queue, &t, start, || panic!("disk policy")));
             for seconds in [0, 60, 120] {
                 assert!(
                     run_once_with_probe(
