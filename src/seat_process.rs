@@ -400,7 +400,7 @@ fn stop(child: &mut Child, group: Option<u32>, owner: Option<&std::ffi::OsStr>) 
 }
 
 #[cfg(all(test, windows))]
-mod windows_tests;
+pub(crate) mod windows_tests;
 
 #[cfg(all(test, unix))]
 mod tests {

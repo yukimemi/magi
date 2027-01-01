@@ -144,15 +144,6 @@ pub(crate) fn detached_flags() -> std::io::Result<u32> {
 pub struct Containment(Handle);
 // Jobs have no thread affinity; the owned handle moves to the cleanup thread.
 unsafe impl Send for Containment {}
-#[cfg(test)]
-thread_local! {
-    static DENY_ASSIGNMENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-#[cfg(test)]
-pub(crate) fn deny_next_assignment() {
-    DENY_ASSIGNMENT.set(true);
-}
 
 fn api_error(api: &str) -> std::io::Error {
     let cause = std::io::Error::last_os_error();
@@ -169,10 +160,6 @@ impl Containment {
             let job = Self(handle);
             let mut limits = ExtendedLimits::default();
             limits.basic.flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-            #[cfg(test)]
-            if DENY_ASSIGNMENT.replace(false) {
-                limits.basic.flags |= 8; // JOB_OBJECT_LIMIT_ACTIVE_PROCESS (limit zero)
-            }
             if SetInformationJobObject(
                 handle,
                 9,
@@ -382,13 +369,21 @@ impl WriterJob {
         scope: Option<crate::writer_intent::WriterScope<'_>>,
     ) -> std::io::Result<(tokio::process::Child, Self)> {
         let owner = Self::prepare(scope)?;
+        let child = owner.start_async(command)?;
+        Ok((child, owner))
+    }
+
+    fn start_async(
+        &self,
+        command: &mut tokio::process::Command,
+    ) -> std::io::Result<tokio::process::Child> {
         Self::compiler_environment(command.as_std_mut());
         let mut child = command.creation_flags(0x0800_0004).spawn()?;
         let assigned = child
             .raw_handle()
             .zip(child.id())
             .ok_or_else(|| std::io::Error::other("missing suspended writer process handle or PID"))
-            .and_then(|(handle, pid)| owner.job.assign_and_resume(handle, pid));
+            .and_then(|(handle, pid)| self.job.assign_and_resume(handle, pid));
         if let Err(error) = assigned {
             // Assignment denial can itself terminate the process (for example
             // the enclosing Job's active-process limit). Keep its cause.
@@ -398,7 +393,7 @@ impl WriterJob {
             }
             return Err(error);
         }
-        Ok((child, owner))
+        Ok(child)
     }
 
     pub(crate) fn spawn_sync(
@@ -447,5 +442,55 @@ impl Drop for Containment {
         unsafe {
             CloseHandle(self.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::seat_process::windows_tests::{helper, live_tool};
+
+    #[tokio::test]
+    async fn assignment_denial_never_executes_the_suspended_child() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let owner = WriterJob::prepare(None).unwrap();
+        let limits = ExtendedLimits {
+            basic: BasicLimits {
+                flags: 0x2000 | 8, // KILL_ON_JOB_CLOSE | ACTIVE_PROCESS
+                active_processes: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_ne!(
+            unsafe {
+                SetInformationJobObject(
+                    owner.job.0,
+                    9,
+                    std::ptr::from_ref(&limits).cast(),
+                    std::mem::size_of::<ExtendedLimits>() as u32,
+                )
+            },
+            0,
+            "{}",
+            api_error("set Job active-process limit")
+        );
+
+        let mut member = owner.start_async(&mut helper(root, "tool").into()).unwrap();
+        let _member = live_tool(root);
+        let error = owner
+            .start_async(&mut helper(root, "denied").into())
+            .expect_err("Job accepted a second active process");
+        assert!(
+            error.to_string().contains("AssignProcessToJobObject"),
+            "{error}"
+        );
+        assert!(!root.join("ran").exists(), "the rejected writer executed");
+        assert!(
+            member.try_wait().unwrap().is_none(),
+            "assignment failure killed the existing writer"
+        );
+        owner.finish();
     }
 }

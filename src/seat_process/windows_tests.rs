@@ -21,7 +21,7 @@ unsafe extern "system" {
     fn WaitForSingleObject(object: RawHandle, millis: u32) -> u32;
 }
 
-fn helper(root: &Path, role: &str) -> Command {
+pub(crate) fn helper(root: &Path, role: &str) -> Command {
     let mut cmd = Command::new(std::env::current_exe().unwrap());
     cmd.args(["--exact", "seat_process::windows_tests::writer_helper"])
         .env(ROOT, root)
@@ -30,7 +30,7 @@ fn helper(root: &Path, role: &str) -> Command {
 }
 
 // Hold the actual process handle across cleanup, not a PID that might be reused.
-fn live_tool(root: &Path) -> OwnedHandle {
+pub(crate) fn live_tool(root: &Path) -> OwnedHandle {
     let deadline = Instant::now() + LIMIT;
     let path = root.join("tool.pid");
     while !path.exists() {
@@ -46,7 +46,7 @@ fn live_tool(root: &Path) -> OwnedHandle {
     handle
 }
 
-fn wait_status(handle: &OwnedHandle, millis: u32) -> u32 {
+pub(crate) fn wait_status(handle: &OwnedHandle, millis: u32) -> u32 {
     // SAFETY: the borrowed process handle remains valid throughout the wait.
     unsafe { WaitForSingleObject(handle.as_raw_handle(), millis) }
 }
@@ -106,6 +106,26 @@ fn writer_helper() {
             let _entered = runtime.enter();
             let _running = launch(&root, "orphan");
             std::thread::sleep(LIMIT * 3);
+        }
+        "nested-owner" => {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let inner = root.join("inner");
+                fs::create_dir(&inner).unwrap();
+                let mut running = launch(&inner, "orphan");
+                let stop = tokio::time::timeout(LIMIT, async {
+                    while !root.join("stop-inner").exists() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                });
+                stop.await.unwrap();
+                running.finish().await;
+                fs::create_dir(root.join("inner-finished")).unwrap();
+                tokio::time::sleep(LIMIT * 3).await;
+            });
         }
         "orphan" => {
             assert_eq!(intent(&root).1, "pending");
@@ -195,28 +215,35 @@ async fn timeout_drops_waiter_but_unlocks_only_after_tree_stops() {
 }
 
 #[tokio::test]
-async fn assignment_denial_never_executes_the_suspended_child() {
+async fn nested_job_can_finish_without_killing_its_outer_writer() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    let worktree = root.join("worktree");
-    fs::create_dir(&worktree).unwrap();
-    crate::win_job::deny_next_assignment();
-    let err = Running::spawn_operation(
-        helper(root, "denied").into(),
-        None,
-        vec![],
-        Some(WriterScope {
-            run_dir: root,
-            worktree: &worktree,
-        }),
-    )
-    .err()
-    .expect("assignment should fail");
+    let inner = root.join("inner");
+    let mut outer = launch(root, "nested-owner");
+    let tool = live_tool(&inner);
+    assert_eq!(intent(&inner).1, "pending");
+    assert!(OutputLease::pre_clean(&inner).is_err());
+
+    fs::create_dir(root.join("stop-inner")).unwrap();
+    tokio::time::timeout(LIMIT, async {
+        while !root.join("inner-finished").exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("inner Job did not finish");
+
+    assert_eq!(wait_status(&tool, 0), 0);
+    assert_eq!(intent(&inner).1, "complete");
+    assert!(OutputLease::pre_clean(&inner).is_ok());
     assert!(
-        err.to_string().contains("AssignProcessToJobObject"),
-        "{err}"
+        outer.child().try_wait().unwrap().is_none(),
+        "inner cleanup killed the outer writer"
     );
-    assert!(!root.join("ran").exists());
+    assert_eq!(intent(root).1, "pending");
+    assert!(OutputLease::pre_clean(root).is_err());
+    tokio::time::timeout(LIMIT, outer.finish()).await.unwrap();
+    assert_eq!(intent(root).1, "complete");
 }
 
 #[tokio::test]

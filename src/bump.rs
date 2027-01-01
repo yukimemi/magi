@@ -2750,35 +2750,99 @@ async fn write_release_files(state: &RunState, worktree: &Path, version: &str) -
         )
         .await;
     }
-    sync_lockfile(&state.dir(), worktree, state.config.cache_dir().as_deref()).await
+    sync_lockfile(state, worktree).await
 }
 
 /// Run `cargo build` so `Cargo.lock` follows the version bump, the same step
 /// `AGENTS.md`'s hand-driven release recipe calls for.
 ///
-/// Not exercised by a test: it is the one step in this module that runs the
-/// real `cargo`, which the constraints on this change rule out doing from a
-/// test (no network, no writing outside a throwaway worktree the test itself
-/// does not have).
-async fn sync_lockfile(run_dir: &Path, worktree: &Path, cache_dir: Option<&Path>) -> Result<()> {
+/// The Windows lease test runs a process fixture in place of real Cargo.
+async fn sync_lockfile(state: &RunState, worktree: &Path) -> Result<()> {
+    use std::process::Stdio;
+
+    let cache_dir = state.config.cache_dir();
     let mut cmd = tokio::process::Command::new("cargo");
-    cmd.arg("build").current_dir(worktree).quiet();
+    cmd.arg("build")
+        .current_dir(worktree)
+        .quiet()
+        .stdin(Stdio::null());
     crate::incremental::configure(&mut cmd, worktree)?;
-    if let Some(dir) = cache_dir {
+    if let Some(dir) = &cache_dir {
         cmd.env("CARGO_TARGET_DIR", dir);
     }
-    let scope = crate::writer_intent::WriterScope { run_dir, worktree };
-    let out =
-        crate::writer_process::async_output(cmd.stdin(std::process::Stdio::null()), Some(scope))
+    let run_dir = state.dir();
+    let scope = crate::writer_intent::WriterScope {
+        run_dir: &run_dir,
+        worktree,
+    };
+    #[cfg(not(windows))]
+    let (status, stderr) = {
+        let out = crate::writer_process::async_output(&mut cmd, Some(scope))
             .await
             .context("spawn cargo build")?;
-    if !out.status.success() {
+        (out.status, out.stderr)
+    };
+    #[cfg(windows)]
+    let (status, stderr) = sync_lockfile_output(state, cmd, cache_dir.as_deref(), scope).await?;
+    if !status.success() {
         bail!(
             "cargo build failed while syncing Cargo.lock: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            String::from_utf8_lossy(&stderr).trim()
         );
     }
     Ok(())
+}
+
+#[cfg(windows)]
+async fn sync_lockfile_output(
+    state: &RunState,
+    mut cmd: tokio::process::Command,
+    cache_dir: Option<&Path>,
+    scope: crate::writer_intent::WriterScope<'_>,
+) -> Result<(std::process::ExitStatus, Vec<u8>)> {
+    use crate::retention::OutputLease;
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt as _;
+
+    let worktree = scope.worktree;
+    let mut outputs: Vec<_> = OutputLease::borrow(worktree)?.into_iter().collect();
+    let _cache = if let Some(dir) = cache_dir {
+        let dir = worktree.join(dir);
+        let home = run::home();
+        let head = git::rev_parse(worktree, "HEAD").await?;
+        let owner =
+            crate::cache::Owner::here(&state.id, "release-bump", "lockfile", worktree, &head);
+        let wait = crate::repo_lock::WaitPolicy::current();
+        let guard = crate::cache::wait_for_unless(
+            &home,
+            &dir,
+            &owner,
+            Duration::from_secs(state.config.graph.timeout_resource_wait),
+            Duration::from_secs(1),
+            &|| wait.cancelled(),
+        )
+        .await?
+        .context("the wait for the build cache was cancelled")?;
+        outputs.push(OutputLease::cache(&home, &dir, false)?);
+        crate::cache::invalidate_identity(&home, &dir);
+        Some(guard)
+    } else {
+        None
+    };
+    // Running owns both output leases even if this future is cancelled.
+    cmd.stdout(Stdio::null()).stderr(Stdio::piped());
+    let mut running = crate::seat_process::Running::spawn_build(cmd, None, outputs, Some(scope))
+        .context("spawn cargo build")?;
+    let mut pipe = running.child().stderr.take().expect("piped Cargo stderr");
+    let mut stderr = Vec::new();
+    let wait = async {
+        let status = running.child().wait().await;
+        running.finish().await;
+        status
+    };
+    let (status, read) = tokio::join!(wait, pipe.read_to_end(&mut stderr));
+    read.context("read cargo build stderr")?;
+    Ok((status.context("wait for cargo build")?, stderr))
 }
 
 /// Title and body of a release bump pull request. Fixed English whatever
@@ -3069,6 +3133,70 @@ mod tests {
                 assert!(store.all().is_empty());
             }
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn shared_lockfile_build_keeps_both_output_leases_until_job_cleanup() {
+        use crate::retention::{OutputLease, OutputsInUse};
+        use crate::seat_process::windows_tests::{helper, live_tool, wait_status};
+
+        let (_dir, repo) = origin_with(&[("src.txt", "test\n")]).await;
+        let root = tempfile::tempdir().unwrap();
+        let worktree = root.path().join("worktree");
+        git::worktree_add_detached(&repo, &worktree, "HEAD")
+            .await
+            .unwrap();
+        let cache = root.path().join("cache");
+        let home = run::home();
+
+        let state = winner_state(&repo, "main");
+        let build = tokio::spawn({
+            let root = root.path().to_owned();
+            let worktree = worktree.clone();
+            let cache = cache.clone();
+            async move {
+                sync_lockfile_output(
+                    &state,
+                    helper(&root, "tool").into(),
+                    Some(&cache),
+                    crate::writer_intent::WriterScope {
+                        run_dir: &root,
+                        worktree: &worktree,
+                    },
+                )
+                .await
+            }
+        });
+        let tool = tokio::task::spawn_blocking({
+            let root = root.path().to_owned();
+            move || live_tool(&root)
+        })
+        .await
+        .unwrap();
+        for probe in [
+            OutputLease::take(&worktree, true),
+            OutputLease::cache(&home, &cache, true),
+        ] {
+            assert!(probe.err().unwrap().is::<OutputsInUse>());
+        }
+
+        build.abort();
+        assert!(build.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let (Ok(_worktree), Ok(_cache)) = (
+                    OutputLease::take(&worktree, true),
+                    OutputLease::cache(&home, &cache, true),
+                ) {
+                    assert_eq!(wait_status(&tool, 0), 0, "writer survived lease handoff");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("Job cleanup did not release both outputs");
     }
 
     #[tokio::test]

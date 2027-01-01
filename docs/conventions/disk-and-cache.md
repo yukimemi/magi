@@ -398,9 +398,11 @@ the actual guard to seat invocations. Direct writing invocations acquire
 their own lease before exporting the cache path; contention or unreadable
 ownership means no shared cache, not an unmanaged write. Both paths invalidate
 source identity before spawning, and retain the cache output lease through
-descendant cleanup. In isolated mode, never lease the configured shared
-path: `build_target` gives each linked-checkout generation its own target and
-leases that actual path, with source freshness and maintenance exclusion.
+descendant cleanup. On Windows, the release bump's shared-cache lockfile
+build holds both the worktree and cache output leases until its Job is empty.
+In isolated mode, never lease the configured shared path: `build_target` gives
+each linked-checkout generation its own target and leases that actual path,
+with source freshness and maintenance exclusion.
 Publish the Git admin anchor only after the target ownership proof is complete.
 Editing seats and managed commands in the checkout use that target; read-only
 agent seats get no target write grant. Launcher-run setup still uses the
