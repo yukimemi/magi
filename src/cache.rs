@@ -976,7 +976,7 @@ fn refresh_stale_packages(
     }
     // The worktree owns the refresh even when Cargo is launched in a
     // nested package and the cleaned artifacts live in a shared target.
-    let owner = crate::writer_intent::resolve(worktree)?;
+    let owner = crate::writer_intent::resolve(worktree);
     let scope = owner.as_ref().map(|s| s.scope());
     let mut all = Vec::new();
     let mut failed = Vec::new();

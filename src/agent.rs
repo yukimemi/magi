@@ -834,7 +834,7 @@ async fn invoke_on_heap(
     let owned = if graph_run {
         None
     } else {
-        crate::writer_intent::resolve(inv.cwd)?
+        crate::writer_intent::resolve(inv.cwd)
     };
     let scope = owned
         .as_ref()

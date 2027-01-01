@@ -74,9 +74,9 @@ pub(crate) async fn async_output(
         use std::process::Stdio;
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         let (child, job) = crate::win_job::WriterJob::spawn_async(cmd, scope)?;
-        crate::proc::AsyncHelper::from_writer(child, job)
-            .wait_with_output()
-            .await
+        // Every launcher Git call awaits this. Keep the concurrent drain off
+        // the caller's future so deep graph futures do not grow per call site.
+        Box::pin(crate::proc::AsyncHelper::from_writer(child, job).wait_with_output()).await
     }
     #[cfg(not(windows))]
     {

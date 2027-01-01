@@ -50,23 +50,36 @@ independent workers in a writer Job. A command may have
 exited while its tool still owns stdout, a PDB, or a Cargo output. Drain its
 pipes concurrently, wait for the command, then stop the Job and confirm zero
 active processes before returning its leases. The run's `writer-intents/`
-contains one versioned record per managed operation; absence, an unreadable
-record, an unknown version, or a pending record is not proof of completion.
+holds one versioned record per unfinished managed operation; absence, an
+unreadable record, an unknown version, or a pending record is not proof of
+completion. A completing operation folds every complete record into
+`completed.json` (one entry per checkout identity, `not_proven` sticky) and
+only then deletes those records; pending, unreadable and unknown records stay.
 These records do not enable retention on Windows.
+
+Only operations that can write a managed checkout carry an intent.
+Inspection Git and gh commands (`proc::access`: status, diff, log, show,
+rev-parse, `config --get`, `gh pr view`, a GET `gh api`, ...) run in a Job
+with no owner lookup and no intent. An owner that cannot be resolved, or a
+`git worktree` shape that names no destination, never blocks the command: it
+runs in a Job without an intent, and a checkout without a record is unproven.
 
 Keep long-lived services outside the writer path. Use the scheduler to launch
 independent workers, and the installed CLI or the web upgrade path for updates.
-MSVC PDB servers use a private endpoint per operation. Windows writer Jobs
-preserve Cargo's configured compiler wrappers. To use a shared sccache, start
-the daemon independently with storage outside managed checkouts, then set
-`SCCACHE_CLIENT_SIDE=1` and point `SCCACHE_SERVER_PORT` at that daemon (default
-4226). Each Job connects through a private loopback listener that forwards
-only sccache storage and statistics reads/updates, not compile or shutdown
-requests. Older clients and configurations that fall back to daemon-side
-compilation fail rather than sending a compile to the shared service. Without
-client-side opt-in there is no route to the shared daemon. Do not override the
-managed port inside commands or delegate checkout output writes to another
-service: Jobs cover descendants, not arbitrary work submitted over IPC.
+MSVC PDB servers use a private endpoint per operation. Compiler wrappers and
+sccache settings are left exactly as the operator configured them. A compiler
+server can write outputs from outside the Job, so an intent whose command may
+use one records `containment: "not_proven"` with its reasons
+(`writer_intent::unproven_reasons`): a non-empty `RUSTC_WRAPPER`,
+`RUSTC_WORKSPACE_WRAPPER`, `CARGO_BUILD_RUSTC[_WORKSPACE]_WRAPPER`, `RUSTC` or
+`CARGO_BUILD_RUSTC`, any `SCCACHE_*`; a command line mentioning `--config`,
+a wrapper key or sccache; a Cargo config (every `.cargo/config[.toml]` above the
+working directory and the checkout, and in Cargo home) setting
+`build.rustc[-workspace]-wrapper`, `build.rustc`, one of those `[env]` names,
+`include`, or an alias with `--config`; the checkout's `Makefile.toml`
+mentioning any of them; or any of those files unreadable or unparsable.
+Settings a command creates while it runs are not visible; reclamation must
+treat `not_proven` outputs as having unknown writers.
 
 ## Agent CLIs are the only backend
 

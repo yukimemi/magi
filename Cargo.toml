@@ -48,7 +48,6 @@ tokio = { version = "1.55.1", features = [
   "time",
   "fs",
   "io-util",
-  "net",
   "sync",
   # `signal`: the daemon's loop shuts down on Ctrl-C, which needs a portable
   # signal handler. Without it an unattended run has no clean stop.

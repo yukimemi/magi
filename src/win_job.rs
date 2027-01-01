@@ -5,8 +5,6 @@
 
 use std::ffi::c_void;
 
-mod sccache;
-
 type Handle = *mut c_void;
 // The creating thread is the temporary debugger. Windows kills its debuggee
 // if it dies before detaching, including before we have the child's handle.
@@ -355,13 +353,14 @@ pub(crate) struct WriterJob {
     job: Containment,
     intent: Option<crate::writer_intent::WriterIntent>,
     drained: bool,
-    cache: Option<sccache::StorageGateway>,
 }
 
 impl WriterJob {
     fn compiler_environment(command: &mut std::process::Command) {
         // A PDB server accepts work from unrelated linkers by default. Its
         // endpoint must belong to the same Job as the files it writes.
+        // Cargo compiler wrappers stay exactly as configured: the intent
+        // records them as unproven instead (writer_intent::unproven_reasons).
         let endpoint = crate::rng::SplitMix64::new(crate::rng::entropy()).uuid_v4();
         command
             .env(crate::updater::NO_AUTOUPDATE_ENV, "1")
@@ -371,13 +370,15 @@ impl WriterJob {
             .env("UseSharedCompilation", "false");
     }
 
-    fn prepare(scope: Option<crate::writer_intent::WriterScope<'_>>) -> std::io::Result<Self> {
+    fn prepare(
+        scope: Option<crate::writer_intent::WriterScope<'_>>,
+        command: &std::process::Command,
+    ) -> std::io::Result<Self> {
         Ok(Self {
             job: Containment::create()?,
             drained: false,
-            cache: None,
             intent: scope
-                .map(crate::writer_intent::WriterIntent::begin)
+                .map(|scope| crate::writer_intent::WriterIntent::begin(scope, command))
                 .transpose()?,
         })
     }
@@ -386,9 +387,8 @@ impl WriterJob {
         command: &mut tokio::process::Command,
         scope: Option<crate::writer_intent::WriterScope<'_>>,
     ) -> std::io::Result<(tokio::process::Child, Self)> {
-        let mut owner = Self::prepare(scope)?;
-        owner.cache = sccache::StorageGateway::configure(command.as_std_mut())?;
         Self::compiler_environment(command.as_std_mut());
+        let owner = Self::prepare(scope, command.as_std())?;
         let child = owner.start_async(command)?;
         Ok((child, owner))
     }
@@ -418,9 +418,8 @@ impl WriterJob {
         scope: Option<crate::writer_intent::WriterScope<'_>>,
     ) -> std::io::Result<(std::process::Child, Self)> {
         use std::os::windows::{io::AsRawHandle, process::CommandExt};
-        let mut owner = Self::prepare(scope)?;
-        owner.cache = sccache::StorageGateway::configure(command)?;
         Self::compiler_environment(command);
+        let owner = Self::prepare(scope, command)?;
         let mut child = command.creation_flags(GUARDED_SPAWN).spawn()?;
         if let Err(error) = owner
             .job
@@ -480,7 +479,7 @@ mod tests {
     async fn assignment_denial_never_executes_the_suspended_child() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        let owner = WriterJob::prepare(None).unwrap();
+        let owner = WriterJob::prepare(None, &std::process::Command::new("unused")).unwrap();
         let limits = ExtendedLimits {
             basic: BasicLimits {
                 flags: 0x2000 | 8, // KILL_ON_JOB_CLOSE | ACTIVE_PROCESS

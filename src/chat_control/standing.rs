@@ -227,16 +227,11 @@ fn advance(prior: Option<Streak>, stop: &Stop, head: Option<String>) -> Result<S
 fn retained_head(home: &Path, task: &Task) -> Option<String> {
     use crate::proc::Quiet as _;
     let state = crate::run::RunState::load_under(task.execution_runs().last()?, home).ok()?;
-    let wt = &state.winner()?.worktree;
-    let output = crate::writer_process::output(
+    let output = crate::proc::output(
         std::process::Command::new("git")
-            .current_dir(wt)
+            .current_dir(&state.winner()?.worktree)
             .args(["rev-parse", "--verify", "--quiet", "HEAD"])
             .quiet(),
-        Some(crate::writer_intent::WriterScope {
-            run_dir: &home.join("runs").join(&state.id),
-            worktree: wt,
-        }),
     )
     .ok()?;
     let head = String::from_utf8_lossy(&output.stdout).trim().to_owned();

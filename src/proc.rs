@@ -63,58 +63,135 @@ impl Quiet for tokio::process::Command {
     }
 }
 
-/// Exempt known built-ins that cannot write checkout outputs. Git status
-/// and diff can invoke configured helpers; unknown commands and flags
-/// before the subcommand also keep the conservative writer path.
+/// Whether a launcher command can write a managed checkout.
 #[cfg(windows)]
-fn reads_only(command: &std::process::Command) -> bool {
-    let mut args = command.get_args();
-    let first = args.next().and_then(std::ffi::OsStr::to_str);
-    let second = args.next().and_then(std::ffi::OsStr::to_str);
-    match command.get_program().to_str() {
-        Some("git" | "git.exe") => match (first, second) {
-            (
-                Some(
-                    "rev-parse" | "merge-base" | "for-each-ref" | "show-ref" | "ls-tree"
-                    | "patch-id" | "rev-list",
-                ),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Access {
+    /// Inspection only: no owner lookup and no writer intent, still a Job.
+    Read,
+    Write,
+}
+
+/// Allowlist of inspection commands; anything unrecognised writes. Status and
+/// diff are inspection even though configured fsmonitor or textconv helpers
+/// run under them: they are what every check of a checkout is built from.
+#[cfg(windows)]
+fn access(command: &std::process::Command) -> Access {
+    let program = std::path::Path::new(command.get_program())
+        .file_stem()
+        .and_then(std::ffi::OsStr::to_str)
+        .map(str::to_ascii_lowercase);
+    let args: Option<Vec<&str>> = command.get_args().map(std::ffi::OsStr::to_str).collect();
+    let Some(args) = args else {
+        return Access::Write;
+    };
+    let read = match program.as_deref() {
+        Some("git") => git_reads(&args),
+        Some("gh") => gh_reads(&args),
+        _ => false,
+    };
+    if read { Access::Read } else { Access::Write }
+}
+
+#[cfg(windows)]
+fn git_reads(mut args: &[&str]) -> bool {
+    // Global options before the subcommand.
+    loop {
+        args = match args {
+            [
+                "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env",
                 _,
-            )
-            | (Some("worktree"), Some("list"))
-            | (Some("remote"), Some("get-url")) => true,
-            (Some("config"), _) => command
-                .get_args()
-                .skip(1)
-                .take_while(|arg| arg.as_encoded_bytes().starts_with(b"-") && *arg != "--")
-                .any(|arg| {
-                    matches!(
-                        arg.to_str(),
-                        Some("--get" | "--get-all" | "--get-regexp" | "--list")
-                    )
-                }),
-            _ => false,
-        },
-        Some("gh" | "gh.exe") => matches!(
-            (first, second),
-            (
-                Some("pr"),
-                Some("view" | "list" | "checks" | "status" | "diff")
-            ) | (Some("repo"), Some("view" | "list"))
-                | (Some("run" | "release" | "issue"), Some("view" | "list"))
-        ),
+                rest @ ..,
+            ] => rest,
+            [
+                "--no-pager"
+                | "-P"
+                | "--no-replace-objects"
+                | "--literal-pathspecs"
+                | "--glob-pathspecs"
+                | "--noglob-pathspecs"
+                | "--icase-pathspecs"
+                | "--no-optional-locks"
+                | "--no-advice",
+                rest @ ..,
+            ] => rest,
+            [option, rest @ ..]
+                if [
+                    "--git-dir=",
+                    "--work-tree=",
+                    "--namespace=",
+                    "--config-env=",
+                ]
+                .iter()
+                .any(|p| option.starts_with(p)) =>
+            {
+                rest
+            }
+            _ => break,
+        };
+    }
+    match args {
+        [
+            "status" | "diff" | "diff-tree" | "diff-index" | "diff-files" | "log" | "show"
+            | "rev-parse" | "rev-list" | "merge-base" | "for-each-ref" | "show-ref" | "ls-tree"
+            | "ls-files" | "ls-remote" | "cat-file" | "describe" | "name-rev" | "patch-id"
+            | "blame" | "shortlog" | "grep" | "count-objects" | "check-ignore" | "check-attr"
+            | "check-ref-format" | "var" | "version",
+            ..,
+        ]
+        | ["worktree", "list", ..]
+        | ["remote", "get-url" | "show", ..]
+        | ["stash", "list" | "show", ..] => true,
+        ["config", rest @ ..] => rest
+            .iter()
+            .take_while(|arg| arg.starts_with('-') && **arg != "--")
+            .any(|arg| {
+                matches!(
+                    *arg,
+                    "--get" | "--get-all" | "--get-regexp" | "--get-urlmatch" | "--list" | "-l"
+                )
+            }),
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+fn gh_reads(args: &[&str]) -> bool {
+    match args {
+        ["pr", "view" | "list" | "checks" | "status" | "diff", ..]
+        | ["repo" | "run" | "release" | "issue", "view" | "list", ..]
+        | ["auth", "status", ..]
+        | ["search", ..] => true,
+        // A GET unless a method, field or body turns it into a request with
+        // effects. gh api never writes a checkout either way, but keep the
+        // conservative side for anything that changes remote state.
+        ["api", rest @ ..] => !rest.iter().any(|arg| {
+            [
+                "-X",
+                "--method",
+                "-f",
+                "-F",
+                "--field",
+                "--raw-field",
+                "--input",
+            ]
+            .iter()
+            .any(|flag| arg == flag || arg.starts_with(&format!("{flag}=")))
+        }),
         _ => false,
     }
 }
 
 /// Resolve a helper's owning checkout. A Git worktree operation can run in
 /// the primary repository while its checkout and hooks write the destination.
+/// Inspection commands never look one up.
 fn command_scope(
     command: &std::process::Command,
     destination: Option<&std::path::Path>,
-) -> std::io::Result<Option<crate::writer_intent::OwnedWriterScope>> {
+) -> Option<crate::writer_intent::OwnedWriterScope> {
     #[cfg(windows)]
-    if destination.is_none() && reads_only(command) {
-        return Ok(None);
+    if destination.is_none() && access(command) == Access::Read {
+        return None;
     }
     let cwd = command.get_current_dir();
     if let Some(path) = destination {
@@ -127,8 +204,8 @@ fn command_scope(
         } else {
             path
         };
-        if let Some(scope) = crate::writer_intent::resolve(path)? {
-            return Ok(Some(scope));
+        if let Some(scope) = crate::writer_intent::resolve(path) {
+            return Some(scope);
         }
     }
     match cwd {
@@ -176,7 +253,7 @@ pub(crate) async fn async_output_at(
 ) -> std::io::Result<std::process::Output> {
     #[cfg(windows)]
     if let Ok(paths) = OPERATION_SCOPE.try_with(std::sync::Arc::clone) {
-        if destination.is_none() && reads_only(command.as_std()) {
+        if destination.is_none() && access(command.as_std()) == Access::Read {
             return crate::writer_process::async_output(command, None).await;
         }
         let scope = crate::writer_intent::WriterScope {
@@ -185,19 +262,19 @@ pub(crate) async fn async_output_at(
         };
         return crate::writer_process::async_output(command, Some(scope)).await;
     }
-    let scope = command_scope(command.as_std(), destination)?;
+    let scope = command_scope(command.as_std(), destination);
     crate::writer_process::async_output(command, scope.as_ref().map(|s| s.scope())).await
 }
 
 pub(crate) fn output(command: &mut std::process::Command) -> std::io::Result<std::process::Output> {
-    let scope = command_scope(command, None)?;
+    let scope = command_scope(command, None);
     crate::writer_process::output(command, scope.as_ref().map(|s| s.scope()))
 }
 
 pub(crate) fn status(
     command: &mut std::process::Command,
 ) -> std::io::Result<std::process::ExitStatus> {
-    let scope = command_scope(command, None)?;
+    let scope = command_scope(command, None);
     crate::writer_process::status(command, scope.as_ref().map(|s| s.scope()))
 }
 
@@ -224,7 +301,7 @@ impl AsyncHelper {
     pub(crate) fn spawn(cmd: &mut tokio::process::Command) -> std::io::Result<Self> {
         #[cfg(windows)]
         {
-            let scope = command_scope(cmd.as_std(), None)?;
+            let scope = command_scope(cmd.as_std(), None);
             let (child, job) =
                 crate::win_job::WriterJob::spawn_async(cmd, scope.as_ref().map(|s| s.scope()))?;
             Ok(Self::from_writer(child, job))
@@ -316,7 +393,7 @@ impl SyncHelper {
     ) -> std::io::Result<Self> {
         #[cfg(windows)]
         {
-            let scope = command_scope(cmd, destination)?;
+            let scope = command_scope(cmd, destination);
             let (child, job) =
                 crate::win_job::WriterJob::spawn_sync(cmd, scope.as_ref().map(|s| s.scope()))?;
             Ok(Self {
@@ -662,21 +739,70 @@ async fn git_probe_does_not_create_a_writer_record_inside_a_scoped_operation() {
             "true"
         );
         assert!(!records.exists());
+        git(&wt, &["status", "--porcelain"]).await.unwrap();
+        git(&wt, &["-C", ".", "--no-pager", "log", "--oneline", "-1"])
+            .await
+            .ok();
+        assert!(!records.exists());
         git(&wt, &["config", "--local", "user.name", "scope fixture"])
             .await
             .unwrap();
-        let entries = std::fs::read_dir(records)
+        // The completed record was folded into the per-checkout summary.
+        let names: Vec<_> = std::fs::read_dir(&records)
             .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        let [entry] = entries.as_slice() else {
-            panic!("expected exactly one writer record");
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.ends_with(".json"))
+            .collect();
+        assert_eq!(names, ["completed.json"]);
+        let summary: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(records.join("completed.json")).unwrap())
+                .unwrap();
+        let [checkout] = summary["checkouts"].as_array().unwrap().as_slice() else {
+            panic!("expected one checkout: {summary}");
         };
-        let record: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(entry.path()).unwrap()).unwrap();
-        assert_eq!(record["state"], "complete");
+        assert_eq!(
+            std::path::Path::new(checkout["worktree"].as_str().unwrap()),
+            wt.canonicalize().unwrap()
+        );
     })
     .await;
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn inspection_commands_are_classified_before_any_owner_lookup() {
+    let command = |program: &str, args: &[&str]| {
+        let mut c = std::process::Command::new(program);
+        c.args(args);
+        access(&c)
+    };
+    for (program, args) in [
+        ("git", &["status", "--porcelain"][..]),
+        (
+            "git",
+            &["-C", "x", "-c", "a=b", "--no-pager", "diff", "HEAD"],
+        ),
+        ("git", &["--git-dir=x", "rev-parse", "HEAD"]),
+        ("git", &["config", "--get", "user.name"]),
+        ("C:\\Git\\cmd\\git.exe", &["log", "-1"]),
+        ("gh", &["pr", "view", "1"]),
+        ("gh", &["api", "repos/o/r/pulls"]),
+    ] {
+        assert_eq!(command(program, args), Access::Read, "{program} {args:?}");
+    }
+    for (program, args) in [
+        ("git", &["checkout", "--detach", "HEAD"][..]),
+        ("git", &["reset", "--hard"]),
+        ("git", &["config", "user.name", "x"]),
+        ("git", &["--unknown-global", "status"]),
+        ("git", &["-C"]),
+        ("gh", &["pr", "checkout", "1"]),
+        ("gh", &["api", "-X", "POST", "x"]),
+        ("gh", &["api", "--method=PATCH", "x"]),
+        ("cargo", &["status"]),
+    ] {
+        assert_eq!(command(program, args), Access::Write, "{program} {args:?}");
+    }
 }
 
 #[cfg(test)]

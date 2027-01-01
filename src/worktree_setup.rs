@@ -39,7 +39,7 @@ const TAIL: usize = 4000;
 /// A no-op for the default empty list. Idempotent, since a reviewer's worktree
 /// is wiped and set up again every round.
 pub async fn prepare(cfg: &Config, repo: &Path, wt: &Path) -> Result<()> {
-    let owner = crate::writer_intent::resolve(wt)?;
+    let owner = crate::writer_intent::resolve(wt);
     prepare_with(
         cfg,
         repo,

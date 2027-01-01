@@ -765,7 +765,7 @@ async fn wrapper_inner(args: Vec<OsString>) -> Result<i32> {
         command
     };
     command.quiet();
-    let owner = crate::writer_intent::resolve(&worktree)?;
+    let owner = crate::writer_intent::resolve(&worktree);
     let mut running = crate::seat_process::Running::spawn_operation(
         command.into(),
         None,

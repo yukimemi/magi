@@ -150,7 +150,7 @@ async fn git_output(cwd: &Path, args: &[&str], kill_on_drop: bool) -> Result<std
     // Checkout hooks run in the destination, not in the repository that
     // receives `git worktree add`. Resolve it even before it exists.
     #[cfg(windows)]
-    let destination = worktree_destination(args)?;
+    let destination = worktree_destination(args);
     #[cfg(not(windows))]
     let destination = None;
     let mut cmd = Command::new("git");
@@ -168,16 +168,18 @@ async fn git_output(cwd: &Path, args: &[&str], kill_on_drop: bool) -> Result<std
         .with_context(|| format!("spawn git {}", args.join(" ")))
 }
 
+/// An unrecognised shape never blocks Git: the command falls back to its
+/// working directory's owner, or none (containment not proven).
 #[cfg(windows)]
-fn worktree_destination<'a>(args: &[&'a str]) -> Result<Option<&'a Path>> {
+fn worktree_destination<'a>(args: &[&'a str]) -> Option<&'a Path> {
     let ["worktree", "add" | "remove", rest @ ..] = args else {
-        return Ok(None);
+        return None;
     };
     let mut rest = rest;
     loop {
         rest = match rest {
-            [] | ["-h" | "--help", ..] => return Ok(None),
-            ["--", path, ..] => return Ok(Some(Path::new(*path))),
+            [] | ["-h" | "--help", ..] => return None,
+            ["--", path, ..] => return Some(Path::new(*path)),
             ["-b" | "-B" | "--reason", _, tail @ ..]
             | [
                 "-f"
@@ -194,8 +196,13 @@ fn worktree_destination<'a>(args: &[&'a str]) -> Result<Option<&'a Path>> {
                 | "--orphan",
                 tail @ ..,
             ] => tail,
-            [path, ..] if !path.starts_with('-') => return Ok(Some(Path::new(*path))),
-            [option, ..] => bail!("cannot identify Git worktree writer destination after {option}"),
+            [path, ..] if !path.starts_with('-') => return Some(Path::new(*path)),
+            [option, ..] => {
+                tracing::warn!(
+                    "cannot identify Git worktree writer destination after {option}; containment not proven"
+                );
+                return None;
+            }
         };
     }
 }
@@ -625,6 +632,10 @@ pub async fn worktree_add_detached(repo: &Path, path: &Path, rev: &str) -> Resul
 
 /// Move an existing detached worktree to `rev`, discarding local state.
 pub async fn reset_detached(worktree: &Path, rev: &str) -> Result<()> {
+    // Checkout hooks and filters write this checkout. The helper drains its
+    // Job before returning, including when this future is cancelled.
+    #[cfg(windows)]
+    let _outputs = crate::retention::OutputLease::take(worktree, false)?;
     reset_detached_keep_ignored(worktree, rev).await?;
     clean_all(worktree).await
 }
@@ -795,6 +806,9 @@ pub async fn changed_lines(worktree: &Path, base: &str, head: &str) -> Option<us
 /// removed. Ignored paths (a `[worktree] setup`'s products are hidden through
 /// the per-worktree excludes) are left alone.
 pub async fn restore_to(worktree: &Path, rev: &str) -> Result<()> {
+    // Filters and submodule checkout hooks write this checkout.
+    #[cfg(windows)]
+    let _outputs = crate::retention::OutputLease::take(worktree, false)?;
     git(worktree, &["reset", "--hard", "-q", rev]).await?;
     // `-ff`: a single `-f` skips untracked nested git repositories, which is
     // what a submodule or clone added by a rejected change leaves behind.
@@ -2004,6 +2018,10 @@ pub async fn rebase_branch_in_temp(
 /// as an unstaged diff, and the next commit would be staged against stale
 /// content.
 pub async fn sync_to_head(worktree: &Path) -> Result<()> {
+    // As reset_detached. A pre-clean caller already holds the lease
+    // exclusively and calls the halves directly.
+    #[cfg(windows)]
+    let _outputs = crate::retention::OutputLease::take(worktree, false)?;
     reset_hard_head(worktree).await?;
     clean_all(worktree).await
 }
@@ -2311,6 +2329,38 @@ mod tests {
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn hook_running_checkout_resets_take_the_output_lease_first() {
+        use crate::retention::{OutputLease, OutputsInUse};
+        let (tmp, repo) = scratch().await;
+        let wt = tmp.path().join("review");
+        worktree_add_detached(&repo, &wt, "HEAD").await.unwrap();
+        let head = rev_parse(&wt, "HEAD").await.unwrap();
+        // A post-checkout hook would write the checkout; it must not start.
+        let hooks = tmp.path().join("hooks");
+        std::fs::create_dir(&hooks).unwrap();
+        std::fs::write(hooks.join("post-checkout"), "#!/bin/sh\ntouch hook-ran\n").unwrap();
+        git(&wt, &["config", "core.hooksPath", &path_arg(&hooks)])
+            .await
+            .unwrap();
+        let exclusive = OutputLease::take(&wt, true).unwrap();
+        for (what, result) in [
+            ("reset_detached", reset_detached(&wt, &head).await),
+            ("sync_to_head", sync_to_head(&wt).await),
+            ("restore_to", restore_to(&wt, &head).await),
+        ] {
+            let error = result.unwrap_err();
+            assert!(error.is::<OutputsInUse>(), "{what}: {error:#}");
+        }
+        assert!(!wt.join("hook-ran").exists());
+        drop(exclusive);
+        reset_detached(&wt, &head).await.unwrap();
+        assert!(!wt.join("hook-ran").exists(), "clean -fdx keeps nothing");
+        sync_to_head(&wt).await.unwrap();
+        restore_to(&wt, &head).await.unwrap();
     }
 
     #[cfg(windows)]

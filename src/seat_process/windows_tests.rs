@@ -51,27 +51,47 @@ pub(crate) fn wait_status(handle: &OwnedHandle, millis: u32) -> u32 {
     unsafe { WaitForSingleObject(handle.as_raw_handle(), millis) }
 }
 
-fn intent(root: &Path) -> (PathBuf, serde_json::Value) {
-    let mut records = fs::read_dir(root.join("writer-intents"))
+/// The operation's own record while it is unfinished, or `None` once it was
+/// folded into the checkout summary (which is what completion leaves).
+fn intent(root: &Path) -> (Option<PathBuf>, serde_json::Value) {
+    let dir = root.join("writer-intents");
+    let mut records = fs::read_dir(&dir)
         .unwrap()
         .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|s| s == "json"));
-    let path = records
-        .next()
+        .filter(|p| {
+            p.extension().is_some_and(|s| s == "json")
+                && p.file_name() != Some("completed.json".as_ref())
+        });
+    let worktree = root.join("worktree").canonicalize().unwrap();
+    let same =
+        |v: &serde_json::Value| Path::new(v.as_str().unwrap()).canonicalize().unwrap() == worktree;
+    if let Some(path) = records.next() {
+        assert!(
+            records.next().is_none(),
+            "expected one intent per invocation"
+        );
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(json["version"], 2);
+        assert!(same(&json["worktree"]), "{json}");
+        assert_ne!(json["state"], "complete", "complete record left unfolded");
+        return (Some(path), json["state"].clone());
+    }
+    let (checkout, _) = summary(root);
+    assert!(same(&checkout["worktree"]), "{checkout}");
+    (None, "complete".into())
+}
+
+/// The single checkout entry of the completed-operation summary, and its
+/// containment verdict.
+fn summary(root: &Path) -> (serde_json::Value, String) {
+    let bytes = fs::read(root.join("writer-intents").join("completed.json"))
         .expect("writer intent must precede execution");
-    assert!(
-        records.next().is_none(),
-        "expected one intent per invocation"
-    );
-    let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(json["version"], 1);
-    assert_eq!(
-        Path::new(json["worktree"].as_str().unwrap())
-            .canonicalize()
-            .unwrap(),
-        root.join("worktree").canonicalize().unwrap()
-    );
-    (path, json["state"].clone())
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let [checkout] = json["checkouts"].as_array().unwrap().as_slice() else {
+        panic!("expected one checkout: {json}");
+    };
+    let containment = checkout["containment"].as_str().unwrap().to_owned();
+    (checkout.clone(), containment)
 }
 
 fn launch(root: &Path, role: &str) -> Running {
@@ -181,43 +201,6 @@ fn writer_helper() {
             std::thread::sleep(LIMIT * 3); // Bound stray processes even if containment regresses.
             fs::write(root.join("tool-exited-naturally"), b"missed cleanup").unwrap();
         }
-        "cache-client" => {
-            // Model the daemon connection made by clients that ignore
-            // SCCACHE_CLIENT_SIDE. A configured local daemon must not receive it.
-            let port = std::env::var("SCCACHE_SERVER_PORT")
-                .unwrap()
-                .parse::<u16>()
-                .unwrap();
-            if std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).is_ok() {
-                fs::write(root.join("delegated"), b"outside the Job").unwrap();
-            }
-        }
-        "storage-client" => {
-            use std::io::{Read as _, Write as _};
-            let port = std::env::var("SCCACHE_SERVER_PORT")
-                .unwrap()
-                .parse::<u16>()
-                .unwrap();
-            let mut client =
-                std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).unwrap();
-            client.set_read_timeout(Some(LIMIT)).unwrap();
-            // StorageGetRaw, followed by a forbidden daemon-side Compile on
-            // the same connection. The body stands in for the opaque key.
-            client
-                .write_all(&[0, 0, 0, 7, 7, 0, 0, 0, 1, 2, 3])
-                .unwrap();
-            let mut reply = [0; 11];
-            client.read_exact(&mut reply).unwrap();
-            assert_eq!(reply, [0, 0, 0, 7, 8, 0, 0, 0, 3, 2, 1]);
-            client.write_all(&[0, 0, 0, 4, 4, 0, 0, 0]).unwrap();
-            assert_eq!(
-                client.read(&mut reply).unwrap_or_else(|error| {
-                    assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
-                    0
-                }),
-                0
-            );
-        }
         "compiler-wrappers" => {
             for (name, marker) in [
                 ("RUSTC_WRAPPER", "compiler-wrapped"),
@@ -253,7 +236,8 @@ async fn finish_after_leader_exit_stops_only_its_own_grandchild() {
     tokio::time::timeout(LIMIT, first.finish()).await.unwrap();
     assert_eq!(wait_status(&first_tool, 0), 0);
     assert!(OutputLease::pre_clean(a.path()).is_ok());
-    assert_eq!(intent(a.path()), (path, "complete".into()));
+    assert_eq!(intent(a.path()), (None, "complete".into()));
+    assert!(!path.unwrap().exists(), "folded record was not removed");
     assert_eq!(wait_status(&second_tool, 0), 258);
     assert_eq!(intent(b.path()).1, "pending");
     assert!(OutputLease::pre_clean(b.path()).is_err());
@@ -296,7 +280,8 @@ async fn timeout_drops_waiter_but_unlocks_only_after_tree_stops() {
         tokio::time::sleep(Duration::from_millis(2)).await;
     };
     assert_eq!(wait_status(&tool, 0), 0, "writer survived lease handoff");
-    assert_eq!(intent(root), (path, "complete".into()));
+    assert_eq!(intent(root), (None, "complete".into()));
+    assert!(!path.unwrap().exists(), "folded record was not removed");
 }
 
 #[tokio::test]
@@ -364,78 +349,22 @@ async fn direct_launchers_stop_inherited_pipe_writers_before_eof() {
 }
 
 #[test]
-fn managed_cache_client_cannot_contact_the_configured_external_daemon() {
+fn compiler_wrappers_run_unchanged_and_mark_containment_not_proven() {
     let tmp = tempfile::tempdir().unwrap();
-    let daemon = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let mut command = helper(tmp.path(), "cache-client");
-    command
-        .env_remove("SCCACHE_CLIENT_SIDE")
-        .env(
-            "SCCACHE_SERVER_PORT",
-            daemon.local_addr().unwrap().port().to_string(),
-        )
-        .env("SCCACHE_LOG", "debug");
-    let status = crate::writer_process::status(&mut command, None).unwrap();
-    assert!(status.success());
-    assert!(!tmp.path().join("delegated").exists());
-}
-
-#[tokio::test]
-async fn managed_cache_preserves_storage_but_refuses_server_side_compiles() {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    let tmp = tempfile::tempdir().unwrap();
-    let backend = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-        .await
-        .unwrap();
-    let mut command: tokio::process::Command = helper(tmp.path(), "storage-client").into();
-    command
-        .env("SCCACHE_CLIENT_SIDE", "1")
-        .env("SCCACHE_LOG", "debug")
-        .env(
-            "SCCACHE_SERVER_PORT",
-            backend.local_addr().unwrap().port().to_string(),
-        );
-    let serve = async {
-        let (mut socket, _) = backend.accept().await.unwrap();
-        let mut frame = [0; 11];
-        socket.read_exact(&mut frame).await.unwrap();
-        assert_eq!(frame, [0, 0, 0, 7, 7, 0, 0, 0, 1, 2, 3]);
-        socket
-            .write_all(&[0, 0, 0, 7, 8, 0, 0, 0, 3, 2, 1])
-            .await
-            .unwrap();
-        assert_eq!(
-            socket.read(&mut frame).await.unwrap(),
-            0,
-            "compile frame was forwarded"
-        );
-    };
-    let (result, ()) = tokio::time::timeout(LIMIT, async {
-        tokio::join!(
-            crate::writer_process::async_output(&mut command, None),
-            serve
-        )
-    })
-    .await
-    .expect("cache protocol did not finish");
-    let output = result.unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stdout)
-    );
-}
-
-#[test]
-fn managed_compiler_wrappers_are_executed_as_configured() {
-    let tmp = tempfile::tempdir().unwrap();
+    let worktree = tmp.path().join("worktree");
+    fs::create_dir(&worktree).unwrap();
     let wrapper = tmp.path().join("wrapper.cmd");
     fs::write(&wrapper, "@echo wrapped>\"%~1\"\r\n").unwrap();
     let mut command = helper(tmp.path(), "compiler-wrappers");
     command
         .env("RUSTC_WRAPPER", &wrapper)
-        .env("RUSTC_WORKSPACE_WRAPPER", &wrapper);
-    let output = crate::writer_process::output(&mut command, None).unwrap();
+        .env("RUSTC_WORKSPACE_WRAPPER", &wrapper)
+        .env("SCCACHE_SERVER_PORT", "4226");
+    let scope = Some(WriterScope {
+        run_dir: tmp.path(),
+        worktree: &worktree,
+    });
+    let output = crate::writer_process::output(&mut command, scope).unwrap();
     assert!(
         output.status.success(),
         "{}",
@@ -443,6 +372,129 @@ fn managed_compiler_wrappers_are_executed_as_configured() {
     );
     assert!(tmp.path().join("compiler-wrapped").is_file());
     assert!(tmp.path().join("workspace-wrapped").is_file());
+    assert_eq!(intent(tmp.path()), (None, "complete".into()));
+    let (checkout, containment) = summary(tmp.path());
+    assert_eq!(containment, "not_proven");
+    let reasons = checkout["reasons"].to_string();
+    for name in [
+        "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER",
+        "SCCACHE_SERVER_PORT",
+    ] {
+        assert!(reasons.contains(name), "{reasons}");
+    }
+}
+
+#[test]
+fn cargo_configuration_wrapper_marks_containment_not_proven() {
+    let tmp = tempfile::tempdir().unwrap();
+    let worktree = tmp.path().join("worktree");
+    fs::create_dir_all(worktree.join("nested/.cargo")).unwrap();
+    let config = worktree.join("nested/.cargo/config.toml");
+    let mut command = Command::new("git");
+    command.current_dir(worktree.join("nested"));
+    let clean = crate::writer_intent::unproven_reasons(&command, &worktree);
+
+    fs::write(&config, "[build]\nrustc-wrapper = \"sccache\"\n").unwrap();
+    let reasons = crate::writer_intent::unproven_reasons(&command, &worktree);
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.contains("config.toml") && r.contains("build.rustc-wrapper")),
+        "{reasons:?}"
+    );
+    fs::write(&config, "[env]\nRUSTC_WORKSPACE_WRAPPER = \"w\"\n").unwrap();
+    let reasons = crate::writer_intent::unproven_reasons(&command, &worktree);
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.contains("env.RUSTC_WORKSPACE_WRAPPER")),
+        "{reasons:?}"
+    );
+    fs::write(&config, "not = [toml").unwrap();
+    let reasons = crate::writer_intent::unproven_reasons(&command, &worktree);
+    assert!(
+        reasons.iter().any(|r| r.contains("cannot parse")),
+        "{reasons:?}"
+    );
+    // Removing the setting makes the same command as provable as before.
+    fs::write(&config, "[build]\njobs = 2\n").unwrap();
+    assert_eq!(
+        crate::writer_intent::unproven_reasons(&command, &worktree),
+        clean
+    );
+    // An explicit override on the command is seen too, even an empty one
+    // masking nothing: only a non-empty wrapper counts.
+    command.env("CARGO_BUILD_RUSTC_WRAPPER", "");
+    assert_eq!(
+        crate::writer_intent::unproven_reasons(&command, &worktree),
+        clean
+    );
+    command.env("cargo_build_rustc_wrapper", "w");
+    assert!(
+        crate::writer_intent::unproven_reasons(&command, &worktree)
+            .iter()
+            .any(|r| r.contains("CARGO_BUILD_RUSTC_WRAPPER"))
+    );
+}
+
+#[test]
+fn compaction_keeps_unfinished_and_unknown_records() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let worktree = root.join("worktree");
+    fs::create_dir(&worktree).unwrap();
+    let dir = root.join("writer-intents");
+    fs::create_dir(&dir).unwrap();
+    // A crashed writer's record, a future format and a torn file.
+    let pending = dir.join("crashed.json");
+    fs::write(
+        &pending,
+        serde_json::json!({
+            "version": 2, "worktree": worktree, "checkout_id": null, "state": "pending",
+            "containment": "proven", "reasons": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let future = dir.join("future.json");
+    fs::write(&future, r#"{"version":3,"state":"complete"}"#).unwrap();
+    let torn = dir.join("torn.json");
+    fs::write(&torn, "{").unwrap();
+    let scope = || {
+        Some(WriterScope {
+            run_dir: root,
+            worktree: &worktree,
+        })
+    };
+    let mut wrapped = Command::new("cmd");
+    wrapped.args(["/c", "exit 0"]).env("RUSTC_WRAPPER", "w");
+    assert!(
+        crate::writer_process::status(&mut wrapped, scope())
+            .unwrap()
+            .success()
+    );
+    // A later proven operation does not clear the earlier verdict.
+    for _ in 0..3 {
+        let mut plain = Command::new("cmd");
+        plain.args(["/c", "exit 0"]).env_remove("RUSTC_WRAPPER");
+        assert!(
+            crate::writer_process::status(&mut plain, scope())
+                .unwrap()
+                .success()
+        );
+    }
+    let mut names: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.ends_with(".json"))
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        ["completed.json", "crashed.json", "future.json", "torn.json"]
+    );
+    assert_eq!(summary(root).1, "not_proven");
 }
 
 #[test]

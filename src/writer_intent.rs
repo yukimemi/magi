@@ -1,5 +1,13 @@
 //! Windows writer evidence is local to the owning run, never to the checkout
 //! (which need not exist yet). No evidence here authorizes reclamation.
+//!
+//! Store layout (`<run>/writer-intents/`): one `<uuid>-<seq>.json` per
+//! operation, published `pending` before the child runs and `complete` once
+//! its Job is empty. A completing operation then folds every complete
+//! record into `completed.json` - one entry per checkout identity, where
+//! `not_proven` is sticky - and only afterwards deletes the folded files.
+//! Pending, unreadable and unknown-version records are never folded or
+//! removed, so the store is bounded by checkouts plus unfinished writers.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -26,8 +34,8 @@ impl OwnedWriterScope {
 }
 
 #[cfg(not(windows))]
-pub(crate) fn resolve(_: &Path) -> io::Result<Option<OwnedWriterScope>> {
-    Ok(None)
+pub(crate) fn resolve(_: &Path) -> Option<OwnedWriterScope> {
+    None
 }
 
 #[cfg(windows)]
@@ -51,12 +59,19 @@ fn normalized(path: &Path) -> io::Result<PathBuf> {
 
 /// For entrypoints outside a graph operation, match the *destination* to an
 /// owning record. A short directory name alone is not a run identity.
+///
+/// An unreadable or ambiguous owner never blocks the command: it runs in a
+/// Job without an intent, and a checkout without a record is unproven.
 #[cfg(windows)]
-pub(crate) fn resolve(path: &Path) -> io::Result<Option<OwnedWriterScope>> {
-    let Some(home) = crate::run::try_home() else {
-        return Ok(None);
-    };
-    resolve_in(&home, path)
+pub(crate) fn resolve(path: &Path) -> Option<OwnedWriterScope> {
+    let home = crate::run::try_home()?;
+    resolve_in(&home, path).unwrap_or_else(|error| {
+        tracing::warn!(
+            path = %path.display(),
+            "writer owner unresolved; running without a writer intent (containment not proven): {error}"
+        );
+        None
+    })
 }
 
 #[cfg(windows)]
@@ -141,7 +156,7 @@ fn resolve_in(home: &Path, path: &Path) -> io::Result<Option<OwnedWriterScope>> 
 // on-volume directory identity is captured once, never rediscovered at finish.
 #[cfg(windows)]
 #[repr(C)]
-#[derive(Default, serde::Serialize)]
+#[derive(Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct CheckoutId {
     volume: u64,
     file_id: [u8; 16],
@@ -184,22 +199,338 @@ fn checkout_id(path: &Path) -> io::Result<Option<CheckoutId>> {
     Ok(Some(id))
 }
 
+/// Record format of one operation. Version 1 had no containment field; it is
+/// neither folded nor removed.
+#[cfg(windows)]
+const VERSION: u32 = 2;
+#[cfg(windows)]
+const SUMMARY: &str = "completed.json";
+#[cfg(windows)]
+const SUMMARY_LOCK: &str = "completed.lock";
+
+/// Environment names under which Cargo (or a direct client) may hand
+/// compilation to a compiler server that is not a descendant of the Job.
+#[cfg(windows)]
+const WRAPPER_ENV: [&str; 6] = [
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "CARGO_BUILD_RUSTC_WRAPPER",
+    "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+    "RUSTC",
+    "CARGO_BUILD_RUSTC",
+];
+
+#[cfg(windows)]
+fn wrapper_env(name: &str) -> bool {
+    WRAPPER_ENV.iter().any(|k| name.eq_ignore_ascii_case(k))
+        || name
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("SCCACHE_"))
+}
+
+/// Text that, on a command line or in a build script manifest, may select a
+/// wrapper or override Cargo configuration at run time.
+#[cfg(windows)]
+const WRAPPER_TEXT: [&str; 6] = [
+    "--config",
+    "rustc-wrapper",
+    "rustc-workspace-wrapper",
+    "rustc_wrapper",
+    "rustc_workspace_wrapper",
+    "sccache",
+];
+
+/// Why a compiler service outside this Job might write the checkout's
+/// outputs. Empty means none was found; anything undecidable is a reason.
+/// Settings a command creates while it runs (a script exporting a wrapper)
+/// are not visible here.
+#[cfg(windows)]
+pub(crate) fn unproven_reasons(
+    command: &std::process::Command,
+    worktree: &Path,
+) -> std::collections::BTreeSet<String> {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::ffi::OsString;
+    let mut reasons = BTreeSet::new();
+
+    // Windows names are case-insensitive: fold before applying overrides.
+    let mut env: BTreeMap<String, OsString> = std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?.to_ascii_uppercase(), v)))
+        .collect();
+    for (key, value) in command.get_envs() {
+        let Some(key) = key.to_str() else { continue };
+        let key = key.to_ascii_uppercase();
+        match value {
+            Some(value) => env.insert(key, value.to_owned()),
+            None => env.remove(&key),
+        };
+    }
+    for (key, value) in &env {
+        // An empty wrapper variable disables the wrapper, also over config.
+        if wrapper_env(key) && (key.starts_with("SCCACHE_") || !value.is_empty()) {
+            reasons.insert(format!("environment sets {key}"));
+        }
+    }
+
+    for arg in std::iter::once(command.get_program()).chain(command.get_args()) {
+        let arg = arg.to_string_lossy().to_ascii_lowercase();
+        for text in WRAPPER_TEXT.iter().filter(|t| arg.contains(*t)) {
+            reasons.insert(format!("command line mentions {text}"));
+        }
+    }
+
+    let mut dirs = BTreeSet::new();
+    let cwd = match command.get_current_dir() {
+        Some(dir) => std::path::absolute(dir),
+        None => std::env::current_dir(),
+    };
+    match cwd {
+        Ok(cwd) => dirs.extend(cwd.ancestors().map(Path::to_path_buf)),
+        Err(e) => {
+            reasons.insert(format!("working directory unresolved: {e}"));
+        }
+    }
+    match std::path::absolute(worktree) {
+        Ok(wt) => dirs.extend(wt.ancestors().map(Path::to_path_buf)),
+        Err(e) => {
+            reasons.insert(format!("checkout path unresolved: {e}"));
+        }
+    }
+    let mut files: Vec<PathBuf> = dirs
+        .iter()
+        .flat_map(|dir| ["config", "config.toml"].map(|f| dir.join(".cargo").join(f)))
+        .collect();
+    let home = env
+        .get("CARGO_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            ["USERPROFILE", "HOME"]
+                .iter()
+                .find_map(|k| env.get(*k).filter(|v| !v.is_empty()))
+                .map(|home| Path::new(home).join(".cargo"))
+        });
+    match home {
+        Some(home) => files.extend(["config", "config.toml"].map(|f| home.join(f))),
+        None => {
+            reasons.insert("Cargo home unresolved".into());
+        }
+    }
+    for file in &files {
+        cargo_config(file, &mut reasons);
+    }
+
+    // cargo-make is how verification usually reaches Cargo; its task
+    // environment is Cargo configuration in practice.
+    let make = worktree.join("Makefile.toml");
+    match std::fs::read_to_string(&make) {
+        Ok(text) => {
+            let text = text.to_ascii_lowercase();
+            for t in WRAPPER_TEXT.iter().filter(|t| text.contains(*t)) {
+                reasons.insert(format!("{} mentions {t}", make.display()));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            reasons.insert(format!("cannot read {}: {e}", make.display()));
+        }
+    }
+    reasons
+}
+
+#[cfg(windows)]
+fn cargo_config(file: &Path, reasons: &mut std::collections::BTreeSet<String>) {
+    let text = match std::fs::read_to_string(file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+        Err(e) => {
+            reasons.insert(format!("cannot read {}: {e}", file.display()));
+            return;
+        }
+    };
+    let table: toml::Table = match toml::from_str(&text) {
+        Ok(table) => table,
+        Err(_) => {
+            reasons.insert(format!("cannot parse {}", file.display()));
+            return;
+        }
+    };
+    let mut hit = |what: &str| {
+        reasons.insert(format!("{} sets {what}", file.display()));
+    };
+    if let Some(build) = table.get("build").and_then(toml::Value::as_table) {
+        for key in ["rustc-wrapper", "rustc-workspace-wrapper", "rustc"] {
+            if build.contains_key(key) {
+                hit(&format!("build.{key}"));
+            }
+        }
+    }
+    if let Some(env) = table.get("env").and_then(toml::Value::as_table) {
+        for key in env.keys().filter(|k| wrapper_env(k)) {
+            hit(&format!("env.{key}"));
+        }
+    }
+    if table.contains_key("include") {
+        hit("include");
+    }
+    if let Some(alias) = table.get("alias").and_then(toml::Value::as_table)
+        && alias.values().any(|v| v.to_string().contains("--config"))
+    {
+        hit("an alias with --config");
+    }
+}
+
+#[cfg(windows)]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Record {
+    version: u32,
+    worktree: PathBuf,
+    checkout_id: Option<CheckoutId>,
+    state: String,
+    containment: Containment,
+    reasons: std::collections::BTreeSet<String>,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Containment {
+    Proven,
+    NotProven,
+}
+
+/// Completed operations of one checkout identity. `not_proven` never reverts.
+#[cfg(windows)]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Checkout {
+    worktree: PathBuf,
+    checkout_id: Option<CheckoutId>,
+    containment: Containment,
+    reasons: std::collections::BTreeSet<String>,
+}
+
+#[cfg(windows)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Summary {
+    version: u32,
+    checkouts: Vec<Checkout>,
+}
+
+#[cfg(windows)]
+fn replace(tmp: tempfile::NamedTempFile, dst: &Path, overwrite: bool) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
+    }
+    tmp.as_file().sync_all()?;
+    let tmp = tmp.into_temp_path();
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    let (src, dst) = (wide(&tmp), wide(dst));
+    // MOVEFILE_WRITE_THROUGH, plus REPLACE_EXISTING when asked.
+    if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), 8 | u32::from(overwrite)) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Fold every complete record into the summary, then delete exactly those.
+/// A crash between the two leaves records the next fold absorbs again with
+/// the same result; a failed summary write deletes nothing.
+#[cfg(windows)]
+fn compact(dir: &Path) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle as _;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join(SUMMARY_LOCK))?;
+    crate::win_job::lock_file_mode(lock.as_raw_handle(), false, true)?;
+    let path = dir.join(SUMMARY);
+    let mut summary: Summary = match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Summary::default(),
+        Err(e) => return Err(e),
+    };
+    if summary.version > 1 {
+        return Err(io::Error::other(
+            "writer intent summary has a newer version",
+        ));
+    }
+    summary.version = 1;
+    let mut folded = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension().is_none_or(|e| e != "json")
+            || path.file_name() == Some(std::ffi::OsStr::new(SUMMARY))
+        {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(record) = serde_json::from_slice::<Record>(&bytes) else {
+            continue;
+        };
+        if record.version != VERSION || record.state != "complete" {
+            continue;
+        }
+        match summary
+            .checkouts
+            .iter_mut()
+            .find(|c| c.worktree == record.worktree && c.checkout_id == record.checkout_id)
+        {
+            Some(checkout) => {
+                if record.containment == Containment::NotProven {
+                    checkout.containment = Containment::NotProven;
+                }
+                checkout.reasons.extend(record.reasons);
+            }
+            None => summary.checkouts.push(Checkout {
+                worktree: record.worktree,
+                checkout_id: record.checkout_id,
+                containment: record.containment,
+                reasons: record.reasons,
+            }),
+        }
+        folded.push(path);
+    }
+    if folded.is_empty() {
+        return Ok(());
+    }
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(tmp.as_file_mut(), &summary)?;
+    replace(tmp, &path, true)?;
+    for path in folded {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 pub(crate) struct WriterIntent {
     path: PathBuf,
     worktree: PathBuf,
     checkout_id: Option<CheckoutId>,
+    reasons: std::collections::BTreeSet<String>,
 }
 
 #[cfg(windows)]
 impl WriterIntent {
-    pub(crate) fn begin(scope: WriterScope<'_>) -> io::Result<Self> {
+    /// Publish before the command runs, with what its configuration allows
+    /// a compiler service outside the Job to do.
+    pub(crate) fn begin(
+        scope: WriterScope<'_>,
+        command: &std::process::Command,
+    ) -> io::Result<Self> {
         let dir = scope.run_dir.join("writer-intents");
-        match std::fs::create_dir(&dir) {
-            Ok(()) => (),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
-            Err(e) => return Err(e),
-        }
+        // A launcher operation can precede the run's first save.
+        std::fs::create_dir_all(&dir)?;
         use std::os::windows::fs::MetadataExt as _;
         let meta = dir.symlink_metadata()?;
         if !meta.is_dir() || meta.file_attributes() & 0x400 != 0 {
@@ -215,6 +546,7 @@ impl WriterIntent {
         let intent = Self {
             path: dir.canonicalize()?.join(format!("{id}-{seq}.json")),
             checkout_id: checkout_id(&worktree)?,
+            reasons: unproven_reasons(command, &worktree),
             worktree,
         };
         intent.publish(false)?;
@@ -223,42 +555,34 @@ impl WriterIntent {
 
     // Deliberately no Drop implementation: loss of the owner is not proof.
     pub(crate) fn complete(self) -> io::Result<()> {
-        self.publish(true)
+        self.publish(true)?;
+        // The complete record is already durable; compaction only bounds it.
+        if let Err(error) = compact(self.path.parent().unwrap()) {
+            tracing::warn!("writer intents left uncompacted: {error}");
+        }
+        Ok(())
     }
 
     fn publish(&self, complete: bool) -> io::Result<()> {
-        use std::os::windows::ffi::OsStrExt as _;
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
-        }
-        #[derive(serde::Serialize)]
-        struct Record<'a> {
-            version: u32,
-            worktree: &'a Path,
-            checkout_id: &'a Option<CheckoutId>,
-            state: &'static str,
-        }
         let mut tmp = tempfile::NamedTempFile::new_in(self.path.parent().unwrap())?;
         serde_json::to_writer(
             tmp.as_file_mut(),
             &Record {
-                version: 1,
-                worktree: &self.worktree,
-                checkout_id: &self.checkout_id,
-                state: if complete { "complete" } else { "pending" },
+                version: VERSION,
+                worktree: self.worktree.clone(),
+                checkout_id: self.checkout_id.clone(),
+                state: if complete { "complete" } else { "pending" }.into(),
+                containment: if self.reasons.is_empty() {
+                    Containment::Proven
+                } else {
+                    Containment::NotProven
+                },
+                reasons: self.reasons.clone(),
             },
         )?;
-        tmp.as_file().sync_all()?;
-        let tmp = tmp.into_temp_path();
-        let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
-        let (src, dst) = (wide(&tmp), wide(&self.path));
-        // WRITE_THROUGH; REPLACE_EXISTING only when advancing this operation.
-        // A UUID collision at begin must never overwrite an unfinished writer.
-        if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), 8 | u32::from(complete)) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        // REPLACE_EXISTING only when advancing this operation. A UUID
+        // collision at begin must never overwrite an unfinished writer.
+        replace(tmp, &self.path, complete)
     }
 }
 
