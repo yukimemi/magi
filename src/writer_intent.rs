@@ -9,6 +9,7 @@
 //! Pending, unreadable and unknown-version records are never folded or
 //! removed, so the store is bounded by checkouts plus unfinished writers.
 
+#[cfg(windows)]
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -19,6 +20,7 @@ pub(crate) struct WriterScope<'a> {
     pub worktree: &'a Path,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) struct OwnedWriterScope {
     run_dir: PathBuf,
     worktree: PathBuf,
