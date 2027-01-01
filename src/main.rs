@@ -1147,7 +1147,8 @@ enum TaskCmd {
     /// Ends when the task is `done`, `held` (and magi will not resume it by
     /// itself), `blocked` behind tasks nothing will run, `removed`, or when the
     /// owner has an open `decision` to make about it. Retries magi makes by
-    /// itself do not end the wait. Every reported status, `timeout` included,
+    /// itself do not end the wait. `outdated` means magi was updated during the
+    /// wait: wait again. Every reported status, `timeout` included,
     /// exits 0: read `status`, not the exit code.
     Wait {
         /// Task id or unambiguous prefix/suffix.
@@ -1632,6 +1633,10 @@ fn spawn_update_check(command: &Command) -> Option<updater::Pending> {
             | Command::Completion { .. }
             | Command::Tui
             | Command::Worker { .. }
+            // Read-only, and long enough to replace the binary under others.
+            | Command::Task {
+                command: TaskCmd::Wait { .. },
+            }
             | Command::Talk {
                 command: TalkCmd::SendOwner { .. } | TalkCmd::GoalStop { .. },
             }
@@ -3886,6 +3891,7 @@ fn print_task_wait(report: &magi::task_wait::Report) {
         Outcome::Decision => "decision needed",
         Outcome::Blocked => "blocked",
         Outcome::Removed => "removed",
+        Outcome::Outdated => "outdated (magi was updated; wait again)",
         Outcome::Timeout => "timeout",
     };
     println!("{status}  {}", report.task);

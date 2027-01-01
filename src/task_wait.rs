@@ -22,6 +22,7 @@ use crate::ask::Questions;
 use crate::blockers::Inventory;
 use crate::queue::{CompletionAction, Queue, Task, TaskStatus};
 use crate::run::RunStatus;
+use crate::task_chat::InquiryOwnership;
 use crate::task_decision::Attention;
 use crate::task_inquiry::Outbox;
 use crate::triage::RecoveryIndex;
@@ -43,6 +44,9 @@ pub enum Outcome {
     Blocked,
     /// The task was deleted while it was being waited for.
     Removed,
+    /// magi was updated and rewrote the task in a form this process cannot
+    /// read. Says nothing about the task: a new wait picks it up.
+    Outdated,
     /// The timeout elapsed first; the task itself is unaffected.
     Timeout,
 }
@@ -65,7 +69,7 @@ pub struct Report {
     pub task: String,
     /// Why the wait ended.
     pub status: Outcome,
-    /// The task's own queue status; absent once it was deleted.
+    /// The task's own queue status; absent when its record is gone or unreadable.
     pub state: Option<&'static str>,
     /// Task title.
     pub title: Option<String>,
@@ -128,10 +132,10 @@ impl Report {
         }
     }
 
-    fn removed(task: String) -> Self {
+    fn without_record(task: String, status: Outcome) -> Self {
         Self {
             task,
-            status: Outcome::Removed,
+            status,
             state: None,
             title: None,
             reason: None,
@@ -146,7 +150,20 @@ impl Report {
     }
 }
 
-fn pending_decisions(outbox: &Outbox, task: &Task) -> Result<Vec<PendingDecision>> {
+fn pending_decisions(
+    outbox: &Outbox,
+    questions: &Questions,
+    task: &Task,
+) -> Result<Vec<PendingDecision>> {
+    let stale = |key: &str| {
+        key.strip_prefix("question:")
+            .and_then(|id| {
+                questions
+                    .observe_effect_in(id, &InquiryOwnership::default())
+                    .ok()
+            })
+            .is_some_and(|question| task.stale_question(&question))
+    };
     Ok(outbox
         .list_readable()?
         .0
@@ -156,6 +173,7 @@ fn pending_decisions(outbox: &Outbox, task: &Task) -> Result<Vec<PendingDecision
                 && !inquiry.archived
                 && inquiry.attention() == Some(Attention::OwnerChoice)
                 && !inquiry.superseded_for(task)
+                && !stale(&inquiry.key)
         })
         .filter_map(|inquiry| {
             Some(PendingDecision {
@@ -194,12 +212,11 @@ fn settled(
     let observe = || recovery.get_or_init(|| RecoveryIndex::observe(questions));
     let retries = |task: &Task| crate::triage::magi_retries(queue, task, now, observe);
     let root_can_advance = |root: &Task| {
-        (root.status == TaskStatus::Held && retries(root))
-            || observe().deps_answer_advances(queue, root)
+        (root.status == TaskStatus::Held && retries(root)) || observe().answer_advances(queue, root)
     };
     match task.status {
         TaskStatus::Done => Some(Outcome::Done),
-        TaskStatus::Held if !retries(task) => Some(Outcome::Held),
+        TaskStatus::Held if !root_can_advance(task) => Some(Outcome::Held),
         _ if !decisions.is_empty() => Some(Outcome::Decision),
         TaskStatus::Blocked if stuck(queue, questions, task, root_can_advance) => {
             Some(Outcome::Blocked)
@@ -226,10 +243,15 @@ pub async fn wait(queue: &Queue, selector: &str, timeout: Option<Duration>) -> R
     loop {
         let task = match queue.get(&id) {
             Ok(task) => task,
-            Err(_) if queue.was_deleted(&id) => return Ok(Report::removed(id)),
+            Err(_) if queue.was_deleted(&id) => {
+                return Ok(Report::without_record(id, Outcome::Removed));
+            }
+            Err(_) if queue.written_by_newer(&id) => {
+                return Ok(Report::without_record(id, Outcome::Outdated));
+            }
             Err(error) => return Err(error),
         };
-        let decisions = pending_decisions(&outbox, &task)?;
+        let decisions = pending_decisions(&outbox, &questions, &task)?;
         if let Some(outcome) = settled(queue, &questions, &task, &decisions, Timestamp::now()) {
             return Ok(Report::new(home, &task, outcome, decisions));
         }
@@ -472,8 +494,9 @@ mod tests {
 
         let questions = Questions::at(home.dir.path().join("questions"));
         let triage = crate::triage::run_once(&home.queue, &questions, None, Timestamp::now());
-        assert_eq!(triage.asked, [dependency.id.clone()]);
+        assert_eq!(triage.asked, std::slice::from_ref(&dependency.id));
         assert_eq!(home.now(&task).await.status, Outcome::Blocked);
+        assert_eq!(home.now(&dependency).await.status, Outcome::Held);
 
         let question = questions.list().pop().unwrap();
         questions
@@ -482,12 +505,86 @@ mod tests {
             })
             .unwrap();
         assert_eq!(home.now(&task).await.status, Outcome::Timeout);
+        assert_eq!(home.now(&dependency).await.status, Outcome::Timeout);
         let triage = crate::triage::run_once(&home.queue, &questions, None, Timestamp::now());
-        assert_eq!(triage.answered, [dependency.id.clone()]);
+        assert_eq!(triage.answered, std::slice::from_ref(&dependency.id));
         assert_eq!(
             home.queue.get(&dependency.id).unwrap().status,
             TaskStatus::Queued
         );
+    }
+
+    #[tokio::test]
+    async fn an_answered_hold_question_is_waited_out_until_applied() {
+        let home = Home::new();
+        let questions = Questions::at(home.dir.path().join("questions"));
+        for (choice, status, outcome) in [
+            (0, TaskStatus::Queued, Outcome::Timeout),
+            (1, TaskStatus::Held, Outcome::Held),
+        ] {
+            let task = home.task(|t| t.hold_machine(Some("unknown stop".into())));
+            crate::triage::run_once(&home.queue, &questions, None, Timestamp::now());
+            assert_eq!(home.now(&task).await.status, Outcome::Held);
+
+            let question = questions.list().into_iter().find(|q| q.run == task.id);
+            questions
+                .update(&question.unwrap().id, |q| {
+                    q.answer(crate::ask::Answer::Choice(q.choices[choice].clone()))
+                })
+                .unwrap();
+            assert_eq!(home.now(&task).await.status, Outcome::Timeout);
+
+            crate::triage::run_once(&home.queue, &questions, None, Timestamp::now());
+            assert_eq!(home.queue.get(&task.id).unwrap().status, status);
+            assert_eq!(home.now(&task).await.status, outcome);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_question_from_before_a_reassignment_is_not_a_pending_decision() {
+        let home = Home::new();
+        let questions = Questions::at(home.dir.path().join("questions"));
+        let reassigned = Timestamp::now() - jiff::SignedDuration::from_secs(60);
+        for (asked_after, outcome) in [(-1, Outcome::Timeout), (1, Outcome::Decision)] {
+            let task = home.task(|t| {
+                t.reassignments.push(crate::queue::Reassignment {
+                    from: "elsewhere".into(),
+                    to: t.repo.clone(),
+                    actor: "operator".into(),
+                    at: reassigned,
+                    run_boundary: 0,
+                });
+            });
+            let mut question = crate::ask::Question::new(
+                task.id.clone(),
+                "implement".into(),
+                "seat".into(),
+                "Which one?".into(),
+                String::new(),
+                vec!["a".into()],
+            );
+            question.asked_at = reassigned + jiff::SignedDuration::from_secs(asked_after);
+            questions.put(&mut question).unwrap();
+            // Mirrored only now, so the inquiry's own date always looks current.
+            home.inquire(&task, &format!("mirrored-{}", question.id), |i| {
+                i.key = format!("question:{}", question.id);
+            });
+            assert_eq!(home.now(&task).await.status, outcome, "{asked_after}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_record_from_a_newer_magi_is_reported_not_an_error() {
+        let home = Home::new();
+        let task = home.task(|t| t.status = TaskStatus::Running);
+        let newer = serde_json::json!({"schema": u32::MAX, "status": "not invented yet"});
+        std::fs::write(home.queue.path_of(&task.id), newer.to_string()).unwrap();
+        let report = home.now(&task).await;
+        assert_eq!((report.status, report.state), (Outcome::Outdated, None));
+
+        std::fs::write(home.queue.path_of(&task.id), "{").unwrap();
+        let broken = wait(&home.queue, &task.id, Some(Duration::ZERO)).await;
+        assert!(broken.is_err());
     }
 
     #[tokio::test]

@@ -430,6 +430,37 @@ mod tests {
     }
 
     #[test]
+    fn a_receipt_needing_reconciliation_is_not_an_automatic_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let queue = Queue::at(tmp.path().join("queue"));
+        let (mut task, mut grant, _) = legacy_application();
+        let mut run = RunState::new(
+            tmp.path().into(),
+            "main".into(),
+            "a".repeat(40),
+            task.instruction.clone(),
+            crate::config::Config::default(),
+        );
+        run.save_under(tmp.path()).unwrap();
+        task.link_run(&run.id);
+        task.hold_machine(Some(format!(
+            "{}Startup failed: no such file",
+            crate::daemon::STARTUP_RETRY
+        )));
+        let recovery =
+            crate::triage::RecoveryIndex::observe(&Questions::at(tmp.path().join("questions")));
+        let retries = |task: &Task| {
+            crate::triage::magi_retries(&queue, task, jiff::Timestamp::now(), || &recovery)
+        };
+        assert!(retries(&task));
+
+        grant.request.run = run.id.clone();
+        task.repair_grants.push(grant);
+        assert!(blocker(&queue, &task).is_some());
+        assert!(!retries(&task));
+    }
+
+    #[test]
     fn legacy_recovery_requires_exact_application_not_a_marker_or_timestamp() {
         let (task, grant, q) = legacy_application();
         assert!(prove(&task, &grant, &q).is_ok());

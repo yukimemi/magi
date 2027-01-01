@@ -565,6 +565,7 @@ an unreadable record is an error.
 | `decision` | the owner has an open decision to make, such as a merge approval; see `decisions` |
 | `blocked` | waiting on other tasks that nothing will run |
 | `removed` | deleted during the wait |
+| `outdated` | magi was updated during the wait and this process cannot read the task any more; wait again |
 | `timeout` | `--timeout` elapsed first; `state` is the task's current status |
 
 Retries magi makes by itself do not end the wait. A decision that is still open

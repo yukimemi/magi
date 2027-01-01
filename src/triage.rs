@@ -496,6 +496,22 @@ fn known_isolated_cache_wait(task: &Task, home: &Path) -> bool {
     crate::build_target::check_prune(home, &target).is_ok_and(|owned| owned)
 }
 
+/// A hold on a busy shared cache. Triage releases it as soon as the cache is
+/// free, even at the loop limit, until the pass that asks the owner instead.
+fn shared_cache_wait(task: &Task, home: &Path) -> bool {
+    plain_machine_hold(task)
+        && cache_wait_run(task, home)
+            .and_then(|state| state.resource_block)
+            .is_some_and(|block| shared_cache_timeout(&block))
+}
+
+/// A free cache lease resolves contention, not malformed manifests, failed
+/// writes, cancellation, or unknown infrastructure failures.
+fn shared_cache_timeout(block: &crate::run::ResourceBlock) -> bool {
+    block.kind == "shared build cache"
+        && matches!(block.cause, crate::run::ResourceBlockCause::Timeout { .. })
+}
+
 /// Opens the note [`retry_machine_stop`] appends to a hold reason.
 const RETRY_NOTE: &str = " [magi ";
 
@@ -695,11 +711,16 @@ pub(crate) fn magi_retries<'a>(
         crate::head_e2e_stop::TriageStatus::HoldStillActive => return false,
         crate::head_e2e_stop::TriageStatus::ResolvedChanged => return true,
     }
+    if crate::repair_budget::reconcile::blocker(queue, task).is_some() {
+        return false;
+    }
     let home = queue.root().parent().unwrap_or(Path::new(""));
     if disk_wait_known(task, home) {
         return true;
     }
-    if known_isolated_cache_wait(task, home) || general_stop(task, home).is_some_and(short_of_limit)
+    if known_isolated_cache_wait(task, home)
+        || shared_cache_wait(task, home)
+        || general_stop(task, home).is_some_and(short_of_limit)
     {
         let recovery = recovery();
         return !deps_pending_in(recovery, task) && !awaiting_owner(recovery, task);
@@ -788,11 +809,7 @@ fn machine_cause_resolved_with_admission(
                     && !crate::cache::in_use(home, target),
             );
         }
-        // A free cache lease resolves contention, not malformed manifests,
-        // failed writes, cancellation, or unknown infrastructure failures.
-        if block.kind != "shared build cache"
-            || !matches!(block.cause, crate::run::ResourceBlockCause::Timeout { .. })
-        {
+        if !shared_cache_timeout(block) {
             return None;
         }
         return Some(
@@ -856,9 +873,17 @@ impl RecoveryIndex {
         Self::load_with(questions, Questions::observe_effects_in)
     }
 
+    /// Will the next pass act on a saved answer about `task`'s own hold or
+    /// what it freezes? Until it has, the hold is not final.
+    pub(crate) fn answer_advances(&self, queue: &Queue, task: &Task) -> bool {
+        self.latest(NODE, &task.id)
+            .is_some_and(|q| q.status == QuestionStatus::Answered && !consumed(task, &q))
+            || self.deps_answer_advances(queue, task)
+    }
+
     /// An executable dependency answer can advance the dependants even when
     /// the ordinary hold recovery must defer to that answer.
-    pub(crate) fn deps_answer_advances(&self, queue: &Queue, root: &Task) -> bool {
+    fn deps_answer_advances(&self, queue: &Queue, root: &Task) -> bool {
         let Some(q) = self.latest(DEPS_NODE, &root.id) else {
             return false;
         };
@@ -2273,6 +2298,50 @@ mod tests {
         t.mark_disk_capacity();
         t.attempts = 3;
         t
+    }
+
+    #[test]
+    fn a_shared_cache_hold_at_the_loop_limit_is_still_retried_until_the_owner_is_asked() {
+        let (dir, queue, questions) = store();
+        let mut run = crate::run::RunState::new(
+            dir.path().to_owned(),
+            "main".into(),
+            "base".into(),
+            "work".into(),
+            Config::default(),
+        );
+        run.resource_block = Some(crate::run::ResourceBlock {
+            node: "implement".into(),
+            kind: "shared build cache".into(),
+            cause: crate::run::ResourceBlockCause::Timeout {
+                waited_secs: 1,
+                limit_secs: 1,
+            },
+            detail: "busy cache".into(),
+            at: Timestamp::now(),
+        });
+        run.save_under(dir.path()).unwrap();
+        let mut t = task("cache", dir.path().to_owned());
+        t.link_run(&run.id);
+        t.hold_machine(Some(format!("{}busy cache", crate::cache::RESOURCE_HOLD)));
+        let now = Timestamp::now();
+        let stop = general_stop(&t, dir.path()).unwrap();
+        t.note_machine_stop(stop.fingerprint.clone(), now);
+        t.auto_recovery.as_mut().unwrap().streak = crate::queue::LOOP_LIMIT;
+        assert!(t.clone().note_machine_stop(stop.fingerprint, now) == AutoStep::Loop);
+        queue.put(&mut t).unwrap();
+        let retries = |t: &Task| {
+            let recovery = RecoveryIndex::observe(&questions);
+            magi_retries(&queue, t, now, || &recovery)
+        };
+        assert!(retries(&t));
+
+        let cfg = gate_disabled_config(dir.path());
+        let report = run_once_with_probe(&queue, &questions, Some(&cfg), now, false, |_, _| {
+            Some(false)
+        });
+        assert_eq!(report.asked, [t.id.clone()]);
+        assert!(!retries(&queue.get(&t.id).unwrap()));
     }
 
     #[test]
