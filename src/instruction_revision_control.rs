@@ -404,7 +404,7 @@ pub async fn adopt_with<O: PrObserver>(
         }
     };
 
-    crate::task_reassign::ensure_current(queue, &request.run).map_err(&wrap)?;
+    crate::task_reassign::ensure_current(queue, &request.run).map_err(wrap)?;
     let mut owners = queue
         .list()
         .into_iter()
@@ -412,7 +412,7 @@ pub async fn adopt_with<O: PrObserver>(
     let listed = owners
         .next()
         .context("run has no eligible latest task owner")
-        .map_err(&wrap)?;
+        .map_err(wrap)?;
     if owners.next().is_some() {
         return Err(wrap(anyhow!("run has ambiguous task ownership")));
     }
@@ -428,12 +428,12 @@ pub async fn adopt_with<O: PrObserver>(
     let _claim = queue
         .claim_for_instruction_revision(&listed.id)
         .context("task is claimed by a running daemon or another control")
-        .map_err(&wrap)?;
-    let task = queue.get(&listed.id).map_err(&wrap)?;
+        .map_err(wrap)?;
+    let task = queue.get(&listed.id).map_err(wrap)?;
 
-    let _owner = crate::pr_head::owner_lock(home, &request.run).map_err(&wrap)?;
-    let mut state = RunState::load_under(&request.run, home).map_err(&wrap)?;
-    crate::pr_head::ensure_owner(&state).map_err(&wrap)?;
+    let _owner = crate::pr_head::owner_lock(home, &request.run).map_err(wrap)?;
+    let mut state = RunState::load_under(&request.run, home).map_err(wrap)?;
+    crate::pr_head::ensure_owner(&state).map_err(wrap)?;
     let adopted = state.instruction_revisions.iter().any(|r| r.request == key);
     if state.instruction_revisions.last().is_some_and(|revision| {
         revision.request != key
@@ -470,18 +470,18 @@ pub async fn adopt_with<O: PrObserver>(
             "run is live or its ownership is unknown"
         );
     }
-    let _maintenance = crate::driver::maintenance(home, &state.id).map_err(&wrap)?;
+    let _maintenance = crate::driver::maintenance(home, &state.id).map_err(wrap)?;
 
     let pr = state
         .pr
         .as_ref()
         .map(|p| p.url.clone())
         .context("run has no recorded pull request")
-        .map_err(&wrap)?;
+        .map_err(wrap)?;
     let binding = Binding {
         task: serde_json::to_value(&task)
             .map_err(anyhow::Error::from)
-            .map_err(&wrap)?,
+            .map_err(wrap)?,
         instruction: task.instruction.clone(),
         rev: task.instruction_rev,
         head: request.head.clone(),
@@ -498,7 +498,7 @@ pub async fn adopt_with<O: PrObserver>(
         prior
     } else {
         let mut queued = task.clone();
-        if !crate::repair_budget::queue_resumption(queue, &mut queued, &state.id).map_err(&wrap)? {
+        if !crate::repair_budget::queue_resumption(queue, &mut queued, &state.id).map_err(wrap)? {
             queued.release_operator("instruction-revision", None);
         }
         queued.resume_override = Some(OperatorResume {

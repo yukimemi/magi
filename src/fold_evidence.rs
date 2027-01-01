@@ -367,131 +367,6 @@ pub(crate) fn sync_directory(_path: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn inspection_creation_retries_collisions_without_adopting_existing_paths() {
-        let temp = tempfile::tempdir().unwrap();
-        let parent = temp.path().canonicalize().unwrap();
-        let directory = parent.join("magi-source-inspection-0000000000000001");
-        let file = parent.join("magi-source-inspection-0000000000000002");
-        std::fs::create_dir(&directory).unwrap();
-        std::fs::write(directory.join("keep"), b"directory evidence").unwrap();
-        std::fs::write(&file, b"file evidence").unwrap();
-        let mut next = 0;
-        let inspection = Inspection::create_with(&parent, || {
-            next += 1;
-            next
-        })
-        .unwrap();
-        assert_eq!(next, 3);
-        assert_eq!(
-            inspection.0,
-            parent.join("magi-source-inspection-0000000000000003")
-        );
-        assert!(inspection.0.is_dir());
-        let owned = inspection.0.clone();
-        drop(inspection);
-        assert!(!owned.exists());
-        assert_eq!(
-            std::fs::read(directory.join("keep")).unwrap(),
-            b"directory evidence"
-        );
-        assert_eq!(std::fs::read(file).unwrap(), b"file evidence");
-    }
-
-    #[test]
-    fn inspection_creation_propagates_other_filesystem_errors() {
-        let temp = tempfile::tempdir().unwrap();
-        let file = temp.path().join("file");
-        std::fs::write(&file, b"keep").unwrap();
-        let mut calls = 0;
-        assert!(
-            Inspection::create_with(&file, || {
-                calls += 1;
-                1
-            })
-            .is_err()
-        );
-        assert_eq!(calls, 1);
-        assert_eq!(std::fs::read(file).unwrap(), b"keep");
-    }
-
-    #[tokio::test]
-    async fn inspection_initialization_preserves_original_blob_line_endings() {
-        let temp = tempfile::tempdir().unwrap();
-        let repo = temp.path().canonicalize().unwrap();
-        init_inspection(&repo).await.unwrap();
-        git::git(&repo, &["config", "core.autocrlf", "true"])
-            .await
-            .unwrap();
-        git::git(&repo, &["config", "core.eol", "crlf"])
-            .await
-            .unwrap();
-        init_inspection(&repo).await.unwrap();
-        let object = input(
-            &repo,
-            &["hash-object", "-w", "--stdin"],
-            b"original\n".to_vec(),
-        )
-        .await
-        .unwrap();
-        let object = String::from_utf8(object).unwrap();
-        git::git(
-            &repo,
-            &[
-                "update-index",
-                "--add",
-                "--cacheinfo",
-                "100644",
-                object.trim(),
-                "line.txt",
-            ],
-        )
-        .await
-        .unwrap();
-        git::git(&repo, &["checkout-index", "--all"]).await.unwrap();
-        assert_eq!(std::fs::read(repo.join("line.txt")).unwrap(), b"original\n");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn evidence_staging_preserves_unknown_symlinks() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let target = temp.path().join("operator-file");
-        std::fs::write(&target, "keep")?;
-        let artifact = temp.path().join("artifact");
-        let pending = temp.path().join("artifact.pending");
-        std::os::unix::fs::symlink(&target, &pending)?;
-        assert!(atomic_write(&artifact, b"new evidence").is_err());
-        assert!(
-            std::fs::symlink_metadata(&pending)?
-                .file_type()
-                .is_symlink()
-        );
-        assert_eq!(std::fs::read(&target)?, b"keep");
-        Ok(())
-    }
-
-    #[test]
-    fn evidence_publication_syncs_supported_directories() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let artifacts = dir.path().join("artifacts");
-        let evidence = artifacts.join("fold-evidence");
-        std::fs::create_dir_all(&evidence)?;
-        sync_directory(&artifacts)?;
-        sync_directory(dir.path())?;
-
-        let path = evidence.join("manifest.json");
-        atomic_write(&path, b"{}")?;
-        assert_eq!(std::fs::read(&path)?, b"{}");
-        assert!(!evidence.join("manifest.json.pending").exists());
-        Ok(())
-    }
-}
-
 /// A bounded source archive. An anchored pack closes HEAD down to a retained
 /// base; independent heads carry their full closure. Endpoint trees are complete.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1293,5 +1168,130 @@ pub(crate) mod fixtures {
         .unwrap();
         validate_snapshot(&archive).await.unwrap();
         archive
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inspection_creation_retries_collisions_without_adopting_existing_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().canonicalize().unwrap();
+        let directory = parent.join("magi-source-inspection-0000000000000001");
+        let file = parent.join("magi-source-inspection-0000000000000002");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(directory.join("keep"), b"directory evidence").unwrap();
+        std::fs::write(&file, b"file evidence").unwrap();
+        let mut next = 0;
+        let inspection = Inspection::create_with(&parent, || {
+            next += 1;
+            next
+        })
+        .unwrap();
+        assert_eq!(next, 3);
+        assert_eq!(
+            inspection.0,
+            parent.join("magi-source-inspection-0000000000000003")
+        );
+        assert!(inspection.0.is_dir());
+        let owned = inspection.0.clone();
+        drop(inspection);
+        assert!(!owned.exists());
+        assert_eq!(
+            std::fs::read(directory.join("keep")).unwrap(),
+            b"directory evidence"
+        );
+        assert_eq!(std::fs::read(file).unwrap(), b"file evidence");
+    }
+
+    #[test]
+    fn inspection_creation_propagates_other_filesystem_errors() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("file");
+        std::fs::write(&file, b"keep").unwrap();
+        let mut calls = 0;
+        assert!(
+            Inspection::create_with(&file, || {
+                calls += 1;
+                1
+            })
+            .is_err()
+        );
+        assert_eq!(calls, 1);
+        assert_eq!(std::fs::read(file).unwrap(), b"keep");
+    }
+
+    #[tokio::test]
+    async fn inspection_initialization_preserves_original_blob_line_endings() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().canonicalize().unwrap();
+        init_inspection(&repo).await.unwrap();
+        git::git(&repo, &["config", "core.autocrlf", "true"])
+            .await
+            .unwrap();
+        git::git(&repo, &["config", "core.eol", "crlf"])
+            .await
+            .unwrap();
+        init_inspection(&repo).await.unwrap();
+        let object = input(
+            &repo,
+            &["hash-object", "-w", "--stdin"],
+            b"original\n".to_vec(),
+        )
+        .await
+        .unwrap();
+        let object = String::from_utf8(object).unwrap();
+        git::git(
+            &repo,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                "100644",
+                object.trim(),
+                "line.txt",
+            ],
+        )
+        .await
+        .unwrap();
+        git::git(&repo, &["checkout-index", "--all"]).await.unwrap();
+        assert_eq!(std::fs::read(repo.join("line.txt")).unwrap(), b"original\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn evidence_staging_preserves_unknown_symlinks() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let target = temp.path().join("operator-file");
+        std::fs::write(&target, "keep")?;
+        let artifact = temp.path().join("artifact");
+        let pending = temp.path().join("artifact.pending");
+        std::os::unix::fs::symlink(&target, &pending)?;
+        assert!(atomic_write(&artifact, b"new evidence").is_err());
+        assert!(
+            std::fs::symlink_metadata(&pending)?
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read(&target)?, b"keep");
+        Ok(())
+    }
+
+    #[test]
+    fn evidence_publication_syncs_supported_directories() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let artifacts = dir.path().join("artifacts");
+        let evidence = artifacts.join("fold-evidence");
+        std::fs::create_dir_all(&evidence)?;
+        sync_directory(&artifacts)?;
+        sync_directory(dir.path())?;
+
+        let path = evidence.join("manifest.json");
+        atomic_write(&path, b"{}")?;
+        assert_eq!(std::fs::read(&path)?, b"{}");
+        assert!(!evidence.join("manifest.json.pending").exists());
+        Ok(())
     }
 }
