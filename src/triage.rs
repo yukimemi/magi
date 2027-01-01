@@ -669,20 +669,39 @@ fn retry_machine_stop(
 }
 
 /// Will magi move this held task on by itself? The read-only counterpart of
-/// what [`run_once`] does with a held task: a monitored resource wait, or a
-/// machine stop still short of the loop limit.
-pub(crate) fn magi_retries(queue: &Queue, task: &Task, now: Timestamp) -> bool {
+/// what [`run_once`] does with an automatically recoverable hold.
+pub(crate) fn magi_retries<'a>(
+    queue: &Queue,
+    task: &Task,
+    now: Timestamp,
+    recovery: impl FnOnce() -> &'a RecoveryIndex,
+) -> bool {
     let short_of_limit =
         |stop: MachineStop| task.clone().note_machine_stop(stop.fingerprint, now) != AutoStep::Loop;
     if let Some(state) = crate::base_sync_recovery::held_run(queue, task)
         .or_else(|| crate::land_sync_recovery::latest_exhausted_run(queue, task))
     {
-        return exhaustion_stop(task, state).is_some_and(short_of_limit);
+        return exhaustion_stop(task, state).is_some_and(short_of_limit)
+            && !awaiting_owner(recovery(), task);
+    }
+    if task.has_awaiting_landing_cause() {
+        return false;
+    }
+    match crate::head_e2e_stop::triage_status(queue, task) {
+        crate::head_e2e_stop::TriageStatus::NotHeadE2e => {}
+        crate::head_e2e_stop::TriageStatus::HoldStillActive => return false,
+        crate::head_e2e_stop::TriageStatus::ResolvedChanged => return true,
     }
     let home = queue.root().parent().unwrap_or(Path::new(""));
-    disk_wait_known(task, home)
-        || known_isolated_cache_wait(task, home)
-        || general_stop(task, home).is_some_and(short_of_limit)
+    if disk_wait_known(task, home) {
+        return true;
+    }
+    if known_isolated_cache_wait(task, home) || general_stop(task, home).is_some_and(short_of_limit)
+    {
+        let recovery = recovery();
+        return !deps_pending_in(recovery, task) && !awaiting_owner(recovery, task);
+    }
+    false
 }
 
 fn machine_cause_resolved_with_admission(
@@ -827,16 +846,21 @@ pub(crate) struct RecoveryIndex {
 
 impl RecoveryIndex {
     pub(crate) fn load(questions: &Questions) -> Self {
-        let queue = Queue::at(
-            questions
-                .root()
-                .parent()
-                .unwrap_or(Path::new(""))
-                .join("queue"),
-        );
+        Self::load_with(questions, Questions::list_for_effects_in)
+    }
+
+    pub(crate) fn observe(questions: &Questions) -> Self {
+        Self::load_with(questions, Questions::observe_effects_in)
+    }
+
+    fn load_with(
+        questions: &Questions,
+        read: impl FnOnce(&Questions, &crate::task_chat::InquiryOwnership) -> Vec<Question>,
+    ) -> Self {
+        let queue = question_queue(questions);
         let tasks = queue.list();
         let ownership = crate::task_chat::InquiryOwnership::from_tasks(&tasks);
-        Self::from_scan(&queue, &tasks, questions.list_for_effects_in(&ownership))
+        Self::from_scan(&queue, &tasks, read(questions, &ownership))
     }
 
     fn from_scan(queue: &Queue, tasks: &[Task], all: Vec<Question>) -> Self {

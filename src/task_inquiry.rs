@@ -569,21 +569,6 @@ impl Outbox {
             .collect())
     }
 
-    /// Newest record write, for change detection without reading the records.
-    /// `None` while there are none.
-    pub(crate) fn revision(&self) -> Result<Option<std::time::SystemTime>> {
-        let entries = match std::fs::read_dir(&self.root) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error).context("list task inquiries"),
-        };
-        Ok(entries
-            .flatten()
-            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
-            .filter_map(|entry| entry.metadata().ok()?.modified().ok())
-            .max())
-    }
-
     /// Read all durable inquiries, including completed decision history.
     pub fn list(&self) -> Result<Vec<Inquiry>> {
         self.records()?.into_iter().collect()

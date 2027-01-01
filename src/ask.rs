@@ -1776,19 +1776,32 @@ impl Questions {
     }
 
     fn list_view(&self, effects: bool) -> Vec<Question> {
-        self.list_view_in(effects, &crate::task_chat::InquiryOwnership::default())
+        self.list_view_in(
+            effects,
+            true,
+            &crate::task_chat::InquiryOwnership::default(),
+        )
     }
 
     pub(crate) fn list_for_effects_in(
         &self,
         ownership: &crate::task_chat::InquiryOwnership,
     ) -> Vec<Question> {
-        self.list_view_in(true, ownership)
+        self.list_view_in(true, true, ownership)
+    }
+
+    /// Observe the same answer fences as the scheduler without upgrading choices.
+    pub(crate) fn observe_effects_in(
+        &self,
+        ownership: &crate::task_chat::InquiryOwnership,
+    ) -> Vec<Question> {
+        self.list_view_in(true, false, ownership)
     }
 
     fn list_view_in(
         &self,
         effects: bool,
+        upgrade_choices: bool,
         ownership: &crate::task_chat::InquiryOwnership,
     ) -> Vec<Question> {
         #[cfg(test)]
@@ -1808,7 +1821,11 @@ impl Questions {
                     Some(_) => true,
                     None => false,
                 };
-                let q = self.with_repair_choice_in(q, ownership);
+                let q = if upgrade_choices {
+                    self.with_repair_choice_in(q, ownership)
+                } else {
+                    q
+                };
                 if effects {
                     self.consumption_view_in(q, migrated, ownership)
                 } else {

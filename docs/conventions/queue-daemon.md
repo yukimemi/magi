@@ -181,9 +181,11 @@ keep their own policy.
 `src/task_wait.rs` is read-only and decides when a task stops moving without
 help. A held task ends the wait only when `triage::magi_retries` is false; that
 function restates `run_once_inner`'s handling of a held task without acting, so
-a new automatic retry added to one must be added to the other. Owner decisions
-come from the inquiry outbox alone (`Inquiry::attention`, minus
-`Inquiry::superseded_for`): a question reaches it on the next scheduler pass.
+a new automatic retry added to one must be added to the other. A held
+prerequisite that triage cannot retry until the owner acts counts as stuck.
+Decisions reported for the watched task come from the inquiry outbox
+(`Inquiry::attention`, minus `Inquiry::superseded_for`): a question reaches
+it on the next scheduler pass.
 
 ## Duplicate-work claims are gathered from several places
 

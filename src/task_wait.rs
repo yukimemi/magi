@@ -9,8 +9,9 @@
 //! ending it loses nothing: the task's state stays in the queue and a new wait
 //! picks it up.
 
+use std::cell::OnceCell;
 use std::path::Path;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use jiff::Timestamp;
@@ -22,7 +23,8 @@ use crate::blockers::Inventory;
 use crate::queue::{CompletionAction, Queue, Task, TaskStatus};
 use crate::run::RunStatus;
 use crate::task_decision::Attention;
-use crate::task_inquiry::{Inquiry, Outbox};
+use crate::task_inquiry::Outbox;
+use crate::triage::RecoveryIndex;
 
 /// Tasks take minutes to hours; a faster poll only costs disk reads.
 const POLL: Duration = Duration::from_secs(2);
@@ -144,69 +146,63 @@ impl Report {
     }
 }
 
-/// This task's inquiries, re-read only when the outbox changed.
-#[derive(Default)]
-struct Inquiries {
-    revision: Option<SystemTime>,
-    of_task: Vec<Inquiry>,
-}
-
-impl Inquiries {
-    fn refresh(&mut self, outbox: &Outbox, task: &str) -> Result<()> {
-        // Taken before the read: a write in between is read again next time.
-        let revision = outbox.revision()?;
-        if revision != self.revision {
-            self.of_task = outbox.list_readable()?.0;
-            self.of_task.retain(|inquiry| inquiry.task == task);
-            self.revision = revision;
-        }
-        Ok(())
-    }
-
-    fn pending(&self, task: &Task) -> Vec<PendingDecision> {
-        self.of_task
-            .iter()
-            .filter(|inquiry| {
-                !inquiry.archived
-                    && inquiry.attention() == Some(Attention::OwnerChoice)
-                    && !inquiry.superseded_for(task)
+fn pending_decisions(outbox: &Outbox, task: &Task) -> Result<Vec<PendingDecision>> {
+    Ok(outbox
+        .list_readable()?
+        .0
+        .into_iter()
+        .filter(|inquiry| {
+            inquiry.task == task.id
+                && !inquiry.archived
+                && inquiry.attention() == Some(Attention::OwnerChoice)
+                && !inquiry.superseded_for(task)
+        })
+        .filter_map(|inquiry| {
+            Some(PendingDecision {
+                id: inquiry.id,
+                reason: inquiry.decision?.reason,
+                chat: inquiry.delivered_to,
             })
-            .filter_map(|inquiry| {
-                Some(PendingDecision {
-                    id: inquiry.id.clone(),
-                    reason: inquiry.decision.as_ref()?.reason.clone(),
-                    chat: inquiry.delivered_to.clone(),
-                })
-            })
-            .collect()
-    }
+        })
+        .collect())
 }
 
 /// Is every task this one is frozen behind really out of magi's reach?
-fn stuck(queue: &Queue, home: &Path, task: &Task, now: Timestamp) -> bool {
-    let questions = Questions::at(home.join("questions"));
-    let roots = Inventory::load_for(queue, &questions, task).stuck_roots(task);
+fn stuck(
+    queue: &Queue,
+    questions: &Questions,
+    task: &Task,
+    retries: impl Fn(&Task) -> bool,
+) -> bool {
+    let inventory = Inventory::load_for(queue, questions, task);
+    let roots = inventory.stuck_roots(task);
     !roots.is_empty()
         && !roots.iter().any(|id| {
-            queue.get(id).is_ok_and(|root| {
-                root.status == TaskStatus::Held && crate::triage::magi_retries(queue, &root, now)
-            })
+            inventory
+                .task(id)
+                .is_some_and(|root| root.status == TaskStatus::Held && retries(root))
         })
 }
 
 /// `None` while magi can still move the task on without anybody's help.
 fn settled(
     queue: &Queue,
-    home: &Path,
+    questions: &Questions,
     task: &Task,
     decisions: &[PendingDecision],
     now: Timestamp,
 ) -> Option<Outcome> {
+    let recovery = OnceCell::new();
+    let retries = |task: &Task| {
+        crate::triage::magi_retries(queue, task, now, || {
+            recovery.get_or_init(|| RecoveryIndex::observe(questions))
+        })
+    };
     match task.status {
         TaskStatus::Done => Some(Outcome::Done),
-        TaskStatus::Held if !crate::triage::magi_retries(queue, task, now) => Some(Outcome::Held),
+        TaskStatus::Held if !retries(task) => Some(Outcome::Held),
         _ if !decisions.is_empty() => Some(Outcome::Decision),
-        TaskStatus::Blocked if stuck(queue, home, task, now) => Some(Outcome::Blocked),
+        TaskStatus::Blocked if stuck(queue, questions, task, retries) => Some(Outcome::Blocked),
         // `Failed` and `Parked` are runnable: the loop tries them again.
         _ => None,
     }
@@ -218,6 +214,7 @@ pub async fn wait(queue: &Queue, selector: &str, timeout: Option<Duration>) -> R
     let id = queue.resolve_id(selector)?;
     let home = queue.root().parent().context("queue has no home")?;
     let outbox = Outbox::at(home);
+    let questions = Questions::at(home.join("questions"));
     let deadline = timeout
         .map(|timeout| {
             Instant::now()
@@ -225,16 +222,14 @@ pub async fn wait(queue: &Queue, selector: &str, timeout: Option<Duration>) -> R
                 .context("timeout exceeds the monotonic clock range")
         })
         .transpose()?;
-    let mut inquiries = Inquiries::default();
     loop {
         let task = match queue.get(&id) {
             Ok(task) => task,
             Err(_) if queue.was_deleted(&id) => return Ok(Report::removed(id)),
             Err(error) => return Err(error),
         };
-        inquiries.refresh(&outbox, &id)?;
-        let decisions = inquiries.pending(&task);
-        if let Some(outcome) = settled(queue, home, &task, &decisions, Timestamp::now()) {
+        let decisions = pending_decisions(&outbox, &task)?;
+        if let Some(outcome) = settled(queue, &questions, &task, &decisions, Timestamp::now()) {
             return Ok(Report::new(home, &task, outcome, decisions));
         }
         let now = Instant::now();
@@ -251,6 +246,7 @@ mod tests {
     use super::*;
     use crate::queue::{CompletionActor, CompletionContext, LOOP_LIMIT, Source};
     use crate::task_decision::Decision;
+    use crate::task_inquiry::Inquiry;
 
     struct Home {
         dir: tempfile::TempDir,
@@ -403,6 +399,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_dependency_question_stops_waiting_on_a_retryable_hold() {
+        let home = Home::new();
+        let dependency = home.task(|t| {
+            t.hold_machine(Some(format!(
+                "{}Startup failed: no such file",
+                crate::daemon::STARTUP_RETRY
+            )));
+        });
+        let task = home.task(|t| t.block(vec![dependency.id.clone()], Some("first".into())));
+        assert_eq!(home.now(&task).await.status, Outcome::Timeout);
+
+        let questions = Questions::at(home.dir.path().join("questions"));
+        let triage = crate::triage::run_once(&home.queue, &questions, None, Timestamp::now());
+        assert_eq!(triage.asked, [dependency.id]);
+        assert_eq!(home.now(&task).await.status, Outcome::Blocked);
+    }
+
+    #[tokio::test]
     async fn changes_made_during_the_wait_end_it() {
         let home = Home::new();
         let questions = Questions::at(home.dir.path().join("questions"));
@@ -411,9 +425,17 @@ mod tests {
         let finishing_id = finishing.id.clone();
         let removed = home.task(|_| {});
         let asking = home.task(|t| t.status = TaskStatus::Running);
-        // An existing record, so the first poll has a revision to compare with.
-        home.inquire(&asking, "informational", |i| i.decision = None);
-        let limit = Some(Duration::from_secs(60));
+        let other = home.task(|_| {});
+        home.inquire(&other, "other-task", |_| {});
+        let inquiry_dir = home.dir.path().join("notifications").join("task-inquiries");
+        let older = std::time::UNIX_EPOCH + Duration::from_secs(60);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(inquiry_dir.join("other-task.json"))
+            .unwrap()
+            .set_modified(older + Duration::from_secs(60))
+            .unwrap();
+        let limit = Some(Duration::from_secs(5));
         let (done, gone, asked, ()) = tokio::join!(
             wait(&home.queue, &finishing_id, limit),
             wait(&home.queue, &removed.id, limit),
@@ -424,6 +446,13 @@ mod tests {
                 home.queue.put(&mut finishing).unwrap();
                 home.queue.remove(&removed.id, false, &questions).unwrap();
                 home.inquire(&asking, "open", |_| {});
+                // Simulate a clock rollback without changing the process clock.
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(inquiry_dir.join("open.json"))
+                    .unwrap()
+                    .set_modified(older)
+                    .unwrap();
             }
         );
         assert_eq!(done.unwrap().status, Outcome::Done);
