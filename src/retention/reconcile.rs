@@ -89,12 +89,12 @@ struct Entry {
 fn plain_file(path: &Path) -> Result<()> {
     let meta = std::fs::symlink_metadata(path)?;
     ensure!(
-        meta.is_file() && !meta.file_type().is_symlink(),
+        meta.is_file() && !super::redirected(&meta),
         "not a plain file: {}",
         path.display()
     );
     ensure!(
-        path.canonicalize()? == path,
+        git::is_canonical_path(path)?,
         "noncanonical file: {}",
         path.display()
     );

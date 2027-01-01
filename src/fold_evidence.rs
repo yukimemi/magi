@@ -433,8 +433,8 @@ fn plain(path: &Path) -> Result<()> {
     let meta = std::fs::symlink_metadata(path)?;
     ensure!(
         (meta.is_file() || meta.is_dir())
-            && !meta.file_type().is_symlink()
-            && path.canonicalize()? == path,
+            && !crate::retention::redirected(&meta)
+            && git::is_canonical_path(path)?,
         "noncanonical source evidence"
     );
     Ok(())
