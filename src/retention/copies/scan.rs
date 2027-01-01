@@ -317,9 +317,9 @@ pub(super) fn shown(home: &Path, id: &str) -> Result<Vec<String>> {
     let meta = std::fs::symlink_metadata(&path)?;
     ensure!(
         meta.is_file()
-            && !meta.file_type().is_symlink()
+            && !super::super::redirected(&meta)
             && meta.len() <= MAX_BYTES
-            && path.canonicalize()? == path,
+            && crate::git::is_canonical_path(&path)?,
         "unknown scan cursor retained"
     );
     let bytes = std::fs::read(&path)?;

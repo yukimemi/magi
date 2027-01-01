@@ -258,17 +258,37 @@ fn windows_cli_path(path: &str) -> String {
     path
 }
 
+/// Compare path spellings without resolving either operand. In particular,
+/// never canonicalize an expected path to make a symlink or redirect match.
+pub(crate) fn same_path_spelling(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        a.as_os_str() == b.as_os_str()
+            || match (a.to_str(), b.to_str()) {
+                (Some(a), Some(b)) => windows_cli_path(a) == windows_cli_path(b),
+                _ => false,
+            }
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+pub(crate) fn is_canonical_path(path: &Path) -> std::io::Result<bool> {
+    Ok(same_path_spelling(path, &path.canonicalize()?))
+}
+
 /// Accept Git's platform spelling only when it names a canonical filesystem
 /// path. Symlink aliases and redirects still fail this comparison.
 pub(crate) fn canonical_output_path(value: &str) -> Result<PathBuf> {
-    let path = PathBuf::from(value);
+    let path = Path::new(value);
     let canonical = path.canonicalize()?;
-    #[cfg(windows)]
-    let same_path = windows_cli_path(path.to_str().context("non UTF-8 Git path")?)
-        == windows_cli_path(canonical.to_str().context("non UTF-8 canonical Git path")?);
-    #[cfg(not(windows))]
-    let same_path = path == canonical;
-    ensure!(same_path, "noncanonical Git path: {}", path.display());
+    ensure!(
+        same_path_spelling(path, &canonical),
+        "noncanonical Git path: {}",
+        path.display()
+    );
     Ok(canonical)
 }
 
@@ -2175,6 +2195,34 @@ mod tests {
             super::path_arg(std::path::Path::new(r"/tmp/back\slash")),
             r"/tmp/back\slash"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn git_cli_path_spelling_compares_drive_and_unc_paths_without_resolving_them() {
+        use std::path::Path;
+
+        for (plain, native) in [
+            (r"C:\temp\copy", r"\\?\C:\temp\copy"),
+            (r"\\server\share\copy", r"\\?\UNC\server\share\copy"),
+        ] {
+            assert!(super::same_path_spelling(
+                Path::new(plain),
+                Path::new(native)
+            ));
+            assert!(!super::same_path_spelling(
+                Path::new(plain),
+                &Path::new(native).with_file_name("other")
+            ));
+        }
+        for name in ["NUL.txt", "copy.", "copy "] {
+            let plain = format!(r"\\server\share\{name}");
+            let native = format!(r"\\?\UNC\server\share\{name}");
+            assert!(!super::same_path_spelling(
+                Path::new(&plain),
+                Path::new(&native)
+            ));
+        }
     }
 
     #[test]

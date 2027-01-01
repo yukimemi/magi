@@ -28,7 +28,7 @@ struct Eviction {
 fn read_record(path: &Path) -> Result<serde_json::Value> {
     let meta = std::fs::symlink_metadata(path)?;
     ensure!(
-        meta.is_file() && !meta.file_type().is_symlink() && path.canonicalize()? == path,
+        meta.is_file() && !super::redirected(&meta) && git::is_canonical_path(path)?,
         "noncanonical ownership record"
     );
     ensure!(
@@ -1340,13 +1340,21 @@ async fn validate_record(state: &RunState, artifacts: &Path, record: &Eviction) 
     ensure!(
         matches!(record.version, 1 | 2)
             && record.run == state.id
-            && record.source.parent() == Some(state.worktree_root().as_path())
+            && record
+                .source
+                .parent()
+                .is_some_and(|parent| git::same_path_spelling(parent, &state.worktree_root()))
             && (read_seat(&record.source)
-                || state.candidates.iter().any(|c| c.worktree == record.source))
-            && record.evidence
-                == artifacts
+                || state
+                    .candidates
+                    .iter()
+                    .any(|c| git::same_path_spelling(&c.worktree, &record.source)))
+            && git::same_path_spelling(
+                &record.evidence,
+                &artifacts
                     .join("source-evidence")
                     .join(format!("{}-{base}", record.head)),
+            ),
         "eviction record identity mismatch"
     );
     ensure!(
@@ -1365,10 +1373,12 @@ async fn validate_record(state: &RunState, artifacts: &Path, record: &Eviction) 
     );
     for (head, evidence) in &record.history {
         ensure!(
-            evidence
-                == &artifacts
+            git::same_path_spelling(
+                evidence,
+                &artifacts
                     .join("source-evidence")
                     .join(format!("{head}-{base}")),
+            ),
             "checkpoint identity mismatch"
         );
         crate::fold_evidence::validate_identity(evidence, head, &base).await?;
@@ -1381,7 +1391,7 @@ async fn archived_records(home: &Path, id: &str) -> Result<Vec<Eviction>> {
     ensure!(crate::run::is_run_id(id), "invalid run id");
     let run = home.join("runs").join(id);
     ensure!(
-        plain_dir(&run) && run.canonicalize()? == run,
+        plain_dir(&run) && git::is_canonical_path(&run)?,
         "noncanonical run ownership"
     );
     let state = RunState::load_under(id, home)?;
@@ -1390,7 +1400,7 @@ async fn archived_records(home: &Path, id: &str) -> Result<Vec<Eviction>> {
         return Ok(Vec::new());
     }
     ensure!(
-        plain_dir(&artifacts) && artifacts.canonicalize()? == artifacts,
+        plain_dir(&artifacts) && git::is_canonical_path(&artifacts)?,
         "noncanonical artifacts"
     );
     let mut records = Vec::new();
@@ -1491,11 +1501,14 @@ pub(super) async fn restore_execution_seats(
         match std::fs::symlink_metadata(&path) {
             Ok(meta) => {
                 ensure!(
-                    meta.is_dir() && !meta.file_type().is_symlink() && path.canonicalize()? == path,
+                    meta.is_dir() && !super::redirected(&meta) && git::is_canonical_path(&path)?,
                     "archived seat replaced by noncanonical entity"
                 );
                 ensure!(
-                    worktrees(state).await?.contains(&path),
+                    worktrees(state)
+                        .await?
+                        .iter()
+                        .any(|registered| git::same_path_spelling(registered, &path)),
                     "archived seat replaced by unregistered entity"
                 );
                 let existing_head = git::rev_parse(&path, "HEAD").await?;
@@ -1530,13 +1543,13 @@ pub(super) async fn restore_execution_seats(
         if !root.try_exists()? {
             let parent = root.parent().context("run root parent")?;
             ensure!(
-                plain_dir(parent) && parent.canonicalize()? == parent,
+                plain_dir(parent) && git::is_canonical_path(parent)?,
                 "noncanonical restore parent"
             );
             std::fs::create_dir(&root)?;
         }
         ensure!(
-            plain_dir(&root) && root.canonicalize()? == root,
+            plain_dir(&root) && git::is_canonical_path(&root)?,
             "noncanonical restore root"
         );
         let registered = git::git(&state.repo, &["worktree", "list", "--porcelain"]).await?;
@@ -1544,7 +1557,7 @@ pub(super) async fn restore_execution_seats(
             !registered
                 .lines()
                 .filter_map(|l| l.strip_prefix("worktree "))
-                .any(|p| Path::new(p) == path),
+                .any(|p| git::same_path_spelling(Path::new(p), &path)),
             "archived seat still has a Git registration"
         );
         crate::fold_evidence::import_snapshot(&record.evidence, &state.repo).await?;

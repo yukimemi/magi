@@ -9,7 +9,7 @@ pub(crate) fn has_archived_seats(home: &Path, state: &RunState) -> Result<bool> 
         return Ok(false);
     }
     ensure!(
-        plain_dir(&artifacts) && artifacts.canonicalize()? == artifacts,
+        plain_dir(&artifacts) && git::is_canonical_path(&artifacts)?,
         "noncanonical artifacts"
     );
     for (i, entry) in std::fs::read_dir(artifacts)?.enumerate() {
@@ -648,8 +648,20 @@ impl ReleasedAllocation {
     }
 }
 
+pub(crate) fn redirected(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        metadata.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
 fn plain_dir(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !redirected(&m))
 }
 
 pub(crate) fn read_seat(path: &Path) -> bool {
@@ -721,7 +733,7 @@ async fn cargo_target(worktree: &Path) -> Result<PathBuf> {
 async fn validate_cargo_target(worktree: &Path, allow_missing_tag: bool) -> Result<PathBuf> {
     let target = worktree.join("target");
     ensure!(plain_dir(&target), "target absent or not a plain directory");
-    ensure!(target.canonicalize()? == target, "target path changed");
+    ensure!(git::is_canonical_path(&target)?, "target path changed");
     ensure!(
         git::git(worktree, &["ls-files", "--", "target"])
             .await?
@@ -789,7 +801,7 @@ async fn validate_cargo_target(worktree: &Path, allow_missing_tag: bool) -> Resu
         let path = target.join(name);
         match std::fs::symlink_metadata(&path) {
             Ok(metadata) => ensure!(
-                metadata.is_dir() && path.canonicalize()? == path,
+                metadata.is_dir() && !redirected(&metadata) && git::is_canonical_path(&path)?,
                 "profile validation: not a plain directory: {}",
                 path.display()
             ),
@@ -807,7 +819,7 @@ fn plain_file(path: &Path, stage: &str) -> Result<()> {
     let meta = std::fs::symlink_metadata(path)
         .with_context(|| format!("{stage}: inspect {}", path.display()))?;
     ensure!(
-        meta.is_file() && path.canonicalize()? == path,
+        meta.is_file() && !redirected(&meta) && git::is_canonical_path(path)?,
         "{stage}: not a plain file: {}",
         path.display()
     );
@@ -917,7 +929,7 @@ fn profile_output_dirs(profile: &Path, require_proof: bool) -> Result<Vec<PathBu
         match std::fs::symlink_metadata(&path) {
             Ok(_) => {
                 ensure!(
-                    plain_dir(&path) && path.canonicalize()? == path,
+                    plain_dir(&path) && git::is_canonical_path(&path)?,
                     "Cargo profile proof: {} is not a plain directory",
                     path.display()
                 );
@@ -962,7 +974,7 @@ fn profile_output_dirs(profile: &Path, require_proof: bool) -> Result<Vec<PathBu
             let package = package?.path();
             let meta = std::fs::symlink_metadata(&package)?;
             ensure!(
-                !meta.file_type().is_symlink(),
+                !redirected(&meta),
                 "Cargo v2 package is a symlink: {}",
                 package.display()
             );
@@ -971,7 +983,7 @@ fn profile_output_dirs(profile: &Path, require_proof: bool) -> Result<Vec<PathBu
                 continue;
             }
             ensure!(
-                package.canonicalize()? == package,
+                git::is_canonical_path(&package)?,
                 "Cargo v2 package is not a plain directory"
             );
             let mut package_units = 0;
@@ -979,7 +991,7 @@ fn profile_output_dirs(profile: &Path, require_proof: bool) -> Result<Vec<PathBu
                 let unit = unit?.path();
                 let meta = std::fs::symlink_metadata(&unit)?;
                 ensure!(
-                    !meta.file_type().is_symlink(),
+                    !redirected(&meta),
                     "Cargo v2 unit is a symlink: {}",
                     unit.display()
                 );
@@ -991,10 +1003,10 @@ fn profile_output_dirs(profile: &Path, require_proof: bool) -> Result<Vec<PathBu
                         .file_name()
                         .and_then(|n| n.to_str())
                         .is_some_and(unit_hash)
-                    && unit.canonicalize()? == unit
+                    && git::is_canonical_path(&unit)?
                     && ["fingerprint", "out"].iter().all(|name| {
                         let path = unit.join(name);
-                        plain_dir(&path) && path.canonicalize().is_ok_and(|p| p == path)
+                        plain_dir(&path) && git::is_canonical_path(&path).unwrap_or(false)
                     });
                 // A completed build-script run unit has no invoked.timestamp;
                 // it is a known structure but its output never gets authority.
@@ -1200,6 +1212,7 @@ struct CargoResidue {
 fn residue_files(
     target: &Path,
     outputs: &[PathBuf],
+    mut read: impl FnMut(&Path) -> Result<Vec<u8>>,
 ) -> Result<std::collections::BTreeMap<PathBuf, Vec<u8>>> {
     let mut files = std::collections::BTreeMap::new();
     let mut dirs = vec![target.to_owned()];
@@ -1211,10 +1224,7 @@ fn residue_files(
             entries += 1;
             ensure!(entries <= 4096, "residue inventory too large");
             let metadata = std::fs::symlink_metadata(&path)?;
-            ensure!(
-                !metadata.file_type().is_symlink(),
-                "symlink in Cargo residue"
-            );
+            ensure!(!redirected(&metadata), "symlink in Cargo residue");
             if metadata.is_dir() {
                 dirs.push(path);
             } else {
@@ -1223,7 +1233,7 @@ fn residue_files(
                     continue;
                 }
                 ensure!(metadata.len() <= 1024 * 1024, "residue file too large");
-                let body = std::fs::read(&path)?;
+                let body = read(&path)?;
                 bytes = bytes.saturating_add(body.len());
                 ensure!(bytes <= 8 * 1024 * 1024, "residue inventory too large");
                 files.insert(path.strip_prefix(target)?.to_owned(), body);
@@ -1260,7 +1270,7 @@ fn residue_root(target: &Path) -> Result<()> {
 fn record_residue(home: &Path, id: &str, target: &Path, outputs: &[PathBuf]) -> Result<()> {
     cache_tag(target, false)?;
     residue_root(target)?;
-    let files = residue_files(target, outputs)?;
+    let files = residue_files(target, outputs, |path| Ok(std::fs::read(path)?))?;
     for (relative, body) in &files {
         let path = target.join(relative);
         let identity = matches!(relative.to_str(), Some("CACHEDIR.TAG" | ".rustc_info.json"));
@@ -1299,18 +1309,109 @@ fn record_residue(home: &Path, id: &str, target: &Path, outputs: &[PathBuf]) -> 
 pub(crate) async fn verify_residue(home: &Path, id: &str, worktree: &Path) -> Result<Vec<File>> {
     let target = cargo_target(worktree).await?;
     residue_root(&target)?;
+    #[cfg(not(windows))]
     let locks = cargo_locks(&target)?;
+    #[cfg(windows)]
+    let mut locks = lock_cargo_files(&target, |path, file| (path, file))?;
     let proof: CargoResidue =
         serde_json::from_slice(&std::fs::read(residue_proof(home, id, worktree)?)?)?;
     ensure!(
-        proof.target == target && proof.files == residue_files(&target, &[])?,
+        git::same_path_spelling(&proof.target, &target)
+            && proof.files
+                == residue_files(&target, &[], |path| {
+                    #[cfg(windows)]
+                    if let Some((_, file)) = locks.iter_mut().find(|(locked, _)| locked == path) {
+                        // Windows byte-range locks forbid reading through a second handle.
+                        // Check the name still points to the locked file, then read via its handle.
+                        use std::io::Read as _;
+                        ensure!(
+                            windows_file_id(file)? == windows_file_id(&File::open(path)?)?,
+                            "Cargo lock replaced during residue verification"
+                        );
+                        let mut bytes = Vec::new();
+                        file.take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
+                        ensure!(bytes.len() <= 1024 * 1024, "residue file too large");
+                        return Ok(bytes);
+                    }
+                    Ok(std::fs::read(path)?)
+                })?,
         "Cargo residue changed or contains unproven files"
     );
+    #[cfg(windows)]
+    let locks = locks.into_iter().map(|(_, file)| file).collect();
     Ok(locks)
+}
+
+#[cfg(windows)]
+#[derive(PartialEq, Eq)]
+#[repr(C)]
+pub(crate) struct WindowsFileId {
+    volume: u64,
+    file_id: [u8; 16],
+}
+
+#[cfg(windows)]
+fn windows_file_id(file: &File) -> Result<WindowsFileId> {
+    use std::os::windows::io::AsRawHandle as _;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandleEx(
+            file: *mut std::ffi::c_void,
+            class: i32,
+            output: *mut std::ffi::c_void,
+            size: u32,
+        ) -> i32;
+    }
+
+    let mut id = std::mem::MaybeUninit::<WindowsFileId>::uninit();
+    // The handle is live and the buffer has the layout and size of FILE_ID_INFO.
+    unsafe {
+        if GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            18, // FileIdInfo
+            id.as_mut_ptr().cast(),
+            std::mem::size_of::<WindowsFileId>() as u32,
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error()).context("read Windows file identity");
+        }
+        Ok(id.assume_init())
+    }
+}
+
+/// An in-memory witness for the directory validated by a confirmed-merge fold.
+#[cfg(windows)]
+pub(crate) fn cargo_target_id(worktree: &Path) -> Result<Option<WindowsFileId>> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let target = worktree.join("target");
+    let file = match OpenOptions::new()
+        .access_mode(0x80) // FILE_READ_ATTRIBUTES
+        .custom_flags(0x0220_0000) // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+        .open(&target)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("open Cargo target directory"),
+    };
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_dir() && !redirected(&metadata),
+        "target absent or not a plain directory"
+    );
+    ensure!(git::is_canonical_path(&target)?, "target path changed");
+    windows_file_id(&file)
+        .map(Some)
+        .context("identify Cargo target directory")
 }
 
 /// Supplemental exclusion for Cargo builds launched outside the managed seats.
 pub(crate) fn cargo_locks(target: &Path) -> Result<Vec<File>> {
+    lock_cargo_files(target, |_, file| file)
+}
+
+fn lock_cargo_files<T>(target: &Path, guard: impl Fn(PathBuf, File) -> T) -> Result<Vec<T>> {
     let mut held = Vec::new();
     for (profile, name) in ["debug", "release"].into_iter().flat_map(|profile| {
         [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"].map(|name| (profile, name))
@@ -1342,7 +1443,7 @@ pub(crate) fn cargo_locks(target: &Path) -> Result<Vec<File>> {
                     ))
                 }
             })?;
-            held.push(file);
+            held.push(guard(lock, file));
         }
     }
     Ok(held)
@@ -2010,7 +2111,7 @@ pub(crate) async fn tracked_base(worktree: &Path, base: &str) -> Result<()> {
         let path = worktree.join(name);
         let meta = std::fs::symlink_metadata(&path)?;
         ensure!(
-            meta.is_file() && !meta.file_type().is_symlink() && path.canonicalize()? == path,
+            meta.is_file() && !redirected(&meta) && git::is_canonical_path(&path)?,
             "noncanonical tracked source"
         );
         #[cfg(unix)]

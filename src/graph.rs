@@ -14688,7 +14688,7 @@ pub(crate) async fn gh_pr_create(
 async fn remove_preserved_worktree(
     repo: &Path,
     path: &Path,
-    proven_heads: Option<&BTreeSet<String>>,
+    merged_proof: Option<&FoldSourceProof>,
 ) -> Result<()> {
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -14700,8 +14700,8 @@ async fn remove_preserved_worktree(
         Err(e) => return Err(e.into()),
         Ok(_) => {}
     }
-    if let Some(heads) = proven_heads {
-        recheck_merged_fold_source(path, heads).await?;
+    if let Some(proof) = merged_proof {
+        recheck_merged_fold_source(path, proof).await?;
     } else if !git::is_clean(path).await? {
         bail!(
             "worktree has uncommitted work; refusing removal: {}",
@@ -14719,10 +14719,10 @@ async fn remove_preserved_worktree(
 async fn remove_read_seat_worktree(
     state: &mut RunState,
     path: &Path,
-    proven_heads: Option<&BTreeSet<String>>,
+    merged_proof: Option<&FoldSourceProof>,
 ) -> Result<()> {
     if !crate::retention::read_seat(path) || !path.exists() {
-        return remove_preserved_worktree(&state.repo, path, proven_heads).await;
+        return remove_preserved_worktree(&state.repo, path, merged_proof).await;
     }
     let owned = std::fs::symlink_metadata(path)?.is_dir()
         && path.parent().map(Path::canonicalize).transpose()?
@@ -14739,10 +14739,10 @@ async fn remove_read_seat_worktree(
             .ok()
         || state.candidates.iter().any(|c| c.worktree == path)
     {
-        return remove_preserved_worktree(&state.repo, path, proven_heads).await;
+        return remove_preserved_worktree(&state.repo, path, merged_proof).await;
     }
-    let changes = if let Some(heads) = proven_heads {
-        recheck_merged_fold_source(path, heads).await?;
+    let changes = if let Some(proof) = merged_proof {
+        recheck_merged_fold_source(path, proof).await?;
         String::new()
     } else {
         git::status_porcelain(path).await?
@@ -15152,10 +15152,7 @@ async fn fold_run_with_policy(
     } else {
         None
     };
-    let proven_heads = source_proof
-        .as_ref()
-        .filter(|_| confirmed_merge)
-        .map(|proof| &proof.heads);
+    let merged_proof = source_proof.as_ref().filter(|_| confirmed_merge);
     if let Some(reason) = retention_reason {
         state.event(
             "fold",
@@ -15204,7 +15201,7 @@ async fn fold_run_with_policy(
             .as_ref()
             .is_some_and(|proof| proof.empty_dirs.contains(&c.worktree))
         {
-            remove_preserved_worktree(&repo, &c.worktree, proven_heads).await?;
+            remove_preserved_worktree(&repo, &c.worktree, merged_proof).await?;
         }
         reclaim_fold_target(home, target);
         if existed {
@@ -15241,7 +15238,7 @@ async fn fold_run_with_policy(
             continue;
         }
         let target = fold_target(home, &root, &path, isolated);
-        remove_read_seat_worktree(state, &path, proven_heads).await?;
+        remove_read_seat_worktree(state, &path, merged_proof).await?;
         reclaim_fold_target(home, target);
         removed.push(path.to_string_lossy().into_owned());
     }
@@ -15330,6 +15327,8 @@ struct FoldSourceProof {
     empty_dirs: Vec<PathBuf>,
     heads: BTreeSet<String>,
     branch_tips: BTreeMap<String, String>,
+    #[cfg(windows)]
+    cargo_targets: BTreeMap<PathBuf, crate::retention::WindowsFileId>,
     _cargo_guards: Vec<std::fs::File>,
 }
 
@@ -15383,6 +15382,8 @@ async fn verify_merged_fold_sources(
         }
     }
     let mut cargo_guards = Vec::new();
+    #[cfg(windows)]
+    let mut cargo_targets = BTreeMap::new();
     let mut empty_dirs = Vec::new();
     let entries = match std::fs::read_dir(state.worktree_root()) {
         Ok(entries) => Some(entries),
@@ -15417,6 +15418,12 @@ async fn verify_merged_fold_sources(
         verify_fold_worktree_status(&path, confirmed_merge).await?;
         match std::fs::symlink_metadata(path.join("target")) {
             Ok(_) => {
+                #[cfg(windows)]
+                if confirmed_merge {
+                    let target = crate::retention::cargo_target_id(&path)?
+                        .context("Cargo target disappeared during preflight")?;
+                    cargo_targets.insert(path.clone(), target);
+                }
                 cargo_guards.extend(crate::retention::verify_residue(home, &state.id, &path).await?)
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -15448,6 +15455,8 @@ async fn verify_merged_fold_sources(
         empty_dirs,
         heads,
         branch_tips,
+        #[cfg(windows)]
+        cargo_targets,
         _cargo_guards: cargo_guards,
     })
 }
@@ -15498,16 +15507,28 @@ pub(crate) fn empty_fold_directory(path: &Path) -> Result<bool> {
     Ok(std::fs::read_dir(path)?.next().transpose()?.is_none())
 }
 
-async fn recheck_merged_fold_source(path: &Path, proven_heads: &BTreeSet<String>) -> Result<()> {
+async fn recheck_merged_fold_source(path: &Path, proof: &FoldSourceProof) -> Result<()> {
     verify_fold_worktree_status(path, true)
         .await
         .map_err(source_proof_failure)?;
     let head = git::rev_parse(path, "HEAD")
         .await
         .map_err(source_proof_failure)?;
-    if !proven_heads.contains(&head) {
+    if !proof.heads.contains(&head) {
         return Err(FoldRefusal::ProofIncomplete(format!(
             "HEAD {head} not covered by recovery evidence; worktree retained: {}",
+            path.display()
+        ))
+        .into());
+    }
+    #[cfg(windows)]
+    if crate::retention::cargo_target_id(path)
+        .map_err(source_proof_failure)?
+        .as_ref()
+        != proof.cargo_targets.get(path)
+    {
+        return Err(FoldRefusal::ProofIncomplete(format!(
+            "Cargo target directory changed since preflight; worktree retained: {}",
             path.display()
         ))
         .into());
@@ -22643,6 +22664,156 @@ esac
             .unwrap();
         assert!(removed.contains(&branch));
         assert!(!candidate.exists());
+    }
+
+    #[cfg(windows)]
+    fn write_fold_cargo_target(
+        target: &Path,
+        with_lock: bool,
+    ) -> BTreeMap<&'static str, &'static [u8]> {
+        let mut files: BTreeMap<_, &[u8]> = BTreeMap::from([
+            (
+                "CACHEDIR.TAG",
+                &b"Signature: 8a477f597d28d172789f06886806bc55"[..],
+            ),
+            (".rustc_info.json", &br#"{"rustc_fingerprint":1}"#[..]),
+        ]);
+        std::fs::create_dir_all(target.join("debug")).unwrap();
+        if with_lock {
+            files.insert("debug/.cargo-lock", b"");
+        }
+        for (name, bytes) in &files {
+            std::fs::write(target.join(name), bytes).unwrap();
+        }
+        files
+    }
+
+    #[cfg(windows)]
+    async fn windows_fold_cargo_fixture(
+        root: &Path,
+        with_lock: bool,
+    ) -> (RunState, PathBuf, PathBuf) {
+        let root = PathBuf::from(git::path_arg(&root.canonicalize().unwrap()).replace('/', "\\"));
+        let repo = root.join("repo");
+        let home = root.join("home");
+        std::fs::create_dir(&repo).unwrap();
+        init_repo(&repo);
+        git::git(&repo, &["config", "core.autocrlf", "false"])
+            .await
+            .unwrap();
+        std::fs::write(repo.join(".gitignore"), "/target/\n").unwrap();
+        git::git(&repo, &["add", ".gitignore"]).await.unwrap();
+        git::git(&repo, &["commit", "-m", "ignore Cargo target"])
+            .await
+            .unwrap();
+        git::git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"])
+            .await
+            .unwrap();
+        let mut config = Config::default();
+        config.graph.worktree_root = Some(root.join("wt"));
+        let base = git::rev_parse(&repo, "HEAD").await.unwrap();
+        let mut state = RunState::new(repo.clone(), "main".into(), base, "task".into(), config);
+        let wt = state.worktree_root().join("review-1");
+        git::worktree_add_detached(&repo, &wt, "main")
+            .await
+            .unwrap();
+        state.status = RunStatus::Merged;
+        state.driver_exited = true;
+        state.merge = Some(crate::run::MergeOutcome {
+            mode: MergeMode::Pr,
+            ok: true,
+            detail: "confirmed merged".into(),
+            empty: false,
+        });
+        state.save_under(&home).unwrap();
+
+        let target = wt.join("target");
+        let files = write_fold_cargo_target(&target, with_lock);
+        let native = target.canonicalize().unwrap();
+        assert_ne!(
+            target, native,
+            "fixture must use a non-verbatim target path"
+        );
+        let proof = home.join("runs").join(&state.id).join("build-residue");
+        std::fs::create_dir(&proof).unwrap();
+        std::fs::write(
+            proof.join("review-1"),
+            serde_json::to_vec(&serde_json::json!({"target": native, "files": files})).unwrap(),
+        )
+        .unwrap();
+        (state, home, wt)
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_merged_fold_accepts_plain_cargo_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut state, home, wt) = windows_fold_cargo_fixture(tmp.path(), true).await;
+        let removed = fold_run_when(&mut state, &home, &|_| Ok(true))
+            .await
+            .unwrap();
+        assert!(removed.iter().any(|path| Path::new(path) == wt));
+        assert!(!wt.exists());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_merged_fold_refuses_cargo_target_junction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut state, home, wt) = windows_fold_cargo_fixture(tmp.path(), true).await;
+        let target = wt.join("target");
+        let destination = home.join("external-target");
+        std::fs::rename(&target, &destination).unwrap();
+        let sentinel = destination.join("keep.txt");
+        std::fs::write(&sentinel, "keep").unwrap();
+        let result = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&target)
+            .arg(&destination)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let error = fold_run_when(&mut state, &home, &|_| Ok(true))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<FoldRefusal>(),
+            Some(FoldRefusal::ProofIncomplete(detail)) if detail.contains("target absent or not a plain directory")
+        ));
+        assert!(wt.exists());
+        assert!(target.join("keep.txt").exists());
+        assert_eq!(std::fs::read_to_string(sentinel).unwrap(), "keep");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_merged_fold_refuses_replaced_cargo_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Windows prevents renaming the original while a child lock file is open.
+        let (mut state, home, wt) = windows_fold_cargo_fixture(tmp.path(), false).await;
+        let target = wt.join("target");
+        let replacement = home.join("replacement");
+        write_fold_cargo_target(&replacement, false);
+        let original = home.join("original-target");
+        AFTER_FOLD_PREFLIGHT.with(|hook| {
+            let (target, original) = (target.clone(), original.clone());
+            *hook.borrow_mut() = Some(Box::new(move || {
+                std::fs::rename(&target, original).unwrap();
+                std::fs::rename(replacement, target).unwrap();
+            }));
+        });
+        let error = fold_run_when(&mut state, &home, &|_| Ok(true))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref::<FoldRefusal>(),
+                Some(FoldRefusal::ProofIncomplete(detail)) if detail.contains("Cargo target directory changed since preflight")
+            ),
+            "{error:#}"
+        );
+        assert!(original.join(".rustc_info.json").is_file());
+        assert!(target.join(".rustc_info.json").is_file());
     }
 
     #[tokio::test]
