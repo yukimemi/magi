@@ -1339,6 +1339,7 @@ test('chat unread-only filter composes with search, paging notices, and zero-unr
         setAttribute(k, v) { this.attrs[k] = v; },
         querySelectorAll() { return this.children.filter(c => c.tag === 'button'); },
         append(child) { this.children.push(child); },
+        after() {},
       });
     }
     return nodes.get(id);

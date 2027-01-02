@@ -398,7 +398,7 @@ readable, editable, and greppable with the tools already on the machine, and a
 daemon killed mid-run leaves a queue the next one picks up.
 
 The Web Queue uses compact rows with the existing task detail alongside them
-on wide screens. Drag the ↕ handle (mouse or touch), or focus it and press
+on wide screens. Drag the ⠿ handle (mouse or touch), or focus it and press
 Arrow Up or Arrow Down, to reorder within a section after clearing search.
 The yellow line marks a valid insertion boundary and follows it while scrolling.
 Press Escape to cancel a drag.
@@ -408,12 +408,14 @@ Upgrade resumes occupy a fixed lane ahead of ordinary priorities; neither input
 method can insert a task next to an upgrade resume. Admission,
 urgent slots, immediate execution, and other eligibility gates still apply. Saves are sequential:
 if a write is refused, remaining writes stop and the list reloads the saved order.
-The +/− priority controls, Edit and Actions remain available on every row,
-without selecting it first. Open confirmations and drafts survive list refreshes.
+The +/− priority controls, Edit and the ⋯ actions menu appear on any row under
+the mouse or keyboard focus, without selecting it first. On a phone the row keeps
+⋯; priority and editing are in the task's own actions. Open confirmations and
+drafts survive list refreshes.
 Row actions keep the current view even when opening a confirmation replaces
 the clicked control; only non-interactive row content selects the task detail.
 
-Open **Dependencies** from the navigation or the Backlog link to see what
+Open **Dependencies** from the navigation to see what
 each blocked task waits on. The graph scrolls independently in both directions;
 select a task or question node to open its existing detail.
 
@@ -833,7 +835,7 @@ new sentence rather than replaying the transcript and paying for it again.
 Your message is written to disk **before** the agent is invoked, so a quota
 window or a crash cannot lose something you typed.
 
-In the web Chat list, **Unread only** starts off and toggles between all
+In the web Chat list, **Unread** starts off and toggles between all
 loaded conversations and those with unseen agent turns. It combines with
 search and updates as replies arrive or are marked read, including Mark all
 read. Use **Load older conversations** to include more history. Filtering
@@ -2288,7 +2290,7 @@ MIT
 ### MAGI message appearance
 
 Automatic task updates, watched-job reports, consult handovers, task posts, and
-system notices use the **MAGI** sender name, a gold bubble in both themes, and
+system notices use the **MAGI** sender name, a violet edge in both themes, and
 a dedicated built-in avatar. Operator sends and conversation persona replies
 keep their own names and icons. Older operator records retain their original
 attribution; message text alone is not evidence that MAGI wrote them.

@@ -814,7 +814,7 @@ async fn backlog_admission_badges_fit_short_and_wrapped_messages() {
                           const urgentUnchanged = urgent !== null &&
                             urgent.getBoundingClientRect().height > 0 &&
                             JSON.stringify(colors(getComputedStyle(urgent))) === JSON.stringify(rust) &&
-                            radii(getComputedStyle(urgent)).every(r => r === '0px');
+                            radii(getComputedStyle(urgent)).every(r => r === '2px');
                           if (oldStyle === null) root.removeAttribute('style');
                           else root.setAttribute('style', oldStyle);
                           return {{
@@ -1133,10 +1133,11 @@ async fn queued_task_companion_chat_links_are_visible_and_navigable() {
             const card = document.querySelector('[data-talk-id="{chat}"]');
             const label = card.querySelector('.talk-purpose');
             const link = card.parentElement.querySelector('.talk-purpose-link');
-            return {{label: label.textContent, href: link.getAttribute('href'),
+            return {{label: label.title, text: label.textContent, href: link.getAttribute('href'),
                 visible: label.getClientRects().length > 0 && link.getClientRects().length > 0}};
         }})()"#)).await.expect("automatic chat purpose");
         assert!(row["label"].as_str().unwrap().contains("Task conversation · queued"), "@{w}: {row}");
+        assert!(row["text"].as_str().unwrap().starts_with("task · "), "@{w}: {row}");
         assert_eq!(row["href"], format!("#/tasks/{}", task.id));
         assert_eq!(row["visible"], true, "@{w}: {row}");
         assert_eq!(browser.eval(&page, &format!("document.querySelector('[data-talk-id=\"{chat}\"] .card-meta').textContent.includes('context not measured')")).await.unwrap(), true);
@@ -1430,7 +1431,31 @@ async fn queue_drag_paints_and_saves_the_insertion_boundary() {
             .open_page(&format!("{base}#/queue"), width, height, mobile)
             .await
             .unwrap();
-        browser.wait_for(&page, &ordered(&ids), wait).await.unwrap();
+        // Rows are shorter than the auto-scroll zone and all fit one pane. Tall
+        // ones make the list scroll and let a clipped row be hit outside it.
+        browser
+            .call(
+                Some(&page.session),
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({ "source": "document.addEventListener('DOMContentLoaded', () => { \
+                    const style = document.createElement('style'); \
+                    style.textContent = '#queue-sections .task-card { min-height: 130px; }'; \
+                    document.head.append(style); });" }),
+            )
+            .await
+            .unwrap();
+        browser
+            .call(Some(&page.session), "Page.reload", json!({}))
+            .await
+            .unwrap();
+        browser
+            .wait_for(
+                &page,
+                &format!("{rows}[0]?.offsetHeight >= 130 && {}", ordered(&ids)),
+                wait,
+            )
+            .await
+            .unwrap();
         let scroller = if mobile {
             "document.scrollingElement"
         } else {
@@ -3276,7 +3301,7 @@ async fn machine_settings_context_and_overrides_fit_phone_and_desktop() {
           const r = picker.getBoundingClientRect();
           if (r.width <= 0 || r.right > innerWidth + 1) fails.push('selector spills or is hidden');
           if (document.documentElement.scrollWidth > innerWidth + 1) fails.push('horizontal overflow');
-          if (document.getElementById('settings-h').textContent !== 'Machine settings') fails.push('heading');
+          if (document.getElementById('settings-h').textContent !== 'Settings') fails.push('heading');
           if (!document.getElementById('settings-sub').textContent.startsWith('As seen from')) fails.push('context');
           if (picker.options.length !== 2 || !picker.options[0].textContent.includes(data.repo)) fails.push('checkout paths');
           const overrides = [...document.querySelectorAll('.set-override')];
@@ -4718,11 +4743,12 @@ async fn chat_selector_chips_stay_reachable_with_a_long_transcript() {
                  const dr = dock && dock.offsetParent !== null ? dock.getBoundingClientRect() : null; \
                  const cross = (a, b) => !!b && a.left < b.right - 1 && b.left < a.right - 1 \
                    && a.top < b.bottom - 1 && b.top < a.bottom - 1; \
+                 const tap = matchMedia('(min-width: 720px) and (pointer: fine)').matches ? 24 : 44; \
                  const out = { inHead: document.querySelectorAll('.view-head select').length, chips: [] }; \
                  for (const id of ['talk-agent-box', 'talk-persona-box', 'talk-implementers-box']) { \
                    const box = document.getElementById(id), r = box.getBoundingClientRect(); \
                    const p = hit(r), top = document.elementFromPoint(p.x, p.y); \
-                   out.chips.push({ id, visible: !box.hidden && r.width > 0, h: r.height, \
+                   out.chips.push({ id, visible: !box.hidden && r.width > 0, tall: r.height >= tap, \
                      inside: r.top >= 0 && r.bottom <= vh && r.left >= 0 && r.right <= vw, \
                      hit: !!top && box.contains(top), \
                      clash: cross(r, rect('f-talk-say')) || cross(r, rect('talk-send')) || cross(r, dr) }); \
@@ -4740,10 +4766,7 @@ async fn chat_selector_chips_stay_reachable_with_a_long_transcript() {
                 continue;
             }
             assert_eq!(c["visible"], true, "{tag}: {c}");
-            assert!(
-                c["h"].as_f64().unwrap_or(0.0) >= 44.0,
-                "{tag}: too short {c}"
-            );
+            assert_eq!(c["tall"], true, "{tag}: too short {c}");
             assert_eq!(c["inside"], true, "{tag}: outside the viewport {c}");
             assert_eq!(c["hit"], true, "{tag}: covered by something else {c}");
             assert_eq!(c["clash"], false, "{tag}: overlaps composer or dock {c}");
@@ -5389,7 +5412,7 @@ async fn question_identity_disclosure_copy_and_live_updates() {
           check(identity.querySelector('code').textContent === q.id, 'wrong full ID');
           check(getComputedStyle(identity.querySelector('code')).userSelect === 'text', 'manual copy unavailable');
           const tap = identity.querySelector('summary').getBoundingClientRect();
-          check(tap.height >= 44, 'small tap target');
+          check(tap.height >= (matchMedia('(min-width: 720px) and (pointer: fine)').matches ? 24 : 44), 'small tap target');
           deck.focusFirstAsk();
           await new Promise(r => requestAnimationFrame(r));
           check(document.activeElement === row.querySelector('.ask-summary'), 'initial question focus missing');
@@ -5662,12 +5685,14 @@ async fn queue_compact_controls_and_edit_save_fit_and_preserve_drafts() {
           const fits = e => {{ const r = e.getBoundingClientRect(), p = card.getBoundingClientRect(); return r.left >= p.left && r.right <= p.right + 1; }};
           assert(!card.querySelector('select'), 'no inline implementers');
           const controls = card.querySelector('.task-card-actions');
-          assert([...controls.children].every(visible), 'controls visible on unselected card');
-          assert([...controls.children].every(fits), 'controls fit card');
+          // A phone row keeps one control; priority and editing are in the task's sheet.
+          const offered = innerWidth < 720 ? [card.querySelector('.task-action-menu')] : [...controls.children];
+          assert(offered.every(visible), 'controls visible on unselected card');
+          assert(offered.every(fits), 'controls fit card');
           const step = card.querySelectorAll('.btn-step')[1];
-          await clickUntil(step, () => taskCard()?.querySelector('.task-priority-value')?.textContent === 'Priority 1');
+          await clickUntil(step, () => taskCard()?.querySelector('.task-priority-value')?.textContent === 'P1');
           await deck.loadQueue();
-          assert(card.querySelector('.task-priority-value').textContent === 'Priority 1', 'priority changes directly');
+          assert(card.querySelector('.task-priority-value').textContent === 'P1', 'priority changes directly');
           const menu = card.querySelector('.task-action-menu');
           menu.querySelector('summary').click();
           card.querySelector('.task-hold-box button').click();
@@ -6027,7 +6052,7 @@ async fn avatar_settings_preview_isolation_reload_and_reset_on_phone() {
     browser.eval(&page, r#"(() => {
       const panel = document.querySelector('.avatar-settings');
       if (!panel.querySelector('button').disabled) throw new Error('invalid image accepted');
-      for (const button of panel.querySelectorAll('button')) if (button.getBoundingClientRect().height < 44) throw new Error('small touch target');
+      for (const button of panel.querySelectorAll('button')) if (button.getBoundingClientRect().height < (matchMedia('(min-width: 720px) and (pointer: fine)').matches ? 24 : 44)) throw new Error('small touch target');
     })()"#).await.expect("check invalid upload and touch targets");
     browser.close_page(&page).await;
     let page = browser
@@ -6211,7 +6236,7 @@ async fn pending_chat_links_survive_closed_chats_and_explicit_settlement() {
           const bounds = card.getBoundingClientRect();
           const links = [...card.querySelectorAll('a')];
           if (bounds.left < 0 || bounds.right > innerWidth) throw new Error('card overflow');
-          if (!links.every(link => link.getBoundingClientRect().height >= 44)) throw new Error('small tap target');
+          if (!links.every(link => link.getBoundingClientRect().height >= (matchMedia('(min-width: 720px) and (pointer: fine)').matches ? 24 : 44))) throw new Error('small tap target');
           const inquiry = links.find(link => link.hash.includes('/inquiry/'));
           if (!inquiry || !links.some(link => link.hash.startsWith('#/tasks/'))) throw new Error('missing ownership links');
           const count = document.querySelector('#decisions-count').innerText;
@@ -6226,7 +6251,7 @@ async fn pending_chat_links_survive_closed_chats_and_explicit_settlement() {
           for (const control of document.querySelectorAll('#view-decisions a, #view-decisions button, #view-decisions summary')) {
             if (!control.getClientRects().length) continue;
             const r = control.getBoundingClientRect();
-            if (r.height < 44 || r.width < 44) throw new Error('small decision control');
+            if (Math.min(r.height, r.width) < (matchMedia('(min-width: 720px) and (pointer: fine)').matches ? 24 : 44)) throw new Error('small decision control');
             if (r.left < 0 || r.right > innerWidth + 1) throw new Error('decision control overflow');
           }
           if (document.documentElement.scrollWidth > innerWidth) throw new Error('page overflow');
@@ -7097,11 +7122,13 @@ async fn chat_context_summary_follows_topic_and_stays_at_closed_tail() {
         let got = browser.eval(&page, r##"(() => {
           const talk = deck.state.talkDetail.talk;
           deck.renderTalkTasks({...talk, goals:[], display_context:{purpose:'', state:'unavailable', owner_at:null}});
-          const unavailable = document.getElementById('talk-goal-purpose').textContent.includes('unavailable')
+          const unavailable = !document.getElementById('talk-goal').hidden
+            && document.getElementById('talk-goal-purpose').textContent.includes('unavailable')
             && document.getElementById('talk-goal-state').textContent.includes('Discussion')
             && document.getElementById('talk-goal-open').hidden;
           deck.renderTalkTasks({...talk, goals:[], display_context:{purpose:'', state:'empty', owner_at:null}});
-          const empty = document.getElementById('talk-goal-purpose').textContent.includes('No conversation topic');
+          const empty = !document.getElementById('talk-goal').hidden
+            && document.getElementById('talk-goal-purpose').textContent.includes('No conversation topic');
           deck.renderTalkTasks({...talk, goals:[], display_context:{purpose:'Saved compact topic', state:'current', owner_at:null}});
           const current = document.getElementById('talk-goal-state').textContent === 'Discussion'
             && document.getElementById('talk-summary-purpose').textContent === 'Saved compact topic';
@@ -9320,7 +9347,7 @@ async fn task_blocker_actions_are_mobile_read_only_navigation() {
         check(box.textContent === document.querySelector('#task-blockers').textContent, 'shared detail explanation');
         for (const a of box.querySelectorAll('a')) {
             const r = a.getBoundingClientRect();
-            check(r.left >= 0 && r.right <= innerWidth && r.height >= 44, 'mobile tap target fits');
+            check(r.left >= 0 && r.right <= innerWidth && r.height >= (matchMedia('(min-width: 720px) and (pointer: fine)').matches ? 24 : 44), 'mobile tap target fits');
         }
         check(document.documentElement.scrollWidth <= innerWidth, 'no overflow');
         box.querySelector('a[href^="#/tasks/"]').click();
@@ -9958,6 +9985,7 @@ async fn chat_unread_only_toggle_filters_list_and_tracks_updates() {
                 pressed: btn.getAttribute('aria-pressed'),
                 height: r.height,
                 width: r.width,
+                tap: matchMedia('(min-width: 720px) and (pointer: fine)').matches ? 24 : 44,
                 hit,
                 count: document.getElementById('talks-count').textContent,
                 emptyHidden: document.getElementById('talks-unread-empty').hidden,
@@ -9970,8 +9998,12 @@ async fn chat_unread_only_toggle_filters_list_and_tracks_updates() {
         .await
         .expect("read initial");
     assert_eq!(initial["pressed"], "false", "{initial}");
-    assert!(initial["height"].as_f64().unwrap() >= 44.0, "{initial}");
-    assert!(initial["width"].as_f64().unwrap() >= 44.0, "{initial}");
+    for side in ["height", "width"] {
+        assert!(
+            initial[side].as_f64() >= initial["tap"].as_f64(),
+            "{initial}"
+        );
+    }
     assert_eq!(initial["hit"], true, "{initial}");
     assert_eq!(initial["count"], "4 conversations open", "{initial}");
     assert_eq!(initial["emptyHidden"], true, "{initial}");

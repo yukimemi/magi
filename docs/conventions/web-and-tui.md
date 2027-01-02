@@ -112,6 +112,32 @@ fetched.
   `say` and `resume` both take minutes; a held connection on a phone is a coin
   flip, and the change stream is how every other moving part reports itself.
 
+## How the web UI looks: a workbench
+
+The shape is an editor's, not a dashboard's. From 720px up: title bar
+(`.top`, with the ask bar in its centre), activity bar (`.rail`, icons with a
+hover / focus label), list pane, detail pane, status bar (`.daemon`). On a phone
+the same elements stack over `.dock`. All of it is the one "shell" block in
+`app.css`; the DOM order never changes.
+
+- **Say a thing once.** A row is two lines: the title, then state, id, repo and
+  time. What the chip says is not repeated as a tag, a sentence or an activity
+  line, and what the detail pane shows is not unfolded in the list beside it.
+  Row controls appear on hover with a mouse and collapse into one `⋯` on a
+  phone. Before adding a note, a tag or a box, look for the line it repeats.
+- **Colour has jobs.** Green (`--accent`, `--teal`) is "you are here" and passed,
+  violet (`--fill`, `--violet`) is the chrome and merged, blue is running, red is
+  broken. **Orange (`--gold*`) is the operator's turn and nothing else**;
+  unread counts are violet for that reason. Every state keeps its glyph, so
+  none of this is the only channel.
+- **Tokens are written once**, as `light-dark(light, dark)`. `data-theme` only
+  sets `color-scheme`. Text tokens clear 4.5:1 and `--edge` 3:1 in both.
+- **Density follows the pointer.** `--tap` is 44px, and 26px only under
+  `(min-width: 720px) and (pointer: fine)`. Size controls with `var(--tap)`,
+  never a literal, and assert the same media query in `tests/web_render.rs`.
+- Machine-written text (ids, states, times, counts) is `--mono`; people's text
+  is `--sans`. A `.panel` is a ruled section, not a box.
+
 ## Local web client discovery
 
 After binding, `magi web` atomically publishes

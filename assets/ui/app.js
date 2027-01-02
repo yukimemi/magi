@@ -1,4 +1,4 @@
-/* magi observation deck — the whole client.
+/* magi web UI — the whole client.
  *
  * No framework and no build step, because magi ships as one Rust binary and
  * these three files are compiled into it with include_str!. A toolchain here
@@ -144,7 +144,7 @@ const RUN_STATUS = {
   voting:       { glyph: "\u25b8", tone: "blue", flight: true },
   reviewing:    { glyph: "\u25b8", tone: "blue", flight: true },
   gating:       { glyph: "\u25b8", tone: "blue", flight: true },
-  merged:       { glyph: "\u25c6", tone: "gold", note: "Winner merged." },
+  merged:       { glyph: "\u25c6", tone: "violet", note: "Winner merged." },
   ready:        { glyph: "\u25c7", tone: "teal", note: "Winner passed the gate. Merge was not requested." },
   /* Same underlying `status: "ready"` as above, but `[merge] mode = "none"`
      left it there by design: nobody will ever land this branch for you, not
@@ -191,7 +191,7 @@ const RUN_STATUS = {
 const TASK_STATUS = {
   queued:  { glyph: "\u25cc", tone: "ink" },
   running: { glyph: "\u25b8", tone: "blue", flight: true },
-  done:    { glyph: "\u25c6", tone: "gold" },
+  done:    { glyph: "\u25c6", tone: "violet" },
   failed:  { glyph: "\u2715", tone: "rust" },
   parked:  { glyph: "\u2016", tone: "ink", note: "Parked at a node boundary. Nothing failed; the next loop resumes the same run." },
   held:    { glyph: "\u2016", tone: "rust", note: "Held. This task will not be claimed until it is released." },
@@ -238,7 +238,7 @@ const CHECKS = {
 
 /* A pull request closed without merging is a problem; merged is the verdict
    colour; open is simply where it is. */
-const PR_TONE = { open: "ink", merged: "gold", closed: "rust" };
+const PR_TONE = { open: "ink", merged: "violet", closed: "rust" };
 
 /* Open first, then settled, newest first inside each group. The server sends
    this order already; it is applied again locally so an answer reflected
@@ -751,13 +751,13 @@ const state = {
   statsRepo: null,
   /* Show agents that are no longer in the configured roster. */
   statsAll: false,
-  /* Same idea for the Backlog's sections, kept separately since the two
+  /* Same idea for the Queue's sections, kept separately since the two
      views don't share section keys or default open/closed state. */
   queueCollapsed: loadCollapsed(QUEUE_COLLAPSE_KEY),
-  /* The Backlog's id search box. Lives only in memory, same reasoning as
+  /* The Queue's id search box. Lives only in memory, same reasoning as
      runsFilter above: a reload starts from the unfiltered backlog. */
   queueSearch: "",
-  /* The Backlog toolbar's scope (section ± repo) and state chip. Memory only,
+  /* The Queue toolbar's scope (section ± repo) and state chip. Memory only,
      like the Runs equivalents above: a reload starts from "active". */
   queueFilter: { section: null, repo: null },
   queueStateFilter: "active",
@@ -781,20 +781,20 @@ const state = {
      match and the full-text reply for the same input do not jump twice.
      Background renders never jump. Reset when the query is cleared. */
   queueSearchJump: null,
-  /* A task id to scroll to and flash the moment the Backlog can show it -
-     set by applyRoute() when the hash names one (a Backlog card's
+  /* A task id to scroll to and flash the moment the Queue can show it -
+     set by applyRoute() when the hash names one (a Queue card's
      permalink, or an existing `#/queue/<id>` bookmark) and consumed once by consumeQueueFocus(), which renderQueue()
      calls on every pass. Stays set across calls until state.queue has
      actually loaded, so a permalink opened before boot finishes still
      lands on its card once loadQueue() comes back. */
   queueFocus: null,
-  /* The task id of a `#/queue/<id>` link the loaded Backlog has no card for,
+  /* The task id of a `#/queue/<id>` link the loaded Queue has no card for,
      so renderQueue() can say so instead of showing the plain list as if
      nothing had been asked. Cleared when the card appears or the route
      moves on. */
   queueFocusMissing: null,
   /* A QUEUE_SECTIONS key to expand and scroll into view the moment the
-     Backlog can show it - set by openQueueSectionFocus() (a stats queue
+     Queue can show it - set by openQueueSectionFocus() (a stats queue
      tile's own navigation) and consumed once by consumeQueueSectionFocus(),
      which renderQueue() calls on every pass. Mirrors queueFocus above,
      including staying set until state.queue has loaded and surviving the
@@ -1130,6 +1130,11 @@ function initLoopDetail() {
   const syncText = () => setAttr(text, "title", (text.textContent || "").trim() || null);
   new MutationObserver(syncText).observe(text, { childList: true, characterData: true, subtree: true });
   syncText();
+  /* From 720px the strip is the bottom status bar and grows upwards when it
+     shows a failure, a confirmation or the (i) panel. Whatever is pinned
+     above it (the activity bar, the chat composer) follows its real height. */
+  new ResizeObserver(() => document.documentElement.style.setProperty(
+    "--status-live", `${Math.ceil(box.getBoundingClientRect().height)}px`)).observe(box);
   const info = $("loop-info");
   if (info) info.onclick = () => {
     loopInfoOpen = !loopInfoOpen;
@@ -1712,7 +1717,9 @@ function updateRunCard(row, run) {
   const viable = Number(run.viable) || 0;
   const judges = Number(run.judges) || 0;
   const bits = [];
-  if (cands) bits.push(viable === cands ? plural(cands, "candidate", "candidates") : `${viable}/${cands} viable`);
+  /* One viable candidate is the ordinary solo run; only say what differs. */
+  if (viable !== cands) bits.push(`${viable}/${cands} viable`);
+  else if (cands > 1) bits.push(`${cands} candidates`);
   if (judges) bits.push(plural(judges, "judge", "judges"));
   setText(r.counts, bits.join(", "));
   show(r.counts, bits.length > 0);
@@ -1749,8 +1756,11 @@ function updateRunCard(row, run) {
   show(r.event, Boolean(run.event));
 
   const ask = parked ? openFor(run.id)[0] : null;
-  setText(r.rail, run.activity || "");
-  show(r.rail, Boolean(run.activity));
+  /* The chip already names the state; the line below adds who is at it. */
+  const activity = String(run.activity || "");
+  const who = activity.startsWith(`${status} \u00b7 `) ? activity.slice(status.length + 3) : activity;
+  setText(r.rail, who);
+  show(r.rail, who !== "" && who !== status && who !== "no active seat recorded");
 
   updateRunTail(row, run, { parked, ask });
 }
@@ -1995,7 +2005,7 @@ function renderRunStateChips(runs) {
   syncStateChips($("runs-state-chips"), RUN_STATE_FILTERS, state.runsStateFilter, runs, selectRunStateFilter);
 }
 
-/* Shared by Runs and Backlog: the state segmented control. Built once and
+/* Shared by Runs and Queue: the state segmented control. Built once and
    then updated in place (count + aria-checked), so a live refresh never
    steals focus off the chip the operator just tapped. Counts come from the
    full, unfiltered `items` list. */
@@ -2189,7 +2199,7 @@ function renderRunsScope(sections) {
   syncScopeSelect($("runs-scope-wrap"), $("runs-scope"), sections, state.runsFilter);
 }
 
-/* Shared by Runs and Backlog. `sections` is [{ key, label, count, repos:
+/* Shared by Runs and Queue. `sections` is [{ key, label, count, repos:
    [{ repo, count }] }]; `current` is { section, repo }. Option values are
    JSON [section, repo|null] (see parseScopeValue). The select is rebuilt only
    when its options change (signature), so an open picker survives live
@@ -2254,7 +2264,7 @@ function renderRunsFilterBar() {
 }
 
 /* ---- shared: section collapse, kept in localStorage --------------------- *
- * One mechanism, two independent users (Runs, Backlog): each keeps its own
+ * One mechanism, two independent users (Runs, Queue): each keeps its own
  * storage key and its own per-section default open/closed state, since
  * neither shares section keys with the other. */
 function loadCollapsed(storageKey) {
@@ -2458,8 +2468,8 @@ async function moveQueueRow(row, prev, next) {
 
 function addQueueReorderHandle(row) {
   const handle = el("button", { type: "button", class: "btn btn-quiet reorder-handle",
-    text: "↕", "aria-label": "Reorder row. Use Arrow Up or Arrow Down.",
-    title: "Drag to reorder, or use Arrow Up / Arrow Down" });
+    text: "\u283f", "aria-label": "Reorder row. Use Arrow Up or Arrow Down.",
+    title: "Drag to reorder, or focus and press Arrow Up / Down. Clear the search first. Upgrade resumes, urgent and immediate tasks still go first." });
   row.prepend(handle);
   row.refs.reorder = handle;
   handle.addEventListener("keydown", (event) => {
@@ -2574,7 +2584,7 @@ function updateQueueReorderControls(node, items) {
   }
 }
 
-/* ---- runs: one section, plus the folded-attempts count Backlog has no
+/* ---- runs: one section, plus the folded-attempts count Queue has no
    equivalent of ------------------------------------------------------- */
 function createRunSection(def) {
   const section = createSection(def, state.runsCollapsed, RUNS_COLLAPSE_KEY);
@@ -2777,7 +2787,7 @@ function urgentTag() {
 /* The badge for `Task::immediate` (owner-selected immediate execution, stronger
    than urgent). Independent of `urgent` so both flags remain visible when set. */
 function immediateTag() {
-  return el("span", { class: "tag tag-immediate", "data-tone": "gold", text: "immediate" });
+  return el("span", { class: "tag tag-immediate", "data-tone": "violet", text: "immediate" });
 }
 
 function taskAdmissionSummary(task) {
@@ -2791,7 +2801,7 @@ function taskAdmissionSummary(task) {
 }
 
 function createTaskCard() {
-  const chipSlot = el("span");
+  const chipSlot = el("span", { class: "task-chip" });
   const immediate = immediateTag();
   const urgent = urgentTag();
   const admission = el("span", { class: "task-admission-status" });
@@ -2801,7 +2811,7 @@ function createTaskCard() {
      multi-agent competition - a fact about how the task will be spent that a
      card must show, the same way priority is shown, rather than something
      only visible by opening the full instruction. */
-  const solo = el("span", { class: "tag", "data-tone": "teal", text: "solo" });
+  const solo = el("span", { class: "tag", "data-tone": "ink", text: "solo" });
   const followup = el("span", { class: "tag", "data-tone": "ink", text: "follow-up" });
   const whenSlot = el("time", { class: "card-when" });
   const title = el("h2", { class: "card-title" });
@@ -2832,14 +2842,14 @@ function createTaskCard() {
   const priorityUp = el("button", { class: "btn btn-quiet btn-step", type: "button", text: "+" });
   const priorityValue = el("span", { class: "task-priority-value" });
   const priorityBox = el("span", { class: "task-priority-box" }, priorityDown, priorityValue, priorityUp);
-  const editBtn = el("button", { class: "btn btn-quiet", type: "button", text: "Edit" });
+  const editBtn = el("button", { class: "btn btn-quiet task-edit-go", type: "button", text: "Edit" });
   const immediateBox = el("span", { class: "task-immediate-box" });
   const urgentBox = el("span", { class: "task-urgent-box" });
   const holdBox = el("span", { class: "task-hold-box" });
   const doneBox = el("span", { class: "task-done-box" });
   const deleteBox = el("span", { class: "task-delete-box" });
   const actionMenu = el("details", { class: "task-action-menu" },
-    el("summary", { class: "btn btn-quiet", text: "Actions" }),
+    el("summary", { class: "btn btn-quiet", title: "Actions", text: "\u22ef" }),
     el("div", { class: "task-menu-items" }, immediateBox, urgentBox, holdBox, doneBox, deleteBox));
   actionMenu.addEventListener("keydown", (event) => {
     if (event.key === "Escape") {
@@ -3055,7 +3065,8 @@ function updateTaskCard(row, task) {
      left to round-trip a 4xx. */
   renderTaskImmediateBox(task, r.immediateBox);
   renderTaskUrgentBox(task, r.urgentBox);
-  setText(r.priorityValue, `Priority ${Number(task.priority) || 0}`);
+  setText(r.priorityValue, `P${Number(task.priority) || 0}`);
+  setAttr(r.priorityValue, "title", "Priority");
   const priorityNow = Number(task.priority) || 0;
   r.priorityDown.disabled = status === "running";
   r.priorityUp.disabled = status === "running";
@@ -4539,13 +4550,13 @@ function renderStatsBumps(b) {
     statsTile("PR opened", b.pr_opened, "blue"),
     statsTile("Automerge enabled", b.automerge_enabled, "teal"),
     statsTile("Merged directly", b.merged_directly, "teal"),
-    statsTile("Clean", b.clean, "gold"),
+    statsTile("Clean", b.clean, "teal"),
     statsTile("Needs a human", b.needs_attention, "rust"),
     statsTile("Attention rate", statsPct(b.attention_rate), "rust"),
   );
 }
 
-/* Every tile names a QUEUE_SECTIONS key and jumps to the Backlog with that
+/* Every tile names a QUEUE_SECTIONS key and jumps to the Queue with that
    section expanded and scrolled into view (see openQueueSectionFocus).
    Queued and Failed both land on "upnext" - the same section queueSection()
    itself puts them in, since a card's own chip already tells them apart. */
@@ -4563,7 +4574,7 @@ function renderStatsQueue(q) {
   root.append(
     sectionTile("Queued", q.queued, "blue", "upnext"),
     sectionTile("Running", q.running, "blue", "running"),
-    sectionTile("Done", q.done, "gold", "done"),
+    sectionTile("Done", q.done, "violet", "done"),
     sectionTile("Failed", q.failed, "rust", "upnext"),
     sectionTile("Parked", q.parked || 0, "blue", "upnext"),
     sectionTile("Held", q.held, "rust", "held"),
@@ -4622,13 +4633,13 @@ function renderQueue(allowSearchJump = false) {
   markSelected();
 }
 
-/* Stats-tile navigation into the Backlog: sets which QUEUE_SECTIONS key to
+/* Stats-tile navigation into the Queue: sets which QUEUE_SECTIONS key to
    expand and scroll to (see consumeQueueSectionFocus, revealQueueSection).
    Mirrors openRunsFiltered's own reasoning: applyRoute() only flips which
    view is visible for a plain `#queue` hash (it calls renderQueue() itself
    only for the `#/queue/<id>` task-focus form, see applyRoute's own
    comment), so it is called explicitly here to flip the view synchronously
-   even when the hash doesn't change (the Backlog may already be open), and
+   even when the hash doesn't change (the Queue may already be open), and
    renderQueue() is what actually consumes state.queueSectionFocus and
    reveals the section. */
 function openQueueSectionFocus(sectionKey) {
@@ -4639,7 +4650,7 @@ function openQueueSectionFocus(sectionKey) {
 }
 
 /* Lands on the task named by state.queueFocus, set by applyRoute() from a
-   `#/queue/<id>` hash - a Backlog card's permalink or an old bookmark
+   `#/queue/<id>` hash - a Queue card's permalink or an old bookmark
    (task notifications link to the task page instead). Runs from the tail
    of renderQueue(), which is called from every path that can make the
    target findable: loadQueue() once state.queue has actually loaded, and
@@ -4650,7 +4661,7 @@ function openQueueSectionFocus(sectionKey) {
    jump. It is cleared only once jumpToTask() has actually landed: a card that
    is not there yet keeps the focus, so it still gets its one scroll and flash
    if it arrives later over the change stream, and renderQueueFocusStatus()
-   says meanwhile that it is not in the Backlog. The focus is dropped when the
+   says meanwhile that it is not in the Queue. The focus is dropped when the
    route moves off this task (applyRoute) or no longer names it (above). */
 function consumeQueueFocus() {
   const id = state.queueFocus;
@@ -4666,7 +4677,7 @@ function consumeQueueFocus() {
   if (jumpToTask(id)) state.queueFocus = null;
 }
 
-/* Says so when `#/queue/<id>` names a task the loaded Backlog does not hold.
+/* Says so when `#/queue/<id>` names a task the loaded Queue does not hold.
    Deliberately does not claim why (folded, deleted, done and closed all look
    the same from here), and clears itself the moment the card shows up. */
 function renderQueueFocusStatus(tasks) {
@@ -4679,7 +4690,7 @@ function renderQueueFocusStatus(tasks) {
   if (!missing) return;
   clear(box);
   box.append(
-    `Task ${shortId(id)} is not in the current Backlog. `,
+    `Task ${shortId(id)} is not in the current Queue. `,
     el("a", { href: "#/queue", text: "Show all" }),
   );
 }
@@ -5851,7 +5862,7 @@ function wireDependencies() {
   });
 }
 
-/* Opens a Backlog section (if closed) and persists that the same way every
+/* Opens a Queue section (if closed) and persists that the same way every
    other collapse toggle does, then scrolls it into view below the sticky
    header - the expand/persist/sticky-offset handling jumpToTask() needs for
    the section holding the card it jumps to, pulled out so a stats tile that
@@ -6918,9 +6929,7 @@ function renderAskBar() {
   renderIndicators(count);
   if (count === 0) return;
 
-  setText(bar.querySelector(".ask-bar-count"), count === 1
-    ? "An agent is waiting on your decision"
-    : `${count} agents are waiting on your decision`);
+  setText(bar.querySelector(".ask-bar-count"), plural(count, "decision waiting", "decisions waiting"));
 
   /* The oldest one is quoted, because it is the one that has been blocking
      longest; the list is newest-first, so that is the last of them. */
@@ -6949,7 +6958,7 @@ function renderIndicators(count) {
 function renderTitle() {
   const count = needsOwnerCount();
   const base = state.route.name === "queue"
-    ? "Backlog \u2014 magi"
+    ? "Queue \u2014 magi"
     : state.route.name === "dependencies"
       ? "Dependencies \u2014 magi"
     : state.route.name === "stats"
@@ -6968,7 +6977,7 @@ function renderTitle() {
               ? `Run ${shortId(state.route.id)} \u2014 magi`
               : state.route.name === "task"
                 ? `Task ${shortId(state.route.id)} \u2014 magi`
-                : "magi \u2014 observation deck";
+                : "magi";
   document.title = count > 0 ? `(${count}) ${base}` : base;
 }
 
@@ -7532,16 +7541,16 @@ function createTalkCard() {
   const stateIcon = el("span", { class: "talk-state-icon", "aria-hidden": "true" });
   const stateLabel = el("span", { class: "talk-state-label" });
   const stateReason = el("span", { class: "talk-state-reason" });
-  const state = el("p", { class: "talk-state" }, stateIcon, stateLabel, stateReason);
-  /* A sibling of the card, never inside it: links do not nest. */
+  const state = el("p", { class: "talk-state" }, stateIcon, stateLabel);
+  /* Siblings of the card, never inside it: links do not nest. */
   const stateLink = el("a", { class: "talk-state-link" });
   const purposeLink = el("a", { class: "talk-purpose-link" });
 
   const card = el("a", { class: "card" },
     el("div", { class: "card-top" }, chipSlot, thinking, whenSlot, unread),
-    title, meta, purpose, state, last, snippet,
+    title, state, meta, purpose, stateReason, last, snippet,
   );
-  const row = el("li", {}, card, purposeLink, stateLink);
+  const row = el("li", {}, card, el("span", { class: "row-exits" }, purposeLink, stateLink));
   row.refs = { card, chipSlot, thinking, whenSlot, unread, title, agent, turns, tasks, context, last, snippet, state, stateIcon, stateLabel, stateReason, stateLink, purpose, purposeLink };
   return row;
 }
@@ -7576,10 +7585,16 @@ function talkStateHref(link) {
   if (link.kind === "run") return `#/runs/${id}`;
   return null;
 }
-function renderTalkPurpose(text, link, talk) {
+function renderTalkPurpose(text, link, talk, brief = false) {
   const purpose = talk?.purpose;
   const href = talkStateHref(purpose?.link);
-  setText(text, purpose ? `${purpose.label} · ${queueRepoName(talk)}` : "");
+  /* In a row the triage state stands beside this, so the task's own state
+     would say it twice. */
+  const label = brief
+    ? (purpose?.label || "").replace(/^Task conversation · (?!source)\S+$/, "task").replace(/^Follow-up task · \S+$/, "follow-up")
+    : purpose?.label;
+  setText(text, purpose ? `${label} · ${queueRepoName(talk)}` : "");
+  setAttr(text, "title", brief && purpose ? purpose.label : null);
   show(text, Boolean(purpose));
   show(link, Boolean(href));
   if (href) {
@@ -7595,7 +7610,8 @@ function renderTalkState(r, talk) {
   setText(r.stateIcon, st.icon);
   setText(r.stateLabel, `${st.label}${count}`);
   setText(r.stateReason, st.reason || "");
-  show(r.stateReason, Boolean(st.reason));
+  /* "Working" already says it; every other state owes its reason. */
+  show(r.stateReason, Boolean(st.reason) && st.kind !== "working");
   setAttr(r.state, "aria-label", `${st.label}${count}${st.reason ? `: ${st.reason}` : ""}`);
   const href = (talkNeedsTriage(talk) || st.kind === "needs_attention") ? talkStateHref(st.link) : null;
   show(r.stateLink, Boolean(href) && href !== talkStateHref(talk.purpose?.link));
@@ -7647,13 +7663,15 @@ function updateTalkCard(row, talk) {
   setAttr(r.whenSlot, "title", `updated ${at.title}`);
 
   setText(r.title, firstLine(talkOpener(talk)) || `conversation ${shortId(talk.id)}`);
-  renderTalkPurpose(r.purpose, r.purposeLink, talk);
+  renderTalkPurpose(r.purpose, r.purposeLink, talk, true);
   setText(r.agent, talk.agent || "");
   show(r.agent, Boolean(talk.agent));
   const ctxLabel = talkContextLabel(talk.context);
   setText(r.context, contextText(talk, ctxLabel));
   setAttr(r.context, "data-warn", ctxLabel && ctxLabel.warn ? "1" : null);
   setAttr(r.context, "title", contextTitle(ctxLabel));
+  /* Nothing measured yet is not worth a word in a row; the detail says it. */
+  show(r.context, Boolean(ctxLabel));
   setText(r.turns, plural(talk.turn_count ?? turns.length, "turn", "turns"));
   const tasks = Array.isArray(talk.tasks) ? talk.tasks.length : 0;
   setText(r.tasks, tasks ? plural(tasks, "task filed", "tasks filed") : "");
@@ -7798,11 +7816,13 @@ function showOlderTalks() {
       : state.talksUnreadOnly
         ? "Older conversations are not loaded yet and may include unread messages."
         : "Older conversations are available.";
-  sectionNotice("talks-h", "talks-load-state", message);
+  sectionNotice("talks-empty", "talks-load-state", message);
   const box = $("talks-load-state");
+  /* Older rows continue the list, so their control sits under it. */
+  if (box) $("talks-empty").after(box);
   if (box) for (const button of box.querySelectorAll("button")) button.remove();
   if (talksNext && box) box.append(el("button", { type: "button", class: "btn btn-quiet", text: "Load older conversations", onclick: () => loadOlderTalks().catch(error => {
-    sectionNotice("talks-h", "talks-load-state", error.message, () => loadOlderTalks());
+    sectionNotice("talks-empty", "talks-load-state", error.message, () => loadOlderTalks());
   }) }));
 }
 function loadOlderTalks() {
@@ -8120,7 +8140,7 @@ function renderTalkGoal(talk) {
   const labels = { runnable: runnableLabel, waiting: "Waiting", owner: "Needs your input",
     completed: "Completed", paused: "Paused", stopped: "Stopped" };
   const contextLabels = { current: "Discussion", recent: "Discussion · Recent topic",
-    unavailable: "Discussion · Context unavailable", empty: "Discussion · No topic yet" };
+    unavailable: "Discussion · Context unavailable", empty: "No topic yet" };
   setText($("talk-goal-state"), goal ? labels[goal.state] || goal.state
     : contextLabels[context?.state] || "Discussion · Context unavailable");
   const repo = goal ? goal.repo ?? talk.repo : null;
@@ -8266,8 +8286,8 @@ function renderTalkStatusButton(action, busy, disabled) {
   button.disabled = disabled;
   setAttr(button, "aria-busy", busy ? "true" : "false");
   setText(button, action === "close"
-    ? (busy ? "Closing…" : "Close this conversation")
-    : (busy ? "Reopening…" : "Reopen this conversation"));
+    ? (busy ? "Closing…" : "Close conversation")
+    : (busy ? "Reopening…" : "Reopen conversation"));
 }
 
 function renderTalkClose(talk = state.talkDetail.talk) {
@@ -9047,7 +9067,7 @@ async function startTalk() {
     fail(`Could not open a conversation: ${failure.message}`);
   } finally {
     go.disabled = false;
-    setText(go, "Start a conversation");
+    setText(go, "New chat");
   }
 }
 
@@ -10128,7 +10148,7 @@ function renderRunDetail() {
   // The evidence-based pipeline above the tabs replaces the ordinal rail.
   const note = successorNote(latest, inFlight);
   if (note) head.append(note);
-  if (!superseded && !stopReason && meta.note) {
+  if (!superseded && !stopReason && meta.note && status !== "merged") {
     head.append(linkify(el("p", { class: "card-note" }), meta.note));
   }
 
@@ -12068,7 +12088,7 @@ function decisionPhase(d) {
 }
 function decisionGuidance(d) {
   switch (d.status) {
-    case "awaiting_owner": return "Open the owning chat to discuss or request an operation. A reply alone is not a confirmed outcome.";
+    case "awaiting_owner": return "A reply alone is not a confirmed outcome.";
     case "queued": return "The request is recorded and waiting for a confirmed effect. It may already have been delivered; do not submit it again.";
     case "in_progress": return "The consumer has started the operation. Wait for its result and confirmed receipt.";
     case "resolved": return d.closure === "obsolete"
@@ -12092,13 +12112,12 @@ function decisionCard(item, tag = "li") {
     el("span", { class: "chip decision-status", "data-status": phase.tone, "data-glyph": phase.glyph, text: phase.label }),
     el("h2", { text: d.reason }),
     el("p", { class: "decision-meta", text: `Inquiry ${item.id}${item.task ? ` · Task ${item.task}` : " · Owning task unavailable"}` }),
-    el("p", { class: "decision-guidance", text: decisionGuidance(d) }));
+    el("p", { class: "decision-guidance", text: [item.next_step, decisionGuidance(d)].filter(Boolean).join(" ") }));
   const attentionLabels = {
     receipt_check: "Receipt verification", in_flight: "Effect in flight",
     release_followup: "Release follow-up", stale_target: "Target changed or closed",
   };
   if (attentionLabels[item.attention]) card.append(el("p", { class: "decision-meta", text: attentionLabels[item.attention] }));
-  if (item.next_step) card.append(el("p", { class: "decision-guidance", text: item.next_step }));
   if (item.last_observation) card.append(el("p", { class: "decision-meta", text: `Last observation: ${item.last_observation}` }));
   if (d.status === "retry_needed" && !d.request) card.append(el("p", { class: "decision-status", text: "No operation request recorded · outcome unconfirmed. Saved replies do not prove completion." }));
   card.append(el("div", { class: "decision-links" },
@@ -12118,7 +12137,7 @@ function decisionCard(item, tag = "li") {
       el("ol", {}, d.history.map(event => el("li", {},
         el("strong", { text: decisionLabels[event.status] || event.status }), " · ",
         el("time", { datetime: event.at, text: event.at }), el("p", { class: "decision-evidence", text: event.evidence }))))));
-  } else card.append(el("p", { class: "decision-meta", text: "No outcome history recorded." }));
+  }
   return card;
 }
 // Reuse unchanged cards so refreshes retain focus and expanded evidence.
@@ -12711,7 +12730,7 @@ function parseRoute() {
   const parts = rawHash.split("/").filter(Boolean);
   if (parts[0] === "tasks" && parts[1]) return { name: "task", id: decodeURIComponent(parts[1]) };
   if (parts[0] === "queue" && parts[1] && parts[2] === "runs" && parts[3]) {
-    /* A run opened from a task: the Backlog stays the list beside it. */
+    /* A run opened from a task: the Queue stays the list beside it. */
     const tab = RUN_TABS.includes(parts[4]) ? parts[4] : "overview";
     return {
       name: "run", id: decodeURIComponent(parts[3]), tab,
@@ -12740,7 +12759,7 @@ function parseRoute() {
 }
 
 /* ---- two-pane layout (wide screens) --------------------------------------
- * From SPLIT_QUERY up, Runs / Backlog / Chat keep their list on the left and
+ * From SPLIT_QUERY up, Runs / Queue / Chat keep their list on the left and
  * show the selected run / task / conversation on the right, so the next row
  * is one click away instead of a detail screen and a back button. The views
  * are the same ones a phone drills into; only which of them are visible at
@@ -13003,8 +13022,8 @@ function applyRoute() {
   }
   /* A `#/queue/<id>` hash (a card permalink or an old bookmark) names the
      card it is about; land on it the same way a single-hit search does, rather than leaving
-     the operator to scroll the whole Backlog by hand. Queued rather than
-     jumped to directly, since the Backlog may still be loading or mid a
+     the operator to scroll the whole Queue by hand. Queued rather than
+     jumped to directly, since the Queue may still be loading or mid a
      stale search - see consumeQueueFocus(), which renderQueue() calls on
      every pass and which is the thing that actually retries. */
   if (changed && !(route.name === "queue" && route.id)) {

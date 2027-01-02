@@ -1008,7 +1008,7 @@ async fn check_nav_keyboard(browser: &mut cdp::Browser, page: &cdp::Page, mobile
                 &format!(
                     r#"Array.from(document.querySelectorAll('{nav} a')).every(a => {{
                     const r = a.getBoundingClientRect();
-                    return r.left >= 0 && r.right <= innerWidth && r.height >= 44 && (!{mobile} || r.width >= 44);
+                    return r.left >= 0 && r.right <= innerWidth && r.height >= (matchMedia('(min-width: 720px) and (pointer: fine)').matches ? 24 : 44) && (!{mobile} || r.width >= 44);
                 }})"#
                 ),
             )

@@ -22711,13 +22711,6 @@ mod tests {
         assert!(APP_JS.contains("function markSelected() {"));
         assert!(APP_JS.contains("\"aria-current\", id && card.dataset[key] === id"));
         assert!(APP_CSS.contains(".card[aria-current=\"true\"]"));
-        // The dense row must override the stacked card the 720px block sets up.
-        assert!(
-            APP_CSS.contains(
-                "display: flex; flex-direction: row; flex-wrap: wrap; align-items: center;"
-            )
-        );
-
         // Independent scrolling: the page stops scrolling, each pane does.
         assert!(APP_CSS.contains("height: 100dvh; padding-bottom: 0; overflow: hidden;"));
         assert!(APP_CSS.contains("grid-column: 1; grid-row: 1; min-height: 0; overflow: auto;"));
@@ -22787,7 +22780,7 @@ mod tests {
              arrives later still gets it"
         );
         assert!(APP_JS.contains("state.queueFocusMissing = missing ? id : null;"));
-        assert!(APP_JS.contains("is not in the current Backlog."));
+        assert!(APP_JS.contains("is not in the current Queue."));
         assert!(APP_JS.contains("li.card[data-task-id=\""));
         assert!(APP_JS.contains("setAttr(r.card, \"data-task-id\", task.id);"));
         assert!(APP_JS.contains("`#/queue/${encodeURIComponent(task.id)}`"));
@@ -22910,7 +22903,7 @@ mod tests {
         for line in [
             "sectionTile(\"Queued\", q.queued, \"blue\", \"upnext\"),",
             "sectionTile(\"Running\", q.running, \"blue\", \"running\"),",
-            "sectionTile(\"Done\", q.done, \"gold\", \"done\"),",
+            "sectionTile(\"Done\", q.done, \"violet\", \"done\"),",
             "sectionTile(\"Failed\", q.failed, \"rust\", \"upnext\"),",
             "sectionTile(\"Held\", q.held, \"rust\", \"held\"),",
             "sectionTile(\"Blocked\", q.blocked, \"rust\", \"blocked\"),",
@@ -26912,8 +26905,9 @@ mod tests {
         ];
         for key in buckets {
             let var = format!("--verdict-{key}:");
-            // Light, OS-dark and pinned-dark blocks each define it.
-            assert_eq!(APP_CSS.matches(&var).count(), 3, "{var}");
+            // One definition carries both schemes.
+            assert_eq!(APP_CSS.matches(&var).count(), 1, "{var}");
+            assert!(APP_CSS.contains(&format!("{var} light-dark(")), "{var}");
             assert!(
                 APP_CSS.contains(&format!("[data-verdict=\"{key}\"]")),
                 "{key}"

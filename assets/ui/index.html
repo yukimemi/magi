@@ -6,11 +6,11 @@
      reach the notch and the home indicator; without it iOS letterboxes the
      page and the bottom dock sits in dead space. -->
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="color-scheme" content="dark">
-<meta name="theme-color" media="(prefers-color-scheme: light)" content="#f4efe1">
-<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#050504">
-<meta name="description" content="magi observation deck — watch blind multi-agent implementation competitions and file new tasks.">
-<title>magi — observation deck</title>
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#e9e6f1">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0c0a11">
+<meta name="description" content="magi — watch blind multi-agent implementation competitions and file new tasks.">
+<title>magi</title>
 <!-- The favicon is the logo, inlined as a data URI. Nothing outside the magi
      server is reachable, and nothing outside this binary is fetched. -->
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 256 256'%3E%3Cg fill='none' stroke-width='18' stroke-linecap='round'%3E%3Cpath d='M 50 80 C 50 124, 78 136, 128 166' stroke='%23c5582d'/%3E%3Cpath d='M 128 80 L 128 166' stroke='%230a7e8c'/%3E%3Cpath d='M 206 80 C 206 124, 178 136, 128 166' stroke='%237d4b9e'/%3E%3Cpath d='M 128 172 L 128 216' stroke='%23c9a227'/%3E%3C/g%3E%3Crect x='111' y='149' width='34' height='34' transform='rotate(45 128 166)' fill='%23c9a227'/%3E%3Ccircle cx='50' cy='54' r='21' fill='%23c5582d'/%3E%3Ccircle cx='128' cy='54' r='21' fill='%230a7e8c'/%3E%3Ccircle cx='206' cy='54' r='21' fill='%237d4b9e'/%3E%3C/svg%3E">
@@ -29,7 +29,7 @@
 <a class="skip" href="#main">Skip to content</a>
 
 <header class="top">
-  <a class="brand" href="#/runs" aria-label="magi observation deck, go to runs">
+  <a class="brand" href="#/runs" aria-label="magi, go to runs">
     <svg class="brand-mark" viewBox="0 0 256 256" aria-hidden="true" focusable="false">
       <g fill="none" stroke-width="18" stroke-linecap="round">
         <path d="M 50 80 C 50 124, 78 136, 128 166" stroke="var(--mark-a)"/>
@@ -42,20 +42,40 @@
       <circle cx="128" cy="54" r="21" fill="var(--mark-b)"/>
       <circle cx="206" cy="54" r="21" fill="var(--mark-c)"/>
     </svg>
-    <span class="brand-text">
-      <span class="brand-name">magi</span>
-      <span class="brand-sub">observation deck</span>
-    </span>
+    <span class="brand-name">magi</span>
   </a>
 
+  <!-- The activity bar: fixed to the left edge from 720px up. Icons only; the
+       label is the accessible name and the hover / focus tooltip. -->
   <nav class="rail" aria-label="Sections">
-    <a class="rail-link" href="#/runs" data-nav="runs">Runs</a>
-    <a class="rail-link" href="#/queue" data-nav="queue">Queue</a>
-    <a class="rail-link" href="#/dependencies" data-nav="dependencies">Dependencies</a>
-    <a class="rail-link" href="#/stats" data-nav="stats">Stats</a>
-    <a class="rail-link" href="#/settings" data-nav="settings">Settings</a>
-    <a class="rail-link" href="#/decisions" data-nav="decisions">Pending decisions<span class="badge" id="decision-badge-rail" hidden></span></a>
-    <a class="rail-link btn btn-gold" href="#/chat" data-nav="talks">Chat<span class="badge" id="talk-badge-rail" hidden></span></a>
+    <a class="rail-link" href="#/chat" data-nav="talks">
+      <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 5.5h16v10h-9l-4 3.5v-3.5H4z"/></svg>
+      <span class="rail-label">Chat</span><span class="badge" id="talk-badge-rail" hidden></span>
+    </a>
+    <a class="rail-link" href="#/decisions" data-nav="decisions">
+      <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M20.5 12c0 3.9-3.8 7-8.5 7-1 0-2-.15-2.9-.42L4.2 20.5l1.5-3.7C4.4 15.5 3.5 13.9 3.5 12c0-3.9 3.8-7 8.5-7s8.5 3.1 8.5 7z"/><path d="M9.9 9.7a2.2 2.2 0 1 1 3.3 2.1c-.75.44-1.2 1-1.2 1.8M12 15.8h.01"/></svg>
+      <span class="rail-label">Pending decisions</span><span class="badge" id="decision-badge-rail" hidden></span>
+    </a>
+    <a class="rail-link" href="#/runs" data-nav="runs">
+      <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="5" cy="5" r="2.4"/><circle cx="12" cy="5" r="2.4"/><circle cx="19" cy="5" r="2.4"/><path d="M5 8.5c0 4 2 4.6 7 6.6M12 8.5v6.6M19 8.5c0 4-2 4.6-7 6.6M12 17.6V21"/></svg>
+      <span class="rail-label">Runs</span>
+    </a>
+    <a class="rail-link" href="#/queue" data-nav="queue">
+      <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 6h16M4 12h16M4 18h9"/></svg>
+      <span class="rail-label">Queue</span>
+    </a>
+    <a class="rail-link" href="#/dependencies" data-nav="dependencies">
+      <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="8" y="3" width="8" height="5" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/><rect x="14" y="16" width="7" height="5" rx="1"/><path d="M12 8v4m-5.5 4v-4h11v4"/></svg>
+      <span class="rail-label">Dependencies</span>
+    </a>
+    <a class="rail-link" href="#/stats" data-nav="stats">
+      <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M5 19V10M12 19V5M19 19v-7"/></svg>
+      <span class="rail-label">Stats</span>
+    </a>
+    <a class="rail-link" href="#/settings" data-nav="settings">
+      <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/></svg>
+      <span class="rail-label">Settings</span>
+    </a>
   </nav>
 
   <!-- Phone-only entry to Settings: the rail link is hidden below 720px and the
@@ -73,8 +93,9 @@
 </header>
 
 <!-- The loop strip is the difference between "nothing is queued" and
-     "nothing is going to happen", so it sits above the content on every view
-     instead of inside one of them. Its controls operate an independent
+     "nothing is going to happen", so it is on every view instead of inside one
+     of them: the status bar at the bottom edge from 720px up, a slim line
+     under the header on a phone. Its controls operate an independent
      scheduler, while execution workers survive both web and scheduler
      replacement. Stopping dispatch does not mean active work has stopped.
 
@@ -143,13 +164,19 @@
   <!-- Two-pane layout only (see splitPanes in app.js): stands in for the right
        pane while a list is open and nothing is selected. -->
   <aside class="split-empty" id="split-empty" hidden>
-    <p>Select a run, task or conversation on the left to preview it here.</p>
+    <svg class="split-empty-mark" viewBox="0 0 256 256" aria-hidden="true" focusable="false">
+      <g fill="none" stroke="currentColor" stroke-width="10" stroke-linecap="round">
+        <path d="M 50 80 C 50 124, 78 136, 128 166M 128 80 L 128 166M 206 80 C 206 124, 178 136, 128 166M 128 172 L 128 216"/>
+      </g>
+      <g fill="currentColor"><rect x="111" y="149" width="34" height="34" transform="rotate(45 128 166)"/><circle cx="50" cy="54" r="21"/><circle cx="128" cy="54" r="21"/><circle cx="206" cy="54" r="21"/></g>
+    </svg>
+    <p>Nothing selected</p>
   </aside>
 
   <!-- RUNS -------------------------------------------------------------- -->
   <section class="view" id="view-runs" aria-labelledby="runs-h">
     <div class="view-head">
-      <h1 id="runs-h">Competitions</h1>
+      <h1 id="runs-h">Runs</h1>
       <p class="view-sub" id="runs-count">Loading…</p>
     </div>
     <div class="runs-layout">
@@ -163,7 +190,7 @@
           <div class="runs-toolbar-row">
             <div class="queue-search" id="runs-search" hidden>
               <label class="sr-only" for="runs-search-input">Search runs</label>
-              <input type="search" id="runs-search-input" placeholder="Search runs… (all words must match)" autocomplete="off" spellcheck="false" enterkeyhint="search">
+              <input type="search" id="runs-search-input" placeholder="Search runs" title="All words must match" autocomplete="off" spellcheck="false" enterkeyhint="search">
               <button class="btn btn-quiet" type="button" id="runs-search-clear" hidden>Clear</button>
             </div>
             <div class="runs-scope" id="runs-scope-wrap" hidden>
@@ -187,8 +214,8 @@
           No runs match this filter.
         </p>
         <p class="empty" id="runs-empty" hidden>
-          No competitions yet. Talk an idea through in Chat, or file one with
-          <code>magi task add</code>, and the loop will pick it up.
+          No runs yet. Talk an idea through in Chat, or file a task with
+          <code>magi task add</code>.
           <a class="btn btn-gold" href="#/chat">Open Chat</a>
         </p>
         <p class="empty" id="runs-unreadable" hidden>
@@ -213,12 +240,11 @@
     </div>
 
     <section id="run-progress" class="run-progress" aria-label="Live run progress" hidden>
-      <div class="progress-eyebrow">RUN PULSE <span id="progress-connection"></span></div>
+      <div class="progress-eyebrow"><span id="progress-connection"></span></div>
       <div class="progress-heading"><span id="progress-state-marker" aria-hidden="true"></span><p id="progress-activity"></p></div>
       <p id="progress-announcement" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></p>
       <p id="progress-freshness" class="card-note"></p>
-      <div class="progress-recent-head">Latest record <a id="progress-timeline" href="#/runs">Full timeline →</a></div>
-      <ol id="progress-recent"></ol>
+      <a class="progress-recent-link" id="progress-timeline" href="#/runs" aria-label="Full timeline"><ol id="progress-recent"></ol></a>
     </section>
 
     <div class="run-tabs" id="run-tabs" role="tablist" aria-label="Run sections">
@@ -249,14 +275,13 @@
       </div>
 
       <details id="progress-pipeline" class="panel advanced" data-panel="pipeline" hidden>
-        <summary><span class="pipeline-label">Pipeline</span> <span class="card-note">Recorded results · no estimated progress</span></summary>
+        <summary><span class="pipeline-label">Pipeline</span></summary>
         <ol id="progress-phases"></ol>
         <ol id="progress-rounds" aria-label="Recorded review rounds"></ol>
       </details>
 
       <div class="panel" id="run-advise-panel" hidden>
         <h2>Design deliberation <span class="count" id="advise-count"></span></h2>
-        <p class="panel-note">Advisor seats sketched a design each, read-only, before any implementer began — the record below is what fed the brief they were given.</p>
         <div class="advise-strip" id="advise-strip"></div>
         <div class="advise-synthesis md" id="advise-synthesis" hidden></div>
         <details class="advise-proposals" id="advise-proposals" data-panel="advisors">
@@ -296,13 +321,11 @@
 
       <details class="panel advanced" id="run-passes-panel" data-panel="passes" hidden>
         <summary>Passes <span class="count" id="run-passes-count"></span></summary>
-        <p class="panel-note">Each time a process took this run over. A resume continues the same run; it is not a new run.</p>
         <ul class="plain" id="run-passes"></ul>
       </details>
 
       <details class="panel advanced" id="run-handovers-panel" data-panel="handovers" hidden>
         <summary>Seats handed over <span class="count" id="run-handovers-count"></span></summary>
-        <p class="panel-note">A seat whose agent failed was given to the next agent in the roster.</p>
         <ul class="plain" id="run-handovers"></ul>
       </details>
 
@@ -316,7 +339,7 @@
      <div class="run-tabpanel" id="run-tabpanel-timeline" role="tabpanel" aria-labelledby="run-tab-timeline" hidden>
       <div class="panel" id="run-events-panel">
         <h2>Timeline <span class="count" id="run-events-count"></span></h2>
-        <p class="panel-note" id="run-events-note">Durations are estimates: the time until the next recorded event, not a measured span.</p>
+        <p class="panel-note" id="run-events-note">Durations run to the next recorded event.</p>
         <ol class="tl" id="run-events"></ol>
         <p class="empty" id="run-events-empty" hidden>No events recorded yet.</p>
       </div>
@@ -341,7 +364,7 @@
 
   <!-- TASK DETAIL ------------------------------------------------------ -->
   <section class="view" id="view-task" aria-labelledby="task-h" hidden>
-    <a class="back" href="#/queue">Backlog</a>
+    <a class="back" href="#/queue">Queue</a>
     <div class="view-head">
       <div class="run-status" id="task-status"></div>
       <h1 id="task-h">Loading task…</h1>
@@ -375,9 +398,8 @@
   <!-- QUEUE ------------------------------------------------------------- -->
   <section class="view" id="view-queue" aria-labelledby="queue-h" hidden>
     <div class="view-head">
-      <h1 id="queue-h">Backlog</h1>
+      <h1 id="queue-h">Queue</h1>
       <p class="view-sub" id="queue-count">Loading…</p>
-      <a class="text-link queue-dependencies" href="#/dependencies">View dependencies</a>
     </div>
 <!-- Resolves an id the same loose way the CLI does (`magi task show
          <prefix>`): a leading match on the full id, or a trailing match on
@@ -388,7 +410,7 @@
       <div class="runs-toolbar-row">
         <div class="queue-search" id="queue-search" hidden>
           <label class="sr-only" for="queue-search-input">Search tasks</label>
-          <input type="search" id="queue-search-input" placeholder="Search tasks… (id, instruction, reasons; all words must match)" autocomplete="off" spellcheck="false" enterkeyhint="search">
+          <input type="search" id="queue-search-input" placeholder="Search tasks" title="Id, instruction and reasons; all words must match" autocomplete="off" spellcheck="false" enterkeyhint="search">
           <button class="btn btn-quiet" type="button" id="queue-search-clear" hidden>Clear</button>
         </div>
         <div class="runs-scope" id="queue-scope-wrap" hidden>
@@ -400,7 +422,6 @@
     </div>
     <p class="queue-focus-status" id="queue-focus-status" role="status" hidden></p>
     <p class="queue-search-status" id="queue-search-status" role="status" hidden></p>
-    <p class="panel-note">Drag ↕ to the yellow insertion line, or focus ↕ and press Arrow Up / Down. Clear search first. Upgrade resumes stay first; eligibility, urgent, and immediate work still apply.</p>
     <p class="panel-note" id="queue-reorder-status"></p>
     <ol class="cards" id="queue-search-results" hidden></ol>
     <p class="empty" id="queue-search-empty" hidden>No task matches this search.</p>
@@ -411,7 +432,7 @@
 
     <div id="queue-sections"></div>
     <p class="empty" id="queue-empty" hidden>
-      The backlog is empty. Talk an idea through in Chat, or file one with
+      The queue is empty. Talk an idea through in Chat, or file a task with
       <code>magi task add</code>.
       <a class="btn btn-gold" href="#/chat">Open Chat</a>
     </p>
@@ -422,7 +443,7 @@
       <h1 id="dependencies-h" tabindex="-1">Dependencies</h1>
       <p class="view-sub" id="dependencies-count" hidden></p>
     </div>
-    <p class="view-sub" id="dependencies-help">
+    <p class="sr-only" id="dependencies-help">
       Grouped by upstream root blockers holding back downstream tasks.
       Inspect any blocker or task to trace what it waits on and what waits on it.
     </p>
@@ -440,7 +461,7 @@
         <div class="dep-controls-row">
           <div class="queue-search dep-search">
             <label class="sr-only" for="dependencies-search-input">Search dependencies</label>
-            <input type="search" id="dependencies-search-input" placeholder="Search title, repo, ID, reason, question…" autocomplete="off" spellcheck="false" enterkeyhint="search">
+            <input type="search" id="dependencies-search-input" placeholder="Search dependencies" title="Title, repo, ID, reason or question" autocomplete="off" spellcheck="false" enterkeyhint="search">
             <button class="btn btn-quiet" type="button" id="dependencies-search-clear" hidden>Clear</button>
           </div>
           <div class="dep-selects" id="dependencies-selects" hidden>
@@ -503,25 +524,25 @@
         <div class="panel">
           <h2>Verdicts</h2>
           <div class="verdict-donut" id="stats-verdict-donut" role="group" aria-label="Verdict breakdown"></div>
-          <p class="panel-note" id="stats-verdict-note" hidden>Small slices are widened to stay visible; the legend shows the exact figures.</p>
+          <p class="panel-note" id="stats-verdict-note" hidden>Small slices are widened; the legend is exact.</p>
         </div>
 
         <div class="panel" id="stats-daily">
           <h2>Runs per day</h2>
-          <p class="panel-note">Last 30 days, by the day each run was created (server-local date), grouped by its current outcome. A run still in flight counts as "other" until it finishes.</p>
+          <p class="panel-note">Last 30 days by creation date. In-flight runs count as "other".</p>
           <div class="stats-daily-readout" id="stats-daily-readout" role="status" aria-live="polite"></div>
           <div class="stats-daily-chart" id="stats-daily-chart"></div>
         </div>
 
         <div class="panel" id="stats-agents-panel" hidden>
           <h2>Implementation win rate (competitive runs)</h2>
-          <p class="panel-note">Competitive runs only (2 or more viable candidates). Relative to this workload only — the task mix and seat rotation are not controlled.</p>
+          <p class="panel-note">Runs with 2 or more viable candidates. Task mix and seat rotation are not controlled.</p>
           <div class="bar-rows" id="stats-agents-bars"></div>
         </div>
 
         <div class="panel" id="stats-solo-panel" hidden>
           <h2>Solo completion rate</h2>
-          <p class="panel-note">Solo runs only (exactly one candidate). Tally adoption rate over single-candidate implementations (excludes verified no-ops).</p>
+          <p class="panel-note">Single-candidate runs, verified no-ops excluded.</p>
           <div class="bar-rows" id="stats-solo-bars"></div>
         </div>
 
@@ -529,19 +550,18 @@
           <h2>Review precision</h2>
           <p class="panel-note">Adopted findings over submitted findings.</p>
           <div class="bar-rows" id="stats-reviewers-bars"></div>
-          <p class="panel-note">Each dot is one reviewer. The vertical line is the 95% range the rate could plausibly sit in: a few findings leave it wide. Hollow dots have low n.</p>
+          <p class="panel-note">One dot per reviewer; vertical line: 95% range; hollow: low n.</p>
           <div class="precision-scatter" id="stats-reviewers-scatter" role="img" aria-label="Review precision by findings submitted" hidden></div>
         </div>
 
         <div class="panel" id="stats-advisors-panel" hidden>
           <h2>Advisor reflection</h2>
-          <p class="panel-note">Approximate: estimated from word overlap with the synthesis brief, not a precise attribution.</p>
+          <p class="panel-note">Approximate: word overlap with the synthesis brief.</p>
           <ul class="refl-legend">
             <li><span class="refl-dot refl-strong"></span>reflected strongly</li>
             <li><span class="refl-dot refl-faint"></span>faint</li>
             <li><span class="refl-dot refl-absent"></span>no proposal</li>
           </ul>
-          <p class="panel-note">Small parts are drawn wider than their share so they stay visible; see each row's numbers or tooltip for exact counts.</p>
           <div class="bar-rows" id="stats-advisors-bars"></div>
         </div>
 
@@ -559,7 +579,6 @@
       <h1 id="decisions-h">Pending decisions</h1>
       <p class="view-sub" id="decisions-count" role="status">Loading…</p>
     </div>
-    <p class="panel-note">Owner choices are listed first. Receipt verification never replays a request. Confirmed effects, obsolete targets and explicit settlements remain in history.</p>
     <div id="decisions-error" role="alert" hidden></div>
     <p><a class="text-link" href="#/questions">Legacy questions and saved replies<span class="badge" id="ask-badge-rail" hidden></span></a></p>
     <ol class="asks" id="decisions-list"></ol>
@@ -585,10 +604,10 @@
   <!-- SETTINGS ------------------------------------------------------------ -->
   <section class="view" id="view-settings" aria-labelledby="settings-h" hidden>
     <div class="view-head">
-      <h1 id="settings-h">Machine settings</h1>
+      <h1 id="settings-h">Settings</h1>
       <p class="view-sub" id="settings-sub">Loading…</p>
     </div>
-    <p class="set-note">Changes apply to every repository on this machine. Choose a repository to see its effective settings and overrides.</p>
+    <p class="set-note">Changes apply to every repository on this machine.</p>
     <div id="settings-context"></div>
     <div class="stats-banner" id="settings-error" role="alert" hidden><span id="settings-error-text"></span></div>
     <div id="settings-body"></div>
@@ -605,24 +624,24 @@
     </div>
 
     <div class="talks-actions">
-      <button class="btn btn-gold" type="button" id="talk-start-go">Start a conversation</button>
+      <button class="btn btn-gold" type="button" id="talk-start-go">New chat</button>
       <button class="btn btn-quiet talks-unread-toggle" type="button" id="talks-unread-only" aria-pressed="false">
         <span class="talks-unread-indicator" aria-hidden="true"></span>
-        <span>Unread only</span>
+        <span>Unread</span>
       </button>
       <button class="btn btn-quiet talks-unread-toggle talks-owner-toggle" type="button" id="talks-owner-only" aria-pressed="false">
         <span class="talks-unread-indicator" aria-hidden="true"></span>
         <span>Decisions &amp; holds</span>
         <span class="badge" id="talks-owner-count" hidden></span>
       </button>
-      <button class="btn btn-quiet" type="button" id="talks-mark-all-read">Mark all as read</button>
+      <button class="btn btn-quiet" type="button" id="talks-mark-all-read">Mark all read</button>
     </div>
 
     <!-- Full-text search over conversation titles and transcripts. Several
          words are ANDed. Static, so refreshes never touch focus. -->
     <div class="queue-search" id="talks-search" hidden>
       <label class="sr-only" for="talks-search-input">Search conversations</label>
-      <input type="search" id="talks-search-input" placeholder="Search conversations… (all words must match)" autocomplete="off" spellcheck="false" enterkeyhint="search">
+      <input type="search" id="talks-search-input" placeholder="Search conversations" title="All words must match" autocomplete="off" spellcheck="false" enterkeyhint="search">
       <button class="btn btn-quiet" type="button" id="talks-search-clear" hidden>Clear</button>
     </div>
     <p class="queue-search-status" id="talks-search-status" role="status" hidden></p>
@@ -740,8 +759,8 @@
       This conversation is closed.
     </p>
 
-    <button class="btn" type="button" id="talk-close-go" aria-describedby="talk-close-reason">Close this conversation</button>
-    <button class="btn" type="button" id="talk-reopen-go" aria-describedby="talk-close-reason" hidden>Reopen this conversation</button>
+    <button class="btn" type="button" id="talk-close-go" aria-describedby="talk-close-reason">Close conversation</button>
+    <button class="btn" type="button" id="talk-reopen-go" aria-describedby="talk-close-reason" hidden>Reopen conversation</button>
     <p class="panel-note" id="talk-close-reason" role="status" hidden></p>
     <div id="talk-delete-box"></div>
   </section>
