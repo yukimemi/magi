@@ -498,7 +498,6 @@ fn isolated_windows_reservations_share_the_actual_volume_budget() {
     assert!(reserve(&[second]).is_ok());
 }
 
-#[cfg(unix)]
 impl Drop for OutputLease {
     fn drop(&mut self) {
         if self._activity
@@ -709,7 +708,14 @@ fn registered_worktrees(state: &RunState, list: &str) -> Result<Vec<PathBuf>> {
         let path = PathBuf::from(path);
         #[cfg(windows)]
         let path = if plain_dir(&path) {
-            git::canonical_output_path(path.to_str().context("non UTF-8 registration")?)?
+            match git::canonical_output_path(path.to_str().context("non UTF-8 registration")?) {
+                Ok(canonical) => canonical,
+                // Another checkout of the repository, spelled through a
+                // junction, subst drive or short name, is not this run's.
+                // One that resolves into this run's root still fails closed.
+                Err(_) if path.canonicalize()?.parent() != Some(root.as_path()) => continue,
+                Err(error) => return Err(error),
+            }
         } else {
             continue;
         };
@@ -1493,17 +1499,13 @@ fn lock_cargo_files<T>(target: &Path, guard: impl Fn(PathBuf, File) -> T) -> Res
 pub(crate) async fn sweep(home: &Path, disk: &crate::config::Disk, now: Timestamp) -> Report {
     let home = home.to_owned();
     let disk = disk.clone();
-    // Asked on the caller's thread: the pass itself runs on a blocking one.
-    let containment = containment_available();
     let runtime = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || {
-        runtime.block_on(sweep_inner_on(&home, &disk, now, containment))
-    })
-    .await
-    .unwrap_or_else(|e| Report {
-        failures: vec![format!("retention worker failed: {e}")],
-        ..Report::default()
-    })
+    tokio::task::spawn_blocking(move || runtime.block_on(sweep_inner(&home, &disk, now)))
+        .await
+        .unwrap_or_else(|e| Report {
+            failures: vec![format!("retention worker failed: {e}")],
+            ..Report::default()
+        })
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -1512,56 +1514,13 @@ struct Measurement {
     bytes: u64,
 }
 
-/// What a pass records when the platform cannot contain a build's descendants.
-/// Not removable by configuration: deleting outputs without that containment
-/// could race a live compile.
-const UNSUPPORTED_PLATFORM: &str = "Automatic output reclamation requires Unix process containment";
-
-/// Whether this platform can contain a build's descendants (Unix process
-/// groups). Tests may turn it off for the calling thread.
-fn containment_available() -> bool {
-    #[cfg(test)]
-    if let Some(forced) = NO_CONTAINMENT.with(std::cell::Cell::get) {
-        return forced;
-    }
-    cfg!(unix)
-}
-
-#[cfg(test)]
-thread_local! {
-    static NO_CONTAINMENT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
-
-/// Makes [`sweep`] behave, for the calling thread, as on a platform without
-/// process containment, until dropped.
-#[cfg(test)]
-pub(crate) struct WithoutContainment;
-
-#[cfg(test)]
-impl WithoutContainment {
-    pub(crate) fn new() -> Self {
-        NO_CONTAINMENT.with(|forced| forced.set(Some(false)));
-        Self
-    }
-}
-
-#[cfg(test)]
-impl Drop for WithoutContainment {
-    fn drop(&mut self) {
-        NO_CONTAINMENT.with(|forced| forced.set(None));
-    }
-}
-
-/// Persist the pass report (`retention.json`). A refusal is reported through
-/// the same file as a completed pass, so a platform where reclamation is off
-/// says so instead of leaving no report at all.
+/// Persist the pass report (`retention.json`).
 ///
 /// Every publication stages into its own uniquely named file and replaces
 /// `retention.json` by rename, so two passes publishing at once (housekeeping
-/// and disk-pressure workers overlap across an idle/busy transition, and a
-/// platform that refuses reclamation takes no `retention.lock`) can neither
-/// truncate nor rename each other's staging file: the report on disk is always
-/// one complete report.
+/// and disk-pressure workers overlap across an idle/busy transition) can
+/// neither truncate nor rename each other's staging file: the report on disk
+/// is always one complete report.
 fn save_report(home: &Path, report: &Report) {
     if let Err(e) = publish_report(home, report) {
         tracing::warn!("retention report could not be saved: {e:#}");
@@ -1639,14 +1598,8 @@ fn publish_report(home: &Path, report: &Report) -> Result<()> {
     Ok(published?)
 }
 
-/// The pass itself, with the platform capability injected, so the refusal is
-/// testable on a platform that has the capability.
-async fn sweep_inner_on(
-    home: &Path,
-    disk: &crate::config::Disk,
-    now: Timestamp,
-    unix_containment: bool,
-) -> Report {
+/// The pass itself, run on a blocking thread by [`sweep`].
+async fn sweep_inner(home: &Path, disk: &crate::config::Disk, now: Timestamp) -> Report {
     let mut report = Report {
         checked_at: Some(now),
         limit_bytes: disk.worktree_limit_bytes,
@@ -1654,11 +1607,6 @@ async fn sweep_inner_on(
         reclaim_free_bytes: disk.reclaim_threshold(),
         ..Report::default()
     };
-    if !unix_containment {
-        report.failures.push(UNSUPPORTED_PLATFORM.into());
-        save_report(home, &report);
-        return report;
-    }
     let Ok(_janitor) = OutputLease::lock(&home.join("retention.lock"), true) else {
         return report;
     };
@@ -1808,82 +1756,109 @@ async fn sweep_inner_on(
                 worktrees(&state).await?.contains(&path),
                 "worktree registration changed"
             );
-            let target = validate_cargo_target(&path, true).await
-                .with_context(|| format!("stage validate-target: {}", path.join("target").display()))?;
-            let _cargo = cargo_locks(&target)
-                .with_context(|| format!("stage cargo-locks: {}", target.display()))?;
-            // Cargo may have finished between identity inspection and locking.
-            // Revalidate the same authority with all writers excluded.
-            validate_cargo_target(&path, true).await
-                .with_context(|| format!("stage validate-target (locked): {}", target.display()))?;
-            let lease_meta = _outputs._file.metadata().context("output lease activity: metadata")?;
-            if lease_meta.len() > 0 {
-                ensure!(lease_meta.len() == 1, "output lease activity witness is unreadable or incomplete for {}", path.display());
-                let lease_at = Timestamp::try_from(lease_meta.modified().context("output lease activity: modified")?)?;
-                ensure!(crate::clean::due(now, lease_at, disk.fold_grace_secs),
-                    "output lease activity within grace period: {lease_at} (now {now}, grace {}s)", disk.fold_grace_secs);
+            // Windows cannot prove individual outputs, so a finished run's
+            // ignored target/ is reclaimed whole once no Cargo lock is held
+            // and nothing in it is open without delete sharing. Regenerable:
+            // a removal that fails part way is retried by a later pass.
+            #[cfg(windows)]
+            {
+                ensure!(state.status.done(), "run is not finished: {}", state.status.as_str());
+                let cargo = lock_fold_target(home, &id, &path).await
+                    .with_context(|| format!("stage lock-target: {}", path.join("target").display()))?;
+                lease_activity_due(&_outputs, &path, now, disk.fold_grace_secs)?;
+                let target = path.join("target");
+                let current_size = crate::disk::dir_size(&target);
+                report.proven_reclaimable_bytes = report.proven_reclaimable_bytes.saturating_add(current_size);
+                let exceeds_budget = current_size > disk.worktree_reclaim_bytes.saturating_sub(report.freed_bytes);
+                ensure!(!deletion_started || !exceeds_budget,
+                    "target exceeds remaining per-pass byte budget");
+                ensure!(worktrees(&state).await?.contains(&path),
+                    "worktree registration changed before deletion");
+                deletion_started = true;
+                oversized_started = exceeds_budget;
+                measurements.remove(&target);
+                drop(cargo);
+                // std removes a junction or symlink inside target/ without
+                // following it.
+                let removed = std::fs::remove_dir_all(&target);
+                // Preserve actual progress even if the removal stopped part way.
+                let freed = current_size.saturating_sub(crate::disk::dir_size(&target));
+                report.freed_bytes = report.freed_bytes.saturating_add(freed);
+                remaining = remaining.saturating_sub(freed);
+                removed.with_context(|| format!("stage remove: {}", target.display()))?;
             }
-            output_age(&target, now, disk.fold_grace_secs)
-                .with_context(|| format!("stage output-age: {}", target.display()))?;
-            let mut outputs = declared_outputs(&target)
-                .with_context(|| format!("stage declared-outputs: {}", target.display()))?;
-            let incremental = match crate::incremental::candidates(&path) {
-                Ok(candidates) => candidates,
-                Err(error) => {
-                    report.retained.push(format!("{id}: incremental cache retained: {error:#}"));
-                    crate::incremental::Reclaim::default()
+            if !cfg!(windows) {
+                let target = validate_cargo_target(&path, true).await
+                    .with_context(|| format!("stage validate-target: {}", path.join("target").display()))?;
+                let _cargo = cargo_locks(&target)
+                    .with_context(|| format!("stage cargo-locks: {}", target.display()))?;
+                // Cargo may have finished between identity inspection and locking.
+                // Revalidate the same authority with all writers excluded.
+                validate_cargo_target(&path, true).await
+                    .with_context(|| format!("stage validate-target (locked): {}", target.display()))?;
+                lease_activity_due(&_outputs, &path, now, disk.fold_grace_secs)?;
+                output_age(&target, now, disk.fold_grace_secs)
+                    .with_context(|| format!("stage output-age: {}", target.display()))?;
+                let mut outputs = declared_outputs(&target)
+                    .with_context(|| format!("stage declared-outputs: {}", target.display()))?;
+                let incremental = match crate::incremental::candidates(&path) {
+                    Ok(candidates) => candidates,
+                    Err(error) => {
+                        report.retained.push(format!("{id}: incremental cache retained: {error:#}"));
+                        crate::incremental::Reclaim::default()
+                    }
+                };
+                let incremental_files = incremental.files.clone();
+                outputs.extend(incremental_files.iter().cloned());
+                outputs.sort();
+                outputs.dedup();
+                ensure!(!outputs.is_empty(), "no dep-info-proven outputs or provenance-proven incremental caches; legacy incremental/build and unknown files retained");
+                let sizes = outputs.iter().map(|p| std::fs::metadata(p).map(|m| m.len())
+                    .with_context(|| format!("stage measure: {}", p.display())))
+                    .collect::<Result<Vec<_>>>()?;
+                let current_size = sizes.iter().fold(0u64, |bytes, size| bytes.saturating_add(*size));
+                report.proven_reclaimable_bytes = report.proven_reclaimable_bytes.saturating_add(current_size);
+                let mut allocation = ReleasedAllocation::of(&outputs)?;
+                report.proven_reclaimable_allocated_bytes = report.proven_reclaimable_allocated_bytes
+                    .zip(allocation.reclaimable_allocated_bytes()).map(|(a, b)| a.saturating_add(b));
+                let exceeds_budget = current_size > disk.worktree_reclaim_bytes.saturating_sub(report.freed_bytes);
+                // 予算は1回の削除量を抑えるもので、大きな出力を永久に保持するためではない。
+                // 正の予算では最初の削除対象だけ超過を許し、その後は予算消費済みとする。
+                // 途中で失敗しても再度許可しないよう、例外は削除開始時に消費する。
+                ensure!(!deletion_started || !exceeds_budget,
+                    "declared outputs exceed remaining per-pass byte budget");
+                // Record adoption before deletion; interrupted deletion is revalidated
+                // on the next pass. No source file or branch is modified.
+                let ledger = home.join("runs").join(&id).join("build-outputs.json");
+                std::fs::write(
+                    &ledger,
+                    serde_json::to_vec(
+                        &serde_json::json!({"target":target,"bytes":current_size,"at":now,"action":"reclaim-declared-outputs","identity":if target.join("CACHEDIR.TAG").exists() { "cache-tag" } else { "rustc-profile-dep-info" },"files":outputs}),
+                    )?,
+                ).with_context(|| format!("stage ledger: {}", ledger.display()))?;
+                // Unknown leftovers still permit artifact-only eviction, but never
+                // authorize retirement. Only a complete proven residue is adopted.
+                if !incremental_files.is_empty() {
+                    report.retained.push(format!("{id}: incremental proof does not authorize retirement"));
+                } else if let Err(error) = record_residue(home, &id, &target, &outputs) {
+                    report.retained.push(format!("{id}: residue not adopted for retirement: {error:#}"));
                 }
-            };
-            let incremental_files = incremental.files.clone();
-            outputs.extend(incremental_files.iter().cloned());
-            outputs.sort();
-            outputs.dedup();
-            ensure!(!outputs.is_empty(), "no dep-info-proven outputs or provenance-proven incremental caches; legacy incremental/build and unknown files retained");
-            let sizes = outputs.iter().map(|p| std::fs::metadata(p).map(|m| m.len())
-                .with_context(|| format!("stage measure: {}", p.display())))
-                .collect::<Result<Vec<_>>>()?;
-            let current_size = sizes.iter().fold(0u64, |bytes, size| bytes.saturating_add(*size));
-            report.proven_reclaimable_bytes = report.proven_reclaimable_bytes.saturating_add(current_size);
-            let mut allocation = ReleasedAllocation::of(&outputs)?;
-            report.proven_reclaimable_allocated_bytes = report.proven_reclaimable_allocated_bytes
-                .zip(allocation.reclaimable_allocated_bytes()).map(|(a, b)| a.saturating_add(b));
-            let exceeds_budget = current_size > disk.worktree_reclaim_bytes.saturating_sub(report.freed_bytes);
-            // 予算は1回の削除量を抑えるもので、大きな出力を永久に保持するためではない。
-            // 正の予算では最初の削除対象だけ超過を許し、その後は予算消費済みとする。
-            // 途中で失敗しても再度許可しないよう、例外は削除開始時に消費する。
-            ensure!(!deletion_started || !exceeds_budget,
-                "declared outputs exceed remaining per-pass byte budget");
-            // Record adoption before deletion; interrupted deletion is revalidated
-            // on the next pass. No source file or branch is modified.
-            let ledger = home.join("runs").join(&id).join("build-outputs.json");
-            std::fs::write(
-                &ledger,
-                serde_json::to_vec(
-                    &serde_json::json!({"target":target,"bytes":current_size,"at":now,"action":"reclaim-declared-outputs","identity":if target.join("CACHEDIR.TAG").exists() { "cache-tag" } else { "rustc-profile-dep-info" },"files":outputs}),
-                )?,
-            ).with_context(|| format!("stage ledger: {}", ledger.display()))?;
-            // Unknown leftovers still permit artifact-only eviction, but never
-            // authorize retirement. Only a complete proven residue is adopted.
-            if !incremental_files.is_empty() {
-                report.retained.push(format!("{id}: incremental proof does not authorize retirement"));
-            } else if let Err(error) = record_residue(home, &id, &target, &outputs) {
-                report.retained.push(format!("{id}: residue not adopted for retirement: {error:#}"));
+                ensure!(worktrees(&state).await?.contains(&path),
+                    "worktree registration changed before deletion");
+                deletion_started = true;
+                oversized_started = exceeds_budget;
+                measurements.remove(&target);
+                for (output, size) in outputs.iter().zip(sizes) {
+                    std::fs::remove_file(output).with_context(|| format!("stage remove: {}", output.display()))?;
+                    report.estimated_released_allocated_bytes = report.estimated_released_allocated_bytes
+                        .zip(allocation.unlinked(output)).map(|(a, b)| a.saturating_add(b));
+                    // Preserve actual progress even if a later removal fails.
+                    report.freed_bytes = report.freed_bytes.saturating_add(size);
+                    remaining = remaining.saturating_sub(size);
+                }
+                incremental.finish().context("finish incremental reclamation")?;
+                report.retained.push(format!("{id}: unmanifested files and Cargo metadata retained"));
             }
-            ensure!(worktrees(&state).await?.contains(&path),
-                "worktree registration changed before deletion");
-            deletion_started = true;
-            oversized_started = exceeds_budget;
-            measurements.remove(&target);
-            for (output, size) in outputs.iter().zip(sizes) {
-                std::fs::remove_file(output).with_context(|| format!("stage remove: {}", output.display()))?;
-                report.estimated_released_allocated_bytes = report.estimated_released_allocated_bytes
-                    .zip(allocation.unlinked(output)).map(|(a, b)| a.saturating_add(b));
-                // Preserve actual progress even if a later removal fails.
-                report.freed_bytes = report.freed_bytes.saturating_add(size);
-                remaining = remaining.saturating_sub(size);
-            }
-            incremental.finish().context("finish incremental reclamation")?;
-            report.retained.push(format!("{id}: unmanifested files and Cargo metadata retained"));
             Ok::<_, anyhow::Error>(())
         }
         .await;
@@ -1900,8 +1875,12 @@ async fn sweep_inner_on(
     {
         report.failures.push(format!("output measurements: {e}"));
     }
-    copies::evict(home, disk, now, &mut report).await;
-    retire_empty(home, disk, now, &mut report).await;
+    // Windows reclaims only whole targets of finished runs: source copies and
+    // empty checkouts need the Unix provenance the sweep does not keep there.
+    if !cfg!(windows) {
+        copies::evict(home, disk, now, &mut report).await;
+        retire_empty(home, disk, now, &mut report).await;
+    }
     report.protected_or_unproven_bytes = report
         .measured_bytes
         .saturating_sub(report.proven_reclaimable_bytes);
@@ -1965,6 +1944,33 @@ async fn sweep_inner_on(
         tracing::debug!(%reason, "worktree retained");
     }
     report
+}
+
+/// A released writer's lease records when it let go (see `OutputLease`'s
+/// `Drop`); an exclusive maintenance lease carries no witness.
+fn lease_activity_due(
+    lease: &OutputLease,
+    worktree: &Path,
+    now: Timestamp,
+    grace: u64,
+) -> Result<()> {
+    let meta = lease
+        ._file
+        .metadata()
+        .context("output lease activity: metadata")?;
+    if meta.len() > 0 {
+        ensure!(
+            meta.len() == 1,
+            "output lease activity witness is unreadable or incomplete for {}",
+            worktree.display()
+        );
+        let at = Timestamp::try_from(meta.modified().context("output lease activity: modified")?)?;
+        ensure!(
+            crate::clean::due(now, at, grace),
+            "output lease activity within grace period: {at} (now {now}, grace {grace}s)"
+        );
+    }
+    Ok(())
 }
 
 async fn retire_empty(
@@ -8090,40 +8096,13 @@ mod tests {
     }
 }
 
-/// Platform-independent: these must run on the platform whose refusal they pin.
+/// Report publication, on every platform.
 #[cfg(test)]
 mod platform_tests {
     use super::*;
 
-    /// A platform without process containment refuses to reclaim, and says so
-    /// in the persisted report instead of returning before anything is saved
-    /// (which left a Windows operator with no `retention.json` at all).
-    #[tokio::test]
-    async fn a_platform_without_containment_persists_its_refusal() {
-        let home = tempfile::tempdir().unwrap();
-        let report = sweep_inner_on(
-            home.path(),
-            &crate::config::Disk::default(),
-            Timestamp::now(),
-            false,
-        )
-        .await;
-        assert_eq!(report.failures, [UNSUPPORTED_PLATFORM]);
-        assert_eq!(report.freed_bytes, 0);
-        let saved: Report =
-            serde_json::from_slice(&std::fs::read(home.path().join("retention.json")).unwrap())
-                .unwrap();
-        assert_eq!(saved.failures, [UNSUPPORTED_PLATFORM]);
-        assert!(saved.checked_at.is_some());
-        assert!(
-            !home.path().join("retention.lock").exists(),
-            "a refusal takes no lock and touches no output"
-        );
-    }
-
-    /// The refusal path publishes without `retention.lock`, so publications
-    /// must not share a staging file: concurrent ones leave one complete
-    /// report and nothing behind.
+    /// Publications must not share a staging file: concurrent ones leave one
+    /// complete report and nothing behind.
     #[test]
     fn concurrent_publications_leave_one_complete_report_and_no_staging_files() {
         let home = tempfile::tempdir().unwrap();
@@ -8221,5 +8200,299 @@ mod platform_tests {
         assert!(unrelated.exists());
         assert!(other.exists());
         assert!(home.path().join("retention.json").is_file());
+    }
+}
+
+/// Windows reclaims the whole ignored target of a finished run, and nothing else.
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use crate::{
+        config::{Config, Disk},
+        run::RunStatus,
+    };
+
+    struct Fx {
+        _temp: tempfile::TempDir,
+        root: PathBuf,
+        home: PathBuf,
+        state: RunState,
+        wt: PathBuf,
+        branch: String,
+    }
+
+    impl Fx {
+        /// A blocked run whose driver exited, with a committed source change
+        /// on its branch and a target/ holding Cargo-shaped output.
+        async fn new() -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let root = PathBuf::from(
+                git::path_arg(&temp.path().canonicalize().unwrap()).replace('/', "\\"),
+            );
+            let repo = root.join("repo");
+            let home = root.join("home");
+            std::fs::create_dir_all(&repo).unwrap();
+            std::fs::create_dir_all(home.join("runs")).unwrap();
+            for args in [
+                &["init", "-b", "main"][..],
+                &["config", "user.name", "Fixture"],
+                &["config", "user.email", "fixture@example.invalid"],
+                &["config", "commit.gpgsign", "false"],
+                &["config", "core.autocrlf", "false"],
+            ] {
+                git::git(&repo, args).await.unwrap();
+            }
+            std::fs::write(repo.join(".gitignore"), "/target/\n").unwrap();
+            std::fs::write(repo.join("source"), "base\n").unwrap();
+            git::git(&repo, &["add", "."]).await.unwrap();
+            git::git(&repo, &["commit", "-m", "fixture"]).await.unwrap();
+            let base = git::rev_parse(&repo, "HEAD").await.unwrap();
+            let mut cfg = Config::default();
+            cfg.graph.worktree_root = Some(root.join("worktrees"));
+            let mut state = RunState::new(
+                repo.clone(),
+                "main".into(),
+                base.clone(),
+                "task".into(),
+                cfg,
+            );
+            state.id = "20260101-000000-wa00".into();
+            state.status = RunStatus::Blocked;
+            state.driver_exited = true;
+            let wt = state.worktree_root().join("cand-A");
+            let branch = "magi/wa00/A".to_owned();
+            git::worktree_add_branch(&repo, &wt, &branch, &base)
+                .await
+                .unwrap();
+            std::fs::write(wt.join("source"), "candidate\n").unwrap();
+            git::git(&wt, &["commit", "-am", "candidate change"])
+                .await
+                .unwrap();
+            state.save_under(&home).unwrap();
+            let target = wt.join("target");
+            std::fs::create_dir_all(target.join("debug/deps")).unwrap();
+            std::fs::write(target.join("debug/deps/libexample.rlib"), [1u8; 300]).unwrap();
+            std::fs::write(target.join("debug/.cargo-lock"), "").unwrap();
+            std::fs::write(target.join("unknown-tool-output"), [2u8; 100]).unwrap();
+            Self {
+                _temp: temp,
+                root,
+                home,
+                state,
+                wt,
+                branch,
+            }
+        }
+
+        fn disk() -> Disk {
+            Disk {
+                worktree_limit_bytes: 1,
+                worktree_reclaim_bytes: 1024 * 1024,
+                fold_grace_secs: 0,
+                min_free_bytes: 0,
+                ..Disk::default()
+            }
+        }
+
+        async fn sweep(&self, disk: &Disk) -> Report {
+            sweep(
+                &self.home,
+                disk,
+                Timestamp::now() + jiff::SignedDuration::from_secs(2),
+            )
+            .await
+        }
+
+        /// Sources, branch, registration and run record are all still there.
+        async fn assert_checkout_intact(&self) {
+            assert!(self.wt.join(".git").is_file());
+            assert_eq!(
+                std::fs::read_to_string(self.wt.join("source")).unwrap(),
+                "candidate\n"
+            );
+            git::git(&self.state.repo, &["rev-parse", "--verify", &self.branch])
+                .await
+                .unwrap();
+            let registered = worktrees(&self.state).await.unwrap();
+            assert!(
+                registered.contains(&self.wt.canonicalize().unwrap()),
+                "{registered:?} {}",
+                self.wt.display()
+            );
+            assert!(RunState::load_under(&self.state.id, &self.home).is_ok());
+        }
+
+        /// Nothing was freed and target/ is whole, for the reason named.
+        async fn assert_kept(&self, report: &Report, reason: &str) {
+            assert_eq!(report.freed_bytes, 0, "{report:?}");
+            assert!(
+                report.retained.iter().any(|r| r.contains(reason)),
+                "expected {reason:?}: {report:?}"
+            );
+            assert_eq!(
+                std::fs::read(self.wt.join("target/debug/deps/libexample.rlib")).unwrap(),
+                [1u8; 300]
+            );
+            self.assert_checkout_intact().await;
+        }
+    }
+
+    fn junction(link: &Path, destination: &Path) {
+        let result = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(link)
+            .arg(destination)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn a_finished_run_over_the_limit_loses_target_but_keeps_its_checkout() {
+        let f = Fx::new().await;
+        let target = f.wt.join("target");
+        let outside = f.root.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("keep.txt"), "keep").unwrap();
+        junction(&target.join("debug").join("linked"), &outside);
+        let readonly = target.join("debug/deps/readonly.rlib");
+        std::fs::write(&readonly, [3u8; 50]).unwrap();
+        let mut permissions = std::fs::metadata(&readonly).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&readonly, permissions).unwrap();
+
+        let report = f.sweep(&Fx::disk()).await;
+        assert!(!target.exists(), "{report:?}");
+        assert_eq!(report.freed_bytes, 450, "{report:?}");
+        assert_eq!(report.proven_reclaimable_bytes, 450);
+        assert!(report.failures.is_empty(), "{report:?}");
+        assert_eq!(
+            std::fs::read_to_string(outside.join("keep.txt")).unwrap(),
+            "keep",
+            "a junction inside target/ is removed without following it"
+        );
+        f.assert_checkout_intact().await;
+        let saved: Report =
+            serde_json::from_slice(&std::fs::read(f.home.join("retention.json")).unwrap()).unwrap();
+        assert_eq!(saved.freed_bytes, 450);
+    }
+
+    /// Another checkout of the repository registered under a noncanonical
+    /// spelling (through a junction) is not this run's and must not hide the
+    /// run's own checkout; one that resolves into the run's root still fails
+    /// closed. The listing is written out because Git resolves junctions when
+    /// it registers a checkout, while older registrations and subst drives
+    /// keep such spellings.
+    #[tokio::test]
+    async fn a_noncanonical_registration_elsewhere_does_not_hide_the_run_checkout() {
+        let f = Fx::new().await;
+        let list = git::git(&f.state.repo, &["worktree", "list", "--porcelain"])
+            .await
+            .unwrap();
+        let elsewhere = f.root.join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join("other")).unwrap();
+        let alias = f.root.join("alias");
+        junction(&alias, &elsewhere);
+        let outside = format!(
+            "worktree {}\nHEAD 0000000000000000000000000000000000000000\n\n{list}",
+            git::path_arg(&alias.join("other"))
+        );
+        assert_eq!(
+            registered_worktrees(&f.state, &outside).unwrap(),
+            [f.wt.canonicalize().unwrap()]
+        );
+
+        let inside_alias = f.root.join("bay-alias");
+        junction(&inside_alias, &f.state.worktree_root());
+        let inside = format!(
+            "{list}\nworktree {}\n",
+            git::path_arg(&inside_alias.join("cand-A"))
+        );
+        let error = registered_worktrees(&f.state, &inside).unwrap_err();
+        assert!(
+            error.to_string().contains("noncanonical Git path"),
+            "{error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_live_run_keeps_its_target() {
+        let mut f = Fx::new().await;
+        f.state.driver_exited = false;
+        f.state.driver_pid = Some(std::process::id());
+        f.state.driver_started_at = crate::proc::process_started_at(std::process::id());
+        f.state.save_under(&f.home).unwrap();
+        let report = f.sweep(&Fx::disk()).await;
+        f.assert_kept(&report, "run live or ownership unknown")
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_run_within_grace_keeps_its_target() {
+        let f = Fx::new().await;
+        let mut disk = Fx::disk();
+        disk.fold_grace_secs = 3600;
+        let report = f.sweep(&disk).await;
+        f.assert_kept(&report, "within grace period").await;
+    }
+
+    #[tokio::test]
+    async fn a_run_under_the_limit_with_free_space_keeps_its_target() {
+        let f = Fx::new().await;
+        let mut disk = Fx::disk();
+        disk.worktree_limit_bytes = u64::MAX;
+        let report = f.sweep(&disk).await;
+        f.assert_kept(&report, "within policy").await;
+    }
+
+    #[tokio::test]
+    async fn a_held_cargo_lock_keeps_the_target() {
+        let f = Fx::new().await;
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(f.wt.join("target/debug/.cargo-lock"))
+            .unwrap();
+        crate::pr_head::try_lock_file(&lock).unwrap();
+        let report = f.sweep(&Fx::disk()).await;
+        f.assert_kept(&report, "Cargo build is active").await;
+        drop(lock);
+        let report = f.sweep(&Fx::disk()).await;
+        assert!(!f.wt.join("target").exists(), "{report:?}");
+    }
+
+    #[tokio::test]
+    async fn a_file_open_without_delete_sharing_keeps_the_target() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let f = Fx::new().await;
+        let open = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(f.wt.join("target/unknown-tool-output"))
+            .unwrap();
+        let report = f.sweep(&Fx::disk()).await;
+        f.assert_kept(&report, "Windows refused delete access")
+            .await;
+        drop(open);
+    }
+
+    #[tokio::test]
+    async fn a_target_junction_is_refused_and_its_destination_kept() {
+        let f = Fx::new().await;
+        let target = f.wt.join("target");
+        let destination = f.root.join("external-target");
+        std::fs::rename(&target, &destination).unwrap();
+        junction(&target, &destination);
+        // A junction measures nothing, so free-space pressure brings it to the checks.
+        let mut disk = Fx::disk();
+        disk.reclaim_free_bytes = Some(u64::MAX);
+        let report = f.sweep(&disk).await;
+        f.assert_kept(&report, "target absent or not a plain directory")
+            .await;
+        assert!(std::fs::symlink_metadata(&target).is_ok());
+        assert_eq!(
+            std::fs::read(destination.join("debug/deps/libexample.rlib")).unwrap(),
+            [1u8; 300]
+        );
     }
 }

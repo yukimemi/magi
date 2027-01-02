@@ -5033,8 +5033,7 @@ fn retention_service_receipt_with(
 }
 
 /// What a retention pass reported, for the service receipt: the same report
-/// `retention.json` holds, reduced to what says whether the pass ran. On a
-/// platform without process containment this carries the refusal.
+/// `retention.json` holds, reduced to what says whether the pass ran.
 fn retention_summary(report: &crate::retention::Report) -> serde_json::Value {
     let clip = |text: &String| text.chars().take(300).collect::<String>();
     serde_json::json!({"retention": {
@@ -14181,12 +14180,12 @@ mod tests {
         drop(worker_lease);
     }
 
-    /// On a platform without process containment the disk-pressure service
-    /// refuses to reclaim, and says so in both places an operator looks: the
-    /// persisted retention report and the worker receipt. Driven through the
-    /// service handler itself, so removing either publication fails this test.
+    /// The disk-pressure service publishes its pass in both places an operator
+    /// looks: the persisted retention report and the worker receipt. Driven
+    /// through the service handler itself, so removing either publication
+    /// fails this test.
     #[tokio::test]
-    async fn the_disk_pressure_service_reports_a_platform_without_containment() {
+    async fn the_disk_pressure_service_publishes_its_retention_report() {
         let dir = tempfile::tempdir().unwrap();
         let (opts, queue, _, home, worktrees) = idle_loop(dir.path());
         let payload = serde_json::to_value(ServiceWorker {
@@ -14196,23 +14195,18 @@ mod tests {
             operation: "disk-pressure".into(),
         })
         .unwrap();
-        let _platform = crate::retention::WithoutContainment::new();
         run_service_worker(&home, payload).await.unwrap();
 
-        let refusal = "Automatic output reclamation requires Unix process containment";
         let report: serde_json::Value =
             serde_json::from_slice(&std::fs::read(home.join("retention.json")).unwrap()).unwrap();
-        assert_eq!(report["failures"], serde_json::json!([refusal]));
+        assert!(report["checked_at"].is_string(), "{report}");
         let receipt: serde_json::Value = serde_json::from_slice(
             &std::fs::read(home.join("source-eviction-disk-pressure-worker.json")).unwrap(),
         )
         .unwrap();
         assert_eq!(receipt["outcome"], "retention swept");
-        assert_eq!(receipt["retention"]["failure_count"], 1);
-        assert_eq!(
-            receipt["retention"]["failures"],
-            serde_json::json!([refusal])
-        );
+        assert_eq!(receipt["retention"]["checked_at"], report["checked_at"]);
+        assert_eq!(receipt["retention"]["failures"], report["failures"]);
     }
 
     #[tokio::test]

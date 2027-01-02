@@ -148,8 +148,11 @@ Verification borrows it too. Shared-cache output leases additionally prevent a
 new cache borrower, prune or clear while process cleanup still owns tools from
 a cancelled invocation. The independent process cleanup owner retains these
 leases until the CLI and discovered descendants terminate. These protections do
-not depend on optional repository coordination configuration. Automatic output
-reclamation is disabled outside Unix process containment.
+not depend on optional repository coordination configuration. On Windows,
+automatic output reclamation removes the whole ignored `target/` of a finished
+run (ready, blocked, merged and the other terminal states) once the same
+ownership checks pass, no Cargo lock is held and no file in it is open without
+delete sharing; nothing else in the worktree is touched.
 Managed tools also inherit the actual output and shared-cache lock descriptors:
 loss of the launcher and its cleanup thread does not alone make those outputs
 eligible for reclamation while a surviving tool retains its descriptors.
