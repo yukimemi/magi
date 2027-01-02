@@ -1677,15 +1677,20 @@ async fn queue_drag_paints_and_saves_the_insertion_boundary() {
                 &format!(
                     "(() => {{ const h = {source}.getBoundingClientRect(), r = {rows}[0].getBoundingClientRect(); \
                      return {{ handle: h.width, left: h.left, row: r.height, \
+                       fine: matchMedia('(hover: hover) and (pointer: fine)').matches, \
                        menu: {rows}[0].querySelector('.task-action-menu > summary').getBoundingClientRect().width }}; }})()"
                 ),
             )
             .await
             .unwrap();
         // Two lines; on a phone the one remaining button does not add a third.
-        assert!(facts["row"].as_f64().unwrap() < 80.0, "{width}px: {facts}");
+        // A split list on a wide touch screen (headless Linux has no mouse)
+        // gives its 44px controls a line of their own.
+        let fine = facts["fine"] == true;
+        let limit = if mobile || fine { 80.0 } else { 130.0 };
+        assert!(facts["row"].as_f64().unwrap() < limit, "{width}px: {facts}");
         assert!(facts["left"].as_f64().unwrap() >= 0.0, "{width}px: {facts}");
-        if mobile {
+        if !fine {
             assert!(facts["handle"].as_f64().unwrap() >= 44.0, "{facts}");
             assert!(facts["menu"].as_f64().unwrap() >= 44.0, "{facts}");
         }

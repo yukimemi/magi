@@ -2826,6 +2826,7 @@ details.panel > summary + * { margin-top: var(--s2); }
 @container (min-width: 700px) {
   :is(#queue-sections, #queue-search-results) .task-card > .task-card-actions { grid-column: 3; grid-row: 1 / 3; }
 }
+:is(#queue-sections, #queue-search-results) .task-action-menu > summary { min-width: var(--tap); justify-content: center; }
 /* A confirmation needs the row's width. */
 :is(#queue-sections, #queue-search-results) .task-card > .task-card-actions:has([open]) { grid-column: 1 / -1; grid-row: 3; }
 /* One state is said once: the admission line already says "Running". A task
@@ -2857,7 +2858,6 @@ details.panel > summary + * { margin-top: var(--s2); }
 @media (max-width: 719px) {
   .task-card-actions > :is(.task-priority-box, .task-edit-go) { display: none; }
   /* That leaves one button, which fits beside the two lines. */
-  :is(#queue-sections, #queue-search-results) .task-action-menu > summary { min-width: var(--tap); justify-content: center; }
   :is(#queue-sections, #queue-search-results) .task-card > .task-card-actions:not(:has([open])) { grid-column: 3; grid-row: 1 / 3; }
 }
 /* With a mouse the row's controls appear over its right end on hover. */
