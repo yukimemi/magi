@@ -708,7 +708,14 @@ fn registered_worktrees(state: &RunState, list: &str) -> Result<Vec<PathBuf>> {
         let path = PathBuf::from(path);
         #[cfg(windows)]
         let path = if plain_dir(&path) {
-            git::canonical_output_path(path.to_str().context("non UTF-8 registration")?)?
+            match git::canonical_output_path(path.to_str().context("non UTF-8 registration")?) {
+                Ok(canonical) => canonical,
+                // Another checkout of the repository, spelled through a
+                // junction, subst drive or short name, is not this run's.
+                // One that resolves into this run's root still fails closed.
+                Err(_) if path.canonicalize()?.parent() != Some(root.as_path()) => continue,
+                Err(error) => return Err(error),
+            }
         } else {
             continue;
         };
@@ -8368,6 +8375,44 @@ mod windows_tests {
         let saved: Report =
             serde_json::from_slice(&std::fs::read(f.home.join("retention.json")).unwrap()).unwrap();
         assert_eq!(saved.freed_bytes, 450);
+    }
+
+    /// Another checkout of the repository registered under a noncanonical
+    /// spelling (through a junction) is not this run's and must not hide the
+    /// run's own checkout; one that resolves into the run's root still fails
+    /// closed. The listing is written out because Git resolves junctions when
+    /// it registers a checkout, while older registrations and subst drives
+    /// keep such spellings.
+    #[tokio::test]
+    async fn a_noncanonical_registration_elsewhere_does_not_hide_the_run_checkout() {
+        let f = Fx::new().await;
+        let list = git::git(&f.state.repo, &["worktree", "list", "--porcelain"])
+            .await
+            .unwrap();
+        let elsewhere = f.root.join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join("other")).unwrap();
+        let alias = f.root.join("alias");
+        junction(&alias, &elsewhere);
+        let outside = format!(
+            "worktree {}\nHEAD 0000000000000000000000000000000000000000\n\n{list}",
+            git::path_arg(&alias.join("other"))
+        );
+        assert_eq!(
+            registered_worktrees(&f.state, &outside).unwrap(),
+            [f.wt.canonicalize().unwrap()]
+        );
+
+        let inside_alias = f.root.join("bay-alias");
+        junction(&inside_alias, &f.state.worktree_root());
+        let inside = format!(
+            "{list}\nworktree {}\n",
+            git::path_arg(&inside_alias.join("cand-A"))
+        );
+        let error = registered_worktrees(&f.state, &inside).unwrap_err();
+        assert!(
+            error.to_string().contains("noncanonical Git path"),
+            "{error:#}"
+        );
     }
 
     #[tokio::test]
