@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
-use crate::chat_goal::Goal;
+use crate::chat_goal::{Goal, Prerequisite, State};
 
 /// A current observation is data, never a new owner instruction.
 #[derive(Debug)]
@@ -17,6 +17,11 @@ struct Observation {
 
 impl Observation {
     fn apply(mut self, goal: &mut Goal) {
+        if !goal.active() {
+            return;
+        }
+        let prerequisites_ready = prerequisites_ready(goal, &self.facts);
+        let previously_ready = saved_prerequisites_ready(goal);
         let complete = satisfied(goal, &self.facts);
         let evidence = self.facts.to_string();
 
@@ -86,7 +91,22 @@ impl Observation {
         if let Some((facts, _)) = goal.fingerprint.split_once('\n') {
             goal.fingerprint.truncate(facts.len());
         }
-        goal.observe(comparison, evidence, complete);
+        if !prerequisites_ready {
+            // Pending, failed and unavailable prerequisites are evidence, not
+            // actionable events. Retire any outstanding generation so an old
+            // worker cannot be admitted after readiness was lost.
+            goal.last_checked = Some(jiff::Timestamp::now());
+            goal.fingerprint = comparison;
+            goal.evidence = evidence;
+            goal.state = State::Waiting;
+            goal.handled = goal.handled.max(goal.wake);
+            goal.step = waiting_step(goal, &self.facts);
+        } else {
+            if !previously_ready {
+                goal.step = "Prerequisites confirmed; continue the authorized work".into();
+            }
+            goal.observe(comparison, evidence, complete);
+        }
         if !targets.is_empty() {
             goal.fingerprint.push('\n');
             goal.fingerprint
@@ -111,6 +131,257 @@ fn unavailable(error: &anyhow::Error) -> Value {
 }
 
 const ARTIFACT_HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const PREREQUISITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+const EVIDENCE_RECHECK_SECS: i64 = 60;
+const MAX_INDEX_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RegistryStatus {
+    Published,
+    Missing,
+    Yanked,
+    #[default]
+    Unavailable,
+}
+
+/// Cargo sparse-index paths depend on the package name, never on a registry
+/// selected by the goal or the repository's Cargo configuration.
+fn crate_index_url(name: &str, version: &str) -> Result<String> {
+    crate::chat_goal::validate_crate(name, version)?;
+    let name = name.to_ascii_lowercase();
+    let prefix = match name.len() {
+        1 => "1".to_owned(),
+        2 => "2".to_owned(),
+        3 => format!("3/{}", &name[..1]),
+        _ => format!("{}/{}", &name[..2], &name[2..4]),
+    };
+    Ok(format!("https://index.crates.io/{prefix}/{name}"))
+}
+
+fn parse_crate_index(bytes: &[u8], name: &str, version: &str) -> RegistryStatus {
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        name: String,
+        vers: String,
+        yanked: bool,
+    }
+    let Ok(body) = std::str::from_utf8(bytes) else {
+        return RegistryStatus::Unavailable;
+    };
+    let mut status = RegistryStatus::Missing;
+    if body.is_empty() {
+        return RegistryStatus::Unavailable;
+    }
+    for line in body.lines() {
+        let Ok(entry) = serde_json::from_str::<Entry>(line) else {
+            return RegistryStatus::Unavailable;
+        };
+        if !entry.name.eq_ignore_ascii_case(name) {
+            return RegistryStatus::Unavailable;
+        }
+        if entry.vers == version {
+            if status != RegistryStatus::Missing {
+                return RegistryStatus::Unavailable;
+            }
+            status = if entry.yanked {
+                RegistryStatus::Yanked
+            } else {
+                RegistryStatus::Published
+            };
+        }
+    }
+    status
+}
+
+async fn query_crate_index(name: &str, version: &str) -> Result<RegistryStatus> {
+    use crate::proc::Quiet as _;
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+
+    let url = crate_index_url(name, version)?;
+    // Resolve the fixed executable on the operator's PATH, never in a
+    // prerequisite checkout or from owner/agent-provided command text.
+    let program = crate::config::find_program(if cfg!(windows) { "curl.exe" } else { "curl" })
+        .filter(|path| path.is_absolute())
+        .filter(|path| !cfg!(windows) || path.extension().is_some_and(|ext| ext == "exe"))
+        .context("curl unavailable")?;
+    let mut child = tokio::process::Command::new(program)
+        .args([
+            "-q", // Do not read curl configuration (including credentials).
+            "--proto",
+            "=https",
+            "--silent",
+            "--max-time",
+            "8",
+            "--max-filesize",
+            "16777216",
+            "--write-out",
+            "\n%{http_code}",
+            "--url",
+            &url,
+        ])
+        .quiet()
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut response = Vec::new();
+    child
+        .stdout
+        .take()
+        .context("curl stdout not piped")?
+        .take(MAX_INDEX_BYTES + 5)
+        .read_to_end(&mut response)
+        .await?;
+    anyhow::ensure!(
+        response.len() as u64 <= MAX_INDEX_BYTES + 4,
+        "sparse index response exceeded the size limit"
+    );
+    anyhow::ensure!(child.wait().await?.success(), "curl failed");
+    Ok(parse_crate_response(&response, name, version))
+}
+
+fn parse_crate_response(response: &[u8], name: &str, version: &str) -> RegistryStatus {
+    let Some(separator) = response.iter().rposition(|byte| *byte == b'\n') else {
+        return RegistryStatus::Unavailable;
+    };
+    match &response[separator + 1..] {
+        b"200" => parse_crate_index(&response[..separator], name, version),
+        b"404" => RegistryStatus::Missing,
+        _ => RegistryStatus::Unavailable,
+    }
+}
+
+async fn task_prerequisite(
+    home: &Path,
+    queue: &crate::queue::Queue,
+    id: &str,
+    repo: &Path,
+) -> Value {
+    use crate::queue::{CompletionAction, TaskStatus};
+    let task = match crate::chat_goal::task_record(queue, id, repo) {
+        Ok(task) => task,
+        Err(_) => return json!({"ready":false,"status":"unavailable"}),
+    };
+    let mut fact = json!({"ready":false,"status":task.status});
+    if task.status != TaskStatus::Done {
+        return fact;
+    }
+    if task.completed_by_discard()
+        || task.completion_history.last().is_some_and(|event| {
+            event.action != CompletionAction::Complete || !event.unavailable_runs.is_empty()
+        })
+    {
+        fact["delivery"] = json!("unconfirmed");
+        return fact;
+    }
+    let verified = if task.investigation {
+        task.current_investigation_result().is_some()
+    } else if let Some(id) = crate::landing::audited_run(&task)
+        && let Ok(run) = crate::landing::load_run(home, &task, id)
+        && !run.pr_publication_pending
+        && !run.land_sync_pending
+    {
+        let limits = crate::landing::Limits {
+            git: PREREQUISITE_TIMEOUT,
+            gh: PREREQUISITE_TIMEOUT,
+            per_item: PREREQUISITE_TIMEOUT,
+        };
+        tokio::time::timeout(PREREQUISITE_TIMEOUT, crate::landing::verdict(&run, limits))
+            .await
+            .is_ok_and(|(state, _)| state == crate::landing::State::Landed)
+    } else {
+        false
+    };
+    fact["ready"] = json!(verified);
+    fact["delivery"] = json!(if verified { "verified" } else { "unconfirmed" });
+    fact
+}
+
+async fn observe_prerequisites(
+    home: &Path,
+    prerequisites: &[Prerequisite],
+    observer: &impl EvidenceObserver,
+) -> Vec<Value> {
+    let queue = crate::queue::Queue::at(home.join("queue"));
+    let mut facts = Vec::with_capacity(prerequisites.len());
+    for prerequisite in prerequisites {
+        let mut fact = match prerequisite {
+            Prerequisite::Task { id, repo } => task_prerequisite(home, &queue, id, repo).await,
+            Prerequisite::Crate { name, version } => {
+                let status = if crate::chat_goal::validate_crate(name, version).is_ok() {
+                    tokio::time::timeout(PREREQUISITE_TIMEOUT, observer.crate_status(name, version))
+                        .await
+                        .unwrap_or_default()
+                } else {
+                    RegistryStatus::Unavailable
+                };
+                json!({"ready":status == RegistryStatus::Published,"status":status})
+            }
+        };
+        fact["prerequisite"] = json!(prerequisite);
+        facts.push(fact);
+    }
+    facts
+}
+
+fn prerequisite_ready(prerequisite: &Prerequisite, fact: &Value) -> bool {
+    fact["prerequisite"] == json!(prerequisite) && fact["ready"] == true
+}
+
+fn prerequisites_ready(goal: &Goal, facts: &Value) -> bool {
+    goal.prerequisites.is_empty()
+        || facts["prerequisites"]
+            .as_array()
+            .is_some_and(|observations| {
+                observations.len() == goal.prerequisites.len()
+                    && goal
+                        .prerequisites
+                        .iter()
+                        .zip(observations)
+                        .all(|(prerequisite, fact)| prerequisite_ready(prerequisite, fact))
+            })
+}
+
+fn saved_prerequisites_ready(goal: &Goal) -> bool {
+    goal.prerequisites.is_empty()
+        || serde_json::from_str::<Value>(&goal.evidence)
+            .is_ok_and(|facts| prerequisites_ready(goal, &facts))
+}
+
+fn admission_prerequisites_ready(goal: &Goal) -> bool {
+    goal.prerequisites.is_empty()
+        || (goal.last_checked.is_some_and(|last| {
+            jiff::Timestamp::now().as_second() - last.as_second() < EVIDENCE_RECHECK_SECS
+        }) && saved_prerequisites_ready(goal))
+}
+
+fn waiting_step(goal: &Goal, facts: &Value) -> String {
+    let observations = facts["prerequisites"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let pending: Vec<_> = goal
+        .prerequisites
+        .iter()
+        .enumerate()
+        .filter_map(|(index, prerequisite)| {
+            if observations
+                .get(index)
+                .is_some_and(|fact| prerequisite_ready(prerequisite, fact))
+            {
+                return None;
+            }
+            Some(match prerequisite {
+                Prerequisite::Task { id, repo } => format!("task {id} ({})", repo.display()),
+                Prerequisite::Crate { name, version } => format!("crate {name}@{version}"),
+            })
+        })
+        .collect();
+    format!("Waiting for prerequisites: {}", pending.join(", "))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 enum ArtifactHead {
@@ -168,6 +439,11 @@ trait EvidenceObserver: Sync {
     fn current_pr(&self, repo: &Path, url: &str) -> impl Future<Output = Result<Value>> + Send;
     fn artifact_head(&self, repo: &Path, branch: &str)
     -> impl Future<Output = ArtifactHead> + Send;
+    fn crate_status(
+        &self,
+        name: &str,
+        version: &str,
+    ) -> impl Future<Output = RegistryStatus> + Send;
 }
 
 struct LiveObserver;
@@ -179,6 +455,10 @@ impl EvidenceObserver for LiveObserver {
 
     async fn artifact_head(&self, repo: &Path, branch: &str) -> ArtifactHead {
         bounded_artifact_head(ARTIFACT_HEAD_TIMEOUT, git_artifact_head(repo, branch)).await
+    }
+
+    async fn crate_status(&self, name: &str, version: &str) -> RegistryStatus {
+        query_crate_index(name, version).await.unwrap_or_default()
     }
 }
 
@@ -339,8 +619,26 @@ async fn observe_with(
     }
 }
 
+async fn observe_goal_with(
+    home: &Path,
+    repo: &Path,
+    goal: &Goal,
+    observer: &impl EvidenceObserver,
+) -> Observation {
+    let mut observation =
+        observe_with(home, repo, &goal.tasks, &goal.runs, &goal.watches, observer).await;
+    if !goal.prerequisites.is_empty() {
+        observation.facts["prerequisites"] =
+            json!(observe_prerequisites(home, &goal.prerequisites, observer).await);
+    }
+    observation
+}
+
 fn satisfied(goal: &crate::chat_goal::Goal, facts: &Value) -> bool {
     use crate::chat_goal::Completion;
+    if !prerequisites_ready(goal, facts) {
+        return false;
+    }
     let runs = facts["runs"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     if matches!(
         goal.condition.kind,
@@ -467,7 +765,11 @@ async fn reconcile_with(
     let Some(goal) = talk.goals.iter().find(|goal| goal.id == id) else {
         return Ok(None);
     };
-    if !talk.status.open() || !talk.pending.is_empty() || !talk.pending_attachments.is_empty() {
+    if !goal.active()
+        || !talk.status.open()
+        || !talk.pending.is_empty()
+        || !talk.pending_attachments.is_empty()
+    {
         return Ok(None);
     }
     if turn_active(talks, chat)
@@ -504,22 +806,23 @@ async fn reconcile_with(
     let now = jiff::Timestamp::now();
     if goal
         .last_checked
-        .is_some_and(|last| now.as_second() - last.as_second() < 60)
+        .is_some_and(|last| now.as_second() - last.as_second() < EVIDENCE_RECHECK_SECS)
     {
         // A persisted wake can be retried as soon as the resident worker
         // releases the lease, without spending another evidence probe.
-        return if goal.state == State::Runnable && goal.wake > goal.handled {
+        return if goal.state == State::Runnable
+            && goal.wake > goal.handled
+            && saved_prerequisites_ready(goal)
+        {
             handoff_wake(talks, chat, goal.wake)
         } else {
             Ok(None)
         };
     }
-    let observation = observe_with(
+    let observation = observe_goal_with(
         talks.home(),
         goal.effective_repo(&talk.repo),
-        &goal.tasks,
-        &goal.runs,
-        &goal.watches,
+        goal,
         observer,
     )
     .await;
@@ -534,6 +837,7 @@ async fn reconcile_with(
             || current.started.is_some()
             || current.rev != goal.rev
             || current.effective_repo(repo) != goal.effective_repo(&talk.repo)
+            || current.prerequisites != goal.prerequisites
             || !current.active()
         {
             return Ok(None);
@@ -569,6 +873,7 @@ pub(crate) async fn run_wake(
                 && goal.state == crate::chat_goal::State::Runnable
                 && goal.wake == generation
                 && goal.handled < generation
+                && admission_prerequisites_ready(goal)
                 && goal.started.is_none()
         })
     {
@@ -602,6 +907,7 @@ async fn run_wake_with_config(
                 && goal.state == State::Runnable
                 && goal.wake == generation
                 && goal.handled < generation
+                && admission_prerequisites_ready(goal)
                 && goal.started.is_none()
         })
     {
@@ -629,6 +935,7 @@ async fn run_wake_with_config(
             || goal.handled >= generation
             || goal.started.is_some()
             || goal.state != State::Runnable
+            || !admission_prerequisites_ready(goal)
         {
             return Ok(false);
         }
@@ -762,6 +1069,7 @@ mod tests {
         repos: std::sync::Mutex<Vec<std::path::PathBuf>>,
         artifact_heads: std::sync::Mutex<std::collections::BTreeMap<String, ArtifactHead>>,
         artifact_calls: std::sync::Mutex<Vec<(std::path::PathBuf, String)>>,
+        crates: std::sync::Mutex<BTreeMap<(String, String), RegistryStatus>>,
     }
 
     impl EvidenceObserver for FakeObserver {
@@ -794,6 +1102,264 @@ mod tests {
                 observed
             }
         }
+
+        async fn crate_status(&self, name: &str, version: &str) -> RegistryStatus {
+            self.crates
+                .lock()
+                .unwrap()
+                .get(&(name.to_owned(), version.to_owned()))
+                .copied()
+                .unwrap_or_default()
+        }
+    }
+
+    #[test]
+    fn crate_index_requires_the_exact_non_yanked_version_and_a_valid_response() {
+        use RegistryStatus::*;
+        let body = b"{\"name\":\"teravars\",\"vers\":\"0.12.0\",\"yanked\":false}\n\
+                     {\"name\":\"teravars\",\"vers\":\"0.13.0\",\"yanked\":true}\n\
+                     {\"name\":\"teravars\",\"vers\":\"0.13.1\",\"yanked\":false}\n";
+        for (version, expected) in [
+            ("0.12.0", Published),
+            ("0.13.0", Yanked),
+            ("0.13.1", Published),
+            ("0.13.2", Missing),
+            ("0.13", Missing),
+        ] {
+            assert_eq!(parse_crate_index(body, "teravars", version), expected);
+        }
+        assert_eq!(parse_crate_index(body, "another", "0.12.0"), Unavailable);
+        assert_eq!(
+            parse_crate_index(b"<html>", "teravars", "0.12.0"),
+            Unavailable
+        );
+        assert_eq!(
+            parse_crate_index(
+                br#"{"name":"teravars","vers":"0.12.0"}"#,
+                "teravars",
+                "0.12.0"
+            ),
+            Unavailable
+        );
+        assert_eq!(
+            parse_crate_response(b"not found\n404", "teravars", "0.13.0"),
+            Missing
+        );
+        for response in [
+            b"not available\n503".as_slice(),
+            b"moved\n302",
+            b"truncated",
+            b"\n200",
+        ] {
+            assert_eq!(
+                parse_crate_response(response, "teravars", "0.13.0"),
+                Unavailable
+            );
+        }
+        assert_eq!(
+            crate_index_url("teravars", "0.13.0").unwrap(),
+            "https://index.crates.io/te/ra/teravars"
+        );
+        for (name, version) in [
+            ("../secret", "0.13.0"),
+            ("https://example.invalid", "0.13.0"),
+            ("teravars", "^0.13"),
+        ] {
+            assert!(crate_index_url(name, version).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn cross_repo_dependencies_wait_for_verified_delivery_and_exact_publication() {
+        use crate::queue::{CompletionActor, CompletionContext, Queue, Source, Task, TaskStatus};
+        use crate::run::{MergeOutcome, RunState, RunStatus};
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let downstream = home.join("shun");
+        let upstream = home.join("teravars");
+        std::fs::create_dir(&downstream).unwrap();
+        std::fs::create_dir(&upstream).unwrap();
+        let queue = Queue::at(home.join("queue"));
+        let talks = crate::talk::Talks::at(home.join("talks"));
+        let mut talk = crate::talk::seeded_for_test("dependencies", downstream.clone());
+        let mut local_task = Task::new(
+            "Upgrade dependency".into(),
+            "Use teravars 0.13.0".into(),
+            downstream.clone(),
+            Source::Human,
+        );
+        local_task.status = TaskStatus::Held;
+        queue.put(&mut local_task).unwrap();
+        let mut dependency = Task::new(
+            "Publish upstream".into(),
+            "Release teravars 0.13.0".into(),
+            upstream.clone(),
+            Source::Human,
+        );
+        let mut goal = goal();
+        goal.runs.clear();
+        goal.tasks = vec![local_task.id.clone()];
+        goal.prerequisites = vec![
+            Prerequisite::Task {
+                id: dependency.id.clone(),
+                repo: upstream.canonicalize().unwrap(),
+            },
+            Prerequisite::Crate {
+                name: "teravars".into(),
+                version: "0.13.0".into(),
+            },
+        ];
+        // An outstanding wake from before the new prerequisite authorization
+        // must not admit a turn using stale (or absent) readiness evidence.
+        goal.state = State::Runnable;
+        goal.wake = 1;
+        talk.goals.push(goal);
+        talks.put(&mut talk).unwrap();
+        run_wake(&talks, &talk.id, "goal", 1).await.unwrap();
+
+        let observer = FakeObserver::default();
+        let registry_key = ("teravars".to_owned(), "0.13.0".to_owned());
+        let set_registry = |status| {
+            observer
+                .crates
+                .lock()
+                .unwrap()
+                .insert(registry_key.clone(), status);
+        };
+        let check = async |expected: Option<u64>, task_status: &str, crate_status: &str| {
+            talks
+                .mutate(&talk.id, |talk| {
+                    talk.goals[0].last_checked = None;
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(
+                reconcile_with(&talks, &talk.id, "goal", &observer)
+                    .await
+                    .unwrap(),
+                expected
+            );
+            let snapshot = talks.get(&talk.id).unwrap();
+            let observed = &snapshot.goals[0];
+            let facts: Value = serde_json::from_str(&observed.evidence).unwrap();
+            assert_eq!(facts["prerequisites"][0]["status"], task_status);
+            assert_eq!(facts["prerequisites"][1]["status"], crate_status);
+            // Upstream task and its execution never enter the effect scope.
+            assert_eq!(observed.tasks, [local_task.id.clone()]);
+            assert!(observed.runs.is_empty());
+            assert_eq!(facts["tasks"].as_array().unwrap().len(), 1);
+            assert_eq!(facts["tasks"][0]["id"], local_task.id);
+            assert!(facts["runs"].as_array().unwrap().is_empty());
+            assert_eq!(queue.get(&local_task.id).unwrap().status, TaskStatus::Held);
+            assert!(snapshot.turns.is_empty());
+            if expected.is_none() {
+                assert_eq!(observed.state, State::Waiting);
+            }
+            observed.clone()
+        };
+
+        set_registry(RegistryStatus::Missing);
+        let missing = check(None, "unavailable", "missing").await;
+        assert_eq!(missing.handled, 1);
+        assert_eq!(missing.wake, 1);
+        assert_eq!(missing.wakes, 0);
+        assert!(missing.step.contains(&dependency.id));
+        assert!(missing.step.contains("teravars@0.13.0"));
+
+        // The same task identity in another checkout cannot satisfy its
+        // originally registered repository prerequisite.
+        set_registry(RegistryStatus::Published);
+        dependency.repo = downstream.clone();
+        dependency.status = TaskStatus::Done;
+        queue.put(&mut dependency).unwrap();
+        check(None, "unavailable", "published").await;
+        dependency.repo = upstream.clone();
+        dependency.status = TaskStatus::Failed;
+        queue.put(&mut dependency).unwrap();
+        check(None, "failed", "published").await;
+
+        dependency.status = TaskStatus::Done;
+        queue.put(&mut dependency).unwrap();
+        let unconfirmed = check(None, "done", "published").await;
+        assert!(unconfirmed.step.contains(&dependency.id));
+        // A bare Done label is not positive delivery evidence.
+        let mut run = RunState::new(
+            upstream.clone(),
+            "main".into(),
+            "head".into(),
+            dependency.instruction.clone(),
+            crate::config::Config::default(),
+        );
+        run.status = RunStatus::Merged;
+        run.merge = Some(MergeOutcome {
+            mode: crate::config::MergeMode::Pr,
+            ok: true,
+            detail: String::new(),
+            empty: false,
+        });
+        run.save_under(home).unwrap();
+        dependency.status = TaskStatus::Held;
+        dependency.link_run(&run.id);
+        dependency.succeed(CompletionContext::from_run(
+            CompletionActor::DaemonSettle,
+            None,
+            &dependency,
+            &run,
+        ));
+        queue.put(&mut dependency).unwrap();
+        set_registry(RegistryStatus::Yanked);
+        let yanked = check(None, "done", "yanked").await;
+        assert!(!yanked.step.contains(&dependency.id));
+        assert!(yanked.step.contains("teravars@0.13.0"));
+        assert_eq!(yanked.wake, 1);
+        set_registry(RegistryStatus::Unavailable);
+        check(None, "done", "unavailable").await;
+
+        set_registry(RegistryStatus::Published);
+        let ready = check(Some(2), "done", "published").await;
+        assert_eq!(ready.state, State::Runnable);
+        assert!(saved_prerequisites_ready(&ready));
+        // A previously queued wake cannot execute after a newer independent
+        // observation finds that a prerequisite is no longer ready.
+        set_registry(RegistryStatus::Yanked);
+        let revoked = check(None, "done", "yanked").await;
+        assert_eq!(revoked.handled, 2);
+        run_wake(&talks, &talk.id, "goal", 2).await.unwrap();
+        assert!(talks.get(&talk.id).unwrap().turns.is_empty());
+
+        set_registry(RegistryStatus::Published);
+        check(Some(3), "done", "published").await;
+        talks
+            .mutate(&talk.id, |talk| {
+                let goal = &mut talk.goals[0];
+                goal.handled = 3;
+                goal.wakes = 1;
+                goal.state = State::Waiting;
+                Ok(())
+            })
+            .unwrap();
+        let unchanged = check(None, "done", "published").await;
+        assert_eq!(unchanged.wake, 3);
+        assert_eq!(unchanged.wakes, 1);
+    }
+
+    #[test]
+    fn completion_requires_prerequisite_evidence_even_for_satisfied_target_work() {
+        let mut goal = goal();
+        goal.condition.kind = Completion::WatchesSatisfied;
+        goal.prerequisites = vec![Prerequisite::Crate {
+            name: "teravars".into(),
+            version: "0.13.0".into(),
+        }];
+        let mut facts = json!({"watches":[{"observation":{"result":"exited with status 0"}}]});
+        assert!(!satisfied(&goal, &facts));
+        facts["prerequisites"] = json!([{"prerequisite":goal.prerequisites[0],"ready":false}]);
+        assert!(!satisfied(&goal, &facts));
+        facts["prerequisites"][0]["ready"] = json!(true);
+        assert!(satisfied(&goal, &facts));
+        facts["prerequisites"][0]["prerequisite"]["version"] = json!("0.14.0");
+        assert!(!satisfied(&goal, &facts));
     }
 
     #[tokio::test]
@@ -1395,6 +1961,10 @@ mod tests {
                 } else {
                     bounded_artifact_head(std::time::Duration::ZERO, std::future::pending()).await
                 }
+            }
+
+            async fn crate_status(&self, _name: &str, _version: &str) -> RegistryStatus {
+                RegistryStatus::Unavailable
             }
         }
 

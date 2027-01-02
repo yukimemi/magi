@@ -501,6 +501,8 @@ fn establish(task: &Task) -> Operation {
             tasks: vec![task.id.clone()],
             runs: Vec::new(),
             watches: Vec::new(),
+            after_tasks: Vec::new(),
+            after_crates: Vec::new(),
         },
     }
 }
@@ -522,6 +524,49 @@ async fn standing_goal_registration_does_not_spend_the_recovery_action() {
         panic!("expected one goal")
     };
     assert!(goal.owner_input.is_empty() && goal.tasks == [task.id.clone()]);
+}
+
+#[tokio::test]
+async fn standing_recovery_cannot_register_prerequisites() {
+    let fx = Fixture::new();
+    let task = fx.task(true);
+    let mut operation = establish(&task);
+    let Operation::Goal { command } = &mut operation else {
+        unreachable!()
+    };
+    let chat_goal::Command::Establish { after_crates, .. } = command else {
+        unreachable!()
+    };
+    after_crates.push("teravars@0.13.0".into());
+    assert!(
+        fx.execute(fx.source(true, &task), &task, operation)
+            .await
+            .is_err()
+    );
+    fx.execute(fx.source(true, &task), &task, establish(&task))
+        .await
+        .unwrap();
+    let command = chat_goal::Command::Update {
+        id: "follow-build".into(),
+        repo: None,
+        purpose: None,
+        scope: None,
+        condition: None,
+        completion: None,
+        step: Some("Wait for delivery".into()),
+        tasks: vec![],
+        runs: vec![],
+        watches: vec![],
+        after_tasks: vec![task.id.clone()],
+        after_crates: vec![],
+    };
+    assert!(
+        fx.execute(fx.source(true, &task), &task, Operation::Goal { command })
+            .await
+            .is_err()
+    );
+    let saved = fx.talks.get(&fx.talk.id).unwrap();
+    assert!(saved.goals[0].prerequisites.is_empty());
 }
 
 #[tokio::test]

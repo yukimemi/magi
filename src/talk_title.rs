@@ -576,6 +576,8 @@ mod tests {
                 tasks: vec![],
                 runs: vec![],
                 watches: vec![],
+                after_tasks: vec![],
+                after_crates: vec![],
             },
         )
         .await
