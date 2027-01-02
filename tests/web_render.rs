@@ -7220,8 +7220,12 @@ async fn chat_context_summary_follows_topic_and_stays_at_closed_tail() {
           deck.renderTalkTasks({...talk, goals:[], display_context:{purpose:'', state:'unavailable', owner_at:null}});
           const unavailable = !document.getElementById('talk-goal').hidden
             && document.getElementById('talk-goal-purpose').textContent.includes('unavailable')
-            && document.getElementById('talk-goal-state').textContent.includes('Discussion')
+            && document.getElementById('talk-goal-state').hidden
             && document.getElementById('talk-goal-open').hidden;
+          deck.renderTalkTasks({...talk, goals:[], display_context:{purpose:'新しい話題', state:'unavailable', owner_at:null}});
+          const excerpt = document.getElementById('talk-goal-purpose').textContent === '新しい話題'
+            && !document.getElementById('talk-goal-state').hidden
+            && document.getElementById('talk-goal-state').textContent === 'Discussion · Context unavailable';
           deck.renderTalkTasks({...talk, goals:[], display_context:{purpose:'', state:'empty', owner_at:null}});
           const empty = !document.getElementById('talk-goal').hidden
             && document.getElementById('talk-goal-purpose').textContent.includes('No conversation topic')
@@ -7230,9 +7234,9 @@ async fn chat_context_summary_follows_topic_and_stays_at_closed_tail() {
           const current = document.getElementById('talk-goal-state').textContent === 'Discussion'
             && document.getElementById('talk-summary-purpose').textContent === 'Saved compact topic';
           deck.renderTalkTasks(talk);
-          return {unavailable, empty, current};
+          return {unavailable, excerpt, empty, current};
         })()"##).await.unwrap();
-        for key in ["unavailable", "empty", "current"] {
+        for key in ["unavailable", "excerpt", "empty", "current"] {
             assert_eq!(got[key], true, "{key} at {width}px: {got}");
         }
         browser.close_page(&page).await;

@@ -8164,8 +8164,9 @@ function renderTalkGoal(talk) {
   const freshness = step.filter(text => text.startsWith("Evidence")).join(" · ");
   setText($("talk-goal-freshness"), talk ? freshness : "");
   setAttr($("talk-goal-freshness"), "title", freshness || null);
-  /* With nothing known the line above has already said so. */
-  show($("talk-goal-state"), Boolean(goal || ["current", "recent"].includes(context?.state)));
+  /* With nothing known the line above has already said so; a raw excerpt
+     keeps its label, so it is never mistaken for the topic summary. */
+  show($("talk-goal-state"), Boolean(goal || (context?.purpose && context.state !== "empty")));
   setAttr($("talk-goal-state"), "title", $("talk-goal-state").textContent);
   setText($("talk-goal-step"), step.join(" · "));
   show($("talk-goal-step"), step.length > 0);
@@ -8881,10 +8882,27 @@ function endTalkTurn(id) {
     clearInterval(state.talkWaitTimer);
     state.talkWaitTimer = null;
   }
-  /* The server drops its claim just after the reply is written, and that
-     release moves no revision: a list read in between would keep saying
-     "thinking…". Read it once more when the claim is gone. */
-  setTimeout(() => loadTalks(), 1500);
+}
+
+/* The server drops its claim just after the reply is written, and that
+   release moves no revision: a list read in between would keep saying
+   "thinking…". Read that one row again, a few times while it still claims,
+   and stop as soon as a new turn owns the conversation. The row only feeds
+   the list: the wait strip is settled by `trackTalkThinking`, not here. */
+function refreshSettledTalkRow(id, tries = 3) {
+  setTimeout(async () => {
+    if (state.talkWaits.has(id) || !(state.talks || []).some(row => row.id === id)) return;
+    let rows;
+    try {
+      rows = await getTalkRows(`${API.talks}?ids=${encodeURIComponent(id)}`);
+    } catch { return; }
+    const row = rows.find(item => item.id === id);
+    if (!row || state.talkWaits.has(id) || !(state.talks || []).some(item => item.id === id)) return;
+    if (olderTalksRead) olderTalksRead.changed.add(id);
+    state.talks = mergeStore("talks", [reconcileTalkStatus(row)], { changed: [], removed: [] });
+    renderTalks();
+    if (row.thinking && tries > 1) refreshSettledTalkRow(id, tries - 1);
+  }, 1500);
 }
 
 /* A TalkView can arrive from this browser, another device, or after reload.
@@ -8898,14 +8916,17 @@ function endTalkTurn(id) {
 function trackTalkThinking(talk, observed) {
   const wait = state.talkWaits.get(talk.id);
   if (wait) {
-    if (wait.target !== null && (talk.turn_count ?? talkTurns(talk).length) >= wait.target) endTalkTurn(talk.id);
-    else if (observed && observed.generation === wait.generation && talk.thinking) {
+    if (wait.target !== null && (talk.turn_count ?? talkTurns(talk).length) >= wait.target) {
+      endTalkTurn(talk.id);
+      refreshSettledTalkRow(talk.id);
+    } else if (observed && observed.generation === wait.generation && talk.thinking) {
       wait.confirmed = true;
       wait.missingClaimSince = null;
     } else if (!talk.thinking && observed && observed.generation === wait.generation
       && wait.confirmed) {
       if (wait.missingClaimSince !== null && observed.startedAt > wait.missingClaimSince) {
         endTalkTurn(talk.id);
+        refreshSettledTalkRow(talk.id);
       } else {
         wait.missingClaimSince = Date.now();
       }
