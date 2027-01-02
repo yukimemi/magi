@@ -230,18 +230,34 @@ housekeeping is not (never beside a housekeeping worker).
   why in `source-eviction-fold-dispatch.json`, an unreadable startup configuration
   included. Test seams: `daemon::launch_service` runs the worker inline under
   `cfg(test)`; `clean::tests::AFTER_FIRST_READ` and `graph::BEFORE_LOCKS` run a
-  closure between a look at the record and the locks;
-  `retention::WithoutContainment` makes `sweep` refuse as on a platform without
-  Unix containment.
+  closure between a look at the record and the locks.
 
 The turn never sweeps retention and owns no deletion authority beyond what
-`fold_run` already has. `retention::sweep` persists `retention.json` even when it
-refuses on a platform without Unix containment (`sweep_inner_on` takes the
-capability); do not make that refusal return before `save_report`. `save_report`
-stages into a uniquely named file created exclusively and renames it, since the
-refusal path takes no `retention.lock` and two passes may publish at once; a
-staging file of this report (`retention.json.*.tmp`) older than a day is removed
-when a report is published.
+`fold_run` already has. `save_report` stages `retention.json` into a uniquely
+named file created exclusively and renames it, since two passes may publish at
+once; a staging file of this report (`retention.json.*.tmp`) older than a day is
+removed when a report is published.
+
+## Retained-output sweep on Windows
+
+`retention::sweep` has no dep-info provenance, residue receipts or per-file
+proof on Windows. It shares everything up to the ownership checks with the Unix
+path (inventory, largest-first under pressure, `worktree_limit_bytes`,
+`reclaim_free_bytes`, `worktree_reclaim_bytes` and its one-oversized-deletion
+rule, `fold_grace_secs`, owner lock, `Liveness::Dead`, driver maintenance,
+exclusive `OutputLease`, registration) and then, for a run whose status is
+terminal (`RunStatus::done`), removes the whole `target/`:
+`lock_fold_target` (the checks the merged fold uses: `validate_ignored_target`,
+`cargo_locks`, `check_target_delete_access`), the lease activity witness, a
+`dir_size` measurement counted as proven reclaimable, registration again, then
+the Cargo lock handles are released and `std::fs::remove_dir_all` removes it
+without following junctions or symlinks inside it. An unknown file under an
+ignored target of a finished run is build output. A removal that fails part way
+is reported in `retained`, counts what it did free, and is retried by a later
+pass; Cargo rebuilds a half-deleted target. A `target/` that is not a plain,
+canonical, ignored, untracked directory is refused. Nothing else is touched:
+no ledger, no receipt, no run record; `copies::evict` and `retire_empty` stay
+off on Windows. Nested targets (`src-tauri/target`) are not reclaimed.
 
 ## Collection threshold versus admission floor
 

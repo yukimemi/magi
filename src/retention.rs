@@ -498,7 +498,6 @@ fn isolated_windows_reservations_share_the_actual_volume_budget() {
     assert!(reserve(&[second]).is_ok());
 }
 
-#[cfg(unix)]
 impl Drop for OutputLease {
     fn drop(&mut self) {
         if self._activity
@@ -1493,13 +1492,9 @@ fn lock_cargo_files<T>(target: &Path, guard: impl Fn(PathBuf, File) -> T) -> Res
 pub(crate) async fn sweep(home: &Path, disk: &crate::config::Disk, now: Timestamp) -> Report {
     let home = home.to_owned();
     let disk = disk.clone();
-    // Asked on the caller's thread: the pass itself runs on a blocking one.
-    let containment = containment_available();
     let runtime = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || {
-        runtime.block_on(sweep_inner_on(&home, &disk, now, containment))
-    })
-    .await
+    tokio::task::spawn_blocking(move || runtime.block_on(sweep_inner(&home, &disk, now)))
+        .await
     .unwrap_or_else(|e| Report {
         failures: vec![format!("retention worker failed: {e}")],
         ..Report::default()
@@ -1512,56 +1507,13 @@ struct Measurement {
     bytes: u64,
 }
 
-/// What a pass records when the platform cannot contain a build's descendants.
-/// Not removable by configuration: deleting outputs without that containment
-/// could race a live compile.
-const UNSUPPORTED_PLATFORM: &str = "Automatic output reclamation requires Unix process containment";
-
-/// Whether this platform can contain a build's descendants (Unix process
-/// groups). Tests may turn it off for the calling thread.
-fn containment_available() -> bool {
-    #[cfg(test)]
-    if let Some(forced) = NO_CONTAINMENT.with(std::cell::Cell::get) {
-        return forced;
-    }
-    cfg!(unix)
-}
-
-#[cfg(test)]
-thread_local! {
-    static NO_CONTAINMENT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
-
-/// Makes [`sweep`] behave, for the calling thread, as on a platform without
-/// process containment, until dropped.
-#[cfg(test)]
-pub(crate) struct WithoutContainment;
-
-#[cfg(test)]
-impl WithoutContainment {
-    pub(crate) fn new() -> Self {
-        NO_CONTAINMENT.with(|forced| forced.set(Some(false)));
-        Self
-    }
-}
-
-#[cfg(test)]
-impl Drop for WithoutContainment {
-    fn drop(&mut self) {
-        NO_CONTAINMENT.with(|forced| forced.set(None));
-    }
-}
-
-/// Persist the pass report (`retention.json`). A refusal is reported through
-/// the same file as a completed pass, so a platform where reclamation is off
-/// says so instead of leaving no report at all.
+/// Persist the pass report (`retention.json`).
 ///
 /// Every publication stages into its own uniquely named file and replaces
 /// `retention.json` by rename, so two passes publishing at once (housekeeping
-/// and disk-pressure workers overlap across an idle/busy transition, and a
-/// platform that refuses reclamation takes no `retention.lock`) can neither
-/// truncate nor rename each other's staging file: the report on disk is always
-/// one complete report.
+/// and disk-pressure workers overlap across an idle/busy transition) can
+/// neither truncate nor rename each other's staging file: the report on disk
+/// is always one complete report.
 fn save_report(home: &Path, report: &Report) {
     if let Err(e) = publish_report(home, report) {
         tracing::warn!("retention report could not be saved: {e:#}");
@@ -1639,14 +1591,8 @@ fn publish_report(home: &Path, report: &Report) -> Result<()> {
     Ok(published?)
 }
 
-/// The pass itself, with the platform capability injected, so the refusal is
-/// testable on a platform that has the capability.
-async fn sweep_inner_on(
-    home: &Path,
-    disk: &crate::config::Disk,
-    now: Timestamp,
-    unix_containment: bool,
-) -> Report {
+/// The pass itself, run on a blocking thread by [`sweep`].
+async fn sweep_inner(home: &Path, disk: &crate::config::Disk, now: Timestamp) -> Report {
     let mut report = Report {
         checked_at: Some(now),
         limit_bytes: disk.worktree_limit_bytes,
@@ -1654,11 +1600,6 @@ async fn sweep_inner_on(
         reclaim_free_bytes: disk.reclaim_threshold(),
         ..Report::default()
     };
-    if !unix_containment {
-        report.failures.push(UNSUPPORTED_PLATFORM.into());
-        save_report(home, &report);
-        return report;
-    }
     let Ok(_janitor) = OutputLease::lock(&home.join("retention.lock"), true) else {
         return report;
     };
@@ -1808,82 +1749,109 @@ async fn sweep_inner_on(
                 worktrees(&state).await?.contains(&path),
                 "worktree registration changed"
             );
-            let target = validate_cargo_target(&path, true).await
-                .with_context(|| format!("stage validate-target: {}", path.join("target").display()))?;
-            let _cargo = cargo_locks(&target)
-                .with_context(|| format!("stage cargo-locks: {}", target.display()))?;
-            // Cargo may have finished between identity inspection and locking.
-            // Revalidate the same authority with all writers excluded.
-            validate_cargo_target(&path, true).await
-                .with_context(|| format!("stage validate-target (locked): {}", target.display()))?;
-            let lease_meta = _outputs._file.metadata().context("output lease activity: metadata")?;
-            if lease_meta.len() > 0 {
-                ensure!(lease_meta.len() == 1, "output lease activity witness is unreadable or incomplete for {}", path.display());
-                let lease_at = Timestamp::try_from(lease_meta.modified().context("output lease activity: modified")?)?;
-                ensure!(crate::clean::due(now, lease_at, disk.fold_grace_secs),
-                    "output lease activity within grace period: {lease_at} (now {now}, grace {}s)", disk.fold_grace_secs);
+            // Windows cannot prove individual outputs, so a finished run's
+            // ignored target/ is reclaimed whole once no Cargo lock is held
+            // and nothing in it is open without delete sharing. Regenerable:
+            // a removal that fails part way is retried by a later pass.
+            #[cfg(windows)]
+            {
+                ensure!(state.status.done(), "run is not finished: {}", state.status.as_str());
+                let cargo = lock_fold_target(home, &id, &path).await
+                    .with_context(|| format!("stage lock-target: {}", path.join("target").display()))?;
+                lease_activity_due(&_outputs, &path, now, disk.fold_grace_secs)?;
+                let target = path.join("target");
+                let current_size = crate::disk::dir_size(&target);
+                report.proven_reclaimable_bytes = report.proven_reclaimable_bytes.saturating_add(current_size);
+                let exceeds_budget = current_size > disk.worktree_reclaim_bytes.saturating_sub(report.freed_bytes);
+                ensure!(!deletion_started || !exceeds_budget,
+                    "target exceeds remaining per-pass byte budget");
+                ensure!(worktrees(&state).await?.contains(&path),
+                    "worktree registration changed before deletion");
+                deletion_started = true;
+                oversized_started = exceeds_budget;
+                measurements.remove(&target);
+                drop(cargo);
+                // std removes a junction or symlink inside target/ without
+                // following it.
+                let removed = std::fs::remove_dir_all(&target);
+                // Preserve actual progress even if the removal stopped part way.
+                let freed = current_size.saturating_sub(crate::disk::dir_size(&target));
+                report.freed_bytes = report.freed_bytes.saturating_add(freed);
+                remaining = remaining.saturating_sub(freed);
+                removed.with_context(|| format!("stage remove: {}", target.display()))?;
             }
-            output_age(&target, now, disk.fold_grace_secs)
-                .with_context(|| format!("stage output-age: {}", target.display()))?;
-            let mut outputs = declared_outputs(&target)
-                .with_context(|| format!("stage declared-outputs: {}", target.display()))?;
-            let incremental = match crate::incremental::candidates(&path) {
-                Ok(candidates) => candidates,
-                Err(error) => {
-                    report.retained.push(format!("{id}: incremental cache retained: {error:#}"));
-                    crate::incremental::Reclaim::default()
+            if !cfg!(windows) {
+                let target = validate_cargo_target(&path, true).await
+                    .with_context(|| format!("stage validate-target: {}", path.join("target").display()))?;
+                let _cargo = cargo_locks(&target)
+                    .with_context(|| format!("stage cargo-locks: {}", target.display()))?;
+                // Cargo may have finished between identity inspection and locking.
+                // Revalidate the same authority with all writers excluded.
+                validate_cargo_target(&path, true).await
+                    .with_context(|| format!("stage validate-target (locked): {}", target.display()))?;
+                lease_activity_due(&_outputs, &path, now, disk.fold_grace_secs)?;
+                output_age(&target, now, disk.fold_grace_secs)
+                    .with_context(|| format!("stage output-age: {}", target.display()))?;
+                let mut outputs = declared_outputs(&target)
+                    .with_context(|| format!("stage declared-outputs: {}", target.display()))?;
+                let incremental = match crate::incremental::candidates(&path) {
+                    Ok(candidates) => candidates,
+                    Err(error) => {
+                        report.retained.push(format!("{id}: incremental cache retained: {error:#}"));
+                        crate::incremental::Reclaim::default()
+                    }
+                };
+                let incremental_files = incremental.files.clone();
+                outputs.extend(incremental_files.iter().cloned());
+                outputs.sort();
+                outputs.dedup();
+                ensure!(!outputs.is_empty(), "no dep-info-proven outputs or provenance-proven incremental caches; legacy incremental/build and unknown files retained");
+                let sizes = outputs.iter().map(|p| std::fs::metadata(p).map(|m| m.len())
+                    .with_context(|| format!("stage measure: {}", p.display())))
+                    .collect::<Result<Vec<_>>>()?;
+                let current_size = sizes.iter().fold(0u64, |bytes, size| bytes.saturating_add(*size));
+                report.proven_reclaimable_bytes = report.proven_reclaimable_bytes.saturating_add(current_size);
+                let mut allocation = ReleasedAllocation::of(&outputs)?;
+                report.proven_reclaimable_allocated_bytes = report.proven_reclaimable_allocated_bytes
+                    .zip(allocation.reclaimable_allocated_bytes()).map(|(a, b)| a.saturating_add(b));
+                let exceeds_budget = current_size > disk.worktree_reclaim_bytes.saturating_sub(report.freed_bytes);
+                // 予算は1回の削除量を抑えるもので、大きな出力を永久に保持するためではない。
+                // 正の予算では最初の削除対象だけ超過を許し、その後は予算消費済みとする。
+                // 途中で失敗しても再度許可しないよう、例外は削除開始時に消費する。
+                ensure!(!deletion_started || !exceeds_budget,
+                    "declared outputs exceed remaining per-pass byte budget");
+                // Record adoption before deletion; interrupted deletion is revalidated
+                // on the next pass. No source file or branch is modified.
+                let ledger = home.join("runs").join(&id).join("build-outputs.json");
+                std::fs::write(
+                    &ledger,
+                    serde_json::to_vec(
+                        &serde_json::json!({"target":target,"bytes":current_size,"at":now,"action":"reclaim-declared-outputs","identity":if target.join("CACHEDIR.TAG").exists() { "cache-tag" } else { "rustc-profile-dep-info" },"files":outputs}),
+                    )?,
+                ).with_context(|| format!("stage ledger: {}", ledger.display()))?;
+                // Unknown leftovers still permit artifact-only eviction, but never
+                // authorize retirement. Only a complete proven residue is adopted.
+                if !incremental_files.is_empty() {
+                    report.retained.push(format!("{id}: incremental proof does not authorize retirement"));
+                } else if let Err(error) = record_residue(home, &id, &target, &outputs) {
+                    report.retained.push(format!("{id}: residue not adopted for retirement: {error:#}"));
                 }
-            };
-            let incremental_files = incremental.files.clone();
-            outputs.extend(incremental_files.iter().cloned());
-            outputs.sort();
-            outputs.dedup();
-            ensure!(!outputs.is_empty(), "no dep-info-proven outputs or provenance-proven incremental caches; legacy incremental/build and unknown files retained");
-            let sizes = outputs.iter().map(|p| std::fs::metadata(p).map(|m| m.len())
-                .with_context(|| format!("stage measure: {}", p.display())))
-                .collect::<Result<Vec<_>>>()?;
-            let current_size = sizes.iter().fold(0u64, |bytes, size| bytes.saturating_add(*size));
-            report.proven_reclaimable_bytes = report.proven_reclaimable_bytes.saturating_add(current_size);
-            let mut allocation = ReleasedAllocation::of(&outputs)?;
-            report.proven_reclaimable_allocated_bytes = report.proven_reclaimable_allocated_bytes
-                .zip(allocation.reclaimable_allocated_bytes()).map(|(a, b)| a.saturating_add(b));
-            let exceeds_budget = current_size > disk.worktree_reclaim_bytes.saturating_sub(report.freed_bytes);
-            // 予算は1回の削除量を抑えるもので、大きな出力を永久に保持するためではない。
-            // 正の予算では最初の削除対象だけ超過を許し、その後は予算消費済みとする。
-            // 途中で失敗しても再度許可しないよう、例外は削除開始時に消費する。
-            ensure!(!deletion_started || !exceeds_budget,
-                "declared outputs exceed remaining per-pass byte budget");
-            // Record adoption before deletion; interrupted deletion is revalidated
-            // on the next pass. No source file or branch is modified.
-            let ledger = home.join("runs").join(&id).join("build-outputs.json");
-            std::fs::write(
-                &ledger,
-                serde_json::to_vec(
-                    &serde_json::json!({"target":target,"bytes":current_size,"at":now,"action":"reclaim-declared-outputs","identity":if target.join("CACHEDIR.TAG").exists() { "cache-tag" } else { "rustc-profile-dep-info" },"files":outputs}),
-                )?,
-            ).with_context(|| format!("stage ledger: {}", ledger.display()))?;
-            // Unknown leftovers still permit artifact-only eviction, but never
-            // authorize retirement. Only a complete proven residue is adopted.
-            if !incremental_files.is_empty() {
-                report.retained.push(format!("{id}: incremental proof does not authorize retirement"));
-            } else if let Err(error) = record_residue(home, &id, &target, &outputs) {
-                report.retained.push(format!("{id}: residue not adopted for retirement: {error:#}"));
+                ensure!(worktrees(&state).await?.contains(&path),
+                    "worktree registration changed before deletion");
+                deletion_started = true;
+                oversized_started = exceeds_budget;
+                measurements.remove(&target);
+                for (output, size) in outputs.iter().zip(sizes) {
+                    std::fs::remove_file(output).with_context(|| format!("stage remove: {}", output.display()))?;
+                    report.estimated_released_allocated_bytes = report.estimated_released_allocated_bytes
+                        .zip(allocation.unlinked(output)).map(|(a, b)| a.saturating_add(b));
+                    // Preserve actual progress even if a later removal fails.
+                    report.freed_bytes = report.freed_bytes.saturating_add(size);
+                    remaining = remaining.saturating_sub(size);
+                }
+                incremental.finish().context("finish incremental reclamation")?;
+                report.retained.push(format!("{id}: unmanifested files and Cargo metadata retained"));
             }
-            ensure!(worktrees(&state).await?.contains(&path),
-                "worktree registration changed before deletion");
-            deletion_started = true;
-            oversized_started = exceeds_budget;
-            measurements.remove(&target);
-            for (output, size) in outputs.iter().zip(sizes) {
-                std::fs::remove_file(output).with_context(|| format!("stage remove: {}", output.display()))?;
-                report.estimated_released_allocated_bytes = report.estimated_released_allocated_bytes
-                    .zip(allocation.unlinked(output)).map(|(a, b)| a.saturating_add(b));
-                // Preserve actual progress even if a later removal fails.
-                report.freed_bytes = report.freed_bytes.saturating_add(size);
-                remaining = remaining.saturating_sub(size);
-            }
-            incremental.finish().context("finish incremental reclamation")?;
-            report.retained.push(format!("{id}: unmanifested files and Cargo metadata retained"));
             Ok::<_, anyhow::Error>(())
         }
         .await;
@@ -1900,8 +1868,12 @@ async fn sweep_inner_on(
     {
         report.failures.push(format!("output measurements: {e}"));
     }
-    copies::evict(home, disk, now, &mut report).await;
-    retire_empty(home, disk, now, &mut report).await;
+    // Windows reclaims only whole targets of finished runs: source copies and
+    // empty checkouts need the Unix provenance the sweep does not keep there.
+    if !cfg!(windows) {
+        copies::evict(home, disk, now, &mut report).await;
+        retire_empty(home, disk, now, &mut report).await;
+    }
     report.protected_or_unproven_bytes = report
         .measured_bytes
         .saturating_sub(report.proven_reclaimable_bytes);
@@ -8090,40 +8062,13 @@ mod tests {
     }
 }
 
-/// Platform-independent: these must run on the platform whose refusal they pin.
+/// Report publication, on every platform.
 #[cfg(test)]
 mod platform_tests {
     use super::*;
 
-    /// A platform without process containment refuses to reclaim, and says so
-    /// in the persisted report instead of returning before anything is saved
-    /// (which left a Windows operator with no `retention.json` at all).
-    #[tokio::test]
-    async fn a_platform_without_containment_persists_its_refusal() {
-        let home = tempfile::tempdir().unwrap();
-        let report = sweep_inner_on(
-            home.path(),
-            &crate::config::Disk::default(),
-            Timestamp::now(),
-            false,
-        )
-        .await;
-        assert_eq!(report.failures, [UNSUPPORTED_PLATFORM]);
-        assert_eq!(report.freed_bytes, 0);
-        let saved: Report =
-            serde_json::from_slice(&std::fs::read(home.path().join("retention.json")).unwrap())
-                .unwrap();
-        assert_eq!(saved.failures, [UNSUPPORTED_PLATFORM]);
-        assert!(saved.checked_at.is_some());
-        assert!(
-            !home.path().join("retention.lock").exists(),
-            "a refusal takes no lock and touches no output"
-        );
-    }
-
-    /// The refusal path publishes without `retention.lock`, so publications
-    /// must not share a staging file: concurrent ones leave one complete
-    /// report and nothing behind.
+    /// Publications must not share a staging file: concurrent ones leave one
+    /// complete report and nothing behind.
     #[test]
     fn concurrent_publications_leave_one_complete_report_and_no_staging_files() {
         let home = tempfile::tempdir().unwrap();

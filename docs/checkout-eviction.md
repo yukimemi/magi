@@ -232,14 +232,15 @@ the pass `stopped`, `cycle_restart`, `cursor_error` if the cycle could not be sa
 clipped text of up to eight `proof_incomplete` and `failed` runs. The turn owns no
 deletion authority of its own: it never sweeps retained outputs, copies or orphans.
 
-On a platform without Unix process containment, `retention::sweep` records its
-refusal ("Automatic output reclamation requires Unix process containment") in
-`retention.json` like any pass, and the housekeeping and disk-pressure worker
-receipts carry the report's failures under `retention` (state `retention swept`).
-The report is staged in a uniquely named file created exclusively and renamed over
-`retention.json` (the refusal takes no `retention.lock`, and two passes may publish
-at once); a staging file of this report older than a day is removed when a report
-is published.
+`retention::sweep` records every pass in `retention.json`, and the housekeeping and
+disk-pressure worker receipts carry the report's failures under `retention` (state
+`retention swept`). On Windows the pass reclaims the whole ignored `target/` of a
+finished run instead of individual proven outputs (see
+`docs/conventions/disk-and-cache.md`); it never evicts source copies or retires
+empty checkouts there. The report is staged in a uniquely named file created
+exclusively and renamed over `retention.json` (two passes may publish at once); a
+staging file of this report older than a day is removed when a report is
+published.
 
 The former timestamp-ordered run-ID continuation could skip seats when records
 moved across the cursor; a budget stop also marked an entire partially visited run
