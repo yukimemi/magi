@@ -1495,10 +1495,10 @@ pub(crate) async fn sweep(home: &Path, disk: &crate::config::Disk, now: Timestam
     let runtime = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || runtime.block_on(sweep_inner(&home, &disk, now)))
         .await
-    .unwrap_or_else(|e| Report {
-        failures: vec![format!("retention worker failed: {e}")],
-        ..Report::default()
-    })
+        .unwrap_or_else(|e| Report {
+            failures: vec![format!("retention worker failed: {e}")],
+            ..Report::default()
+        })
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -1937,6 +1937,33 @@ async fn sweep_inner(home: &Path, disk: &crate::config::Disk, now: Timestamp) ->
         tracing::debug!(%reason, "worktree retained");
     }
     report
+}
+
+/// A released writer's lease records when it let go (see `OutputLease`'s
+/// `Drop`); an exclusive maintenance lease carries no witness.
+fn lease_activity_due(
+    lease: &OutputLease,
+    worktree: &Path,
+    now: Timestamp,
+    grace: u64,
+) -> Result<()> {
+    let meta = lease
+        ._file
+        .metadata()
+        .context("output lease activity: metadata")?;
+    if meta.len() > 0 {
+        ensure!(
+            meta.len() == 1,
+            "output lease activity witness is unreadable or incomplete for {}",
+            worktree.display()
+        );
+        let at = Timestamp::try_from(meta.modified().context("output lease activity: modified")?)?;
+        ensure!(
+            crate::clean::due(now, at, grace),
+            "output lease activity within grace period: {at} (now {now}, grace {grace}s)"
+        );
+    }
+    Ok(())
 }
 
 async fn retire_empty(
@@ -8166,5 +8193,261 @@ mod platform_tests {
         assert!(unrelated.exists());
         assert!(other.exists());
         assert!(home.path().join("retention.json").is_file());
+    }
+}
+
+/// Windows reclaims the whole ignored target of a finished run, and nothing else.
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use crate::{
+        config::{Config, Disk},
+        run::RunStatus,
+    };
+
+    struct Fx {
+        _temp: tempfile::TempDir,
+        root: PathBuf,
+        home: PathBuf,
+        state: RunState,
+        wt: PathBuf,
+        branch: String,
+    }
+
+    impl Fx {
+        /// A blocked run whose driver exited, with a committed source change
+        /// on its branch and a target/ holding Cargo-shaped output.
+        async fn new() -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let root = PathBuf::from(
+                git::path_arg(&temp.path().canonicalize().unwrap()).replace('/', "\\"),
+            );
+            let repo = root.join("repo");
+            let home = root.join("home");
+            std::fs::create_dir_all(&repo).unwrap();
+            std::fs::create_dir_all(home.join("runs")).unwrap();
+            for args in [
+                &["init", "-b", "main"][..],
+                &["config", "user.name", "Fixture"],
+                &["config", "user.email", "fixture@example.invalid"],
+                &["config", "commit.gpgsign", "false"],
+                &["config", "core.autocrlf", "false"],
+            ] {
+                git::git(&repo, args).await.unwrap();
+            }
+            std::fs::write(repo.join(".gitignore"), "/target/\n").unwrap();
+            std::fs::write(repo.join("source"), "base\n").unwrap();
+            git::git(&repo, &["add", "."]).await.unwrap();
+            git::git(&repo, &["commit", "-m", "fixture"]).await.unwrap();
+            let base = git::rev_parse(&repo, "HEAD").await.unwrap();
+            let mut cfg = Config::default();
+            cfg.graph.worktree_root = Some(root.join("worktrees"));
+            let mut state = RunState::new(
+                repo.clone(),
+                "main".into(),
+                base.clone(),
+                "task".into(),
+                cfg,
+            );
+            state.id = "20260101-000000-wa00".into();
+            state.status = RunStatus::Blocked;
+            state.driver_exited = true;
+            let wt = state.worktree_root().join("cand-A");
+            let branch = "magi/wa00/A".to_owned();
+            git::worktree_add_branch(&repo, &wt, &branch, &base)
+                .await
+                .unwrap();
+            std::fs::write(wt.join("source"), "candidate\n").unwrap();
+            git::git(&wt, &["commit", "-am", "candidate change"])
+                .await
+                .unwrap();
+            state.save_under(&home).unwrap();
+            let target = wt.join("target");
+            std::fs::create_dir_all(target.join("debug/deps")).unwrap();
+            std::fs::write(target.join("debug/deps/libexample.rlib"), [1u8; 300]).unwrap();
+            std::fs::write(target.join("debug/.cargo-lock"), "").unwrap();
+            std::fs::write(target.join("unknown-tool-output"), [2u8; 100]).unwrap();
+            Self {
+                _temp: temp,
+                root,
+                home,
+                state,
+                wt,
+                branch,
+            }
+        }
+
+        fn disk() -> Disk {
+            Disk {
+                worktree_limit_bytes: 1,
+                worktree_reclaim_bytes: 1024 * 1024,
+                fold_grace_secs: 0,
+                min_free_bytes: 0,
+                ..Disk::default()
+            }
+        }
+
+        async fn sweep(&self, disk: &Disk) -> Report {
+            sweep(
+                &self.home,
+                disk,
+                Timestamp::now() + jiff::SignedDuration::from_secs(2),
+            )
+            .await
+        }
+
+        /// Sources, branch, registration and run record are all still there.
+        async fn assert_checkout_intact(&self) {
+            assert!(self.wt.join(".git").is_file());
+            assert_eq!(
+                std::fs::read_to_string(self.wt.join("source")).unwrap(),
+                "candidate\n"
+            );
+            git::git(&self.state.repo, &["rev-parse", "--verify", &self.branch])
+                .await
+                .unwrap();
+            let registered = worktrees(&self.state).await.unwrap();
+            assert!(
+                registered.contains(&self.wt.canonicalize().unwrap()),
+                "{registered:?} {}",
+                self.wt.display()
+            );
+            assert!(RunState::load_under(&self.state.id, &self.home).is_ok());
+        }
+
+        /// Nothing was freed and target/ is whole, for the reason named.
+        async fn assert_kept(&self, report: &Report, reason: &str) {
+            assert_eq!(report.freed_bytes, 0, "{report:?}");
+            assert!(
+                report.retained.iter().any(|r| r.contains(reason)),
+                "expected {reason:?}: {report:?}"
+            );
+            assert_eq!(
+                std::fs::read(self.wt.join("target/debug/deps/libexample.rlib")).unwrap(),
+                [1u8; 300]
+            );
+            self.assert_checkout_intact().await;
+        }
+    }
+
+    fn junction(link: &Path, destination: &Path) {
+        let result = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(link)
+            .arg(destination)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn a_finished_run_over_the_limit_loses_target_but_keeps_its_checkout() {
+        let f = Fx::new().await;
+        let target = f.wt.join("target");
+        let outside = f.root.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("keep.txt"), "keep").unwrap();
+        junction(&target.join("debug").join("linked"), &outside);
+        let readonly = target.join("debug/deps/readonly.rlib");
+        std::fs::write(&readonly, [3u8; 50]).unwrap();
+        let mut permissions = std::fs::metadata(&readonly).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&readonly, permissions).unwrap();
+
+        let report = f.sweep(&Fx::disk()).await;
+        assert!(!target.exists(), "{report:?}");
+        assert_eq!(report.freed_bytes, 450, "{report:?}");
+        assert_eq!(report.proven_reclaimable_bytes, 450);
+        assert!(report.failures.is_empty(), "{report:?}");
+        assert_eq!(
+            std::fs::read_to_string(outside.join("keep.txt")).unwrap(),
+            "keep",
+            "a junction inside target/ is removed without following it"
+        );
+        f.assert_checkout_intact().await;
+        let saved: Report =
+            serde_json::from_slice(&std::fs::read(f.home.join("retention.json")).unwrap()).unwrap();
+        assert_eq!(saved.freed_bytes, 450);
+    }
+
+    #[tokio::test]
+    async fn a_live_run_keeps_its_target() {
+        let mut f = Fx::new().await;
+        f.state.driver_exited = false;
+        f.state.driver_pid = Some(std::process::id());
+        f.state.driver_started_at = crate::proc::process_started_at(std::process::id());
+        f.state.save_under(&f.home).unwrap();
+        let report = f.sweep(&Fx::disk()).await;
+        f.assert_kept(&report, "run live or ownership unknown")
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_run_within_grace_keeps_its_target() {
+        let f = Fx::new().await;
+        let mut disk = Fx::disk();
+        disk.fold_grace_secs = 3600;
+        let report = f.sweep(&disk).await;
+        f.assert_kept(&report, "within grace period").await;
+    }
+
+    #[tokio::test]
+    async fn a_run_under_the_limit_with_free_space_keeps_its_target() {
+        let f = Fx::new().await;
+        let mut disk = Fx::disk();
+        disk.worktree_limit_bytes = u64::MAX;
+        let report = f.sweep(&disk).await;
+        f.assert_kept(&report, "within policy").await;
+    }
+
+    #[tokio::test]
+    async fn a_held_cargo_lock_keeps_the_target() {
+        let f = Fx::new().await;
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(f.wt.join("target/debug/.cargo-lock"))
+            .unwrap();
+        crate::pr_head::try_lock_file(&lock).unwrap();
+        let report = f.sweep(&Fx::disk()).await;
+        f.assert_kept(&report, "Cargo build is active").await;
+        drop(lock);
+        let report = f.sweep(&Fx::disk()).await;
+        assert!(!f.wt.join("target").exists(), "{report:?}");
+    }
+
+    #[tokio::test]
+    async fn a_file_open_without_delete_sharing_keeps_the_target() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let f = Fx::new().await;
+        let open = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(f.wt.join("target/unknown-tool-output"))
+            .unwrap();
+        let report = f.sweep(&Fx::disk()).await;
+        f.assert_kept(&report, "Windows refused delete access")
+            .await;
+        drop(open);
+    }
+
+    #[tokio::test]
+    async fn a_target_junction_is_refused_and_its_destination_kept() {
+        let f = Fx::new().await;
+        let target = f.wt.join("target");
+        let destination = f.root.join("external-target");
+        std::fs::rename(&target, &destination).unwrap();
+        junction(&target, &destination);
+        // A junction measures nothing, so free-space pressure brings it to the checks.
+        let mut disk = Fx::disk();
+        disk.reclaim_free_bytes = Some(u64::MAX);
+        let report = f.sweep(&disk).await;
+        f.assert_kept(&report, "target absent or not a plain directory")
+            .await;
+        assert!(std::fs::symlink_metadata(&target).is_ok());
+        assert_eq!(
+            std::fs::read(destination.join("debug/deps/libexample.rlib")).unwrap(),
+            [1u8; 300]
+        );
     }
 }
