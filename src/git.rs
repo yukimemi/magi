@@ -630,12 +630,34 @@ pub async fn worktree_remove(repo: &Path, path: &Path) -> Result<bool> {
 
 pub(crate) async fn worktree_remove_raw(repo: &Path, path: &Path) -> Result<GitOut> {
     let path_s = path_arg(path);
-    let out = git_raw(repo, &["worktree", "remove", "--force", &path_s]).await?;
+    let mut out = git_raw(repo, &["worktree", "remove", "--force", &path_s]).await?;
+    // An earlier removal that stopped part-way (a locked file on Windows)
+    // deletes the `.git` backlink first and leaves the rest behind: Git no
+    // longer knows the directory, so it refuses every later removal, and
+    // `checked_rebase_in_progress` refuses to reuse it. The caller asked for a
+    // forced removal of a disposable tree, so finish what Git began.
+    if !out.ok() && is_unlinked_dir(path) && tokio::fs::remove_dir_all(path).await.is_ok() {
+        out = GitOut {
+            code: Some(0),
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+    }
     // Do not prune metadata for an existing tree after any refusal.
-    if !out.ok() && !path.exists() {
+    if !path.exists() {
         git_raw(repo, &["worktree", "prune"]).await?;
     }
     Ok(out)
+}
+
+/// A directory with no `.git` entry at all: what is left of a worktree whose
+/// removal stopped part-way. A linked worktree still carries its backlink.
+fn is_unlinked_dir(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|m| m.is_dir())
+        && matches!(
+            path.join(".git").symlink_metadata(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        )
 }
 
 /// Remove a worktree only if git finds it clean: no `--force`, so a change
@@ -2823,6 +2845,26 @@ done
             stray_lockfiles(&s(&["a/Cargo.lock"]), &s(&["Cargo.toml"])).len(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn forced_removal_finishes_a_worktree_whose_backlink_is_already_gone() {
+        let (guard, repo) = scratch().await;
+        let wt = guard.path().join("half-removed");
+        worktree_add_detached(&repo, &wt, "HEAD").await.unwrap();
+        tokio::fs::create_dir(wt.join("node_modules"))
+            .await
+            .unwrap();
+        tokio::fs::write(wt.join("node_modules").join("left.txt"), "x")
+            .await
+            .unwrap();
+        tokio::fs::remove_file(wt.join(".git")).await.unwrap();
+        assert!(worktree_remove(&repo, &wt).await.unwrap());
+        assert!(!wt.exists());
+        let listing = git(&repo, &["worktree", "list", "--porcelain"])
+            .await
+            .unwrap();
+        assert!(!listing.contains("half-removed"), "{listing}");
     }
 
     #[tokio::test]
