@@ -33,12 +33,13 @@
   --line-2: light-dark(#c4bdd4, #3d3650);
   --edge: light-dark(#877e9d, #6f6689);
 
-  --accent: light-dark(#5f2fa8, #a5f24c);
+  --accent: light-dark(#1d7a28, #a5f24c);
   --fill: light-dark(#5f2fa8, #6f45c4);     /* filled button, working status bar */
   --on-fill: #ffffff;
   --gold: light-dark(#a04000, #ff9d42);
   --gold-line: light-dark(#d96a00, #ff8a1f);
   --on-gold-line: #1a0d00;
+  --warn-line: light-dark(#8f7200, #e8c22e);  /* caution that waits for nobody */
   --teal: light-dark(#1d6b26, #86e05a);
   --rust: light-dark(#b3150d, #ff6b63);
   --violet: light-dark(#6534ad, #b794ff);
@@ -47,7 +48,7 @@
   --verdict-merged: light-dark(#6534ad, #a97dff);
   --verdict-ready: light-dark(#2f8a3a, #86e05a);
   --verdict-in_progress: light-dark(#1f78bf, #5cc4ff);
-  --verdict-blocked: light-dark(#d96a00, #ff8a1f);
+  --verdict-blocked: light-dark(#846900, #ffd23d);
   --verdict-failed: light-dark(#b3150d, #ff5f57);
   --verdict-verified_noop: light-dark(#0b7a75, #4fd6c8);
   --verdict-superseded: light-dark(#877e9d, #7d7693);
@@ -66,6 +67,7 @@
 
   /* Chip fills and the ink that sits on them. */
   --tint-gold: light-dark(#fdebd8, #33200c);    --on-gold: light-dark(#7d3200, #ffb066);
+  --tint-warn: light-dark(#f8efc4, #2b260c);    --on-warn: light-dark(#5c4900, #f0d264);
   --tint-teal: light-dark(#e0f3dc, #17290f);    --on-teal: light-dark(#1b5e22, #9ceb74);
   --tint-blue: light-dark(#dcecfa, #0f2636);    --on-blue: light-dark(#0b4d85, #86d3ff);
   --tint-rust: light-dark(#fbe0dd, #361517);    --on-rust: light-dark(#92130c, #ff9790);
@@ -231,7 +233,7 @@ a { color: inherit; text-decoration: none; }
  * #loop-detail panel the (i) button opens, and shows inline by itself for a
  * failure, an upgrade note or a stop waiting for its second tap. */
 .daemon {
-  --bar-bg: var(--chrome); --bar-ink: var(--ink-2); --bar-warn: var(--on-gold);
+  --bar-bg: var(--chrome); --bar-ink: var(--ink-2); --bar-warn: var(--on-warn);
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) minmax(0, auto);
   align-items: center;
@@ -464,7 +466,7 @@ main {
 
 .talks-actions { display: flex; align-items: center; gap: var(--s1); flex-wrap: wrap; }
 .talks-actions .btn { padding: 0 var(--s2); font-size: var(--t2); }
-#talks-load-state { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
+#talks-older-state { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
 
 /* Teams-style "Unread only" toggle: switch track + sliding thumb plus border/fill
    change so ON and OFF stay distinguishable without colour alone in both themes. */
@@ -721,7 +723,7 @@ main {
 }
 .talk-state-reason { color: var(--ink-2); font-size: var(--t2); min-width: 0; overflow-wrap: anywhere; }
 .talk-state[data-tone="rust"] { color: var(--on-rust); }
-.talk-state[data-tone="gold"] { color: var(--on-gold); }
+.talk-state[data-tone="warn"] { color: var(--on-warn); }
 .talk-state[data-tone="blue"] { color: var(--on-blue); }
 .talk-state[data-tone="teal"] { color: var(--on-teal); }
 .talk-state[data-state="needs_owner"] {
@@ -742,14 +744,16 @@ main {
 .row-exits > a::after { margin: 0; font-size: var(--t4); }
 /* Two bare arrows would look alike: the one that leads to what is owed says so. */
 .row-exits > .talk-state-link::after { content: "!\2192"; color: var(--on-gold); }
-#talks-list > li:has(.row-exits > a:not([hidden])) > .card { padding-right: 44px; }
-#talks-list > li:has(.row-exits > a:not([hidden]) ~ a:not([hidden])) > .card { padding-right: 88px; }
+/* Only the always-visible arrows need room of their own. */
+@media not ((hover: hover) and (pointer: fine) and (min-width: 720px)) {
+  #talks-list > li:has(.row-exits > a:not([hidden])) > .card { padding-right: 44px; }
+  #talks-list > li:has(.row-exits > a:not([hidden]) ~ a:not([hidden])) > .card { padding-right: 88px; }
+}
 @media (hover: hover) and (pointer: fine) and (min-width: 720px) {
   .row-exits { top: auto; bottom: 3px; right: var(--s1); gap: var(--s2); padding: 0 var(--s1); background: var(--hover); opacity: 0; pointer-events: none; }
   #talks-list > li:is(:hover, :focus-within) > .row-exits { opacity: 1; pointer-events: auto; }
   .row-exits > a { width: auto; min-height: 20px; font-size: var(--t1); }
   .row-exits > a.talk-state-link::after, .row-exits > a::after { content: "\2192"; margin-left: 4px; font-size: inherit; }
-  #talks-list > li:has(.row-exits > a:not([hidden])) > .card.card { padding-right: var(--s2); }
 }
 
 /* Runs list rows: the same two lines as the chat list. Everything else (note,
@@ -945,7 +949,7 @@ li[data-tail="1"] > .card { border-bottom: 0; }
 .land-top { display: flex; align-items: center; gap: var(--s3); flex-wrap: wrap; }
 .land-note { font-size: var(--t2); color: var(--ink-2); }
 .land .phases { margin-top: 0; }
-.phase[data-round="1"] { background: var(--gold-line); }
+.phase[data-round="1"] { background: var(--warn-line); }
 
 /* ---- questions --------------------------------------------------------- *
  * An open question outranks everything else on screen: it is the only card
@@ -983,7 +987,7 @@ li[data-tail="1"] > .card { border-bottom: 0; }
   cursor: pointer; color: var(--ink-2); font-family: var(--mono);
   border: 1px solid var(--line); border-radius: var(--radius-sm);
 }
-.question-id-short:focus-visible { outline: 2px solid var(--gold-line); }
+.question-id-short:focus-visible { outline: 2px solid var(--focus); }
 .question-id-tools {
   display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2);
   padding-top: var(--s2); min-width: 0;
@@ -1185,6 +1189,8 @@ li[data-tail="1"] > .card { border-bottom: 0; }
    is sized to fit in full. The label stays unshrunk so it never eats into
    the count's space. */
 #talk-tasks-panel > summary { flex-wrap: nowrap; align-items: flex-start; }
+/* Folded, it is a line above the composer's own rule, not a section. */
+#talk-tasks-panel:not([open]) { margin-bottom: calc(-1 * var(--s4)); }
 #talk-tasks-panel > summary .talk-tasks-label { flex: none; padding-top: .1em; }
 #talk-tasks-panel > summary #talk-tasks-count {
   flex: 1 1 auto; min-width: 0;
@@ -1216,7 +1222,7 @@ li[data-tail="1"] > .card { border-bottom: 0; }
 .task-followup dt { color: var(--ink-3); font-size: var(--t4); margin-top: var(--s3); }
 .task-followup dt:first-child { margin-top: 0; }
 .task-followup dd { margin: 0; display: flex; flex-wrap: wrap; gap: var(--s2); align-items: center; font-size: var(--t4); min-width: 0; overflow-wrap: anywhere; }
-.task-flow .flow-node[data-kind="followup"] { background: var(--sunk); border-left: 3px solid var(--teal, var(--gold)); }
+.task-flow .flow-node[data-kind="followup"] { background: var(--sunk); border-left: 3px solid var(--teal); }
 .task-answers { margin: 0; }
 .task-answers dt { color: var(--ink-3); font-size: var(--t4); margin-top: var(--s3); }
 .task-answers dt:first-child { margin-top: 0; }
@@ -1263,8 +1269,8 @@ li[data-tail="1"] > .card { border-bottom: 0; }
 }
 .dep-partial {
   margin: 0; padding: var(--s2) var(--s3);
-  border: 1px solid var(--gold-line); border-radius: var(--radius-sm);
-  background: var(--tint-gold); color: var(--on-gold);
+  border: 1px solid var(--warn-line); border-radius: var(--radius-sm);
+  background: var(--tint-warn); color: var(--on-warn);
   font-size: var(--t2); line-height: 1.45; overflow-wrap: anywhere;
 }
 .dep-explorer { display: flex; flex-direction: column; gap: var(--s3); min-width: 0; }
@@ -1384,7 +1390,7 @@ li[data-tail="1"] > .card { border-bottom: 0; }
 .dep-recovery-list {
   display: flex; flex-direction: column; gap: var(--s2);
   padding: var(--s2) var(--s3); border-radius: var(--radius-sm);
-  border: 1px dashed var(--gold-line); background: var(--tint-gold); color: var(--on-gold);
+  border: 1px dashed var(--warn-line); background: var(--tint-warn); color: var(--on-warn);
   font-size: var(--t2); line-height: 1.45; overflow-wrap: anywhere;
 }
 .dep-recovery-item { display: flex; flex-direction: column; gap: var(--s1); }
@@ -1426,7 +1432,7 @@ li[data-tail="1"] > .card { border-bottom: 0; }
   display: flex; flex-direction: column; gap: var(--s1);
   min-width: 0; overflow-wrap: anywhere;
 }
-.dep-chain-item[data-dir="up"] { border-left-color: var(--gold-line); }
+.dep-chain-item[data-dir="up"] { border-left-color: var(--violet); }
 .dep-chain-item[data-dir="down"] { border-left-color: var(--blue); }
 .dep-chain-item[data-cycle="1"] { border-left-color: var(--verdict-failed); }
 .dep-chain-item[data-repeat="1"] { border-style: dashed; background: var(--sunk); }
@@ -1530,7 +1536,6 @@ li[data-tail="1"] > .card { border-bottom: 0; }
 .stats-tile-value { font: 500 calc(var(--t7) * 1.2)/1.2 var(--mono); color: var(--ink); font-variant-numeric: tabular-nums; }
 .stats-tile-label { font: 400 var(--t1)/1.4 var(--mono); color: var(--ink-3); text-transform: lowercase; }
 .stats-tile[data-tone="violet"] .stats-tile-value { color: var(--on-violet); }
-.stats-tile[data-tone="gold"] .stats-tile-value { color: var(--on-gold); }
 .stats-tile[data-tone="teal"] .stats-tile-value { color: var(--on-teal); }
 .stats-tile[data-tone="rust"] .stats-tile-value { color: var(--on-rust); }
 .stats-tile[data-tone="blue"] .stats-tile-value { color: var(--on-blue); }
@@ -1610,7 +1615,7 @@ li[data-tail="1"] > .card { border-bottom: 0; }
 .refl-legend { display: flex; flex-wrap: wrap; gap: var(--s2) var(--s4, 16px); margin: 0 0 var(--s3); padding: 0; list-style: none; font-size: var(--t3); color: var(--ink-3); }
 .refl-dot { display: inline-block; width: 8px; height: 8px; margin-right: var(--s2); border-radius: 1px; vertical-align: baseline; }
 .refl-strong { background: var(--teal); }
-.refl-faint { background: var(--gold); }
+.refl-faint { background: var(--warn-line); }
 .refl-absent { background: var(--rust); }
 .refl-track { display: flex; gap: 1px; height: 4px; margin-top: 3px; background: var(--line); overflow: hidden; }
 .refl-seg { min-width: 3px; height: 100%; }
@@ -1699,7 +1704,7 @@ li[data-tail="1"] > .card { border-bottom: 0; }
 .task-admission[data-state="unknown"] { color: var(--on-rust); }
 .task-admission[data-state="running"] { color: var(--on-blue); }
 .tag[data-tone="ink"]  { background: var(--tint-ink);  color: var(--on-ink); }
-.tag[data-tone="gold"] { background: var(--tint-gold); color: var(--on-gold); }
+.tag[data-tone="warn"] { background: var(--tint-warn); color: var(--on-warn); }
 .tag[data-tone="blue"] { background: var(--tint-blue); color: var(--on-blue); }
 .tag[data-tone="violet"] { background: var(--tint-violet); color: var(--on-violet); }
 .round-head .head-sha { margin-left: auto; font-family: var(--mono); font-size: var(--t1); color: var(--ink-3); }
@@ -1711,7 +1716,7 @@ li[data-tail="1"] > .card { border-bottom: 0; }
   font-size: var(--t3);
 }
 .finding[data-sev="blocker"] { border-left-color: var(--rust); }
-.finding[data-sev="major"]   { border-left-color: var(--gold-line); }
+.finding[data-sev="major"]   { border-left-color: var(--warn-line); }
 .finding-top { display: flex; align-items: baseline; gap: var(--s2); flex-wrap: wrap; }
 .finding-id { font-family: var(--mono); font-size: var(--t1); color: var(--ink-3); }
 .finding-sev { font: 600 var(--t1)/1.4 var(--mono); color: var(--ink-2); }
@@ -1742,7 +1747,7 @@ li[data-tail="1"] > .card { border-bottom: 0; }
 .rhead { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); padding: var(--s2) 0; min-width: 0; }
 .rcard { background: var(--surface); border-radius: var(--radius-sm); border-left: 2px solid var(--line-2); min-width: 0; max-width: 100%; }
 .rcard[data-tone="ok"] { border-left-color: var(--teal); }
-.rcard[data-tone="warn"] { border-left-color: var(--gold-line); }
+.rcard[data-tone="warn"] { border-left-color: var(--warn-line); }
 .rcard[data-tone="fail"] { border-left-color: var(--rust); }
 .rcard .rcard { background: var(--bg); }
 .rcard-sum {
@@ -1790,7 +1795,7 @@ li[data-tail="1"] > .card { border-bottom: 0; }
   width: 8px; height: 8px; border-radius: 50%;
   background: var(--line-2);
 }
-.timeline li:last-child::before { background: var(--gold-line); }
+.timeline li:last-child::before { background: var(--accent); }
 .event-at { font-family: var(--mono); font-size: var(--t1); color: var(--ink-3); }
 .event-body { min-width: 0; }
 .event-node { font: 600 var(--t2)/1.4 var(--mono); color: var(--ink-3); }
@@ -2001,7 +2006,7 @@ details.panel > summary + * { margin-top: var(--s2); }
 .frame-fail {
   display: flex; flex-direction: column; gap: var(--s2);
   padding: var(--s3);
-  background: var(--tint-gold); color: var(--on-gold);
+  background: var(--tint-warn); color: var(--on-warn);
   border: 1px solid currentColor; border-radius: var(--radius-sm);
   font-size: var(--t3);
 }
@@ -2387,8 +2392,9 @@ details.panel > summary + * { margin-top: var(--s2); }
   #talk-tasks-panel > summary #talk-tasks-count { height: 1.3em; -webkit-line-clamp: 1; line-clamp: 1; }
 }
 
-/* Leaving is not the point of the page: its control is a line, not a bar. */
-#view-talk > .btn { align-self: flex-start; border-color: transparent; background: none; color: var(--ink-3); font-weight: 400; }
+/* Ways out of a conversation: one quiet row, and a confirmation takes its own. */
+.talk-exits { display: flex; flex-wrap: wrap; gap: var(--s2); }
+#talk-delete-box:has(.stakes-confirm) { flex: 1 1 100%; }
 
 /* Run detail keeps the same reading order at every pane width. */
 @media (min-width: 1080px) {
@@ -2583,11 +2589,12 @@ details.panel > summary + * { margin-top: var(--s2); }
   main[data-split] * { scroll-margin-top: 0 !important; }
   /* Line heights are fractional: without this a message placed at the top edge
      can sit a part of a pixel under the title bar. */
-  main[data-split] > #view-talk { scroll-padding-top: 1px; }
+  /* The pane fills its half, so its scrollbar is at the window's edge; only
+     the text in it is measured. */
+  main[data-split] > #view-talk { scroll-padding-top: 1px; max-width: none; }
 
   main[data-split] .report { max-height: 60dvh; }
-  main[data-split] #view-talk > * { width: 100%; max-width: 860px; margin-inline: auto; }
-  main[data-split] #view-talk > .btn { width: auto; margin-left: max(0px, calc((100% - 860px) / 2)); }
+  main[data-split] #view-talk > * { width: 100%; max-width: 1100px; margin-inline: auto; }
   main[data-split] .talk-composer { bottom: calc(-1 * var(--s4)); }
 
   /* A row in the list pane is two lines. What else it carries is what the
@@ -2819,15 +2826,18 @@ details.panel > summary + * { margin-top: var(--s2); }
 @container (min-width: 700px) {
   :is(#queue-sections, #queue-search-results) .task-card > .task-card-actions { grid-column: 3; grid-row: 1 / 3; }
 }
+:is(#queue-sections, #queue-search-results) .task-action-menu > summary { min-width: var(--tap); justify-content: center; }
 /* A confirmation needs the row's width. */
 :is(#queue-sections, #queue-search-results) .task-card > .task-card-actions:has([open]) { grid-column: 1 / -1; grid-row: 3; }
-/* One state is said once: the admission line already names a running lane. */
-.task-card .card-top:has(> .task-admission-status[data-state="running"]:not([hidden])) > :is(.task-chip, .tag-immediate) { display: none; }
+/* One state is said once: the admission line already says "Running". A task
+   whose own state differs (held while its worker winds down) keeps its chip. */
+.task-card .card-top:has(> .task-admission-status[data-state="running"]:not([hidden])) > .task-chip:has(> [data-status="running"]) { display: none; }
 :is(#queue-sections, #queue-search-results) .task-card > :is(.card-meta, .card-note, .err, .advanced) { display: none; }
 :is(#queue-sections, #queue-search-results) .task-card > .reorder-handle {
   grid-column: 1; grid-row: 1 / 3; align-self: center;
 }
-.btn.reorder-handle { touch-action: none; cursor: grab; padding: 0; min-width: 28px; border: 0; color: var(--ink-3); }
+/* Full tap width on touch, taken partly out of the row's own padding. */
+.btn.reorder-handle { touch-action: none; cursor: grab; padding: 0; min-width: var(--tap); margin-inline: calc(var(--s2) * -1); border: 0; color: var(--ink-3); }
 .btn.reorder-handle:disabled { cursor: default; opacity: .25; }
 .row-dragging { opacity: .6; }
 #queue-sections .task-card[data-drop] { position: relative; }
@@ -2847,10 +2857,12 @@ details.panel > summary + * { margin-top: var(--s2); }
 /* On a phone priority and editing live in the task's own actions sheet. */
 @media (max-width: 719px) {
   .task-card-actions > :is(.task-priority-box, .task-edit-go) { display: none; }
+  /* That leaves one button, which fits beside the two lines. */
+  :is(#queue-sections, #queue-search-results) .task-card > .task-card-actions:not(:has([open])) { grid-column: 3; grid-row: 1 / 3; }
 }
 /* With a mouse the row's controls appear over its right end on hover. */
 @media (hover: hover) and (pointer: fine) and (min-width: 720px) {
-  .btn.reorder-handle { min-width: 14px; }
+  .btn.reorder-handle { min-width: 14px; margin-inline: 0; }
   :is(#queue-sections, #queue-search-results) .task-card > .task-card-actions:not(:has([open])) {
     /* No grid area: the row itself is the box the offsets count from. */
     grid-area: auto; position: absolute; right: var(--s1); bottom: 3px;
@@ -2884,7 +2896,7 @@ details.panel > summary + * { margin-top: var(--s2); }
 .posting-label { font-size: .85em; color: var(--ink-2); margin-bottom: .35rem; }
 .posting-removed { font-style: italic; }
 
-.magi-pending { background: var(--tint-gold); color: var(--on-gold); padding: var(--s3); border-radius: var(--radius-sm); }
+.magi-pending { background: var(--tint-violet); color: var(--on-violet); padding: var(--s3); border-radius: var(--radius-sm); }
 .magi-icon-settings input { display: block; max-width: 100%; margin-block: var(--s2); min-height: var(--tap); font-size: var(--t2); }
 .magi-icon-preview { display: block; width: 56px; height: 56px; object-fit: cover; border-radius: var(--radius); }
 

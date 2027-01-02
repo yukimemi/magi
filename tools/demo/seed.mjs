@@ -6,7 +6,7 @@
 //              config layer whose only agent is the scripted fake one, and an
 //              empty MAGI_HOME.
 //   seedStage  runs `examples/demo_seed.rs` for one stage of the story. The
-//              runs, questions and queue entries are written through magi's own
+//              runs and queue entries are written through magi's own
 //              types, so a schema change breaks that example's build rather
 //              than recording an empty screen.
 import { execFileSync } from "node:child_process";
@@ -39,7 +39,7 @@ function git(cwd, ...args) {
 }
 
 /**
- * The words the recorder types and taps, from the seeder: examples/demo_seed.rs
+ * The words the recorder types, from the seeder: examples/demo_seed.rs
  * is the one place the demo's content lives, so JS carries no copy of it.
  */
 export function strings(lang) {
@@ -128,7 +128,7 @@ export async function prepare({ lang = "en" } = {}) {
   return { work, home, cfgDir, repo, env, lang, words };
 }
 
-/** inflight | reviewed | question | approval | merged — see examples/demo_seed.rs. */
+/** inflight | reviewed | merged — see examples/demo_seed.rs. */
 export function seedStage(scratch, stage) {
   execFileSync(binaries().seeder, [stage, scratch.repo, scratch.lang], {
     env: scratch.env,

@@ -1,7 +1,7 @@
 //! `examples/demo_seed.rs` — state for the README's demo gif.
 //!
-//! `tools/demo/seed.mjs` runs this against a scratch `MAGI_HOME` so that runs,
-//! questions and the queue are written through the same types the server reads
+//! `tools/demo/seed.mjs` runs this against a scratch `MAGI_HOME` so that runs
+//! and the queue are written through the same types the server reads
 //! back. Hand-writing that JSON from node would keep working until
 //! `run::SCHEMA` moved and then record an empty "Nothing has run yet" screen;
 //! here a changed field is a compile error, and `cargo test --all-targets`
@@ -13,9 +13,9 @@
 //! ```
 //!
 //! The language picks which `Content` is written (the operator-visible prose:
-//! task, run summaries, question, approval text). It is the ONE place those
-//! words live; `strings` prints the few the recorder has to type or tap
-//! (as JSON), so `tools/demo` carries no copy of them. The UI chrome stays
+//! task, run summaries). It is the ONE place those
+//! words live; `strings` prints the request the recorder types
+//! (as JSON), so `tools/demo` carries no copy of it. The UI chrome stays
 //! English either way.
 //!
 //! Stages are cumulative states of ONE run (its id is kept in
@@ -23,11 +23,8 @@
 //!
 //! - `inflight`: three candidates (A/B/C, no agent names), the judges still out.
 //! - `reviewed`: ranking, tally, a review round with a fixed finding, a clean one.
-//! - `question`: an agent question with choices, waiting for the owner.
-//! - `approval`: an open pull request and the merge-approval card with its panel.
 //! - `merged`: the pull request merged. No real forge or land loop runs in the
-//!   demo, so this stage is the one piece of state that is seeded rather than
-//!   caused by the tap that precedes it.
+//!   demo, so this is seeded rather than caused by anything on screen.
 //!
 //! Every date is relative to now, so the take never shows a stale day. The
 //! agent fields are empty: the UI shows the blind labels only.
@@ -37,13 +34,11 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use jiff::{SignedDuration, Timestamp};
-use magi::ask::Questions;
 use magi::config::Config;
-use magi::land::{self, Blocking, Checks, PrLifecycle, PrState};
 use magi::queue::{Queue, Source, Task, TaskStatus};
 use magi::run::{
-    Candidate, Judgement, LandApproval, MergeOutcome, Origin, PrRecord, ReviewRecord, ReviewRound,
-    RunState, RunStatus, StartedBy, Tally,
+    Candidate, Judgement, MergeOutcome, Origin, PrRecord, ReviewRecord, ReviewRound, RunState,
+    RunStatus, StartedBy, Tally,
 };
 use magi::verdict::{Finding, ReviewVote, Severity};
 
@@ -51,7 +46,6 @@ use magi::verdict::{Finding, ReviewVote, Severity};
 struct Content {
     /// The request typed into Chat; also the filed task's instruction.
     request: &'static str,
-    subject: &'static str,
     /// Candidates A, B, C.
     summaries: [&'static str; 3],
     /// Per judge: the reason for each of its three ranked labels.
@@ -67,20 +61,10 @@ struct Content {
     event_review: &'static str,
     event_opened: &'static str,
     event_merged: &'static str,
-    question_summary: &'static str,
-    question_detail: &'static str,
-    /// The first is the one the recorder taps.
-    question_choices: [&'static str; 2],
-    commits: [&'static str; 2],
-    approval_summary: &'static str,
-    approval_detail: &'static str,
-    /// `[graph] language`, so magi's own panel text follows.
-    language: &'static str,
 }
 
 const EN: Content = Content {
     request: "add retry with backoff to the uploader",
-    subject: "feat(uploader): retry failed uploads with exponential backoff",
     summaries: [
         "Retry loop inside `upload`, fixed 1s delay, three attempts.",
         "Exponential backoff with jitter in its own module, transient errors only.",
@@ -114,23 +98,10 @@ const EN: Content = Content {
     event_review: "round 2 clean: 2 of 2 approve",
     event_opened: "opened pull request #{n}",
     event_merged: "merged pull request #{n}",
-    question_summary: "Postgres or SQLite for the cache?",
-    question_detail: "The uploader keeps a small table of in-flight uploads. SQLite needs no server \
-                 and fits a single host; Postgres survives several workers.",
-    question_choices: ["SQLite", "Postgres"],
-    commits: [
-        "feat(uploader): add backoff module",
-        "fix(uploader): retry transient errors only",
-    ],
-    approval_summary: "merge pull request #{n}: {subject}",
-    approval_detail: "{url} is green and ready to squash into `main` as `{subject}`. \
-                     The panel holds the diffstat, the patch and the commits being squashed.",
-    language: "en",
 };
 
 const JA: Content = Content {
     request: "アップローダーに指数バックオフ付きのリトライを追加して",
-    subject: "feat(uploader): 失敗したアップロードを指数バックオフで再試行する",
     summaries: [
         "`upload` 内の再試行ループ。待ち時間は 1 秒固定で 3 回まで。",
         "ジッター付き指数バックオフを専用モジュールに分離。一時的なエラーのみ再試行。",
@@ -164,18 +135,6 @@ const JA: Content = Content {
     event_review: "ラウンド 2 は指摘なし: 2 人中 2 人が承認",
     event_opened: "プルリクエスト #{n} を作成",
     event_merged: "プルリクエスト #{n} をマージ",
-    question_summary: "キャッシュは Postgres と SQLite のどちらにしますか？",
-    question_detail: "アップローダーは処理中のアップロードを小さなテーブルで管理します。\
-                 SQLite はサーバー不要で単一ホスト向き、Postgres は複数ワーカーでも耐えられます。",
-    question_choices: ["SQLite", "Postgres"],
-    commits: [
-        "feat(uploader): バックオフのモジュールを追加",
-        "fix(uploader): 一時的なエラーだけ再試行する",
-    ],
-    approval_summary: "プルリクエスト #{n} をマージ: {subject}",
-    approval_detail: "{url} は green で、`main` に `{subject}` として squash できます。\
-                     パネルに差分の統計、パッチ、squash されるコミットがあります。",
-    language: "ja",
 };
 
 fn content(lang: &str) -> Result<&'static Content> {
@@ -189,48 +148,12 @@ fn content(lang: &str) -> Result<&'static Content> {
 const PR_NUMBER: u64 = 42;
 const PR_URL: &str = "https://github.com/example/uploader/pull/42";
 
-const NUMSTAT: &str = "38\t4\tsrc/uploader.rs\n21\t0\tsrc/backoff.rs\n17\t0\ttests/retry.rs\n";
-
-const DIFF: &str = "\
-diff --git a/src/backoff.rs b/src/backoff.rs
-new file mode 100644
---- /dev/null
-+++ b/src/backoff.rs
-@@ -0,0 +1,9 @@
-+use std::time::Duration;
-+
-+/// Delay before attempt `n` (0-based): 200ms doubling, capped at 10s, with jitter.
-+pub fn delay(n: u32, jitter: f64) -> Duration {
-+    let base = 200u64.saturating_mul(1u64 << n.min(16));
-+    let capped = base.min(10_000) as f64;
-+    Duration::from_millis((capped * (0.5 + jitter / 2.0)) as u64)
-+}
-diff --git a/src/uploader.rs b/src/uploader.rs
---- a/src/uploader.rs
-+++ b/src/uploader.rs
-@@ -21,7 +21,14 @@ impl Uploader {
--        self.client.put(url, body).await
-+        let mut attempt = 0;
-+        loop {
-+            match self.client.put(url, body.clone()).await {
-+                Err(e) if e.is_transient() && attempt < MAX_ATTEMPTS => {
-+                    tokio::time::sleep(backoff::delay(attempt, rand::random())).await;
-+                    attempt += 1;
-+                }
-+                other => return other,
-+            }
-+        }
-";
-
 fn ago(minutes: i64) -> Timestamp {
     Timestamp::now() - SignedDuration::from_mins(minutes)
 }
 
-fn fill(template: &str, c: &Content) -> String {
-    template
-        .replace("{n}", &PR_NUMBER.to_string())
-        .replace("{url}", PR_URL)
-        .replace("{subject}", c.subject)
+fn fill(template: &str) -> String {
+    template.replace("{n}", &PR_NUMBER.to_string())
 }
 
 fn candidate(label: char, summary: &str, stat: &str, files: usize, secs: u64) -> Candidate {
@@ -311,17 +234,23 @@ fn review(
 /// The run as it stands at `stage`; everything an earlier stage wrote is
 /// rebuilt from scratch, so any stage can be applied to a fresh home.
 fn build(id: &str, repo: &std::path::Path, stage: &str, c: &Content) -> RunState {
-    let mut config = Config::default();
-    config.graph.language = c.language.to_owned();
     let mut run = RunState::new(
         repo.to_path_buf(),
         "main".to_owned(),
         "0000000".to_owned(),
         c.request.to_owned(),
-        config,
+        Config::default(),
     );
     run.id = id.to_owned();
     run.created_at = ago(24);
+    // Nothing drives the run here. The recorder names its own live server as
+    // the driver, or the run in flight would read as abandoned.
+    if stage != "merged" {
+        run.driver_pid = std::env::var("DEMO_DRIVER_PID")
+            .ok()
+            .and_then(|pid| pid.parse().ok());
+        run.driver_started_at = run.driver_pid.and_then(magi::proc::process_started_at);
+    }
     run.status = RunStatus::Judging;
     run.candidates = vec![
         candidate(
@@ -444,7 +373,7 @@ fn build(id: &str, repo: &std::path::Path, stage: &str, c: &Content) -> RunState
     ];
     run.status = RunStatus::Reviewing;
     run.event("review", c.event_review);
-    if matches!(stage, "reviewed" | "question") {
+    if stage == "reviewed" {
         return run;
     }
 
@@ -458,11 +387,7 @@ fn build(id: &str, repo: &std::path::Path, stage: &str, c: &Content) -> RunState
         rounds: 3,
         red_at_merge: Vec::new(),
     });
-    run.event("land", fill(c.event_opened, c));
-    if stage == "approval" {
-        return run;
-    }
-
+    run.event("land", fill(c.event_opened));
     // `merged`: seeded, see the module docs.
     run.status = RunStatus::Merged;
     if let Some(pr) = run.pr.as_mut() {
@@ -474,7 +399,7 @@ fn build(id: &str, repo: &std::path::Path, stage: &str, c: &Content) -> RunState
         detail: PR_URL.to_owned(),
         empty: false,
     });
-    run.event("land", fill(c.event_merged, c));
+    run.event("land", fill(c.event_merged));
     run
 }
 
@@ -484,20 +409,13 @@ fn main() -> Result<()> {
     let stage = args.next().context(USAGE)?;
     if stage == "strings" {
         let c = content(&args.next().unwrap_or_else(|| "en".to_owned()))?;
-        // What the recorder types and taps; nothing else is duplicated in JS.
-        println!(
-            "{}",
-            serde_json::json!({
-                "request": c.request,
-                "choice": c.question_choices[0],
-                "question": c.question_summary,
-            })
-        );
+        // What the recorder types; nothing else is duplicated in JS.
+        println!("{}", serde_json::json!({ "request": c.request }));
         return Ok(());
     }
     let repo = PathBuf::from(args.next().context(USAGE)?);
     let c = content(&args.next().unwrap_or_else(|| "en".to_owned()))?;
-    if !["inflight", "reviewed", "question", "approval", "merged"].contains(&stage.as_str()) {
+    if !["inflight", "reviewed", "merged"].contains(&stage.as_str()) {
         bail!("unknown stage {stage:?}");
     }
     // Refuse to touch a home that was not named: `run::home()` would fall back
@@ -549,65 +467,6 @@ fn main() -> Result<()> {
         task: Some(task.id.clone()),
     });
 
-    let questions = Questions::at(home.join("questions"));
-    if matches!(stage.as_str(), "question" | "approval" | "merged") {
-        let have = questions
-            .list()
-            .into_iter()
-            .any(|q| q.node == "implement" && q.run == id);
-        if !have {
-            let mut q = magi::ask::Question::new(
-                id.clone(),
-                "implement".to_owned(),
-                "impl-B".to_owned(),
-                c.question_summary.to_owned(),
-                c.question_detail.to_owned(),
-                c.question_choices.iter().map(|s| (*s).to_owned()).collect(),
-            );
-            q.asked_at = ago(6);
-            questions.put(&mut q)?;
-        }
-    }
-    if matches!(stage.as_str(), "approval" | "merged") {
-        let have = questions
-            .list()
-            .into_iter()
-            .find(|q| q.node == land::APPROVAL_NODE && q.run == id);
-        if let Some(q) = have {
-            run.land_approval = Some(LandApproval {
-                question: q.id,
-                head: "e07a4d2".to_owned(),
-            });
-        } else {
-            let pr = PrState {
-                url: PR_URL.to_owned(),
-                number: PR_NUMBER,
-                state: PrLifecycle::Open,
-                checks: Checks::Green,
-                failing: Vec::new(),
-                review_comments: Vec::new(),
-                blocking: Blocking::No,
-            };
-            let commits: Vec<String> = c.commits.iter().map(|s| (*s).to_owned()).collect();
-            let html =
-                land::approval_panel(&run, &pr, "e07a4d2", NUMSTAT, DIFF, &commits, c.subject);
-            let mut q = magi::ask::Question::new(
-                id.clone(),
-                land::APPROVAL_NODE.to_owned(),
-                "land".to_owned(),
-                fill(c.approval_summary, c),
-                fill(c.approval_detail, c),
-                vec![land::APPROVE.to_owned(), land::HOLD.to_owned()],
-            );
-            questions.put_panel(&mut q, &html, &[])?;
-            q.asked_at = ago(1);
-            questions.put(&mut q)?;
-            run.land_approval = Some(LandApproval {
-                question: q.id.clone(),
-                head: "e07a4d2".to_owned(),
-            });
-        }
-    }
     run.save_under(&home)?;
     println!("{id}");
     Ok(())

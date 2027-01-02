@@ -1660,6 +1660,107 @@ async fn queue_drag_paints_and_saves_the_insertion_boundary() {
         browser.close_page(&page).await;
         eprintln!("queue drag verified at {width}px (touch={mobile})");
     }
+
+    // The same at the height the rows ship with: several fit inside the
+    // auto-scroll zone, so a drop and a scroll must work on short rows too.
+    for (width, height, mobile) in [(1280, 600, false), (390, 700, true)] {
+        let page = browser
+            .open_page(&format!("{base}#/queue"), width, height, mobile)
+            .await
+            .unwrap();
+        browser.wait_for(&page, &ordered(&ids), wait).await.unwrap();
+        let source = format!("{rows}[0].querySelector('.reorder-handle')");
+        let third = format!("{rows}[2]");
+        let facts = browser
+            .eval(
+                &page,
+                &format!(
+                    "(() => {{ const h = {source}.getBoundingClientRect(), r = {rows}[0].getBoundingClientRect(); \
+                     return {{ handle: h.width, left: h.left, row: r.height, \
+                       fine: matchMedia('(hover: hover) and (pointer: fine)').matches, \
+                       menu: {rows}[0].querySelector('.task-action-menu > summary').getBoundingClientRect().width }}; }})()"
+                ),
+            )
+            .await
+            .unwrap();
+        // Two lines; on a phone the one remaining button does not add a third.
+        // A split list on a wide touch screen (headless Linux has no mouse)
+        // gives its 44px controls a line of their own.
+        let fine = facts["fine"] == true;
+        let limit = if mobile || fine { 80.0 } else { 130.0 };
+        assert!(facts["row"].as_f64().unwrap() < limit, "{width}px: {facts}");
+        assert!(facts["left"].as_f64().unwrap() >= 0.0, "{width}px: {facts}");
+        if !fine {
+            assert!(facts["handle"].as_f64().unwrap() >= 44.0, "{facts}");
+            assert!(facts["menu"].as_f64().unwrap() >= 44.0, "{facts}");
+        }
+
+        let start = point(&mut browser, &page, &source, 0.5).await;
+        let target = point(&mut browser, &page, &third, 0.75).await;
+        pointer(&mut browser, &page, mobile, 0, start).await;
+        pointer(&mut browser, &page, mobile, 1, target).await;
+        browser
+            .wait_for(&page, &format!("{third}.dataset.drop === 'after'"), wait)
+            .await
+            .unwrap_or_else(|error| panic!("{width}px short rows: {error}"));
+        pointer(&mut browser, &page, mobile, 2, target).await;
+        ids[..3].rotate_left(1);
+        browser.wait_for(&page, &ordered(&ids), wait).await.unwrap();
+
+        browser
+            .call(Some(&page.session), "Page.reload", json!({}))
+            .await
+            .unwrap();
+        browser.wait_for(&page, &ordered(&ids), wait).await.unwrap();
+        let (scroller, bottom) = if mobile {
+            (
+                "document.scrollingElement",
+                "document.querySelector('.dock').getBoundingClientRect().top",
+            )
+        } else {
+            (
+                "document.querySelector('#view-queue')",
+                "document.querySelector('#view-queue').getBoundingClientRect().bottom",
+            )
+        };
+        let start = point(&mut browser, &page, &source, 0.5).await;
+        let y = browser
+            .eval(&page, &format!("{bottom} - 20"))
+            .await
+            .unwrap()
+            .as_f64()
+            .unwrap();
+        pointer(&mut browser, &page, mobile, 0, start).await;
+        pointer(&mut browser, &page, mobile, 1, (start.0, y)).await;
+        browser
+            .wait_for(
+                &page,
+                &format!(
+                    "{scroller}.scrollTop > 60 && Array.from({rows}).slice(3).some(row => row.dataset.drop)"
+                ),
+                wait,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{width}px short rows never scrolled: {error}"));
+        if mobile {
+            pointer(&mut browser, &page, mobile, 3, (start.0, y)).await;
+        } else {
+            browser.call(Some(&page.session), "Input.dispatchKeyEvent", json!({
+                "type": "keyDown", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27,
+            })).await.unwrap();
+            pointer(&mut browser, &page, mobile, 2, (start.0, y)).await;
+        }
+        browser
+            .wait_for(
+                &page,
+                "!document.querySelector('#queue-sections :is([data-drop], .row-dragging)')",
+                wait,
+            )
+            .await
+            .unwrap();
+        assert_eq!(browser.eval(&page, &ordered(&ids)).await.unwrap(), true);
+        browser.close_page(&page).await;
+    }
 }
 
 #[tokio::test]
@@ -2292,9 +2393,9 @@ async fn run_detail_tabs_landing_and_strip_hold_at_both_widths_and_themes() {
                 .unwrap();
             assert_eq!(report_facts["first"], "tally", "{tag}: {report_facts}");
             assert_eq!(report_facts["approve"], "teal", "{tag}: {report_facts}");
-            assert_eq!(report_facts["caution"], "gold", "{tag}: {report_facts}");
+            assert_eq!(report_facts["caution"], "warn", "{tag}: {report_facts}");
             assert_eq!(report_facts["reject"], "rust", "{tag}: {report_facts}");
-            assert_eq!(report_facts["missing"], "gold", "{tag}: {report_facts}");
+            assert_eq!(report_facts["missing"], "warn", "{tag}: {report_facts}");
             for key in ["collapsed", "literal", "markdown", "inside"] {
                 assert_eq!(report_facts[key], true, "{tag}: {report_facts}");
             }
@@ -7124,18 +7225,23 @@ async fn chat_context_summary_follows_topic_and_stays_at_closed_tail() {
           deck.renderTalkTasks({...talk, goals:[], display_context:{purpose:'', state:'unavailable', owner_at:null}});
           const unavailable = !document.getElementById('talk-goal').hidden
             && document.getElementById('talk-goal-purpose').textContent.includes('unavailable')
-            && document.getElementById('talk-goal-state').textContent.includes('Discussion')
+            && document.getElementById('talk-goal-state').hidden
             && document.getElementById('talk-goal-open').hidden;
+          deck.renderTalkTasks({...talk, goals:[], display_context:{purpose:'新しい話題', state:'unavailable', owner_at:null}});
+          const excerpt = document.getElementById('talk-goal-purpose').textContent === '新しい話題'
+            && !document.getElementById('talk-goal-state').hidden
+            && document.getElementById('talk-goal-state').textContent === 'Discussion · Context unavailable';
           deck.renderTalkTasks({...talk, goals:[], display_context:{purpose:'', state:'empty', owner_at:null}});
           const empty = !document.getElementById('talk-goal').hidden
-            && document.getElementById('talk-goal-purpose').textContent.includes('No conversation topic');
+            && document.getElementById('talk-goal-purpose').textContent.includes('No conversation topic')
+            && document.getElementById('talk-goal-state').hidden;
           deck.renderTalkTasks({...talk, goals:[], display_context:{purpose:'Saved compact topic', state:'current', owner_at:null}});
           const current = document.getElementById('talk-goal-state').textContent === 'Discussion'
             && document.getElementById('talk-summary-purpose').textContent === 'Saved compact topic';
           deck.renderTalkTasks(talk);
-          return {unavailable, empty, current};
+          return {unavailable, excerpt, empty, current};
         })()"##).await.unwrap();
-        for key in ["unavailable", "empty", "current"] {
+        for key in ["unavailable", "excerpt", "empty", "current"] {
             assert_eq!(got[key], true, "{key} at {width}px: {got}");
         }
         browser.close_page(&page).await;
@@ -9966,7 +10072,7 @@ async fn chat_unread_only_toggle_filters_list_and_tracks_updates() {
             &page,
             "document.querySelectorAll('#talks-list a.card').length === 20 \
              && document.getElementById('talk-turns').textContent.includes('Read open readonlytoken') \
-             && !document.getElementById('talks-load-state')?.hidden",
+             && !document.getElementById('talks-older-state')?.hidden",
             w,
         )
         .await
@@ -9989,7 +10095,8 @@ async fn chat_unread_only_toggle_filters_list_and_tracks_updates() {
                 hit,
                 count: document.getElementById('talks-count').textContent,
                 emptyHidden: document.getElementById('talks-unread-empty').hidden,
-                loadState: document.getElementById('talks-load-state').textContent,
+                loadState: document.getElementById('talks-older-state').textContent,
+                detailGap: innerWidth - document.getElementById('view-talk').getBoundingClientRect().right,
                 paneOverflow: pane.scrollWidth > pane.clientWidth + 1,
                 docOverflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
               };
@@ -9997,6 +10104,11 @@ async fn chat_unread_only_toggle_filters_list_and_tracks_updates() {
         )
         .await
         .expect("read initial");
+    // The conversation pane reaches the window's edge, scrollbar included.
+    assert!(
+        initial["detailGap"].as_f64().unwrap() <= 1.0,
+        "blank beside the conversation: {initial}"
+    );
     assert_eq!(initial["pressed"], "false", "{initial}");
     for side in ["height", "width"] {
         assert!(
@@ -10087,7 +10199,7 @@ async fn chat_unread_only_toggle_filters_list_and_tracks_updates() {
               pressed: document.getElementById('talks-unread-only').getAttribute('aria-pressed'),
               ids: [...document.querySelectorAll('#talks-list a.card')].map(a => a.dataset.talkId),
               count: document.getElementById('talks-count').textContent,
-              loadState: document.getElementById('talks-load-state').textContent,
+              loadState: document.getElementById('talks-older-state').textContent,
               hash: location.hash,
               detailHidden: document.getElementById('view-talk').hidden,
               detailText: document.getElementById('talk-turns').textContent,
@@ -10254,7 +10366,7 @@ async fn chat_unread_only_toggle_filters_list_and_tracks_updates() {
         .eval(
             &page,
             "document.getElementById('talks-search-clear').click(); \
-             document.querySelector('#talks-load-state button').click(); true",
+             document.querySelector('#talks-older-state button').click(); true",
         )
         .await
         .expect("clear search and load older");
@@ -10263,7 +10375,7 @@ async fn chat_unread_only_toggle_filters_list_and_tracks_updates() {
             &page,
             &format!(
                 "!!document.querySelector('#talks-list a[data-talk-id=\"{}\"]') \
-                 && document.getElementById('talks-load-state').hidden",
+                 && document.getElementById('talks-older-state').hidden",
                 unread_closed_unloaded.id
             ),
             w,
