@@ -2923,9 +2923,11 @@ function updateTaskCard(row, task) {
 
   setChip(r.chipSlot, status, TASK_STATUS);
 
-  show(r.immediate, task.immediate === true);
-  show(r.urgent, task.urgent === true);
   const adm = taskAdmissionSummary(task);
+  /* "Running (immediate lane)" has said it; any other label has not. */
+  show(r.immediate, task.immediate === true
+    && !(adm?.state === "running" && adm.reservation_lane === "immediate"));
+  show(r.urgent, task.urgent === true);
   setText(r.admission, adm ? adm.label : "");
   setAttr(r.admission, "data-state", adm ? adm.state : null);
   show(r.admission, Boolean(adm));
@@ -7559,9 +7561,9 @@ function createTalkCard() {
    reinforces it. Unknown is a state of its own, never rendered as idle. */
 const TALK_STATE = {
   needs_owner: { label: "Decision needed", icon: "!", tone: "rust" },
-  on_hold: { label: "On hold", icon: "Ⅱ", tone: "gold" },
+  on_hold: { label: "On hold", icon: "Ⅱ", tone: "warn" },
   needs_attention: { label: "Needs attention", icon: "▲", tone: "rust" },
-  unknown: { label: "Unknown", icon: "?", tone: "gold" },
+  unknown: { label: "Unknown", icon: "?", tone: "warn" },
   working: { label: "Working", icon: "●", tone: "blue" },
   waiting: { label: "Waiting", icon: "◔", tone: "teal" },
   closed: { label: "Closed", icon: "■", tone: "ink" },
@@ -7816,13 +7818,13 @@ function showOlderTalks() {
       : state.talksUnreadOnly
         ? "Older conversations are not loaded yet and may include unread messages."
         : "Older conversations are available.";
-  sectionNotice("talks-empty", "talks-load-state", message);
-  const box = $("talks-load-state");
-  /* Older rows continue the list, so their control sits under it. */
-  if (box) $("talks-empty").after(box);
+  /* Older rows continue the list, so their control sits under it. A failed
+     refresh is not about them: `talks-load-state` stays under the heading. */
+  sectionNotice("talks-empty", "talks-older-state", message);
+  const box = $("talks-older-state");
   if (box) for (const button of box.querySelectorAll("button")) button.remove();
   if (talksNext && box) box.append(el("button", { type: "button", class: "btn btn-quiet", text: "Load older conversations", onclick: () => loadOlderTalks().catch(error => {
-    sectionNotice("talks-empty", "talks-load-state", error.message, () => loadOlderTalks());
+    sectionNotice("talks-empty", "talks-older-state", error.message, () => loadOlderTalks());
   }) }));
 }
 function loadOlderTalks() {
@@ -8162,7 +8164,8 @@ function renderTalkGoal(talk) {
   const freshness = step.filter(text => text.startsWith("Evidence")).join(" · ");
   setText($("talk-goal-freshness"), talk ? freshness : "");
   setAttr($("talk-goal-freshness"), "title", freshness || null);
-  show($("talk-goal-state"), Boolean(talk));
+  /* With nothing known the line above has already said so. */
+  show($("talk-goal-state"), Boolean(goal || ["current", "recent"].includes(context?.state)));
   setAttr($("talk-goal-state"), "title", $("talk-goal-state").textContent);
   setText($("talk-goal-step"), step.join(" · "));
   show($("talk-goal-step"), step.length > 0);
@@ -8878,6 +8881,10 @@ function endTalkTurn(id) {
     clearInterval(state.talkWaitTimer);
     state.talkWaitTimer = null;
   }
+  /* The server drops its claim just after the reply is written, and that
+     release moves no revision: a list read in between would keep saying
+     "thinking…". Read it once more when the claim is gone. */
+  setTimeout(() => loadTalks(), 1500);
 }
 
 /* A TalkView can arrive from this browser, another device, or after reload.
@@ -9389,7 +9396,7 @@ function wireRunPanels() {
  * card the operator opened. The raw text stays one toggle away and is also
  * the fallback whenever the view is missing or speaks a schema we do not. */
 const REPORT_VIEW_SCHEMA = 1;
-const RTONE = { ok: "teal", fail: "rust", warn: "gold", neutral: "ink" };
+const RTONE = { ok: "teal", fail: "rust", warn: "warn", neutral: "ink" };
 
 function reportCardOpen(runId, key, dflt) {
   const entry = loadCollapsed(RUN_PANELS_STORAGE_KEY)[runId];
@@ -10023,7 +10030,8 @@ function renderRunProgress(run) {
     setAttr(row.refs.age, "datetime", event.at);
     setAttr(row.refs.age, "title", event.at);
   });
-  show($("progress-recent"), events.length > 0);
+  /* With nothing recorded there is nothing to link; the Timeline tab remains. */
+  show($("progress-timeline"), events.length > 0);
   const via = state.route.taskId ? `#/queue/${encodeURIComponent(state.route.taskId)}/runs/` : "#/runs/";
   setAttr($("progress-timeline"), "href", `${via}${encodeURIComponent(run.id)}/timeline`);
   tickRunProgress();
@@ -10585,7 +10593,7 @@ function taskLine(run) {
   }
   kids.push(" \u00b7 ", el("a", { class: "task-chip-link", href: `#/tasks/${encodeURIComponent(t.id)}`, text: "all attempts" }));
   const chatBtn = openChatLink(sourceLinkOf(t));
-  if (chatBtn) kids.push(" \u00b7 ", chatBtn);
+  if (chatBtn) kids.push(" ", chatBtn);
   line.replaceChildren(...kids);
   show(line, true);
 }
@@ -10684,12 +10692,11 @@ function firstLine(text) {
    three-colour vote/severity scale reused elsewhere — this is about how
    much of a proposal survived into the synthesis, not a verdict on it, so
    "absent" (the seat produced no proposal at all) gets the same rust as a
-   failure elsewhere, but "faint" reads as a quieter gold than a reviewer's
-   finding does. */
+   failure elsewhere, but "faint" is only a caution. */
 function reflectionTone(reflection) {
   switch (reflection) {
     case "strong": return "teal";
-    case "faint": return "gold";
+    case "faint": return "warn";
     case "absent": return "rust";
     default: return null;
   }
@@ -11272,7 +11279,7 @@ function candidateReviews(runId, label) {
 function voteTone(vote) {
   switch (vote) {
     case "approve": return "teal";
-    case "approve_with_findings": return "gold";
+    case "approve_with_findings": return "warn";
     case "reject": return "rust";
     default: return null;
   }
@@ -11346,19 +11353,19 @@ function buildReviewRounds(rounds, gate, roundsMd) {
           ? el("span", { class: "tag", "data-tone": "teal", text: "clean" })
           : el("span", { class: "tag", "data-tone": "rust", text: `${plural(blocking, "blocker", "blockers")}` }),
         round.verify_retried
-          ? el("span", { class: "tag", "data-tone": "gold", text: "verify retried" })
+          ? el("span", { class: "tag", "data-tone": "warn", text: "verify retried" })
           : null,
         round.e2e_deferred
-          ? el("span", { class: "tag", "data-tone": "gold", text: "e2e deferred" })
+          ? el("span", { class: "tag", "data-tone": "warn", text: "e2e deferred" })
           : null,
         Array.isArray(round.e2e) && round.e2e.some((o) => o && o.resource_blocked)
-          ? el("span", { class: "tag", "data-tone": "gold", text: "e2e could not run (resource unavailable)" })
+          ? el("span", { class: "tag", "data-tone": "warn", text: "e2e could not run (resource unavailable)" })
           : null,
         round.verdict
           ? voteTag(round.verdict, "verdict: ")
           : null,
         round.vote_split
-          ? el("span", { class: "tag", "data-tone": "gold", text: "votes split" })
+          ? el("span", { class: "tag", "data-tone": "warn", text: "votes split" })
           : null,
         round.head ? el("span", { class: "head-sha", title: "reviewed HEAD", text: String(round.head).slice(0, 7) }) : null,
         round.verified_head
@@ -11368,7 +11375,7 @@ function buildReviewRounds(rounds, gate, roundsMd) {
         // checked; a round that checked an earlier commit is a reference,
         // not proof about this one - never shown the same way.
         round.verified_head && round.verified_head !== round.head
-          ? el("span", { class: "tag", "data-tone": "gold", text: "verified an earlier head" })
+          ? el("span", { class: "tag", "data-tone": "warn", text: "verified an earlier head" })
           : null,
         round.verified_at
           ? el("span", { class: "head-sha", title: "when the verification ran", text: String(round.verified_at) })
@@ -11538,7 +11545,7 @@ function commandList(heading, commands) {
         : null;
       return el("div", { class: "finding", "data-sev": blocked ? "major" : passed ? null : "blocker" },
         el("div", { class: "finding-top" },
-          el("span", { class: "tag", "data-tone": blocked ? "gold" : passed ? "teal" : "rust", text: blocked ? "could not run" : passed ? "pass" : "fail" }),
+          el("span", { class: "tag", "data-tone": blocked ? "warn" : passed ? "teal" : "rust", text: blocked ? "could not run" : passed ? "pass" : "fail" }),
           el("span", { class: "finding-where", text: command.command || "" }),
           command.artifact ? el("span", { class: "finding-id", text: command.artifact }) : null,
           blocked ? null : el("span", { class: "finding-id", text: command.code === null || command.code === undefined ? "timeout" : `exit ${command.code}` }),

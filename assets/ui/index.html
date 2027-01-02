@@ -244,7 +244,7 @@
       <div class="progress-heading"><span id="progress-state-marker" aria-hidden="true"></span><p id="progress-activity"></p></div>
       <p id="progress-announcement" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></p>
       <p id="progress-freshness" class="card-note"></p>
-      <a class="progress-recent-link" id="progress-timeline" href="#/runs" aria-label="Full timeline"><ol id="progress-recent"></ol></a>
+      <a class="progress-recent-link" id="progress-timeline" href="#/runs" hidden><ol id="progress-recent"></ol><span class="sr-only">Full timeline</span></a>
     </section>
 
     <div class="run-tabs" id="run-tabs" role="tablist" aria-label="Run sections">
@@ -759,10 +759,12 @@
       This conversation is closed.
     </p>
 
-    <button class="btn" type="button" id="talk-close-go" aria-describedby="talk-close-reason">Close conversation</button>
-    <button class="btn" type="button" id="talk-reopen-go" aria-describedby="talk-close-reason" hidden>Reopen conversation</button>
+    <div class="talk-exits">
+      <button class="btn" type="button" id="talk-close-go" aria-describedby="talk-close-reason">Close conversation</button>
+      <button class="btn" type="button" id="talk-reopen-go" aria-describedby="talk-close-reason" hidden>Reopen conversation</button>
+      <div id="talk-delete-box"></div>
+    </div>
     <p class="panel-note" id="talk-close-reason" role="status" hidden></p>
-    <div id="talk-delete-box"></div>
   </section>
 </main>
 

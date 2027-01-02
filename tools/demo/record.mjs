@@ -16,14 +16,15 @@
 // launches, nothing connects, and it fails minutes later with a launch timeout.
 //
 // The story: hand a task over from the phone, watch the blind competition,
-// answer the agent's question, approve the merge. Everything on screen comes
+// see the review close and the pull request merged. Everything on screen comes
 // from real state and real requests:
 //   - the chat turn runs a scripted `kind = "command"` agent (fake-agent.mjs),
 //     which files the task with the real `magi task add`;
-//   - runs / questions are written by examples/demo_seed.rs through magi's types;
+//   - runs are written by examples/demo_seed.rs through magi's types;
 //   - every tap goes through the real UI to the real server.
-// The one seeded transition is the end: no forge and no land loop run offline,
-// so after the approval tap is saved, `merged` is written by the seeder.
+// The end is seeded too: no forge and no land loop run offline, so `merged` is
+// written by the seeder. Decisions are left out: they are settled in the task
+// conversation by a real chat agent, which the scripted one cannot stand in for.
 // No DOM is ever injected.
 import { spawn, execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
@@ -366,7 +367,7 @@ async function replyShown(page) {
 }
 
 async function storyboard(page, scratch, base, beat, quiet) {
-  const { request: REQUEST, choice: CHOICE, question: QUESTION } = scratch.words;
+  const { request: REQUEST } = scratch.words;
   // Scroll the target to mid-screen first: at the edge the dock sits on top
   // of it and the tap lands on the dock instead.
   // The UI re-renders a view when its data lands, which can replace the
@@ -394,7 +395,6 @@ async function storyboard(page, scratch, base, beat, quiet) {
     PROFILE.touch
       ? page.evaluate((top) => window.scrollTo({ top, behavior: "instant" }), y)
       : Promise.resolve();
-  const questions = async () => (await fetch(`${base}/api/questions`)).json();
 
   if (!PROFILE.touch) {
     // A layout change must fail the take, not silently record the phone's
@@ -414,7 +414,7 @@ async function storyboard(page, scratch, base, beat, quiet) {
     for (let tries = 0; ; tries++) {
       await tap(page.locator("#talk-start-go"));
       const opened = await page
-        .waitForSelector("#view-talk:not([hidden])", { timeout: 4000 })
+        .waitForSelector("#view-talk:not([hidden])", { timeout: 15_000 })
         .then(() => true, () => false);
       if (opened) break;
       if (tries >= 3) throw new Error("the conversation never opened");
@@ -461,14 +461,14 @@ async function storyboard(page, scratch, base, beat, quiet) {
   }
   await quiet(async () => {
     await page.locator(AGENT_REPLY).waitFor({ timeout: 30_000 });
-    await page.locator("#talk-wait").waitFor({ state: "hidden", timeout: 10_000 });
+    await page.locator("#talk-wait").waitFor({ state: "hidden", timeout: 60_000 });
     // Rendered is not on screen: in the two-pane layout the transcript scrolls
     // on its own. Scroll only when the reply is hidden, so a layout that
     // already shows it is left as it was.
     for (let tries = 0; ; tries++) {
       const shown = await replyShown(page);
       if (shown.ok) break;
-      if (tries >= 20) throw new Error(`the reply is not on screen: ${shown.why}`);
+      if (tries >= 200) throw new Error(`the reply is not on screen: ${shown.why}`);
       if (tries === 3) {
         await page.locator(AGENT_REPLY).evaluate((el) => el.scrollIntoView({ block: "center", behavior: "instant" }));
       }
@@ -542,52 +542,7 @@ async function storyboard(page, scratch, base, beat, quiet) {
   );
   await beat("run-reviews", 1500, "story");
 
-  // 4. A question from an agent, answered with a tap.
-  const choice = page.getByRole("button", { name: CHOICE }).first();
-  await quiet(async () => {
-    seedStage(scratch, "question");
-    await tap(dock("questions"));
-    await choice.waitFor();
-    await page.locator("#questions-list .ask-summary").filter({
-      hasText: QUESTION,
-    }).first().evaluate(
-      (el) => el.scrollIntoView({ block: "center", behavior: "instant" }),
-    );
-  }, 200);
-  await beat("question", 1500, "story");
-  await tap(choice);
-  await beat("answered", 500);
-
-  // 5. The merge approval: the real two-step tap.
-  const arm = page.getByRole("button", { name: /Merge this pull request/ }).first();
-  await quiet(async () => {
-    seedStage(scratch, "approval");
-    await arm.waitFor({ timeout: 20_000 });
-    await scrollTo(0);
-  }, 200);
-  await beat("approval", 1000);
-  await page
-    .locator("iframe")
-    .first()
-    .evaluate((el) => el.scrollIntoView({ block: "center", behavior: "instant" }));
-  await beat("panel", 1100);
-  await tap(arm);
-  const yes = page.getByRole("button", { name: "Yes, merge now" });
-  await yes.waitFor();
-  await beat("confirm", 700);
-  await tap(yes);
-  // The answer is saved by the real API; only then does the (seeded) merge
-  // land, because no forge or land loop exists here.
-  await quiet(async () => {
-    for (let i = 0; i < 50; i++) {
-      const done = (await questions()).some(
-        (q) => q.node === "land-approval" && q.status === "answered",
-      );
-      if (done) return;
-      await wait(200);
-    }
-    throw new Error("the merge approval was never saved");
-  }, 200);
+  // 4. The pull request lands. Seeded: no forge or land loop exists here.
   await quiet(async () => {
     seedStage(scratch, "merged");
     await tap(dock("runs"));
@@ -609,6 +564,7 @@ async function main() {
   try {
     server = await startServer(scratch, (child) => (serverChild = child));
     log(`serving ${server.base} on ${scratch.home}`);
+    scratch.env.DEMO_DRIVER_PID = String(server.child.pid);
     browser = await launchBrowser();
     const shotDir = join(targetDir(), withSuffix(PROFILE.shots));
     if (SHOTS) {

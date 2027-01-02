@@ -127,9 +127,11 @@ the same elements stack over `.dock`. All of it is the one "shell" block in
   phone. Before adding a note, a tag or a box, look for the line it repeats.
 - **Colour has jobs.** Green (`--accent`, `--teal`) is "you are here" and passed,
   violet (`--fill`, `--violet`) is the chrome and merged, blue is running, red is
-  broken. **Orange (`--gold*`) is the operator's turn and nothing else**;
-  unread counts are violet for that reason. Every state keeps its glyph, so
-  none of this is the only channel.
+  broken, yellow (`--*warn*`) is a caution nobody has to act on. **Orange
+  (`--gold*`) is the operator's turn and nothing else**; unread counts are
+  violet for that reason. Candidate identity (`--cand-*`, `--mark-*`) is a
+  separate set. Every state keeps its glyph, so none of this is the only
+  channel.
 - **Tokens are written once**, as `light-dark(light, dark)`. `data-theme` only
   sets `color-scheme`. Text tokens clear 4.5:1 and `--edge` 3:1 in both.
 - **Density follows the pointer.** `--tap` is 44px, and 26px only under
@@ -239,14 +241,16 @@ Prerequisites: Node, npm and Chromium; encoding also needs ffmpeg. Set
 tasks are outside `check` and CI; building Rust never installs a browser.
 
 The take is fully scripted in `tools/demo/record.mjs`: Chat → Queue → blind
-A/B/C competition → judging/review → question → merge approval. The real Chat
+A/B/C competition → judging/review → merged. The real Chat
 persona picker selects Asuka; `fake-agent.mjs` verifies her briefing, replies
 with `あんたバカァ！` and files the task through the real `magi task add`.
 Keep that short reply in the fake agent, never in `src/persona.rs`.
-Runs and questions are seeded through public Rust types, with dates relative
-to today. Field changes are caught when `demo_seed` compiles. The final merged
-transition is also seeded: the two approval taps save a real answer, but the
-demo runs neither a forge nor the landing/queue loop. Never inject DOM.
+Runs are seeded through public Rust types, with dates relative to today. Field
+changes are caught when `demo_seed` compiles. The merged state is seeded too:
+the demo runs neither a forge nor the landing/queue loop. Questions and merge
+approval are left out on purpose: they are settled in the task conversation by
+a real chat agent, and the old answer cards are not how it works any more.
+Never inject DOM.
 
 **Profiles.** `record.mjs` takes `--profile=mobile|desktop` (default mobile) from
 one `PROFILES` table; server, seeding, capture and encode are shared.
@@ -263,9 +267,9 @@ own, so `scrollTo` is a no-op there. `kata apply` may drop the appended
 
 **Language.** `--lang=en|ja` (default `en`) is independent of the profile and
 changes only operator-visible *content*: the Chat request the take types, the
-seeded task, run summaries, candidate / judge / review text, the agent question
-and its choices, and the merge-approval text. The UI chrome stays English (the
-web UI has no i18n; do not add one for this) and Asuka's reply is unchanged.
+seeded task, run summaries, and candidate / judge / review text. The UI chrome
+stays English (the web UI has no i18n; do not add one for this) and Asuka's
+reply is unchanged.
 `--lang=ja` writes `assets/demo-ja.gif` / `assets/demo-desktop-ja.gif` and
 `demo-shots-ja` / `demo-shots-desktop-ja` under the target dir; English names
 are untouched. Tasks: `demo-shots-ja`, `demo-gif-ja`, `demo-shots-desktop-ja`,
@@ -273,18 +277,17 @@ are untouched. Tasks: `demo-shots-ja`, `demo-gif-ja`, `demo-shots-desktop-ja`,
 
 - **The words live in one place**: `Content` (`EN` / `JA`) in
   `examples/demo_seed.rs`. `demo_seed <stage> <repo> [en|ja]` seeds with it and
-  `demo_seed strings [en|ja]` prints the few the recorder types or taps (JSON:
-  `request`, `choice`, `question`). `seed.mjs` hands the request to
+  `demo_seed strings [en|ja]` prints the one the recorder types (JSON:
+  `request`). `seed.mjs` hands the request to
   `fake-agent.mjs` as `DEMO_REQUEST`, so the typed text, the filed task and the
   seeded task are the same string. Never copy a sentence into JS. The request
   may not contain `'`, a newline, `{{` or `{%` (TOML literal + teravars);
-  `prepare` refuses it. `merge` / `hold` tokens are not translated; the approval
-  panel follows the seeded run's `[graph] language`.
-- Check CJK rendering in the `reply`, `typed` and `question` shots (macOS records
+  `prepare` refuses it.
+- Check CJK rendering in the `reply` and `typed` shots (macOS records
   with Hiragino; a Linux box without a Japanese font shows boxes or Chinese
   glyph forms). Japanese has no spaces, so keep summaries short: card titles
-  and `.ask-summary` truncate mid-sentence otherwise. Never set a `lang`
-  attribute or inject DOM to fix glyph shapes.
+  truncate mid-sentence otherwise. Never set a `lang` attribute or inject DOM
+  to fix glyph shapes.
 
 Traps:
 
