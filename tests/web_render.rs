@@ -7122,11 +7122,13 @@ async fn chat_context_summary_follows_topic_and_stays_at_closed_tail() {
         let got = browser.eval(&page, r##"(() => {
           const talk = deck.state.talkDetail.talk;
           deck.renderTalkTasks({...talk, goals:[], display_context:{purpose:'', state:'unavailable', owner_at:null}});
-          const unavailable = document.getElementById('talk-goal-purpose').textContent.includes('unavailable')
+          const unavailable = !document.getElementById('talk-goal').hidden
+            && document.getElementById('talk-goal-purpose').textContent.includes('unavailable')
             && document.getElementById('talk-goal-state').textContent.includes('Discussion')
             && document.getElementById('talk-goal-open').hidden;
           deck.renderTalkTasks({...talk, goals:[], display_context:{purpose:'', state:'empty', owner_at:null}});
-          const empty = document.getElementById('talk-goal-purpose').textContent.includes('No conversation topic');
+          const empty = !document.getElementById('talk-goal').hidden
+            && document.getElementById('talk-goal-purpose').textContent.includes('No conversation topic');
           deck.renderTalkTasks({...talk, goals:[], display_context:{purpose:'Saved compact topic', state:'current', owner_at:null}});
           const current = document.getElementById('talk-goal-state').textContent === 'Discussion'
             && document.getElementById('talk-summary-purpose').textContent === 'Saved compact topic';

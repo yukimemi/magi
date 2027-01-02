@@ -1130,6 +1130,11 @@ function initLoopDetail() {
   const syncText = () => setAttr(text, "title", (text.textContent || "").trim() || null);
   new MutationObserver(syncText).observe(text, { childList: true, characterData: true, subtree: true });
   syncText();
+  /* From 720px the strip is the bottom status bar and grows upwards when it
+     shows a failure, a confirmation or the (i) panel. Whatever is pinned
+     above it (the activity bar, the chat composer) follows its real height. */
+  new ResizeObserver(() => document.documentElement.style.setProperty(
+    "--status-live", `${Math.ceil(box.getBoundingClientRect().height)}px`)).observe(box);
   const info = $("loop-info");
   if (info) info.onclick = () => {
     loopInfoOpen = !loopInfoOpen;
@@ -8123,7 +8128,7 @@ function renderTalkGoal(talk) {
     details.dataset.talkId = String(talk?.id || "");
     details.open = false;
   }
-  show($("talk-goal"), Boolean(goal || (context?.purpose && context.state !== "empty")));
+  show($("talk-goal"), Boolean(talk));
   show(link, false);
   setAttr(link, "href", null);
   const purpose = goal ? `Goal: ${goal.purpose}` : context?.purpose || (

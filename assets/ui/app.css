@@ -105,6 +105,9 @@
 :root[data-theme="dark"] { color-scheme: dark; }
 :root[data-theme="light"] { color-scheme: light; }
 
+/* From 720px the ask bar sits inside the title bar; on touch the bar is tall
+   enough that the ask bar inside it (title bar less 9px) keeps a 44px button. */
+@media (min-width: 720px) { :root { --title-h: calc(var(--tap) + 11px); } }
 /* A mouse does not need a thumb-sized target: with one, on a wide screen, the
    whole UI takes editor density. Touch keeps 44px at every width. */
 @media (min-width: 720px) and (pointer: fine) {
@@ -113,9 +116,9 @@
     --control: var(--t4);
     --s3: 10px; --s4: 14px; --s5: 20px; --s6: 28px;
     --t1: 12px; --t2: 12px; --t3: 13px; --t4: 13px; --t5: 14px; --t6: 16px; --t7: 18px;
+    --title-h: 34px;
   }
 }
-@media (min-width: 720px) { :root { --title-h: 34px; } }
 
 /* ---- base -------------------------------------------------------------- */
 *, *::before, *::after { box-sizing: border-box; }
@@ -412,7 +415,7 @@ a { color: inherit; text-decoration: none; }
 @media (min-width: 720px) {
   .alert {
     left: auto; right: var(--s3); max-width: min(560px, 80vw);
-    bottom: calc(var(--status-h) + var(--s3) + env(safe-area-inset-bottom));
+    bottom: calc(var(--status-live, var(--status-h)) + var(--s3) + env(safe-area-inset-bottom));
   }
 }
 .alert-text { flex: 1; min-width: 0; }
@@ -2293,7 +2296,7 @@ details.panel > summary + * { margin-top: var(--s2); }
   .brand-mark { width: var(--rail-w); height: 18px; }
 
   .rail {
-    position: fixed; left: 0; top: var(--title-h); bottom: var(--status-h); width: var(--rail-w);
+    position: fixed; left: 0; top: var(--title-h); bottom: var(--status-live, var(--status-h)); width: var(--rail-w);
     display: flex; flex-direction: column;
     background: var(--chrome); border-right: 1px solid var(--line);
   }
@@ -2367,7 +2370,7 @@ details.panel > summary + * { margin-top: var(--s2); }
   /* A transcript is read, so it is measured; and with the dock gone the
      composer sticks above the status bar instead. */
   #view-talk { max-width: 860px; }
-  .talk-composer { bottom: var(--status-h); }
+  .talk-composer { bottom: var(--status-live, var(--status-h)); }
   .talk-selectors { display: flex; gap: var(--s1); }
   .talk-agent { flex-direction: row; align-items: center; justify-content: flex-start; gap: var(--s1); border-color: transparent; }
   .talk-agent-label { font-size: inherit; }
@@ -2807,8 +2810,14 @@ details.panel > summary + * { margin-top: var(--s2); }
   display: flex; flex-wrap: wrap; grid-column: 2; grid-row: 2;
   gap: 2px var(--s2); min-width: 0;
 }
+#view-queue { container-type: inline-size; }
+/* With 44px touch targets the controls only fit beside the title when the
+   list is wide; a narrow list (a phone, the split pane) gives them a line. */
 :is(#queue-sections, #queue-search-results) .task-card > .task-card-actions {
-  grid-column: 3; grid-row: 1 / 3; margin: 0; display: flex; min-width: 0;
+  grid-column: 2 / -1; grid-row: 3; margin: 0; display: flex; min-width: 0;
+}
+@container (min-width: 700px) {
+  :is(#queue-sections, #queue-search-results) .task-card > .task-card-actions { grid-column: 3; grid-row: 1 / 3; }
 }
 /* A confirmation needs the row's width. */
 :is(#queue-sections, #queue-search-results) .task-card > .task-card-actions:has([open]) { grid-column: 1 / -1; grid-row: 3; }
@@ -2846,10 +2855,10 @@ details.panel > summary + * { margin-top: var(--s2); }
     /* No grid area: the row itself is the box the offsets count from. */
     grid-area: auto; position: absolute; right: var(--s1); bottom: 3px;
     flex-wrap: nowrap; gap: 2px;
-    padding-left: var(--s2); background: var(--hover); opacity: 0;
+    padding-left: var(--s2); background: var(--hover); opacity: 0; pointer-events: none;
   }
   .task-card > .task-card-actions:not(:has([open])) .btn { min-height: 22px; min-width: 22px; padding: 0 6px; border-color: transparent; font-size: var(--t2); }
-  :is(#queue-sections, #queue-search-results) .task-card:is(:hover, :focus-within) > .task-card-actions { opacity: 1; }
+  :is(#queue-sections, #queue-search-results) .task-card:is(:hover, :focus-within) > .task-card-actions { opacity: 1; pointer-events: auto; }
   .task-card[aria-current="true"] > .task-card-actions:not(:has([open])) { background: var(--select); }
 }
 
